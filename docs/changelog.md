@@ -32,3 +32,5 @@ newer.
   has no URL. Read `absolute_url` for the fully resolved URL.
 - `all()` and `filter()` return iterables of model instances.
 - `get_or_create()` applies `defaults` only when creating an object.
+- `object_json()` extracts a single object from detail and write responses. The
+  default accepts a JSON object or a list containing one object.

@@ -372,7 +372,7 @@ class JSONProperty:
                 resp = obj._request_api().patch(
                     obj.url, json={self.json_field: new_value}
                 )
-                obj._json = resp.json()
+                obj._json = obj._object_from_response(resp.json())
 
 
 class JSONObject:
@@ -634,20 +634,54 @@ class JSONObject:
             JSON payload representing this object.
 
         Raises:
-            IndexError: If the API returns an empty list for this object.
+            DoesNotExist: If the response is an empty list.
+            MultipleObjectsReturned: If it has more than one object.
+            TypeError: If the extracted value is not a JSON object.
         """
         if self._json is None:
             data = self._request_api().get(self.url).json()
-            # If results are returned as a list, get first result
-            if isinstance(data, list):
-                self._json = data[0]
-            else:
-                self._json = data
-
-            # Have have JSON now, so delete _pk_value
+            self._json = self._object_from_response(data)
             del self._pk_value
 
         return self._json
+
+    @classmethod
+    def object_json(cls, payload: Any) -> Any:
+        """Extract one object from a decoded response.
+
+        Override this hook to unwrap an envelope. The default also accepts a
+        list containing one item.
+
+        Args:
+            payload: Decoded JSON response.
+
+        Returns:
+            The extracted object.
+
+        Raises:
+            DoesNotExist: If a list contains no items.
+            MultipleObjectsReturned: If a list contains several items.
+        """
+        if isinstance(payload, list):
+            if not payload:
+                raise DoesNotExist(f"{cls.__name__} response is an empty list")
+            if len(payload) > 1:
+                raise MultipleObjectsReturned(
+                    f"{cls.__name__} response has {len(payload)} items"
+                )
+            return payload[0]
+        return payload
+
+    @classmethod
+    def _object_from_response(cls, payload: Any) -> dict[str, Any]:
+        """Return the mapping extracted by the model's single-object hook."""
+        value = cls.object_json(payload)
+        if not isinstance(value, Mapping):
+            raise TypeError(
+                f"{cls.__name__} response is not a JSON object, "
+                f"but a {type(value).__name__}"
+            )
+        return dict(value)
 
     @classmethod
     def create(cls: type[Self], **kwargs: Any) -> Self:
@@ -661,7 +695,7 @@ class JSONObject:
         """
         _check_api_attribute(cls, UsageError)
         resp = cls.api.post(cls.class_url, json=kwargs)
-        return cls(json=resp.json())
+        return cls(json=cls._object_from_response(resp.json()))
 
     @classmethod
     def filter(
