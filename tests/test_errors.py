@@ -4,7 +4,12 @@ import pickle
 
 import pytest
 
-from eazyrest import DoesNotExist, EazyrestError, MultipleObjectsReturned
+from eazyrest import (
+    DoesNotExist,
+    EazyrestError,
+    MultipleObjectsReturned,
+    UsageError,
+)
 
 
 @pytest.mark.parametrize(
@@ -18,3 +23,9 @@ def test_errors_pickle(error: EazyrestError) -> None:
     assert type(copy) is type(error)
     assert str(copy) == str(error)
     assert vars(copy) == vars(error)
+
+
+def test_usage_error_keeps_runtime_error() -> None:
+    """A handler may catch a usage error through either base."""
+    assert issubclass(UsageError, EazyrestError)
+    assert issubclass(UsageError, RuntimeError)

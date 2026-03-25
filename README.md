@@ -26,8 +26,8 @@ class JSONPlaceholderObject(JSONObject):
   """A JSON object from the JSONPlaceholder API"""
   pass
 
-# Set class variable to point to JSONPlaceholder API instance
-JSONPlaceholderObject.api = demo_api
+# Register the JSONPlaceholder API for this model and its subclasses
+JSONPlaceholderObject.register_api(demo_api)
 
 @json_object
 class User(JSONPlaceholderObject):

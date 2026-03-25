@@ -59,3 +59,7 @@ from eazyrest import API
 with API("https://api.example.com/v1/") as api:
     response = api.get("users/1")
 ```
+
+Register a client with `Model.register_api(api)`. Subclasses inherit the
+nearest registration. To use a different client for one object, pass `api=` to
+its constructor.

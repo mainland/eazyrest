@@ -11,3 +11,7 @@ class DoesNotExist(EazyrestError):
 
 class MultipleObjectsReturned(EazyrestError):
     """Raised when a query expected one object but got multiple results."""
+
+
+class UsageError(EazyrestError, RuntimeError):
+    """Raised when eazyrest is used in a way it does not support."""

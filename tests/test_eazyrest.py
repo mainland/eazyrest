@@ -14,6 +14,7 @@ from eazyrest import (
     DoesNotExist,
     JSONObject,
     MultipleObjectsReturned,
+    UsageError,
     json_object,
 )
 from eazyrest.dateparse import parse_datetime, parse_duration
@@ -43,7 +44,7 @@ class Task(JSONObject):
 
 def test_lazy_load_and_immediate_write(requests_mock: Any) -> None:
     """Read by key, update a changed field, refresh, and delete."""
-    User.api = API(ROOT)
+    User.register_api(API(ROOT))
     data = {"id": 1, "name": "Ada"}
     requests_mock.get(URL + "1/", json=data)
     requests_mock.patch(URL + "1/", json={"id": 1, "name": "Grace"})
@@ -65,7 +66,7 @@ def test_lazy_load_and_immediate_write(requests_mock: Any) -> None:
 
 def test_queries_and_creation(requests_mock: Any) -> None:
     """Check every lookup cardinality and the create and reuse paths."""
-    User.api = API(ROOT)
+    User.register_api(API(ROOT))
     data = {"id": 1, "name": "Ada"}
     requests_mock.get(URL, json=[])
     assert not User.all()
@@ -137,3 +138,104 @@ def test_date_helpers() -> None:
     assert parse_datetime("2024-01-01T00:00:00Z", False).year == 2024
     with pytest.raises(ValueError, match="Could not parse"):
         parse_datetime("not a date")
+
+
+def test_an_api_assigned_on_a_mixin_names_the_models_register_api(
+    requests_mock: Any,
+) -> None:
+    """The advice for a mixin's ``api`` is the model's ``register_api()``.
+
+    A plain mixin has no ``register_api()``, so the message names the model
+    that is being used.
+    """
+
+    class Mixin:
+        pass
+
+    @json_object
+    class Base(Mixin, JSONObject):
+        class_url = "/bases/"
+
+        id: int
+
+    Base.register_api(API("https://good.example.com"))
+    Mixin.api = API("https://other.example.com")  # type: ignore[attr-defined]
+
+    with pytest.raises(UsageError) as info:
+        Base(json={"id": 1})
+    assert "Mixin.api was assigned" in str(info.value)
+    assert "Base.register_api(api)" in str(info.value)
+    assert "Mixin.register_api" not in str(info.value)
+    assert requests_mock.call_count == 0
+
+
+def test_a_mixin_defining_api_is_refused_naming_the_model_register_api() -> (
+    None
+):
+    """A mixin whose body defines ``api`` is refused when the model is defined.
+
+    The message names the model's ``register_api()``, not the mixin's.
+    """
+
+    class Mixin:
+        api = API("https://service.example.com")
+
+    with pytest.raises(TypeError) as info:
+
+        class Base(Mixin, JSONObject):
+            pass
+
+    assert "Mixin.api was assigned" in str(info.value)
+    assert "Base.register_api(api)" in str(info.value)
+    assert "Mixin.register_api" not in str(info.value)
+
+
+def test_registry_resolves_apis_for_classes_and_instances() -> None:
+    """An instance may override the nearest inherited registration."""
+
+    class Base(JSONObject):
+        pass
+
+    class Model(Base):
+        pass
+
+    api = API(ROOT)
+    other = API("https://other.example.com/")
+    Base.register_api(api)
+    assert Model.api is api
+    assert Model(json={}, api=other).api is other
+    Model.register_api(other)
+    assert Model.api is other
+    assert Base.api is api
+
+
+def test_assigned_api_stops_existing_objects_and_queries(
+    requests_mock: Any,
+) -> None:
+    """Replacing a model's descriptor refuses every request before dispatch."""
+
+    @json_object
+    class Model(JSONObject):
+        class_url = "/items/"
+        id: int
+        name: str
+
+    obj = Model(id=1, api=API(ROOT))
+    Model.api = API("https://other.example.com/")
+    for call in (
+        lambda: Model(id=1),
+        lambda: obj.url,
+        lambda: obj.name,
+        obj.delete,
+        lambda: Model.create(id=1),
+        Model.all,
+    ):
+        with pytest.raises(UsageError, match=r"Model\.register_api"):
+            call()
+    assert requests_mock.call_count == 0
+
+    class Unbound(JSONObject):
+        pass
+
+    with pytest.raises(UsageError, match="No API registered for Unbound"):
+        _ = Unbound.api

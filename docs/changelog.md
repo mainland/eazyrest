@@ -22,3 +22,7 @@ newer.
 - `API.put()` sends a PUT request. Using `API` as a context manager closes the
   session on exit.
 - `DoesNotExist` and `MultipleObjectsReturned` derive from `EazyrestError`.
+- Bind an API with `Base.register_api(api)`. A class body that assigns `api`
+  raises `TypeError`. If the attribute is assigned after class creation,
+  constructing an object, reading its URL, or sending a request raises
+  `UsageError`.

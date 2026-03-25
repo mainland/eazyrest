@@ -1,6 +1,11 @@
 """Public package exports for eazyrest."""
 
-from ._errors import DoesNotExist, EazyrestError, MultipleObjectsReturned
+from ._errors import (
+    DoesNotExist,
+    EazyrestError,
+    MultipleObjectsReturned,
+    UsageError,
+)
 from .api import API
 from .eazyrest import (
     JSONObject,
@@ -13,5 +18,6 @@ __all__ = [
     "EazyrestError",
     "JSONObject",
     "MultipleObjectsReturned",
+    "UsageError",
     "json_object",
 ]
