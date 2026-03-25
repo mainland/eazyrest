@@ -29,6 +29,18 @@ api.trailing_slash = False
 
 The `url` property appends the percent-encoded primary key as one path segment.
 
+## Collections
+
+`filter()` and `all()` return iterators over model instances. The request is
+sent when `filter()` or `all()` is called, and model instances are created as
+the iterator advances. An iterator can be consumed only once, so convert it to
+a list to iterate more than once:
+
+```python
+users = list(User.all())
+admins = list(User.filter(role="admin"))
+```
+
 ## API client
 
 The `API` class wraps a `requests.Session`, resolves request URLs relative to

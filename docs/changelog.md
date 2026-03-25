@@ -30,3 +30,4 @@ newer.
   model collection URLs. Byte URIs are decoded as UTF-8.
 - An object URL percent-encodes the primary key. An empty key or a dot segment
   has no URL. Read `absolute_url` for the fully resolved URL.
+- `all()` and `filter()` return iterables of model instances.
