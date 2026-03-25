@@ -388,3 +388,11 @@ accepts `**kwargs` so future keyword arguments can reach it. Forward them when
 calling the corresponding base hook. The class checks an override when it is
 defined, including one inherited from a mixin. The error names the owner and
 the hook. The bulk lookup hook also receives the query client as `api=`.
+
+A model field may name the model itself, including a model declared inside a
+function. In a string annotation, other names resolve in the model's module and
+then among its class attributes. This lets a field name a nested enum. Fields
+named `datetime` or `uuid` can still use the modules of those names in their
+annotations. Resolving one field does not require resolving its neighbors. An
+`Annotated` field keeps its metadata and converts according to its underlying
+type.

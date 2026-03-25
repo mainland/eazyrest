@@ -1242,7 +1242,7 @@ def json_object(
             else (inherited_key.field if inherited_key is not None else "id")
         )
         defaulted: list[str] = []
-        for field, ty in declared.items():
+        for field in declared:
             if field in reserved:
                 raise ValueError(
                     f"Field {cls.__name__}.{field} would replace "
@@ -1256,7 +1256,6 @@ def json_object(
                 cls,
                 field_map.get(field, field),
                 field,
-                ty,
                 is_primary_key=field == pk_field,
             )
             with contextlib.suppress(NameError, AttributeError):
@@ -1409,9 +1408,6 @@ class JSONProperty:
     field: str
     """Name of Python field corresponding to this property."""
 
-    _ty: type
-    """Field type."""
-
     json_field: str
     """Name of JSON field corresponding to this property."""
 
@@ -1423,7 +1419,6 @@ class JSONProperty:
         cls: type[JSONObject],
         json_field: str,
         field: str,
-        ty: type,
         is_primary_key: bool = False,
     ):
         """Initialize a property descriptor.
@@ -1432,12 +1427,10 @@ class JSONProperty:
             cls: Model class that owns this descriptor.
             json_field: JSON key backing this attribute.
             field: Python attribute name.
-            ty: Declared annotation type.
             is_primary_key: Whether this property stores the primary key.
         """
         self.cls = cls
         self.field = field
-        self._ty = ty
         self.json_field = json_field
         self.is_primary_key = is_primary_key
 
@@ -1464,31 +1457,38 @@ class JSONProperty:
         # A model without a key field has none.
         return getattr(type(obj), "_pk", None) is self
 
-    @cached_property
-    def ty(self) -> Any:
-        """Resolve and return the field type for this property.
+    def _resolve_type(self, *, include_extras: bool = True) -> Any:
+        """Resolve this field in its declaring class and module.
 
-        Returns:
-            Resolved Python type for the owning class attribute.
+        The model's own name denotes the model even inside a function. Other
+        names use the module before the class, and descriptors cannot hide a
+        type. An unrelated field need not resolve.
         """
-        # An unrelated field can name a type that exists only for type checks.
+        owner = self.cls
         holder = type(
-            self.cls.__name__,
+            owner.__name__,
             (),
             {
-                "__module__": self.cls.__module__,
-                "__annotations__": {self.field: self._ty},
+                "__module__": owner.__module__,
+                "__annotations__": {"value": _annotations(owner)[self.field]},
             },
         )
-        module = sys.modules.get(self.cls.__module__)
+        module = sys.modules.get(owner.__module__)
         module_names = vars(module) if module is not None else {}
         localns = {
             name: value
-            for name, value in vars(self.cls).items()
+            for name, value in vars(owner).items()
             if name not in module_names and not isinstance(value, JSONProperty)
         }
-        localns[self.cls.__name__] = self.cls
-        resolved = typing.get_type_hints(holder, localns=localns)[self.field]
+        localns[owner.__name__] = owner
+        return typing.get_type_hints(
+            holder, localns=localns, include_extras=include_extras
+        )["value"]
+
+    @cached_property
+    def ty(self) -> Any:
+        """Return the field type used by the read and write hooks."""
+        resolved = self._resolve_type(include_extras=False)
         _check_field_type(resolved, self.cls, self.field)
         return resolved
 
