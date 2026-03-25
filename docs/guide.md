@@ -48,3 +48,5 @@ api.timeout = 30
 urllib3 retries only idempotent methods by default, so a `POST` is not resent.
 `reset_session()` keeps the session's configuration but not its adapters, so
 pass the adapter arguments again when you call it.
+
+Use `api.put(uri, json=body)` to replace a resource with a JSON document.

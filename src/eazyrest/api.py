@@ -261,6 +261,21 @@ class API:
         """
         return self._send(self.session.patch, uri, *args, **kwargs)
 
+    def put(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``PUT`` request.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to
+                ``requests.Session.put``.
+            **kwargs: Keyword arguments forwarded to
+                ``requests.Session.put``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self.session.put, uri, *args, **kwargs)
+
     def delete(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``DELETE`` request.
 
