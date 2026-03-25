@@ -41,6 +41,10 @@ users = list(User.all())
 admins = list(User.filter(role="admin"))
 ```
 
+`get_or_create()` is not atomic. It sends a `GET` and then, if nothing matched,
+a `POST`, so two clients can both create the object. Rely on a uniqueness
+constraint on the server, and handle the error it returns.
+
 ## API client
 
 The `API` class wraps a `requests.Session`, resolves request URLs relative to

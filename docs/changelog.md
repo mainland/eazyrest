@@ -31,3 +31,4 @@ newer.
 - An object URL percent-encodes the primary key. An empty key or a dot segment
   has no URL. Read `absolute_url` for the fully resolved URL.
 - `all()` and `filter()` return iterables of model instances.
+- `get_or_create()` applies `defaults` only when creating an object.

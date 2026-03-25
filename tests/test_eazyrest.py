@@ -161,6 +161,24 @@ def test_filter_returns_iterable_and_preserves_base_path_prefix(
     assert built == [1, 2]
 
 
+def test_get_or_create_returns_existing_object_without_patch(
+    requests_mock: Any,
+) -> None:
+    """A lookup hit keeps the server values even when they differ."""
+    User.register_api(API(ROOT))
+    lookup = requests_mock.get(URL, json=[{"id": 1, "name": "kept"}])
+    obj, created = User.get_or_create(name="lookup", defaults={"name": "new"})
+    assert not created
+    assert obj.name == "kept"
+    assert lookup.call_count == requests_mock.call_count == 1
+
+    requests_mock.get(URL, json=[])
+    post = requests_mock.post(URL, json={"id": 2, "name": "new"})
+    _, created = User.get_or_create(name="lookup", defaults={"name": "new"})
+    assert created
+    assert post.last_request.json() == {"name": "new"}
+
+
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
     """A lazy object's primary key and URL are known without a ``GET``."""
     user = User(id=1)

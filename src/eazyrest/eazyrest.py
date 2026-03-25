@@ -736,10 +736,21 @@ class JSONObject:
         return first
 
     @classmethod
-    def get_or_create(cls: type[Self], **kwargs: Any) -> tuple[Self, bool]:
+    def get_or_create(
+        cls: type[Self],
+        defaults: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[Self, bool]:
         """Get one object by fields or create it if absent.
 
+        As in ``get()``, the server must apply every lookup parameter. If it
+        ignores one, this method can return an object that does not match it,
+        with ``created`` false. The lookup and the creation are separate
+        requests, so two clients can both create the object. A uniqueness
+        constraint on the server must prevent that.
+
         Args:
+            defaults: Values applied only to the creation payload.
             **kwargs: Fields used both for lookup and creation.
 
         Returns:
@@ -754,9 +765,10 @@ class JSONObject:
         if obj is not None:
             if next(results, None) is not None:
                 raise MultipleObjectsReturned
-            for key, val in kwargs.items():
-                setattr(obj, key, val)
             return obj, False
 
-        obj = cls.create(**kwargs)
+        creation = dict(kwargs)
+        if defaults is not None:
+            creation.update(defaults)
+        obj = cls.create(**creation)
         return obj, True
