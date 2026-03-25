@@ -302,6 +302,41 @@ def test_lazy_write_mode_batches_updates_until_save(
     assert patch.last_request.json() == {"title": "new", "userId": 3}
 
 
+def test_refresh_discards_pending_updates_and_reloads(
+    requests_mock: Any,
+) -> None:
+    """``refresh()`` should drop unsaved changes and reload server state."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        [
+            {
+                "json": {
+                    "id": 1,
+                    "userId": 2,
+                    "title": "old",
+                    "completed": False,
+                }
+            },
+            {
+                "json": {
+                    "id": 1,
+                    "userId": 2,
+                    "title": "server",
+                    "completed": False,
+                }
+            },
+        ],
+    )
+
+    todo = Todo(id=1)
+    assert todo.title == "old"
+
+    todo.title = "local"
+    todo.refresh()
+
+    assert todo.title == "server"
+
+
 def test_eager_write_mode_patches_immediately(requests_mock: Any) -> None:
     """Eager mode should PATCH as soon as a field changes."""
     requests_mock.get(
@@ -317,6 +352,30 @@ def test_eager_write_mode_patches_immediately(requests_mock: Any) -> None:
     todo.title = "new"
 
     assert patch.called
+    assert patch.last_request.json() == {"title": "new"}
+
+
+def test_eager_assignment_sends_value_queued_in_lazy_mode(
+    requests_mock: Any,
+) -> None:
+    """An eager assignment equal to an update queued in lazy mode is sent."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "new", "completed": False},
+    )
+
+    todo = Todo(id=1)
+    todo.title = "new"
+    todo.set_write_mode("eager")
+    assert not patch.called
+
+    todo.title = "new"
+
+    assert patch.call_count == 1
     assert patch.last_request.json() == {"title": "new"}
 
 
@@ -428,6 +487,28 @@ def test_invalid_write_mode_raises_value_error() -> None:
     """Unsupported write modes should be rejected."""
     with pytest.raises(ValueError, match="Unsupported write mode"):
         Todo(id=1, write_mode=cast(Any, "later"))
+
+
+def test_switching_to_eager_flushes_pending_lazy_changes(
+    requests_mock: Any,
+) -> None:
+    """Pending lazy changes should be included in the next eager write."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "new", "completed": True},
+    )
+
+    todo = Todo(id=1)
+    todo.title = "new"
+    todo.set_write_mode("eager")
+    todo.completed = True
+
+    assert patch.called
+    assert patch.last_request.json() == {"title": "new", "completed": True}
 
 
 @pytest.mark.parametrize("key", ["a/b?c", "", ".", "..", None])
@@ -612,6 +693,27 @@ def test_collection_hook_requires_items(
     User.register_api(API(ROOT))
     with pytest.raises(TypeError, match="expected a list"):
         list(User.filter())
+
+
+def test_reassigning_an_unsent_value_in_eager_mode_retries_the_write(
+    requests_mock: Any,
+) -> None:
+    """Failed writes leave the pending value available for a retry."""
+    User.register_api(API("https://example.com/v1/"))
+    url = "https://example.com/v1/users/1/"
+    patch = requests_mock.patch(
+        url, [{"status_code": 503}, {"json": {"id": 1, "name": "Grace"}}]
+    )
+    user = User(json={"id": 1, "name": "Ada"})
+    user.name = "Grace"
+    user.set_write_mode("eager")
+    with pytest.raises(requests.HTTPError):
+        user.name = "Grace"
+    assert user.name == "Grace"
+    user.name = "Grace"
+    user.save()
+    assert patch.call_count == 2
+    assert patch.last_request.json() == {"name": "Grace"}
 
 
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(

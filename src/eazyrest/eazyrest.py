@@ -370,8 +370,10 @@ class JSONProperty:
             assert self.ty is not None
             new_value = obj.to_json(value, self.ty)
 
-            # Access obj.json instead of obj._json to force a load first.
-            if obj.json[self.json_field] != new_value:
+            if obj.json[self.json_field] != new_value or (
+                obj.write_mode == "eager"
+                and self.json_field in obj._pending_updates
+            ):
                 obj._update_json_field(self.json_field, new_value)
 
 
@@ -570,6 +572,15 @@ class JSONObject:
         """Return this object's write mode."""
         return self._write_mode
 
+    def set_write_mode(self, mode: WriteMode) -> None:
+        """Set how field assignments are persisted for this object.
+
+        Args:
+            mode: ``"lazy"`` to defer writes until ``save()``, or ``"eager"``
+                to persist each assignment immediately.
+        """
+        self._write_mode = validate_write_mode(mode)
+
     def _update_json_field(self, name: str, value: Any) -> None:
         """Queue one field or send it with any pending changes."""
         if self.write_mode == "eager":
@@ -590,9 +601,10 @@ class JSONObject:
             self._patch_fields(dict(self._pending_updates))
 
     def refresh(self) -> None:
-        """Mark this object stale so it reloads from the API on next access."""
+        """Discard pending changes and reload on the next field read."""
         # Store value of primary key
         self._pk_value = self.pk
+        self._pending_updates.clear()
         # Clear JSON
         self._json = None
 
