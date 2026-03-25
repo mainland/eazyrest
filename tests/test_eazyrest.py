@@ -305,3 +305,19 @@ def test_url_without_api_keeps_trailing_slash() -> None:
         id: int
 
     assert Unbound(id=1).url == "/unbound/1/"
+
+
+def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
+    """Class access finds the descriptor, including on an undecorated child."""
+
+    class Child(User):
+        pass
+
+    assert User.name is vars(User)["name"]
+    assert Child.name is User.name
+    assert User.id is vars(User)["id"]
+    assert Child.id is User.id
+    user = Child(id=1)
+    user.pk = 2
+    assert user.id == 2
+    assert requests_mock.call_count == 0

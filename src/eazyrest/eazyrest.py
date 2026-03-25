@@ -318,19 +318,29 @@ class JSONProperty:
         # Resolve type using typing.get_type_hints
         return typing.get_type_hints(self.cls)[self.field]
 
-    def __get__(self, obj: JSONObject, objtype: type[JSONObject]) -> Any:
-        """Read a value from the backing JSON and convert it to Python.
+    def __get__(
+        self,
+        obj: JSONObject | None,
+        objtype: type[JSONObject] | None = None,
+    ) -> Any:
+        """Read a value from the backing JSON or return the descriptor.
 
         Args:
-            obj: ``JSONObject`` instance being accessed.
+            obj: ``JSONObject`` instance being accessed, or ``None`` for class
+                access.
             objtype: Owner class.
 
         Returns:
-            Converted Python value for the field.
+            Converted Python value for the field, or the descriptor itself when
+            accessed on the class.
 
         Raises:
-            AttributeError: If the backing JSON does not contain this field.
+            AttributeError: If instance access targets a field missing from the
+                backing JSON.
         """
+        if obj is None:
+            return self
+
         if self.is_primary_key and obj._json is None:
             return getattr(obj, "_pk_value", None)
         elif self.json_field not in obj.json:
@@ -378,7 +388,7 @@ class JSONObject:
     api: ClassVar[API] = cast(Any, APIDescriptor())
     """The API associated with this object."""
 
-    _pk: JSONProperty
+    _pk: ClassVar[JSONProperty]
     """The JSONProperty that is the primary key."""
 
     _pk_value: Any | None
@@ -387,12 +397,12 @@ class JSONObject:
     If None, look in JSON
     """
 
-    _pk_json_field: str
+    _pk_json_field: ClassVar[str]
     """The field of the object's JSON representation that holds the primary
     key.
     """
 
-    _json_fields: AbstractSet[str]
+    _json_fields: ClassVar[AbstractSet[str]]
     """All JSON fields."""
 
     _api_override: API | None
@@ -447,7 +457,7 @@ class JSONObject:
             kwargs = {ty._pk_json_field: arg}  # pylint: disable=protected-access
             return ty(**kwargs)
 
-    def from_json(self, value: Any, ty: type) -> Any:
+    def from_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a raw JSON value to a typed Python value.
 
         Args:
@@ -486,7 +496,7 @@ class JSONObject:
         else:
             return value
 
-    def to_json(self, value: Any, ty: type) -> Any:
+    def to_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
 
         Args:
@@ -583,7 +593,7 @@ class JSONObject:
         Args:
             value: Primary-key value or nested ``JSONObject`` used as key.
         """
-        self._pk = value
+        type(self)._pk.__set__(self, value)
 
     @property
     def url(self) -> str:
@@ -637,7 +647,7 @@ class JSONObject:
         return self._json
 
     @classmethod
-    def create(cls, **kwargs: Any) -> Self:
+    def create(cls: type[Self], **kwargs: Any) -> Self:
         """Create and return a new remote object.
 
         Args:
@@ -651,7 +661,9 @@ class JSONObject:
         return cls(json=resp.json())
 
     @classmethod
-    def filter(cls, url: str | None = None, **kwargs: Any) -> Sequence[Self]:
+    def filter(
+        cls: type[Self], url: str | None = None, **kwargs: Any
+    ) -> Sequence[Self]:
         """Query objects matching request parameters.
 
         Args:
@@ -669,7 +681,7 @@ class JSONObject:
         return [cls(json=json) for json in resp.json()]
 
     @classmethod
-    def all(cls) -> Sequence[Self]:
+    def all(cls: type[Self]) -> Sequence[Self]:
         """Return all objects for this resource type.
 
         Returns:
@@ -678,7 +690,7 @@ class JSONObject:
         return cls.filter()
 
     @classmethod
-    def get(cls, **kwargs: Any) -> Self:
+    def get(cls: type[Self], **kwargs: Any) -> Self:
         """Fetch exactly one object matching query parameters.
 
         Args:
@@ -700,7 +712,7 @@ class JSONObject:
             return results[0]
 
     @classmethod
-    def get_or_create(cls, **kwargs: Any) -> tuple[Self, bool]:
+    def get_or_create(cls: type[Self], **kwargs: Any) -> tuple[Self, bool]:
         """Get one object by fields or create it if absent.
 
         Args:

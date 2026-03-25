@@ -74,3 +74,6 @@ The `absolute_url` property resolves it against the object's API.
 
 Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
 service that expects an object path such as `/users/1`.
+
+Reading a declared field on the model class returns its descriptor. Reading the
+field on an instance returns the value of that field.
