@@ -230,6 +230,22 @@ def test_url_raises_error_reading_api_trailing_slash() -> None:
         _ = user.url
 
 
+def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
+    """Class access finds the descriptor, including on an undecorated child."""
+
+    class Child(User):
+        pass
+
+    assert User.name is vars(User)["name"]
+    assert Child.name is User.name
+    assert User.id is vars(User)["id"]
+    assert Child.id is User.id
+    user = Child(id=1)
+    user.pk = 2
+    assert user.id == 2
+    assert requests_mock.call_count == 0
+
+
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(
     requests_mock: Any,
 ) -> None:
