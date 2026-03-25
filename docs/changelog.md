@@ -19,3 +19,10 @@ newer.
   the warning yourself if you accept unverified connections.
 - Assigning `API.cookies` replaces the session's cookies rather than merging
   into them. Call `api.cookies.update(jar)` to add cookies.
+- `API.put()` sends a PUT request. Using `API` as a context manager closes the
+  session on exit.
+- `DoesNotExist` and `MultipleObjectsReturned` derive from `EazyrestError`.
+- Bind an API with `Base.register_api(api)`. A class body that assigns `api`
+  raises `TypeError`. If the attribute is assigned after class creation,
+  constructing an object, reading its URL, or sending a request raises
+  `UsageError`.
