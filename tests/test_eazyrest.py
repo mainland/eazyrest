@@ -370,3 +370,21 @@ def test_filter_returns_iterable_and_preserves_base_path_prefix(
     assert built == [1]
     assert [user.id for user in users] == [2]
     assert built == [1, 2]
+
+
+def test_get_or_create_returns_existing_object_without_patch(
+    requests_mock: Any,
+) -> None:
+    """A lookup hit keeps the server values even when they differ."""
+    User.register_api(API(ROOT))
+    lookup = requests_mock.get(URL, json=[{"id": 1, "name": "kept"}])
+    obj, created = User.get_or_create(name="lookup", defaults={"name": "new"})
+    assert not created
+    assert obj.name == "kept"
+    assert lookup.call_count == requests_mock.call_count == 1
+
+    requests_mock.get(URL, json=[])
+    post = requests_mock.post(URL, json={"id": 2, "name": "new"})
+    _, created = User.get_or_create(name="lookup", defaults={"name": "new"})
+    assert created
+    assert post.last_request.json() == {"name": "new"}

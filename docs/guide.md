@@ -83,3 +83,7 @@ before assigning a field that may need to load the object.
 
 Collection queries construct model instances as the results are iterated. Use
 `list(Model.filter(...))` to retain the results for indexing or reuse.
+
+`Model.get_or_create(defaults=..., **lookup)` returns a matching object
+unchanged. On a miss, the creation payload combines the lookup fields with the
+values in `defaults`, which take precedence.
