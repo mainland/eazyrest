@@ -80,3 +80,6 @@ field on an instance returns the value of that field.
 
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
+
+Collection queries construct model instances as the results are iterated. Use
+`list(Model.filter(...))` to retain the results for indexing or reuse.

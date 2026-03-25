@@ -69,7 +69,7 @@ def test_queries_and_creation(requests_mock: Any) -> None:
     User.register_api(API(ROOT))
     data = {"id": 1, "name": "Ada"}
     requests_mock.get(URL, json=[])
-    assert not User.all()
+    assert list(User.all()) == []
     with pytest.raises(DoesNotExist):
         User.get(id=1)
     requests_mock.post(URL, json=data)
@@ -81,7 +81,7 @@ def test_queries_and_creation(requests_mock: Any) -> None:
     user, created = User.get_or_create(name="Ada")
     assert not created
     assert user.pk == 1
-    assert User.filter(URL)[0].pk == 1
+    assert next(iter(User.filter(URL))).pk == 1
     requests_mock.get(URL, json=[data, data])
     with pytest.raises(MultipleObjectsReturned):
         User.get()
@@ -347,3 +347,26 @@ def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
     assert user.pk == 1
     assert user.url == "/users/1/"
     assert requests_mock.call_count == 0
+
+
+def test_filter_returns_iterable_and_preserves_base_path_prefix(
+    requests_mock: Any,
+) -> None:
+    """A query constructs each model only as the caller asks for it."""
+    built: list[int] = []
+
+    class Counted(User):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            built.append(self.pk)
+
+    Counted.register_api(API("https://example.com/v1/"))
+    requests_mock.get(
+        "https://example.com/v1/users/", json=[{"id": 1}, {"id": 2}]
+    )
+    users = iter(Counted.filter())
+    assert built == []
+    assert next(users).id == 1
+    assert built == [1]
+    assert [user.id for user in users] == [2]
+    assert built == [1, 2]

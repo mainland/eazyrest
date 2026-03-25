@@ -64,7 +64,7 @@ print(todo.title, todo.completed)
 print(todo.user)
 
 # Query a collection (GET /todos/?userId=1)
-todos_for_user_1 = Todo.filter(userId=1)
+todos_for_user_1 = list(Todo.filter(userId=1))
 print(len(todos_for_user_1))
 
 # Access typed fields

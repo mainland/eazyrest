@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import inspect
 import typing
-from collections.abc import Callable, Mapping, MutableSet, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableSet
 from collections.abc import Set as AbstractSet
 from functools import cached_property
 from typing import (
@@ -666,7 +666,7 @@ class JSONObject:
     @classmethod
     def filter(
         cls: type[Self], url: str | None = None, **kwargs: Any
-    ) -> Sequence[Self]:
+    ) -> Iterable[Self]:
         """Query objects matching request parameters.
 
         Args:
@@ -674,21 +674,21 @@ class JSONObject:
             **kwargs: Query string parameters.
 
         Returns:
-            Sequence of objects built from the response payload.
+            Iterable of objects built from the response payload.
         """
         if url is None:
             url = cls.class_url
 
         _check_api_attribute(cls, UsageError)
         resp = cls.api.get(url, params=kwargs)
-        return [cls(json=json) for json in resp.json()]
+        return (cls(json=item) for item in resp.json())
 
     @classmethod
-    def all(cls: type[Self]) -> Sequence[Self]:
+    def all(cls: type[Self]) -> Iterable[Self]:
         """Return all objects for this resource type.
 
         Returns:
-            Sequence of all objects.
+            Iterable of all objects.
         """
         return cls.filter()
 
@@ -706,13 +706,13 @@ class JSONObject:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
         """
-        results = cls.filter(**kwargs)
-        if len(results) == 0:
+        results = iter(cls.filter(**kwargs))
+        first = next(results, None)
+        if first is None:
             raise DoesNotExist
-        elif len(results) != 1:
+        if next(results, None) is not None:
             raise MultipleObjectsReturned
-        else:
-            return results[0]
+        return first
 
     @classmethod
     def get_or_create(cls: type[Self], **kwargs: Any) -> tuple[Self, bool]:
@@ -728,17 +728,14 @@ class JSONObject:
         Raises:
             MultipleObjectsReturned: If lookup matches multiple objects.
         """
-        results = cls.filter(**kwargs)
-        if len(results) == 1:
-            obj = results[0]
-
-            # Update fields
+        results = iter(cls.filter(**kwargs))
+        obj = next(results, None)
+        if obj is not None:
+            if next(results, None) is not None:
+                raise MultipleObjectsReturned
             for key, val in kwargs.items():
                 setattr(obj, key, val)
-
             return obj, False
-        elif len(results) > 1:
-            raise MultipleObjectsReturned
 
         obj = cls.create(**kwargs)
         return obj, True
