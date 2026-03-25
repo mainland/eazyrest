@@ -72,12 +72,17 @@ Use the client as a context manager to ensure the session is closed:
 from eazyrest import API
 
 with API("https://api.example.com/v1/") as api:
-    response = api.get("users/1")
+    response = api.get("/users/1")
 ```
 
 Register a client with `Model.register_api(api)`. Subclasses inherit the
 nearest registration. To use a different client for one object, pass `api=` to
 its constructor.
+
+Request paths are relative to the base URL's path, including paths that start
+with a slash. For example, a client based at `https://example.com/v1/` requests
+`/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
+different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
 Supported methods:
 
