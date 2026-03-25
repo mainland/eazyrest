@@ -20,7 +20,7 @@ from collections.abc import (
 )
 from copy import deepcopy
 from http.cookiejar import CookieJar
-from typing import Any, ClassVar, Optional, cast
+from typing import Annotated, Any, ClassVar, Optional, cast
 
 import pytest
 import requests
@@ -39,13 +39,13 @@ from eazyrest import (
 )
 from eazyrest.eazyrest import _api_registry
 
-ROOT = "https://example.com/"
-URL = ROOT + "users/"
-
-
 if typing.TYPE_CHECKING:
     # Imported only for type checkers, so the name is unbound at run time.
+    from builtins import int as LaterOwner
     from fractions import Fraction
+
+ROOT = "https://example.com/"
+URL = ROOT + "users/"
 
 
 @json_object
@@ -217,6 +217,17 @@ class Timeline(JSONObject):
 
 
 Timeline.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class AnnotatedTimeline(JSONObject):
+    """Model whose field types carry metadata that eazyrest does not use."""
+
+    class_url = "/annotated-timelines/"
+
+    id: int
+    owner: Annotated[User, "owner"] | None
+    starts_at: Annotated[list[Annotated[datetime.datetime, "start"]], "all"]
 
 
 # Enums that mix str into Enum are a common form in user code, and they format
@@ -762,6 +773,36 @@ def test_datetime_list_field_decodes_nested_items() -> None:
         datetime.datetime(2024, 4, 1, 12, 0, tzinfo=datetime.UTC),
         datetime.datetime(2024, 4, 1, 13, 0, tzinfo=datetime.UTC),
     ]
+
+
+def test_annotated_field_types_convert_like_their_types(
+    requests_mock: Any,
+) -> None:
+    """``Annotated[T, ...]`` converts as ``T`` and keeps its metadata."""
+    patch = requests_mock.patch(
+        "https://example.com/annotated-timelines/1/", status_code=204
+    )
+    AnnotatedTimeline.register_api(API(ROOT))
+    timeline = AnnotatedTimeline(
+        json={"id": 1, "owner": {"id": 2}, "starts_at": [1711972800]}
+    )
+    start = datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC)
+
+    assert isinstance(timeline.owner, User)
+    assert timeline.owner.id == 2
+    assert timeline.starts_at == [start]
+    assert typing.get_args(
+        vars(AnnotatedTimeline)["starts_at"]._resolve_type()
+    )[1:] == ("all",)
+
+    timeline.owner = None
+    timeline.starts_at = [start]
+    timeline.save()
+
+    assert patch.last_request.json() == {
+        "owner": None,
+        "starts_at": ["2024-04-01T12:00:00+00:00"],
+    }
 
 
 @pytest.mark.parametrize(
@@ -2390,6 +2431,29 @@ def test_reserved_json_key_can_be_mapped_to_another_attribute() -> None:
     assert obj.url == "/hyperlinked/1/"
 
 
+def test_postponed_annotations_resolve_local_self_and_nested_types() -> None:
+    """A local model resolves both its own name and class-local field types."""
+
+    @json_object
+    class Node(JSONObject):
+        """Local model with postponed annotations."""
+
+        class Kind(str, enum.Enum):  # noqa: UP042
+            """Type declared in the model's own namespace."""
+
+            ROOT = "root"
+
+        id: int
+        parent: Node | None
+        kind: Kind
+
+    node = Node(json={"id": 1, "parent": None, "kind": "root"})
+
+    assert node.id == 1
+    assert node.parent is None
+    assert node.kind is Node.Kind.ROOT
+
+
 def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
     """Only a field's own annotation must resolve when the field is read."""
 
@@ -3402,6 +3466,38 @@ def test_reassigning_an_unsent_value_in_eager_mode_retries_the_write(
     assert patch.last_request.json() == {"name": "Grace"}
 
 
+@json_object
+class Stamped(JSONObject):
+    """Model whose field names are also the names of their types' modules."""
+
+    class_url = "/stamped/"
+
+    id: int
+    datetime: datetime.datetime
+    uuid: uuid.UUID
+
+
+def test_string_annotation_naming_its_field_resolves_to_the_type() -> None:
+    """A string annotation such as ``uuid.UUID`` does not name the field.
+
+    This module uses ``from __future__ import annotations``, so the annotation
+    of ``uuid: uuid.UUID`` is the string ``"uuid.UUID"``. The field's
+    descriptor in the class namespace must not shadow the module.
+    """
+    obj = Stamped(
+        json={
+            "id": 1,
+            "datetime": "2024-04-01T12:00:00Z",
+            "uuid": "12345678-1234-5678-1234-567812345678",
+        }
+    )
+
+    assert obj.datetime == datetime.datetime(
+        2024, 4, 1, 12, tzinfo=datetime.UTC
+    )
+    assert obj.uuid == uuid.UUID("12345678-1234-5678-1234-567812345678")
+
+
 @pytest.mark.parametrize(
     "response", [{"id": 1}, {}, {"id": 1, "settings": {"nested": {"x": 1}}}]
 )
@@ -3741,3 +3837,56 @@ def test_an_api_assigned_none_is_refused(requests_mock: Any) -> None:
         del Base.api
 
     assert requests_mock.call_count == 0
+
+
+_ShadowedDate = datetime.date
+
+
+def test_a_method_does_not_shadow_a_module_type_in_a_model_field() -> None:
+    """A string annotation names the module's type, not a method of the class.
+
+    The method has the name of a type that the module imports, and the field's
+    annotation is a string that uses that name.
+    """
+
+    @json_object
+    class Visit(JSONObject):
+        class_url = "/visits/"
+
+        id: int
+        created: _ShadowedDate
+
+        def _ShadowedDate(self) -> str:
+            return "not a type"
+
+    visit = Visit(json={"id": 1, "created": "2026-11-17"})
+
+    assert visit.created == datetime.date(2026, 11, 17)
+
+
+def test_a_field_naming_a_class_defined_later_is_decorated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name that is not defined yet does not refuse the class.
+
+    The field raises the undefined name when it is first used, and converts
+    once the class exists.
+
+    Args:
+        monkeypatch: Defines the class as a global, after decoration.
+    """
+
+    @json_object
+    class Entry(JSONObject):
+        class_url = "/entries/"
+
+        id: int
+        owner: LaterOwner
+
+    entry = Entry(json={"id": 1, "owner": 2})
+    with pytest.raises(NameError, match="LaterOwner"):
+        _ = entry.owner
+
+    monkeypatch.setitem(globals(), "LaterOwner", int)
+
+    assert entry.owner == 2
