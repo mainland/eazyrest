@@ -22,6 +22,23 @@ def test_api_put_uses_resolved_url(requests_mock: Any) -> None:
     assert response.json() == {"id": 1}
 
 
+def test_api_closes_session_as_context_manager() -> None:
+    """The API client should close its session on context exit."""
+    api = API("https://example.com/")
+    closed = False
+
+    def close() -> None:
+        nonlocal closed
+        closed = True
+
+    api.session.close = close  # type: ignore[method-assign]
+
+    with api as entered:
+        assert entered is api
+
+    assert closed
+
+
 def test_api_proxy_takes_precedence_over_environment(
     requests_mock: Any,
     monkeypatch: pytest.MonkeyPatch,

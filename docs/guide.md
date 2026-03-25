@@ -66,6 +66,15 @@ configuration but not its adapters, so pass the adapter arguments again when
 you call it. If the base URL or adapter arguments prevent the reset, the
 existing session keeps its mounted adapters.
 
+Use the client as a context manager to ensure the session is closed:
+
+```python
+from eazyrest import API
+
+with API("https://api.example.com/v1/") as api:
+    response = api.get("users/1")
+```
+
 Supported methods:
 
 - `get()`
