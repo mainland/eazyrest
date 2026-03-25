@@ -50,7 +50,7 @@ def test_lazy_load_and_immediate_write(requests_mock: Any) -> None:
     requests_mock.get(URL + "1/", json=data)
     requests_mock.patch(URL + "1/", json={"id": 1, "name": "Grace"})
     requests_mock.delete(URL + "1/")
-    user = User(id=1)
+    user = User(id=1, write_mode="eager")
     assert user.pk == 1
     assert user.name == "Ada"
     assert user.json == data
@@ -333,7 +333,7 @@ def test_keyword_arguments_set_primary_key_first(
     get = requests_mock.get(user_url, json={"id": 1, "name": "Ada"})
     patch = requests_mock.patch(user_url, json={"id": 1, "name": "Grace"})
 
-    obj = User(api=API(ROOT), **{"name": "Grace", key: 1})
+    obj = User(api=API(ROOT), write_mode="eager", **{"name": "Grace", key: 1})
 
     assert obj.pk == 1
     assert get.call_count == patch.call_count == 1
@@ -404,7 +404,7 @@ def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
     requests_mock.get(URL + "1/", json={"item": {"id": 1, "name": "Ada"}})
     requests_mock.patch(URL + "1/", json={"item": {"id": 1, "name": "Grace"}})
     assert Wrapped.create(name="Ada").name == "Ada"
-    obj = Wrapped(id=1)
+    obj = Wrapped(id=1, write_mode="eager")
     assert obj.name == "Ada"
     obj.name = "Grace"
     assert obj.name == "Grace"
@@ -423,7 +423,7 @@ def test_create_and_load_reject_response_without_object(
         User.create(name="Ada")
     with pytest.raises(TypeError, match="is not a JSON object"):
         _ = User(id=1).name
-    obj = User(json={"id": 1, "name": "Ada"})
+    obj = User(json={"id": 1, "name": "Ada"}, write_mode="eager")
     with pytest.raises(TypeError, match="is not a JSON object"):
         obj.name = "Grace"
     assert obj.name == "Ada"

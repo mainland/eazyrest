@@ -24,6 +24,7 @@ import requests
 from ._errors import DoesNotExist, MultipleObjectsReturned, UsageError
 from .api import API
 from .dateparse import parse_duration
+from .write_mode import WriteMode, validate_write_mode
 
 _api_registry: dict[type[JSONObject], API] = {}
 
@@ -352,7 +353,7 @@ class JSONProperty:
             return obj.from_json(obj.json[self.json_field], self.ty)
 
     def __set__(self, obj: JSONObject, value: Any) -> None:
-        """Set a field value and persist it with ``PATCH`` when necessary.
+        """Set a field using this object's write mode.
 
         Args:
             obj: ``JSONObject`` instance being modified.
@@ -369,12 +370,11 @@ class JSONProperty:
             assert self.ty is not None
             new_value = obj.to_json(value, self.ty)
 
-            # Access obj.json instead of obj._json to force a load first.
-            if obj.json[self.json_field] != new_value:
-                resp = obj._request_api().patch(
-                    obj.url, json={self.json_field: new_value}
-                )
-                obj._json = obj._object_from_response(resp.json())
+            if obj.json[self.json_field] != new_value or (
+                obj.write_mode == "eager"
+                and self.json_field in obj._pending_updates
+            ):
+                obj._update_json_field(self.json_field, new_value)
 
 
 class JSONObject:
@@ -423,6 +423,7 @@ class JSONObject:
         self,
         json: Any | None = None,
         api: API | None = None,
+        write_mode: WriteMode | None = None,
         **kwargs: Any,
     ) -> None:
         """Create a JSON-backed object.
@@ -430,10 +431,19 @@ class JSONObject:
         Args:
             json: Optional JSON payload for eager initialization.
             api: Optional API instance overriding the class-level API.
+            write_mode: Per-object override of the API's default write mode.
+                Without a registered API, the default is lazy.
             **kwargs: Field values, typically including the primary key.
         """
         _check_api_attribute(type(self), UsageError)
         self._api_override = api
+        if write_mode is None:
+            try:
+                write_mode = self.api.default_write_mode
+            except UsageError:
+                write_mode = "lazy"
+        self._write_mode = validate_write_mode(write_mode)
+        self._pending_updates: dict[str, Any] = {}
         self._json = json
 
         # Assigning another field may load the object, which needs its key.
@@ -456,11 +466,15 @@ class JSONObject:
         """
         # If the argument is a dict, we treat it as JSON
         if isinstance(arg, dict):
-            return ty(json=arg)
+            return ty(
+                json=arg, api=self._api_override, write_mode=self.write_mode
+            )
         else:
             assert issubclass(ty, JSONObject)
             kwargs = {ty._pk_json_field: arg}  # pylint: disable=protected-access
-            return ty(**kwargs)
+            return ty(
+                api=self._api_override, write_mode=self.write_mode, **kwargs
+            )
 
     def from_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a raw JSON value to a typed Python value.
@@ -550,10 +564,43 @@ class JSONObject:
         """
         self._request_api().delete(self.url, *args, **kwargs)
 
+    @property
+    def write_mode(self) -> WriteMode:
+        """Return the write mode of this object."""
+        return self._write_mode
+
+    def set_write_mode(self, mode: WriteMode) -> None:
+        """Use the given mode for subsequent field assignments.
+
+        Args:
+            mode: ``"eager"`` for immediate writes or ``"lazy"`` to defer them.
+        """
+        self._write_mode = validate_write_mode(mode)
+
+    def _update_json_field(self, name: str, value: Any) -> None:
+        """Queue one field or send it with any pending changes."""
+        if self.write_mode == "eager":
+            self._patch_fields({**self._pending_updates, name: value})
+        else:
+            self.json[name] = value
+            self._pending_updates[name] = value
+
+    def _patch_fields(self, changes: dict[str, Any]) -> None:
+        """Replace the local state after a successful update."""
+        resp = self._request_api().patch(self.url, json=changes)
+        self._json = self._object_from_response(resp.json())
+        self._pending_updates.clear()
+
+    def save(self) -> None:
+        """Send pending fields in one PATCH if the object has changes."""
+        if self._pending_updates:
+            self._patch_fields(dict(self._pending_updates))
+
     def refresh(self) -> None:
-        """Mark this object stale so it reloads from the API on next access."""
+        """Discard pending changes and reload on the next field read."""
         # Store value of primary key
         self._pk_value = self.pk
+        self._pending_updates.clear()
         # Clear JSON
         self._json = None
 

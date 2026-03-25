@@ -246,3 +246,19 @@ def test_api_allows_absolute_request_urls(requests_mock: Any) -> None:
     response = api.get("https://other.example.com/users/1")
 
     assert response.json() == {"id": 1}
+
+
+def test_api_rejects_invalid_default_write_mode() -> None:
+    """API defaults should validate supported write modes."""
+    with pytest.raises(ValueError, match="Unsupported write mode"):
+        API(
+            "https://example.com/",
+            default_write_mode=cast(Any, "later"),
+        )
+
+
+def test_write_mode_and_certificate_positional_arguments() -> None:
+    """The default mode follows the proxy and precedes TLS verification."""
+    api = API("https://example.com/", None, "eager", "/tmp/test-ca.pem")
+    assert api.default_write_mode == "eager"
+    assert api.session.verify == "/tmp/test-ca.pem"

@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 import requests
 
 from ._urls import _check_uri_type, _uri_text
+from .write_mode import WriteMode, validate_write_mode
 
 _SESSION_SETTINGS = (
     "headers",
@@ -51,7 +52,7 @@ class API:
         self,
         url: str,
         proxy: str | None = None,
-        *,
+        default_write_mode: WriteMode = "lazy",
         verify: bool | str = True,
         **kwargs: Any,
     ):
@@ -59,6 +60,7 @@ class API:
 
         Args:
             url: Base URL for the API.
+            default_write_mode: Write mode for newly created model instances.
             proxy: Optional proxy URL for both HTTP and HTTPS traffic.
             verify: Whether TLS certificates should be verified, or the path of
                 a CA bundle to verify them with, as for requests. A path or
@@ -75,6 +77,7 @@ class API:
                 ``timeout`` attribute instead.
         """
         self.base_url = url
+        self.default_write_mode = validate_write_mode(default_write_mode)
 
         self.reset_session(verify=verify, **kwargs)
 

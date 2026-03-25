@@ -95,3 +95,9 @@ For example, return `payload["item"]` for a response of the form
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
 on headers. Each item must be a mapping with string keys.
+
+Field assignments use lazy mode by default. Call `obj.save()` to send pending
+changes in one PATCH. `obj.refresh()` discards them. Set
+`API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to send
+changes as fields are assigned. Related objects inherit the mode of the object
+that reads them.

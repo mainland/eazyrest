@@ -36,3 +36,6 @@ newer.
   default accepts a JSON object or a list containing one object.
 - Collection queries can read an envelope or a response header through a model
   hook. Each item is checked when the query reaches it.
+- Assignments now queue changes until `save()` by default. Select eager mode
+  for immediate writes. An eager assignment also sends a matching pending
+  value.
