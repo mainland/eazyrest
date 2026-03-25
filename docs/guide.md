@@ -132,6 +132,10 @@ different host. `api.resolve_url(uri)` returns the resolved URL as text.
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
 
+Override `object_json(payload)` to extract a single object from an envelope.
+For example, return `payload["item"]` for a response of the form
+`{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
+
 Supported methods:
 
 - `get()`

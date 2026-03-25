@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 from http.cookiejar import CookieJar
 from typing import Any, Optional
 
@@ -179,6 +180,25 @@ def test_get_or_create_returns_existing_object_without_patch(
     assert post.last_request.json() == {"name": "new"}
 
 
+def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
+    """Detail loads, creation and updates read the model's envelope."""
+
+    class Wrapped(User):
+        @classmethod
+        def object_json(cls, payload: Any) -> Any:
+            return super().object_json(payload["item"])
+
+    Wrapped.register_api(API(ROOT))
+    requests_mock.post(URL, json={"item": [{"id": 1, "name": "Ada"}]})
+    requests_mock.get(URL + "1/", json={"item": {"id": 1, "name": "Ada"}})
+    requests_mock.patch(URL + "1/", json={"item": {"id": 1, "name": "Grace"}})
+    assert Wrapped.create(name="Ada").name == "Ada"
+    obj = Wrapped(id=1)
+    assert obj.name == "Ada"
+    obj.name = "Grace"
+    assert obj.name == "Grace"
+
+
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
     """A lazy object's primary key and URL are known without a ``GET``."""
     user = User(id=1)
@@ -311,6 +331,34 @@ def test_keyword_arguments_set_primary_key_first(
     assert obj.pk == 1
     assert get.call_count == patch.call_count == 1
     assert patch.last_request.json() == {"name": "Grace"}
+
+
+@pytest.mark.parametrize("body", [None, 3, "x", [3]])
+def test_create_and_load_reject_response_without_object(
+    requests_mock: Any, body: Any
+) -> None:
+    """Invalid response bodies do not become the object's state."""
+    User.register_api(API(ROOT))
+    requests_mock.post(URL, text=json.dumps(body))
+    requests_mock.get(URL + "1/", text=json.dumps(body))
+    requests_mock.patch(URL + "1/", text=json.dumps(body))
+    with pytest.raises(TypeError, match="is not a JSON object"):
+        User.create(name="Ada")
+    with pytest.raises(TypeError, match="is not a JSON object"):
+        _ = User(id=1).name
+    obj = User(json={"id": 1, "name": "Ada"})
+    with pytest.raises(TypeError, match="is not a JSON object"):
+        obj.name = "Grace"
+    assert obj.name == "Ada"
+
+
+def test_single_object_list_requires_one_item() -> None:
+    """The default hook treats a singleton list as one result."""
+    assert User.object_json([{"id": 1}]) == {"id": 1}
+    with pytest.raises(DoesNotExist):
+        User.object_json([])
+    with pytest.raises(MultipleObjectsReturned):
+        User.object_json([{}, {}])
 
 
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(
