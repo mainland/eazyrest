@@ -19,3 +19,4 @@ newer.
   the warning yourself if you accept unverified connections.
 - Assigning `API.cookies` replaces the session's cookies rather than merging
   into them. Call `api.cookies.update(jar)` to add cookies.
+- `API.put()` sends a PUT request.

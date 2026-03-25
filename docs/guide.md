@@ -65,3 +65,11 @@ it does not resend a `POST` then. `reset_session()` keeps the session's
 configuration but not its adapters, so pass the adapter arguments again when
 you call it. If the base URL or adapter arguments prevent the reset, the
 existing session keeps its mounted adapters.
+
+Supported methods:
+
+- `get()`
+- `post()`
+- `patch()`
+- `put()`
+- `delete()`
