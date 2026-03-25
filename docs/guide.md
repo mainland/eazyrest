@@ -75,6 +75,10 @@ with API("https://api.example.com/v1/") as api:
     response = api.get("users/1")
 ```
 
+Register a client with `Model.register_api(api)`. Subclasses inherit the
+nearest registration. To use a different client for one object, pass `api=` to
+its constructor.
+
 Supported methods:
 
 - `get()`
@@ -82,3 +86,11 @@ Supported methods:
 - `patch()`
 - `put()`
 - `delete()`
+
+## Threads
+
+`eazyrest` is synchronous. Each request blocks until its response arrives, and
+there is no `asyncio` interface.
+
+`register_api()` updates a registry shared by the whole process. Register APIs
+during startup, before other threads use the models.
