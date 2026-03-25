@@ -15,19 +15,106 @@ from typing import (
     Self,
     TypeVar,
     Union,
+    cast,
     overload,
 )
 
+from ._errors import DoesNotExist, MultipleObjectsReturned, UsageError
 from .api import API
 from .dateparse import parse_duration
 
-
-class DoesNotExist(Exception):
-    """Raised when no object matches a query that expects one result."""
+_api_registry: dict[type[JSONObject], API] = {}
 
 
-class MultipleObjectsReturned(Exception):
-    """Raised when a query expected one object but got multiple results."""
+class APIDescriptor:
+    """Descriptor that resolves APIs from instance overrides or a registry."""
+
+    @overload
+    def __get__(
+        self, obj: None, objtype: type[JSONObject] | None = None
+    ) -> API: ...
+
+    @overload
+    def __get__(
+        self, obj: JSONObject, objtype: type[JSONObject] | None = None
+    ) -> API: ...
+
+    def __get__(
+        self,
+        obj: JSONObject | None,
+        objtype: type[JSONObject] | None = None,
+    ) -> API:
+        """Resolve and return the API for a model instance or class.
+
+        Args:
+            obj: Model instance the API is read from, or ``None`` when it is
+                read from the class.
+            objtype: Class the API is read from. If omitted, the class of
+                ``obj``.
+
+        Returns:
+            The instance's own API override, if it has one. Otherwise, the API
+            registered for the nearest class in the MRO of ``objtype``.
+
+        Raises:
+            UsageError: If both ``obj`` and ``objtype`` are ``None``, or no
+                API is registered for ``objtype`` or any of its bases.
+        """
+        if obj is not None and obj._api_override is not None:
+            return obj._api_override
+
+        if objtype is None:
+            if obj is None:
+                raise UsageError("Could not resolve API owner class")
+
+            objtype = type(obj)
+
+        for cls in objtype.__mro__:
+            if cls in _api_registry:
+                return _api_registry[cls]
+
+        raise UsageError(f"No API registered for {objtype.__name__}")
+
+
+def _check_api_attribute(
+    cls: type[JSONObject], error: type[Exception]
+) -> None:
+    """Refuse an API assigned to a model's ``api`` attribute.
+
+    The attribute resolves each object's own API, from ``api=`` or the
+    registry, so a value assigned to it on a class replaces that, and every
+    ``api=`` is ignored. The message names ``register_api()`` on the class that
+    owns the attribute when that class is a model, and otherwise on ``cls``,
+    since a plain mixin has no ``register_api()``.
+
+    Args:
+        cls: Model class.
+        error: Exception type to raise.
+
+    Raises:
+        Exception: Of type ``error``, if the first class in the MRO of ``cls``
+            that has its own ``api`` has one other than eazyrest's.
+    """
+    for base in cls.__mro__:
+        # Test for presence, since ``None`` is an assignment too. The first
+        # class that has an ``api`` is the one that ``cls.api`` reads, so a
+        # later one is never read and cannot shadow eazyrest's.
+        if "api" not in (own := vars(base)):
+            continue
+        if isinstance(own["api"], APIDescriptor):
+            return
+        assigned = (
+            f"{base.__name__}.api was assigned, which would make every "
+            "api= ignored."
+        )
+        if issubclass(base, JSONObject):
+            raise error(
+                f"{assigned} Use {base.__name__}.register_api(api) instead."
+            )
+        raise error(
+            f"{assigned} Remove it, and use {cls.__name__}."
+            "register_api(api) instead."
+        )
 
 
 #
@@ -272,7 +359,7 @@ class JSONProperty:
 
             # Access obj.json instead of obj._json to force a load first.
             if obj.json[self.json_field] != new_value:
-                resp = obj.api.patch(
+                resp = obj._request_api().patch(
                     obj.url, json={self.json_field: new_value}
                 )
                 obj._json = resp.json()
@@ -288,7 +375,7 @@ class JSONObject:
     class_url: ClassVar[str]
     """Relative URL for this class."""
 
-    api: ClassVar[API]
+    api: ClassVar[API] = cast(Any, APIDescriptor())
     """The API associated with this object."""
 
     _pk: JSONProperty
@@ -308,8 +395,16 @@ class JSONObject:
     _json_fields: AbstractSet[str]
     """All JSON fields."""
 
+    _api_override: API | None
+    """The API passed to this instance."""
+
     _json: Any | None
     """Object's JSON representation."""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Refuse a class attribute that shadows the API descriptor."""
+        super().__init_subclass__(**kwargs)
+        _check_api_attribute(cls, TypeError)
 
     # pylint: disable=redefined-outer-name
     def __init__(
@@ -325,11 +420,8 @@ class JSONObject:
             api: Optional API instance overriding the class-level API.
             **kwargs: Field values, typically including the primary key.
         """
-        if api is not None:
-            # We override the class variable for this instance if an api is
-            # provided.
-            self.api = api  # type: ignore[misc]
-
+        _check_api_attribute(type(self), UsageError)
+        self._api_override = api
         self._json = json
 
         # Set all attributes passed in as keyword arguments
@@ -441,7 +533,7 @@ class JSONObject:
             *args: Positional arguments forwarded to ``API.delete``.
             **kwargs: Keyword arguments forwarded to ``API.delete``.
         """
-        self.api.delete(self.url, *args, **kwargs)
+        self._request_api().delete(self.url, *args, **kwargs)
 
     def refresh(self) -> None:
         """Mark this object stale so it reloads from the API on next access."""
@@ -449,6 +541,31 @@ class JSONObject:
         self._pk_value = self.pk
         # Clear JSON
         self._json = None
+
+    @classmethod
+    def register_api(cls, api: API) -> None:
+        """Register a default API instance for this model class.
+
+        Args:
+            api: API that this class, and any subclass that registers none of
+                its own, uses by default.
+        """
+        _api_registry[cls] = api
+
+    def _request_api(self) -> API:
+        """Return the API that this object's own requests go through.
+
+        Returns:
+            The API of this object, after checking that no class in its MRO had
+            ``api`` assigned since the object was built.
+
+        Raises:
+            UsageError: If a class in the MRO had ``api`` assigned. The
+                assignment would send the request through that API and ignore
+                the object's own.
+        """
+        _check_api_attribute(type(self), UsageError)
+        return self.api
 
     @property
     def pk(self) -> Any:
@@ -475,6 +592,7 @@ class JSONObject:
         Returns:
             Relative URL for this object, always ending with ``/``.
         """
+        _check_api_attribute(type(self), UsageError)
         url = urllib.parse.urljoin(self.class_url, str(self.pk))
 
         # Ensure url has a trailing slash
@@ -494,7 +612,7 @@ class JSONObject:
             IndexError: If the API returns an empty list for this object.
         """
         if self._json is None:
-            data = self.api.get(self.url).json()
+            data = self._request_api().get(self.url).json()
             # If results are returned as a list, get first result
             if isinstance(data, list):
                 self._json = data[0]
@@ -516,6 +634,7 @@ class JSONObject:
         Returns:
             Newly created object instance.
         """
+        _check_api_attribute(cls, UsageError)
         resp = cls.api.post(cls.class_url, json=kwargs)
         return cls(json=resp.json())
 
@@ -533,6 +652,7 @@ class JSONObject:
         if url is None:
             url = cls.class_url
 
+        _check_api_attribute(cls, UsageError)
         resp = cls.api.get(url, params=kwargs)
         return [cls(json=json) for json in resp.json()]
 

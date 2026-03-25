@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from http.cookiejar import CookieJar
-from typing import Any
+from typing import Any, Self
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -171,6 +171,23 @@ class API:
         """Close the underlying HTTP session."""
         self.session.close()
 
+    def __enter__(self) -> Self:
+        """Return this API client for use as a context manager.
+
+        Returns:
+            This API client.
+        """
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        """Close the session when leaving a context-manager block.
+
+        Args:
+            args: Exception type, value, and traceback of the block, which are
+                ignored.
+        """
+        self.close()
+
     def _check_response(self, resp: requests.Response) -> requests.Response:
         """Validate an HTTP response.
 
@@ -260,6 +277,21 @@ class API:
             Validated HTTP response.
         """
         return self._send(self.session.patch, uri, *args, **kwargs)
+
+    def put(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``PUT`` request.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to
+                ``requests.Session.put``.
+            **kwargs: Keyword arguments forwarded to
+                ``requests.Session.put``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self.session.put, uri, *args, **kwargs)
 
     def delete(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``DELETE`` request.
