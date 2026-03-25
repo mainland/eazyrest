@@ -3,9 +3,11 @@
 from collections.abc import Callable
 from http.cookiejar import CookieJar
 from typing import Any, Self
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import requests
+
+from ._urls import _check_uri_type, _uri_text
 
 _SESSION_SETTINGS = (
     "headers",
@@ -203,6 +205,26 @@ class API:
         resp.raise_for_status()
         return resp
 
+    def resolve_url(self, uri: str) -> str:
+        """Resolve a text or UTF-8 byte URI against the API base path.
+
+        Args:
+            uri: Relative or absolute request URI.
+
+        Returns:
+            The resolved URL as text. An absolute URI keeps its own host.
+
+        Raises:
+            TypeError: If the URI is neither text nor bytes.
+            requests.exceptions.InvalidURL: If a byte URI is not UTF-8.
+        """
+        _check_uri_type(uri, "uri")
+        text = _uri_text(uri)
+        parts = urlparse(text)
+        if parts.scheme or parts.netloc:
+            return text
+        return f"{self.base_url.rstrip('/')}/{text.lstrip('/')}"
+
     def _send(
         self,
         send: Callable[..., requests.Response],
@@ -234,7 +256,7 @@ class API:
             # environment proxies to the dict it receives, so pass a copy.
             kwargs.setdefault("proxies", dict(self.session.proxies))
 
-        resp = send(urljoin(self.base_url, uri), *args, **kwargs)
+        resp = send(self.resolve_url(uri), *args, **kwargs)
         return self._check_response(resp)
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
