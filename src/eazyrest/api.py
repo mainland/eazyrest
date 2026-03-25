@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from http.cookiejar import CookieJar
-from typing import Any
+from typing import Any, Self
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -170,6 +170,23 @@ class API:
     def close(self) -> None:
         """Close the underlying HTTP session."""
         self.session.close()
+
+    def __enter__(self) -> Self:
+        """Return this API client for use as a context manager.
+
+        Returns:
+            This API client.
+        """
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        """Close the session when leaving a context-manager block.
+
+        Args:
+            args: Exception type, value, and traceback of the block, which are
+                ignored.
+        """
+        self.close()
 
     def _check_response(self, resp: requests.Response) -> requests.Response:
         """Validate an HTTP response.

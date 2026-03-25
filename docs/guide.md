@@ -50,3 +50,12 @@ urllib3 retries only idempotent methods by default, so a `POST` is not resent.
 pass the adapter arguments again when you call it.
 
 Use `api.put(uri, json=body)` to replace a resource with a JSON document.
+
+Use the client as a context manager to ensure the session is closed:
+
+```python
+from eazyrest import API
+
+with API("https://api.example.com/v1/") as api:
+    response = api.get("users/1")
+```

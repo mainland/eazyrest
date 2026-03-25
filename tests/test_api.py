@@ -207,3 +207,20 @@ def test_api_put_uses_resolved_url(requests_mock: Any) -> None:
     response = api.put("users/1", json={"name": "Ada"})
 
     assert response.json() == {"id": 1}
+
+
+def test_api_closes_session_as_context_manager() -> None:
+    """The API client should close its session on context exit."""
+    api = API("https://example.com/")
+    closed = False
+
+    def close() -> None:
+        nonlocal closed
+        closed = True
+
+    api.session.close = close  # type: ignore[method-assign]
+
+    with api as entered:
+        assert entered is api
+
+    assert closed
