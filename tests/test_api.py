@@ -61,6 +61,15 @@ def test_api_closes_session_as_context_manager() -> None:
     assert closed
 
 
+def test_api_rejects_invalid_default_write_mode() -> None:
+    """API defaults should validate supported write modes."""
+    with pytest.raises(ValueError, match="Unsupported write mode"):
+        API(
+            "https://example.com/",
+            default_write_mode=cast(Any, "later"),
+        )
+
+
 def test_api_proxy_takes_precedence_over_environment(
     requests_mock: Any,
     monkeypatch: pytest.MonkeyPatch,

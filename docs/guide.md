@@ -140,6 +140,10 @@ Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
 
+Field assignments use lazy mode by default. Call `obj.save()` to send pending
+changes in one PATCH. Set `API(url, default_write_mode="eager")` to send
+changes as fields are assigned.
+
 Supported methods:
 
 - `get()`

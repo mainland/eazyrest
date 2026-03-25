@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 from http.cookiejar import CookieJar
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import pytest
 import requests
@@ -16,6 +16,7 @@ from eazyrest import (
     JSONObject,
     MultipleObjectsReturned,
     UsageError,
+    WriteMode,
     json_object,
 )
 from eazyrest.dateparse import parse_datetime, parse_duration
@@ -32,6 +33,21 @@ class User(JSONObject):
 
     id: int
     name: str
+
+
+@json_object(field_map={"user": "userId"})
+class Todo(JSONObject):
+    """Todo model used in tests."""
+
+    class_url = "/todos/"
+
+    id: int
+    user: User
+    title: str
+    completed: bool
+
+
+Todo.register_api(API("https://example.com/v1/"))
 
 
 def test_absolute_url_resolves_against_api_base_url() -> None:
@@ -73,7 +89,7 @@ def test_lazy_load_and_immediate_write(requests_mock: Any) -> None:
     requests_mock.get(URL + "1/", json=data)
     requests_mock.patch(URL + "1/", json={"id": 1, "name": "Grace"})
     requests_mock.delete(URL + "1/")
-    user = User(id=1)
+    user = User(id=1, write_mode="eager")
     assert user.pk == 1
     assert user.name == "Ada"
     assert user.json == data
@@ -193,7 +209,7 @@ def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
     requests_mock.get(URL + "1/", json={"item": {"id": 1, "name": "Ada"}})
     requests_mock.patch(URL + "1/", json={"item": {"id": 1, "name": "Grace"}})
     assert Wrapped.create(name="Ada").name == "Ada"
-    obj = Wrapped(id=1)
+    obj = Wrapped(id=1, write_mode="eager")
     assert obj.name == "Ada"
     obj.name = "Grace"
     assert obj.name == "Grace"
@@ -232,6 +248,186 @@ def test_date_helpers() -> None:
     assert parse_datetime("2024-01-01T00:00:00Z", False).year == 2024
     with pytest.raises(ValueError, match="Could not parse"):
         parse_datetime("not a date")
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_constructor_field_arguments_are_assignments(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """Fields other than the key are assigned after the key is set.
+
+    Args:
+        write_mode: Write mode of the user.
+    """
+    User.register_api(API("https://example.com/v1/"))
+    get = requests_mock.get(
+        "https://example.com/v1/users/1/", json={"id": 1, "name": "Ada"}
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/1/", json={"id": 1, "name": "Grace"}
+    )
+
+    user = User(id=1, name="Grace", write_mode=write_mode)
+
+    assert get.call_count == 1
+    assert patch.call_count == (1 if write_mode == "eager" else 0)
+    user.save()
+    assert patch.last_request.json() == {"name": "Grace"}
+
+
+def test_lazy_write_mode_batches_updates_until_save(
+    requests_mock: Any,
+) -> None:
+    """Lazy mode should queue changes and send them on ``save()``."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 3, "title": "new", "completed": False},
+    )
+
+    todo = Todo(id=1)
+    todo.title = "new"
+    todo.user = User(id=3)
+
+    assert patch.call_count == 0
+    assert todo.title == "new"
+    assert todo.user.pk == 3
+
+    todo.save()
+
+    assert patch.called
+    assert patch.last_request.json() == {"title": "new", "userId": 3}
+
+
+def test_eager_write_mode_patches_immediately(requests_mock: Any) -> None:
+    """Eager mode should PATCH as soon as a field changes."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "new", "completed": False},
+    )
+
+    todo = Todo(id=1, write_mode="eager")
+    todo.title = "new"
+
+    assert patch.called
+    assert patch.last_request.json() == {"title": "new"}
+
+
+def test_lazy_assignment_equal_to_stored_value_queues_nothing(
+    requests_mock: Any,
+) -> None:
+    """A lazy assignment equal to the stored value is not a change."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+
+    todo = Todo(id=1)
+    todo.title = "old"
+
+    assert todo._pending_updates == {}
+
+
+def test_api_default_write_mode_is_used_for_new_objects(
+    requests_mock: Any,
+) -> None:
+    """Objects should inherit eager writes from their API by default."""
+    api = API("https://example.com/v2/", default_write_mode="eager")
+
+    @json_object
+    class EagerTodo(JSONObject):
+        """Model bound to an API with eager writes by default."""
+
+        class_url = "/todos/"
+
+        id: int
+        title: str
+
+    EagerTodo.register_api(api)
+
+    requests_mock.get(
+        "https://example.com/v2/todos/1/",
+        json={"id": 1, "title": "old"},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v2/todos/1/",
+        json={"id": 1, "title": "new"},
+    )
+
+    todo = EagerTodo(id=1)
+    todo.title = "new"
+
+    assert patch.called
+    assert patch.last_request.json() == {"title": "new"}
+
+
+def test_error_reading_api_default_write_mode_propagates() -> None:
+    """An error from an API's default write mode is not taken as no API."""
+
+    class UnreadableModeAPI(API):
+        """API whose default write mode raises when read."""
+
+        @property
+        def default_write_mode(self) -> WriteMode:
+            """Raise, as a broken property of a subclass would."""
+            raise NotImplementedError("default_write_mode")
+
+        @default_write_mode.setter
+        def default_write_mode(self, value: WriteMode) -> None:
+            """Ignore the value that ``API.__init__()`` assigns."""
+
+    api = UnreadableModeAPI("https://example.com/v1/")
+
+    with pytest.raises(NotImplementedError, match="default_write_mode"):
+        User(id=1, api=api)
+
+
+def test_object_write_mode_overrides_api_default(
+    requests_mock: Any,
+) -> None:
+    """Per-object write mode should take precedence over the API default."""
+    api = API("https://example.com/v3/", default_write_mode="eager")
+
+    @json_object
+    class OverrideTodo(JSONObject):
+        """Model used to verify object-level write-mode overrides."""
+
+        class_url = "/todos/"
+
+        id: int
+        title: str
+
+    OverrideTodo.register_api(api)
+
+    requests_mock.get(
+        "https://example.com/v3/todos/1/",
+        json={"id": 1, "title": "old"},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v3/todos/1/",
+        json={"id": 1, "title": "new"},
+    )
+
+    todo = OverrideTodo(id=1, write_mode="lazy")
+    todo.title = "new"
+
+    assert patch.call_count == 0
+    todo.save()
+    assert patch.called
+    assert patch.last_request.json() == {"title": "new"}
+
+
+def test_invalid_write_mode_raises_value_error() -> None:
+    """Unsupported write modes should be rejected."""
+    with pytest.raises(ValueError, match="Unsupported write mode"):
+        Todo(id=1, write_mode=cast(Any, "later"))
 
 
 @pytest.mark.parametrize("key", ["a/b?c", "", ".", "..", None])
@@ -295,7 +491,7 @@ def test_url_raises_error_reading_api_trailing_slash() -> None:
             """Ignore an assignment, which the attribute would accept."""
 
     api = UnreadableSlashAPI("https://example.com/v1/")
-    user = User(id=1, api=api)
+    user = User(id=1, api=api, write_mode="lazy")
 
     with pytest.raises(NotImplementedError, match="trailing_slash"):
         _ = user.url
@@ -326,7 +522,7 @@ def test_keyword_arguments_set_primary_key_first(
     get = requests_mock.get(user_url, json={"id": 1, "name": "Ada"})
     patch = requests_mock.patch(user_url, json={"id": 1, "name": "Grace"})
 
-    obj = User(api=API(ROOT), **{"name": "Grace", key: 1})
+    obj = User(api=API(ROOT), write_mode="eager", **{"name": "Grace", key: 1})
 
     assert obj.pk == 1
     assert get.call_count == patch.call_count == 1
@@ -346,7 +542,7 @@ def test_create_and_load_reject_response_without_object(
         User.create(name="Ada")
     with pytest.raises(TypeError, match="is not a JSON object"):
         _ = User(id=1).name
-    obj = User(json={"id": 1, "name": "Ada"})
+    obj = User(json={"id": 1, "name": "Ada"}, write_mode="eager")
     with pytest.raises(TypeError, match="is not a JSON object"):
         obj.name = "Grace"
     assert obj.name == "Ada"

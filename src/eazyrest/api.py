@@ -10,6 +10,7 @@ import requests.adapters
 import requests.cookies
 
 from ._urls import _check_uri_type, _uri_text
+from .write_mode import WriteMode, validate_write_mode
 
 # The configuration that reset_session() copies to a new session. These are the
 # attributes of requests.Session.__attrs__ other than adapters, which hold the
@@ -57,11 +58,14 @@ class API:
     have none, as in ``/users/1``.
     """
 
+    default_write_mode: WriteMode
+    """Default write mode inherited by newly created model instances."""
+
     def __init__(
         self,
         url: str,
         proxy: str | None = None,
-        *,
+        default_write_mode: WriteMode = "lazy",
         verify: bool | str = True,
         **kwargs: Any,
     ):
@@ -70,6 +74,8 @@ class API:
         Args:
             url: Base URL for the API.
             proxy: Optional proxy URL for both HTTP and HTTPS traffic.
+            default_write_mode: Default model write mode used when a
+                ``JSONObject`` instance does not override it explicitly.
             verify: Whether TLS certificates should be verified, or the path of
                 a CA bundle to verify them with, as for requests. A path or
                 ``False`` takes precedence over the ``REQUESTS_CA_BUNDLE`` and
@@ -85,6 +91,7 @@ class API:
                 ``timeout`` attribute instead.
         """
         self.base_url = url
+        self.default_write_mode = validate_write_mode(default_write_mode)
 
         self.reset_session(verify=verify, **kwargs)
 
