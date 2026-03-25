@@ -511,6 +511,21 @@ def test_switching_to_eager_flushes_pending_lazy_changes(
     assert patch.last_request.json() == {"title": "new", "completed": True}
 
 
+def test_related_object_inherits_instance_api_override(
+    requests_mock: Any,
+) -> None:
+    """An instance API override also applies to its related objects."""
+    override = API("https://override.example.com/")
+    requests_mock.get(
+        "https://override.example.com/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+
+    todo = Todo(id=1, api=override)
+
+    assert todo.user.api is override
+
+
 @pytest.mark.parametrize("key", ["a/b?c", "", ".", "..", None])
 def test_url_percent_encodes_primary_key(key: str | None) -> None:
     """A key names one segment. An empty or dot segment cannot name an item."""

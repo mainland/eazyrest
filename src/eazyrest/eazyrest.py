@@ -473,11 +473,15 @@ class JSONObject:
         """
         # If the argument is a dict, we treat it as JSON
         if isinstance(arg, dict):
-            return ty(json=arg)
+            return ty(
+                json=arg, api=self._api_override, write_mode=self.write_mode
+            )
         else:
             assert issubclass(ty, JSONObject)
             kwargs = {ty._pk_json_field: arg}  # pylint: disable=protected-access
-            return ty(**kwargs)
+            return ty(
+                api=self._api_override, write_mode=self.write_mode, **kwargs
+            )
 
     def from_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a raw JSON value to a typed Python value.

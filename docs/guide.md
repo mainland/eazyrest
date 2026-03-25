@@ -49,6 +49,35 @@ Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
 on headers. Each item must be a mapping with string keys.
 
+## Write modes
+
+APIs use lazy writes by default. Assignments update local state and queue a
+pending patch until `save()` is called.
+
+```python
+todo.completed = True
+todo.save()
+```
+
+To make eager writes the default for all objects using an API, configure the
+client:
+
+```python
+api = API("https://example.com/", default_write_mode="eager")
+Todo.register_api(api)
+```
+
+You can still override the mode for a specific object:
+
+```python
+todo = Todo(id=1, write_mode="eager")
+todo.completed = True
+```
+
+`obj.refresh()` discards pending changes. `obj.set_write_mode("eager")` changes
+the mode of one object. Related objects inherit the mode of the object that
+reads them.
+
 ## API client
 
 The `API` class wraps a `requests.Session`, resolves request URLs relative to
@@ -139,11 +168,6 @@ before assigning a field that may need to load the object.
 Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
-
-Field assignments use lazy mode by default. Call `obj.save()` to send pending
-changes in one PATCH. `obj.refresh()` discards them. Set
-`API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to send
-changes as fields are assigned.
 
 Supported methods:
 
