@@ -481,6 +481,27 @@ def test_invalid_related_collection_payload_raises_type_error(
         _ = team.members
 
 
+def test_optional_pep604_related_object_is_converted(
+    requests_mock: Any,
+) -> None:
+    """An optional relation reads the related object or the server's null."""
+
+    @json_object
+    class MaybeTask(JSONObject):
+        class_url = "/tasks/"
+        id: int
+        owner: User | None
+
+    api = API(ROOT)
+    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "owner": 2})
+    requests_mock.get(URL + "2/", json={"id": 2, "name": "Ada"})
+    requests_mock.get(ROOT + "tasks/3/", json={"id": 3, "owner": None})
+    linked = MaybeTask(id=1, api=api)
+    assert linked.owner is not None
+    assert linked.owner.name == "Ada"
+    assert MaybeTask(id=3, api=api).owner is None
+
+
 def test_repeated_related_field_access_returns_cached_instance(
     requests_mock: Any,
 ) -> None:
