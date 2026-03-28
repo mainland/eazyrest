@@ -162,3 +162,7 @@ batch. A nonempty prefetch rejects booleans and other non-integers with
 
 A shared child takes the parents' write mode when its batch loads. Changing one
 parent's mode later leaves the child's mode intact.
+
+An optional relation such as `User | None` reads a related object for a key and
+`None` for JSON `null`. Both spellings of an optional annotation work for
+reading, writing, and prefetching a relation.

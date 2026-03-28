@@ -8,9 +8,11 @@ import inspect
 import itertools
 import re
 import sys
+import types
 import typing
 from collections.abc import Callable, Iterable, Mapping, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from functools import cached_property
 from threading import local
 from typing import (
@@ -234,16 +236,34 @@ def _normalize_prefetch(
     return tuple(names)
 
 
-def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
-    """Return the read type of a homogeneous collection of related objects."""
+@dataclass(frozen=True)
+class _FieldType:
+    """A field's non-null annotation, related model and read container."""
+
+    value_type: Any
+    model: type[JSONObject] | None = None
+    container: type[Any] | None = None
+
+
+def _classify_type(ty: Any) -> _FieldType:
+    """Recognize optional fields, related objects and related collections."""
+    origin = typing.get_origin(ty)
+    args = typing.get_args(ty)
+    if origin in (Union, types.UnionType) and len(args) == 2:
+        if args[0] is type(None):
+            return _classify_type(args[1])
+        if args[1] is type(None):
+            return _classify_type(args[0])
+    if lenient_issubclass(ty, JSONObject):
+        return _FieldType(ty, ty)
     if origin is tuple:
         if len(args) != 2 or args[1] is not Ellipsis:
-            return None
+            return _FieldType(ty)
     elif origin not in (list, set, frozenset, Sequence) or len(args) != 1:
-        return None
+        return _FieldType(ty)
     if not lenient_issubclass(args[0], JSONObject):
-        return None
-    return tuple if origin is Sequence else cast(type[Any], origin)
+        return _FieldType(ty)
+    return _FieldType(ty, args[0], tuple if origin is Sequence else origin)
 
 
 # An unevaluated ClassVar annotation, such as "ClassVar[int]" or
@@ -658,19 +678,14 @@ class JSONObject:
         Returns:
             Converted Python value.
         """
-        ty_origin = typing.get_origin(ty)
-        ty_args = typing.get_args(ty)
-
         if value is None:
-            return value
-        elif ty is datetime.datetime:
-            return datetime.datetime.fromtimestamp(value, datetime.UTC)
-        elif ty is datetime.timedelta:
-            return parse_duration(value)
-        elif lenient_issubclass(ty, JSONObject):
-            assert issubclass(ty, JSONObject)
-            return self.create_related(value, ty)
-        elif (container := _related_container(ty_origin, ty_args)) is not None:
+            return None
+        field_type = _classify_type(ty)
+        if field_type.value_type is not ty:
+            return self.from_json(value, field_type.value_type)
+        if field_type.model is not None:
+            if field_type.container is None:
+                return self.create_related(value, field_type.model)
             if isinstance(value, (str, bytes, Mapping)) or not isinstance(
                 value, Iterable
             ):
@@ -678,18 +693,14 @@ class JSONObject:
                     "Expected a collection of related objects, "
                     f"got {type(value).__name__}"
                 )
-            return container(
-                self.create_related(arg, ty_args[0]) for arg in value
+            return field_type.container(
+                self.create_related(arg, field_type.model) for arg in value
             )
-        # Optional[T]
-        elif (
-            ty_origin is Union
-            and len(ty_args) == 2
-            and ty_args[1] is type(None)
-        ):
-            return self.from_json(value, ty_args[0])
-        else:
-            return _copy_json(value)
+        if ty is datetime.datetime:
+            return datetime.datetime.fromtimestamp(value, datetime.UTC)
+        if ty is datetime.timedelta:
+            return parse_duration(value)
+        return _copy_json(value)
 
     def to_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
@@ -701,26 +712,20 @@ class JSONObject:
         Returns:
             JSON-serializable representation of ``value``.
         """
-        ty_origin = typing.get_origin(ty)
-        ty_args = typing.get_args(ty)
-
-        if lenient_issubclass(ty, JSONObject):
-            return value.pk if isinstance(value, JSONObject) else value
-        elif ty is datetime.datetime:
+        field_type = _classify_type(ty)
+        if field_type.value_type is not ty:
+            if value is None:
+                return None
+            return self.to_json(value, field_type.value_type)
+        if field_type.model is not None:
+            if field_type.container is None:
+                return value.pk if isinstance(value, JSONObject) else value
+            return [self.to_json(arg, field_type.model) for arg in value]
+        if ty is datetime.datetime:
             return value.timestamp()
-        elif ty is datetime.timedelta:
+        if ty is datetime.timedelta:
             return str(value)
-        elif _related_container(ty_origin, ty_args) is not None:
-            return [self.to_json(arg, ty_args[0]) for arg in value]
-        # Optional[T]
-        elif (
-            ty_origin is Union
-            and len(ty_args) == 2
-            and ty_args[1] is type(None)
-        ):
-            return self.to_json(value, ty_args[0])
-        else:
-            return value
+        return value
 
     def delete(self, *args: Any, **kwargs: Any) -> None:
         """Delete this object from the remote API.
@@ -994,16 +999,9 @@ class JSONObject:
             raise ValueError(  # noqa: TRY004
                 f"{cls.__name__}.{name} is not a JSON field"
             )
-        ty = prop.ty
-        args = typing.get_args(ty)
-        origin = typing.get_origin(ty)
-        if origin is Union and len(args) == 2 and args[1] is type(None):
-            ty = args[0]
-            args = typing.get_args(ty)
-            origin = typing.get_origin(ty)
-        many = _related_container(origin, args) is not None
-        model = args[0] if many else ty
-        if not lenient_issubclass(model, JSONObject):
+        field_type = _classify_type(prop.ty)
+        model = field_type.model
+        if model is None:
             raise ValueError(
                 f"{cls.__name__}.{name} is not a related-object field"
             )
@@ -1019,7 +1017,7 @@ class JSONObject:
             raise PrefetchNotSupported(
                 f"{cls.__name__}.{name} needs an integer or text key"
             )
-        return prop, model, many
+        return prop, model, field_type.container is not None
 
     @classmethod
     def _checked_prefetch_batch_size(cls) -> int | None:
