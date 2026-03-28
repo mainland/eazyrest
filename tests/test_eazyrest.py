@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+from collections.abc import Sequence
 from http.cookiejar import CookieJar
 from typing import Any, Optional, cast
 
@@ -69,6 +70,49 @@ def test_absolute_url_keeps_absolute_class_url() -> None:
     item = Elsewhere(id=2, api=API(ROOT))
     assert item.url == "https://other.example.com/items/2/"
     assert item.absolute_url == item.url
+
+
+@json_object
+class Team(JSONObject):
+    """Model with a lazy collection of related users."""
+
+    class_url = "/teams/"
+
+    id: int
+    members: Sequence[User]
+
+
+@json_object
+class TupleTeam(JSONObject):
+    """Model with a tuple of related users."""
+
+    class_url = "/tuple-teams/"
+
+    id: int
+    members: tuple[User, ...]
+
+
+@json_object
+class SetTeam(JSONObject):
+    """Model with a set of related users."""
+
+    class_url = "/set-teams/"
+
+    id: int
+    members: set[User]
+
+
+@json_object
+class SequenceTeam(JSONObject):
+    """Model with a sequence of related objects."""
+
+    class_url = "/sequence-teams/"
+
+    id: int
+    members: Sequence[User]
+
+
+SequenceTeam.register_api(Todo.api)
 
 
 @json_object(field_map={"owner": "userId"}, exclude={"other"})
@@ -239,6 +283,149 @@ def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
     assert obj.name == "Ada"
     obj.name = "Grace"
     assert obj.name == "Grace"
+
+
+def test_related_collection_is_loaded_lazily(
+    requests_mock: Any,
+) -> None:
+    """Related objects are not fetched until a field of one is read."""
+    requests_mock.get(
+        "https://example.com/v1/teams/1/",
+        json={"id": 1, "members": [2, 3]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/", json={"id": 2, "name": "Ada"}
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/3/",
+        json={"id": 3, "name": "Grace"},
+    )
+
+    team = Team(id=1, api=API("https://example.com/v1/"))
+    members = team.members
+
+    assert requests_mock.call_count == 1
+    assert isinstance(members, tuple)
+
+    loaded = list(members)
+
+    assert [member.pk for member in members] == [2, 3]
+    assert requests_mock.call_count == 1
+    assert [member.name for member in loaded] == ["Ada", "Grace"]
+    assert requests_mock.call_count == 3
+
+
+def test_related_tuple_is_materialized(
+    requests_mock: Any,
+) -> None:
+    """Concrete tuple annotations should materialize related collections."""
+    requests_mock.get(
+        "https://example.com/v1/tuple-teams/1/",
+        json={"id": 1, "members": [2, 3]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/",
+        json={"id": 2, "name": "Ada"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/3/",
+        json={"id": 3, "name": "Grace"},
+    )
+
+    team = TupleTeam(id=1, api=API("https://example.com/v1/"))
+    members = team.members
+
+    assert isinstance(members, tuple)
+    assert [member.name for member in members] == ["Ada", "Grace"]
+    assert requests_mock.call_count == 3
+
+
+def test_related_set_is_materialized(
+    requests_mock: Any,
+) -> None:
+    """Concrete set annotations should materialize related collections."""
+    requests_mock.get(
+        "https://example.com/v1/set-teams/1/",
+        json={"id": 1, "members": [2, 3]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/",
+        json={"id": 2, "name": "Ada"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/3/",
+        json={"id": 3, "name": "Grace"},
+    )
+
+    team = SetTeam(id=1, api=API("https://example.com/v1/"))
+    members = team.members
+
+    assert isinstance(members, set)
+    assert {member.name for member in members} == {"Ada", "Grace"}
+    assert requests_mock.call_count == 3
+
+
+def test_writing_related_members_sends_their_keys(requests_mock: Any) -> None:
+    """A sequence can be assigned a mixture of keys and related objects."""
+    url = ROOT + "teams/1/"
+    patch = requests_mock.patch(url, json={})
+    team = Team(json={"id": 1, "members": []}, api=API(ROOT))
+    members: Any = [User(id=2), 3]
+    team.members = members
+    team.save()
+    assert patch.last_request.json() == {"members": [2, 3]}
+    assert requests_mock.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("payload", "value_type"),
+    [
+        ("23", "str"),
+        ({"id": 2}, "dict"),
+    ],
+)
+def test_invalid_related_collection_payload_raises_type_error(
+    requests_mock: Any,
+    payload: Any,
+    value_type: str,
+) -> None:
+    """Malformed related collections should fail fast.
+
+    Args:
+        payload: JSON value of the related collection, which is not a list.
+        value_type: Name of the type of ``payload`` that the error reports.
+    """
+    requests_mock.get(
+        "https://example.com/v1/teams/1/",
+        json={"id": 1, "members": payload},
+    )
+
+    team = Team(id=1, api=API("https://example.com/v1/"))
+
+    with pytest.raises(
+        TypeError,
+        match=rf"Expected a collection of related objects, got {value_type}",
+    ):
+        _ = team.members
+
+
+def test_sequence_field_reads_as_tuple_of_converted_items(
+    requests_mock: Any,
+) -> None:
+    """A ``Sequence`` field converts its items and reads as a tuple."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/sequence-teams/1/",
+        json={"id": 1, "members": [4]},
+    )
+    team = SequenceTeam(json={"id": 1, "members": [{"id": 2}, 3]})
+
+    assert isinstance(team.members, tuple)
+    assert [member.pk for member in team.members] == [2, 3]
+
+    team.members = [User(id=4)]
+    team.save()
+
+    assert patch.last_request.json() == {"members": [4]}
 
 
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:

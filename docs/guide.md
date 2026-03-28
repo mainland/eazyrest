@@ -10,6 +10,11 @@ lazy_user = User(id=1)
 loaded_user = User(json={"id": 1, "name": "Ada"})
 ```
 
+A field declared as `Sequence[User]` or `tuple[User, ...]` reads as a tuple of
+users. A list, set, or frozenset of users reads as the declared container.
+Reading a member’s primary key needs no request. Reading another field can
+fetch the member’s details. Assign keys or related objects to update the field.
+
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
 
@@ -23,6 +28,9 @@ returning `False`.
 Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
+
+A related collection in a JSON response must be an array. Reading a string,
+object, or number as the collection raises `TypeError`.
 
 ## Resource URLs
 
