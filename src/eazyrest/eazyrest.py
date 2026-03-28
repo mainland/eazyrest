@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import inspect
 import typing
-from collections.abc import Callable, Iterable, Mapping, MutableSet
+from collections.abc import Callable, Iterable, Mapping, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
 from functools import cached_property
 from typing import (
@@ -136,6 +136,18 @@ def lenient_issubclass(cls: Any, class_or_tuple: Any) -> bool:
         ``False``.
     """
     return isinstance(cls, type) and issubclass(cls, class_or_tuple)
+
+
+def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
+    """Return the read type of a homogeneous collection of related objects."""
+    if origin is tuple:
+        if len(args) != 2 or args[1] is not Ellipsis:
+            return None
+    elif origin not in (list, set, frozenset, Sequence) or len(args) != 1:
+        return None
+    if not lenient_issubclass(args[0], JSONObject):
+        return None
+    return tuple if origin is Sequence else cast(type[Any], origin)
 
 
 def get_annotations(obj: Any) -> dict[str, type]:
@@ -496,13 +508,17 @@ class JSONObject:
         elif lenient_issubclass(ty, JSONObject):
             assert issubclass(ty, JSONObject)
             return self.create_related(value, ty)
-        # List[T]
-        elif (
-            ty_origin is list
-            and len(ty_args) == 1
-            and lenient_issubclass(ty_args[0], JSONObject)
-        ):
-            return [self.create_related(arg, ty_args[0]) for arg in value]
+        elif (container := _related_container(ty_origin, ty_args)) is not None:
+            if isinstance(value, (str, bytes, Mapping)) or not isinstance(
+                value, Iterable
+            ):
+                raise TypeError(
+                    "Expected a collection of related objects, "
+                    f"got {type(value).__name__}"
+                )
+            return container(
+                self.create_related(arg, ty_args[0]) for arg in value
+            )
         # Optional[T]
         elif (
             ty_origin is Union
@@ -532,13 +548,8 @@ class JSONObject:
             return value.timestamp()
         elif ty is datetime.timedelta:
             return str(value)
-        # List[T]
-        elif (
-            ty_origin is list
-            and len(ty_args) == 1
-            and lenient_issubclass(ty_args[0], JSONObject)
-        ):
-            return [arg.pk for arg in value]
+        elif _related_container(ty_origin, ty_args) is not None:
+            return [self.to_json(arg, ty_args[0]) for arg in value]
         # Optional[T]
         elif (
             ty_origin is Union

@@ -105,3 +105,11 @@ that reads them.
 A single related field reads a key using the related model's declared primary
 key, even when that field has a different JSON name. Assign the key or a
 related object to send the key on the next update.
+
+A field declared as `Sequence[User]` or `tuple[User, ...]` reads as a tuple of
+users. A list, set, or frozenset of users reads as the declared container.
+Reading a member’s primary key needs no request. Reading another field can
+fetch the member’s details. Assign keys or related objects to update the field.
+
+A related collection in a JSON response must be an array. Reading a string,
+object, or number as the collection raises `TypeError`.
