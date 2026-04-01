@@ -145,6 +145,23 @@ def _copy_json(value: Any) -> Any:
     return copy.deepcopy(value) if isinstance(value, (dict, list)) else value
 
 
+def _related_key(model: type[JSONObject], value: Any) -> Any:
+    """Read an integer or text key using the related model's declaration."""
+    key_type = model._pk.ty
+    if key_type is int:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return int.__index__(value)
+    elif key_type is str:
+        if isinstance(value, str):
+            return str.__str__(value)
+    else:
+        return value
+    raise TypeError(
+        f"The key must be a JSON {key_type.__name__}, "
+        f"not a {type(value).__name__}"
+    )
+
+
 def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
     """Return the read type of a homogeneous collection of related objects."""
     if origin is tuple:
@@ -519,14 +536,19 @@ class JSONObject:
         Returns:
             Instance of ``ty``.
         """
-        # If the argument is a dict, we treat it as JSON
+        # Refuse an assigned ``api`` before the object is built.
+        _check_api_attribute(ty, UsageError)
+        # If the argument is a dict, we treat it as JSON.
         if isinstance(arg, dict):
             return ty(
                 json=arg, api=self._api_override, write_mode=self.write_mode
             )
         else:
+            key = _related_key(ty, arg)
             return ty(
-                pk=arg, api=self._api_override, write_mode=self.write_mode
+                pk=key,
+                api=self._api_override,
+                write_mode=self.write_mode,
             )
 
     def from_json(self, value: Any, ty: type[Any]) -> Any:
