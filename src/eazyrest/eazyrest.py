@@ -1061,6 +1061,19 @@ class JSONObject:
                         )
                     continue
 
+                if not isinstance(raw_value, (Sequence, AbstractSet)) or (
+                    isinstance(raw_value, (str, bytes, bytearray, memoryview))
+                ):
+                    continue
+
+                # Explicit prefetch only bulk-loads foreign-key style entries.
+                # Embedded related JSON objects do not need to be prefetched.
+                for entry in raw_value:
+                    if entry is not None and not isinstance(entry, dict):
+                        raw_keys.setdefault(
+                            _json_identity(cls, field, entry), entry
+                        )
+
             if len(raw_keys) == 0:
                 continue
 

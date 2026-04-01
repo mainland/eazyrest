@@ -173,6 +173,23 @@ class PPost(Base):
     members: list[PUser]
 
 
+def prefetched(world: World, *owners: Any) -> list[PPost]:
+    hook_calls.clear()
+    hook_results.clear()
+    world.mocker.get(
+        requests_mock.ANY,
+        json=[{"id": i, "owner": owner} for i, owner in enumerate(owners, 1)],
+    )
+    return list(PPost.filter(prefetch=["owner"]))
+
+
+@row(PREFETCH)
+def the_hook_receives_the_keys(world: World) -> None:
+    prefetched(world, 7)
+    assert hook_calls == [{7}]
+    assert world.count == 1
+
+
 @row(PREFETCH)
 def parents_share_the_object_of_a_subclass(world: World) -> None:
     hook_calls.clear()

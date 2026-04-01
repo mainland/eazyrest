@@ -89,6 +89,27 @@ admins = list(User.filter(role="admin"))
 a `POST`, so two clients can both create the object. Rely on a uniqueness
 constraint on the server, and handle the error it returns.
 
+Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
+`all()` to load their keys together. Implement `bulk_get_by_pks(pks, *, api)`
+on the related model and return a mapping of the loaded objects. Its values are
+matched by their own primary keys. Parents in the same batch share the loaded
+object for a common key. Embedded objects already have their data.
+
+For example, a service that accepts one query parameter for each key can
+implement the related model's hook as follows.
+
+```python
+@classmethod
+def bulk_get_by_pks(cls, pks, *, api, **kwargs):
+    response = api.get(cls.class_url, params={"slug": sorted(pks)})
+    return {item["slug"]: cls(json=item, api=api) for item in response.json()}
+```
+
+`bulk_get_by_pks()` receives distinct keys from the parent response. A value of
+the wrong JSON type for an integer or text key raises before the call. Reading
+an embedded related object sends no bulk request for it. If `bulk_get_by_pks()`
+omits a key, that object loads on demand.
+
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
 on headers. Each item must be a mapping with string keys.
@@ -220,8 +241,8 @@ Supported methods:
 eazyrest raises a subclass of `EazyrestError` for each condition in the list
 below, so `except EazyrestError` catches them all:
 
-- `PrefetchNotSupported`, for a query that names a relation in `prefetch=`
-  whose model does not define `bulk_get_by_pks()`.
+- `PrefetchNotSupported`, for a prefetch of a model without
+  `bulk_get_by_pks()`.
 
 ## Threads
 

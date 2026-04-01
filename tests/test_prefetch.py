@@ -84,6 +84,27 @@ def test_prefetch_matches_returned_members_by_their_own_keys(
     assert detail.call_count == 1
 
 
+def test_embedded_missing_null_and_malformed_collections_skip_bulk_lookup(
+    requests_mock: Any,
+) -> None:
+    """Only bare keys in a collection need the bulk hook."""
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[
+            {"id": 1},
+            {"id": 2, "members": None},
+            {"id": 3, "members": "invalid"},
+            {"id": 4, "members": [{"slug": "old", "name": "Older"}]},
+        ],
+    )
+    _, null, malformed, embedded = Group.all(prefetch=["members"])
+    assert getattr(null, "members") is None  # noqa: B009
+    with pytest.raises(TypeError, match="collection"):
+        _ = malformed.members
+    assert embedded.members[0].name == "Older"
+    assert requests_mock.call_count == 1
+
+
 def test_assigning_or_refreshing_a_prefetched_field_drops_its_old_child(
     requests_mock: Any,
 ) -> None:

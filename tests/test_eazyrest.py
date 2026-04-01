@@ -631,6 +631,28 @@ def test_prefetch_reuses_related_instances_within_a_batch(
     assert first.user is second.user
 
 
+def test_prefetches_scalar_members_from_mixed_related_collection(
+    requests_mock: Any,
+) -> None:
+    """Mixed embedded/scalar collections should still prefetch scalars."""
+    User.register_api(Todo.api)
+    Team.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/teams/",
+        json=[{"id": 1, "members": [{"id": 2, "name": "Ada"}, 3]}],
+    )
+    users = requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[{"id": 3, "name": "Grace"}],
+    )
+
+    team = next(iter(Team.filter(prefetch=["members"])))
+
+    assert [member.name for member in team.members] == ["Ada", "Grace"]
+    assert requests_mock.call_count == 2
+    assert users.last_request.qs == {"id__in": ["3"]}
+
+
 def test_prefetch_requires_explicit_bulk_support(
     requests_mock: Any,
 ) -> None:

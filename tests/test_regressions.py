@@ -140,3 +140,28 @@ def test_api_descriptor_resolves_without_an_owner_class() -> None:
     assert descriptor.__get__(obj, None) is Model.api
     with pytest.raises(UsageError, match="owner class"):
         descriptor.__get__(None, None)
+
+
+@json_object
+class Team(MockedBase):
+    """Resource with a to-one and a to-many prefetchable relation."""
+
+    class_url = "/teams/"
+
+    id: int
+    lead: MockedUser
+    members: list[MockedUser]
+
+
+def test_prefetch_skips_embedded_objects(requests_mock: Any) -> None:
+    """An embedded related object is used as is, not looked up again."""
+    requests_mock.get(
+        "https://mocked.example/teams/",
+        json=[{"id": 1, "lead": {"id": 5, "name": "Eve"}, "members": [2]}],
+    )
+
+    (team,) = Team.filter(prefetch=["lead", "members"])
+
+    assert team.lead.name == "Eve"
+    assert [member.name for member in team.members] == ["Ada"]
+    assert requests_mock.call_count == 1
