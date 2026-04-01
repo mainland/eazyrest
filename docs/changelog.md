@@ -39,3 +39,4 @@ newer.
 - Assignments now queue changes until `save()` by default. Select eager mode
   for immediate writes. An eager assignment also sends a matching pending
   value.
+- Repeated reads of a related field share a model instance.

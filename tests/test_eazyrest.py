@@ -645,3 +645,71 @@ def test_invalid_related_collection_payload_raises_type_error(
         match=rf"Expected a collection of related objects, got {value_type}",
     ):
         _ = team.members
+
+
+@json_object
+class Event(JSONObject):
+    """An event with a timestamp decoded on access."""
+
+    class_url = "/events/"
+    id: int
+    starts_at: datetime.datetime
+
+
+def test_repeated_related_field_access_returns_cached_instance(
+    requests_mock: Any,
+) -> None:
+    """Two reads of a relation share its converted instance."""
+    get = requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 2})
+    task = Task(id=1, api=API(ROOT))
+    first = task.owner
+    assert task.owner is first
+    assert first.pk == 2
+    assert get.call_count == 1
+
+
+def test_repeated_datetime_access_returns_cached_instance() -> None:
+    """A timestamp is converted once."""
+    event = Event(json={"id": 1, "starts_at": 1711972800.0})
+    first = event.starts_at
+    assert event.starts_at is first
+    assert first == datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC)
+
+
+def test_assignment_and_refresh_replace_cached_relations(
+    requests_mock: Any,
+) -> None:
+    """A new local or remote key replaces the cached related object."""
+    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="lazy")
+    first = task.owner
+    task.owner = User(id=3)
+    assert first.pk == 2
+    assert task.owner.pk == 3
+    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 4})
+    task.save()
+    assert task.owner.pk == 4
+    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 5})
+    task.refresh()
+    assert task.owner.pk == 5
+
+
+def test_a_refused_assignment_keeps_the_cached_value(
+    requests_mock: Any,
+) -> None:
+    """A failed PATCH preserves the previous converted relation."""
+    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="eager")
+    original = task.owner
+    requests_mock.patch(ROOT + "tasks/1/", status_code=500)
+    with pytest.raises(requests.HTTPError):
+        task.owner = User(id=3)
+    assert task.owner is original
+    assert task._pending_updates == {}
+
+
+def test_failed_read_leaves_no_cached_value() -> None:
+    """A failed conversion is retried on the next read."""
+    event = Event(json={"id": 1, "starts_at": "invalid"})
+    for _ in range(2):
+        with pytest.raises(TypeError):
+            _ = event.starts_at
+    assert "starts_at" not in event._field_cache

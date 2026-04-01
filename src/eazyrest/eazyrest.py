@@ -362,7 +362,11 @@ class JSONProperty:
             raise AttributeError
         else:
             assert self.ty is not None
-            return obj.from_json(obj.json[self.json_field], self.ty)
+            if self.field not in obj._field_cache:
+                obj._field_cache[self.field] = obj.from_json(
+                    obj.json[self.json_field], self.ty
+                )
+            return obj._field_cache[self.field]
 
     def __set__(self, obj: JSONObject, value: Any) -> None:
         """Set a field using this object's write mode.
@@ -387,6 +391,7 @@ class JSONProperty:
                 and self.json_field in obj._pending_updates
             ):
                 obj._update_json_field(self.json_field, new_value)
+                obj._field_cache.pop(self.field, None)
 
 
 class JSONObject:
@@ -455,6 +460,7 @@ class JSONObject:
             except UsageError:
                 write_mode = "lazy"
         self._write_mode = validate_write_mode(write_mode)
+        self._field_cache: dict[str, Any] = {}
         self._pending_updates: dict[str, Any] = {}
         self._json = json
 
@@ -595,6 +601,7 @@ class JSONObject:
         resp = self._request_api().patch(self.url, json=changes)
         self._json = self._object_from_response(resp.json())
         self._pending_updates.clear()
+        self._field_cache.clear()
 
     def save(self) -> None:
         """Send pending fields in one PATCH if the object has changes."""
@@ -606,6 +613,7 @@ class JSONObject:
         # Store value of primary key
         self._pk_value = self.pk
         self._pending_updates.clear()
+        self._field_cache.clear()
         # Clear JSON
         self._json = None
 
