@@ -32,6 +32,10 @@ For example, return `payload["item"]` for a response of the form
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
 
+Repeated reads of a converted field return the same Python object. Assigning a
+different value invalidates that field after the write succeeds. A refresh
+clears cached fields, as does a successful PATCH.
+
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary

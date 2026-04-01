@@ -103,6 +103,16 @@ class SetTeam(JSONObject):
 
 
 @json_object
+class Event(JSONObject):
+    """Model with a datetime field used to verify caching."""
+
+    class_url = "/events/"
+
+    id: int
+    starts_at: datetime.datetime
+
+
+@json_object
 class SequenceTeam(JSONObject):
     """Model with a sequence of related objects."""
 
@@ -409,6 +419,26 @@ def test_invalid_related_collection_payload_raises_type_error(
         _ = team.members
 
 
+def test_repeated_related_field_access_returns_cached_instance(
+    requests_mock: Any,
+) -> None:
+    """Two reads of a relation share its converted instance."""
+    get = requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 2})
+    task = Task(id=1, api=API(ROOT))
+    first = task.owner
+    assert task.owner is first
+    assert first.pk == 2
+    assert get.call_count == 1
+
+
+def test_repeated_datetime_access_returns_cached_instance() -> None:
+    """A timestamp is converted once."""
+    event = Event(json={"id": 1, "starts_at": 1711972800.0})
+    first = event.starts_at
+    assert event.starts_at is first
+    assert first == datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC)
+
+
 def test_sequence_field_reads_as_tuple_of_converted_items(
     requests_mock: Any,
 ) -> None:
@@ -426,6 +456,48 @@ def test_sequence_field_reads_as_tuple_of_converted_items(
     team.save()
 
     assert patch.last_request.json() == {"members": [4]}
+
+
+def test_assigning_field_invalidates_cached_related_value(
+    requests_mock: Any,
+) -> None:
+    """Setting a related field should replace the cached converted value."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+
+    todo = Todo(id=1)
+    original = todo.user
+
+    todo.user = User(id=3)
+    updated = todo.user
+
+    assert original.pk == 2
+    assert updated.pk == 3
+    assert updated is not original
+
+
+def test_a_refused_assignment_keeps_the_cached_value(
+    requests_mock: Any,
+) -> None:
+    """A failed PATCH preserves the previous converted relation."""
+    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="eager")
+    original = task.owner
+    requests_mock.patch(ROOT + "tasks/1/", status_code=500)
+    with pytest.raises(requests.HTTPError):
+        task.owner = User(id=3)
+    assert task.owner is original
+    assert task._pending_updates == {}
+
+
+def test_failed_read_leaves_no_cached_value() -> None:
+    """A failed conversion is retried on the next read."""
+    event = Event(json={"id": 1, "starts_at": "invalid"})
+    for _ in range(2):
+        with pytest.raises(TypeError):
+            _ = event.starts_at
+    assert "starts_at" not in event._field_cache
 
 
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
@@ -722,6 +794,23 @@ def test_switching_to_eager_flushes_pending_lazy_changes(
 
     assert patch.called
     assert patch.last_request.json() == {"title": "new", "completed": True}
+
+
+def test_assignment_and_refresh_replace_cached_relations(
+    requests_mock: Any,
+) -> None:
+    """A new local or remote key replaces the cached related object."""
+    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="lazy")
+    first = task.owner
+    task.owner = User(id=3)
+    assert first.pk == 2
+    assert task.owner.pk == 3
+    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 4})
+    task.save()
+    assert task.owner.pk == 4
+    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 5})
+    task.refresh()
+    assert task.owner.pk == 5
 
 
 def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
