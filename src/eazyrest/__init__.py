@@ -4,6 +4,7 @@ from ._errors import (
     DoesNotExist,
     EazyrestError,
     MultipleObjectsReturned,
+    PrefetchNotSupported,
     UsageError,
 )
 from .api import API
@@ -19,6 +20,7 @@ __all__ = [
     "EazyrestError",
     "JSONObject",
     "MultipleObjectsReturned",
+    "PrefetchNotSupported",
     "UsageError",
     "WriteMode",
     "json_object",

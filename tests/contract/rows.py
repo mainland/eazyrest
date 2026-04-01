@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import requests_mock
 
 from eazyrest import API, JSONObject, json_object
+
+if TYPE_CHECKING:
+    from fractions import Fraction
 
 
 class Base(JSONObject):
@@ -137,3 +140,59 @@ def an_embedded_object_is_read_without_a_request(world: World) -> None:
     assert obj.owner is not None
     assert obj.owner.name == "a"
     assert world.count == 0
+
+
+@json_object
+class PUser(Base):
+    class_url = "/pusers/"
+    id: int
+    quota: Fraction
+
+    @classmethod
+    def bulk_get_by_pks(cls, pks: set[Any], **kwargs: Any) -> dict[Any, Any]:
+        hook_calls.append(set(pks))
+        return {
+            str(key): PAdmin(json={"id": key}, api=kwargs["api"])
+            for key in pks
+        }
+
+
+class PAdmin(PUser):
+    """A result whose inherited primary key uses the base declaration."""
+
+
+hook_calls: list[set[Any]] = []
+
+
+@json_object
+class PPost(Base):
+    class_url = "/pposts/"
+    id: int
+    owner: PUser
+    members: list[PUser]
+
+
+@row("prefetch")
+def the_hook_receives_the_keys(world: World) -> None:
+    hook_calls.clear()
+    world.mocker.get(
+        requests_mock.ANY, json=[{"id": 1, "members": [7, {"id": 8}, 7]}]
+    )
+    obj = PPost.get(prefetch=["members"])
+    assert [user.pk for user in obj.members] == [7, 8, 7]
+    assert hook_calls == [{7}]
+    assert world.count == 1
+
+
+@row("prefetch")
+def parents_share_the_object_of_a_subclass(world: World) -> None:
+    hook_calls.clear()
+    world.mocker.get(
+        requests_mock.ANY, json=[{"id": 1, "owner": 7}, {"id": 2, "owner": 7}]
+    )
+    items = PPost.all(prefetch=["owner"])
+    assert hook_calls == []
+    first, second = items
+    assert first.owner is second.owner
+    assert isinstance(first.owner, PAdmin)
+    assert hook_calls == [{7}]

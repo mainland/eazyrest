@@ -42,3 +42,4 @@ newer.
 - Repeated reads of a related field share a model instance.
 - Editing a list or dictionary read from an ordinary JSON field leaves the
   stored JSON intact. Assign the edited value to save it.
+- Use `prefetch=` to load related objects by key in bulk.
