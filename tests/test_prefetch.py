@@ -84,6 +84,28 @@ def test_prefetch_matches_returned_members_by_their_own_keys(
     assert detail.call_count == 1
 
 
+def test_assigning_or_refreshing_a_prefetched_field_drops_its_old_child(
+    requests_mock: Any,
+) -> None:
+    """A queued assignment and a fresh response use their own relation."""
+    requests_mock.get(
+        "https://bulk.example/groups/", json=[{"id": 1, "owner": "old"}]
+    )
+    requests_mock.get(
+        "https://bulk.example/members/", json=[{"slug": "old", "name": "Ada"}]
+    )
+    group = Group.get(prefetch=["lead"])
+    old = group.lead
+    group.lead = Member(slug="new")
+    assert group.lead.pk == "new"
+    requests_mock.get(
+        "https://bulk.example/groups/1/", json={"id": 1, "owner": "old"}
+    )
+    group.refresh()
+    assert group.lead is not old
+    assert group.lead.pk == "old"
+
+
 def test_an_override_can_delegate_conversion_of_a_prefetched_field(
     requests_mock: Any,
 ) -> None:

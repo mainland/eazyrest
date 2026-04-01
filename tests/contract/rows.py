@@ -160,6 +160,7 @@ class PUser(Base):
         return {}
 
 
+@json_object
 class PAdmin(PUser):
     """A result whose inherited primary key uses the base declaration."""
 
@@ -170,3 +171,20 @@ class PPost(Base):
     id: int
     owner: PUser
     members: list[PUser]
+
+
+@row(PREFETCH)
+def parents_share_the_object_of_a_subclass(world: World) -> None:
+    hook_calls.clear()
+    hook_results.clear()
+    hook_results["make"] = lambda pk: PAdmin(json={"id": pk})
+    world.mocker.get(
+        requests_mock.ANY,
+        json=[{"id": 1, "owner": 7}, {"id": 2, "owner": 7}],
+    )
+    items = PPost.all(prefetch=["owner"])
+    assert hook_calls == []
+    first, second = items
+    assert first.owner is second.owner
+    assert isinstance(first.owner, PAdmin)
+    assert hook_calls == [{7}]

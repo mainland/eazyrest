@@ -488,6 +488,7 @@ class JSONProperty:
             ):
                 obj._update_json_field(self.json_field, _copy_json(new_value))
                 obj._field_cache.pop(self.field, None)
+                obj._prefetched_related.pop(self.field, None)
 
 
 class JSONObject:
@@ -744,6 +745,7 @@ class JSONObject:
         self._json = self._object_from_response(resp.json())
         self._pending_updates.clear()
         self._field_cache.clear()
+        self._prefetched_related.clear()
 
     def save(self) -> None:
         """Send pending fields in one PATCH if the object has changes."""
@@ -756,6 +758,7 @@ class JSONObject:
         self._pk_value = self.pk
         self._pending_updates.clear()
         self._field_cache.clear()
+        self._prefetched_related.clear()
         # Clear JSON
         self._json = None
 
@@ -1130,19 +1133,30 @@ class JSONObject:
         return cls._prefetched_filter(items, prefetch_fields, api)
 
     @classmethod
-    def all(cls: type[Self]) -> Iterable[Self]:
+    def all(
+        cls: type[Self], *, prefetch: Sequence[str] | None = None
+    ) -> Iterable[Self]:
         """Return all objects for this resource type.
+
+        Args:
+            prefetch: Related fields to bulk-load.
 
         Returns:
             Iterable of all objects.
         """
-        return cls.filter()
+        return cls.filter(prefetch=prefetch)
 
     @classmethod
-    def get(cls: type[Self], **kwargs: Any) -> Self:
+    def get(
+        cls: type[Self],
+        *,
+        prefetch: Sequence[str] | None = None,
+        **kwargs: Any,
+    ) -> Self:
         """Fetch exactly one object matching query parameters.
 
         Args:
+            prefetch: Related fields to bulk-load.
             **kwargs: Query string parameters.
 
         Returns:
@@ -1152,6 +1166,8 @@ class JSONObject:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
         """
+        if prefetch:
+            kwargs["prefetch"] = prefetch
         results = iter(cls.filter(**kwargs))
         first = next(results, None)
         if first is None:
