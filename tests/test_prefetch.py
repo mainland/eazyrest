@@ -106,6 +106,31 @@ def test_assigning_or_refreshing_a_prefetched_field_drops_its_old_child(
     assert group.lead.pk == "old"
 
 
+def test_unresolved_key_is_checked_before_the_parent_request(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later definition allows the same parent query to be retried."""
+    late: Any = json_object(
+        type("Late", (Member,), {"__annotations__": {"id": "LaterKey"}})
+    )
+    parent: Any = json_object(
+        type(
+            "Parent",
+            (Base,),
+            {
+                "class_url": "/groups/",
+                "__annotations__": {"id": int, "child": late},
+            },
+        )
+    )
+    with pytest.raises(NameError, match="LaterKey"):
+        parent.filter(prefetch=["child"])
+    assert requests_mock.call_count == 0
+    monkeypatch.setitem(globals(), "LaterKey", int)
+    requests_mock.get("https://bulk.example/groups/", json=[])
+    assert list(parent.filter(prefetch=["child"])) == []
+
+
 def test_an_override_can_delegate_conversion_of_a_prefetched_field(
     requests_mock: Any,
 ) -> None:

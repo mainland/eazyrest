@@ -17,6 +17,7 @@ from eazyrest import (
     DoesNotExist,
     JSONObject,
     MultipleObjectsReturned,
+    PrefetchNotSupported,
     UsageError,
     WriteMode,
     json_object,
@@ -151,6 +152,19 @@ class SequenceTeam(JSONObject):
 SequenceTeam.register_api(Todo.api)
 
 
+@json_object
+class NoBulkUser(JSONObject):
+    """Related model without bulk prefetch support."""
+
+    class_url = "/nobulk-users/"
+
+    id: int
+    name: str
+
+
+NoBulkUser.register_api(Todo.api)
+
+
 @json_object(field_map={"owner": "userId"}, exclude={"other"})
 class Task(JSONObject):
     """Task with a related user."""
@@ -259,6 +273,20 @@ class LegacyTodo(JSONObject):
 
 
 LegacyTodo.register_api(LegacyUser.api)
+
+
+@json_object(field_map={"user": "userId"})
+class NoBulkTodo(JSONObject):
+    """Todo model whose relation does not opt into bulk prefetch."""
+
+    class_url = "/nobulk-todos/"
+
+    id: int
+    user: NoBulkUser
+    title: str
+
+
+NoBulkTodo.register_api(Todo.api)
 
 
 def test_filter_returns_iterable_and_preserves_base_path_prefix(
@@ -601,6 +629,18 @@ def test_prefetch_reuses_related_instances_within_a_batch(
     first, second = list(Todo.filter(prefetch=["user"]))
 
     assert first.user is second.user
+
+
+def test_prefetch_requires_explicit_bulk_support(
+    requests_mock: Any,
+) -> None:
+    """Prefetch without bulk support fails before sending the request."""
+    requests_mock.get("https://example.com/v1/nobulk-todos/", json=[])
+
+    with pytest.raises(PrefetchNotSupported, match="bulk_get_by_pks"):
+        NoBulkTodo.filter(prefetch=["user"])
+
+    assert requests_mock.call_count == 0
 
 
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:

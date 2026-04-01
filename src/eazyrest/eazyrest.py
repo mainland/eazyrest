@@ -1004,6 +1004,22 @@ class JSONObject:
             origin = typing.get_origin(ty)
         many = _related_container(origin, args) is not None
         model = args[0] if many else ty
+        if not lenient_issubclass(model, JSONObject):
+            raise ValueError(
+                f"{cls.__name__}.{field} is not a related-object field"
+            )
+        owner = next(
+            base for base in model.__mro__ if "bulk_get_by_pks" in vars(base)
+        )
+        if owner is JSONObject:
+            raise PrefetchNotSupported(
+                f"{cls.__name__}.{field} cannot be prefetched, because "
+                f"{model.__name__} does not implement bulk_get_by_pks()"
+            )
+        if model._pk.ty not in (int, str):
+            raise PrefetchNotSupported(
+                f"{cls.__name__}.{field} needs an integer or text key"
+            )
         return prop, model, many
 
     @classmethod
