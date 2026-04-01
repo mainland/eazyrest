@@ -135,3 +135,38 @@ def an_embedded_object_is_read_without_a_request(world: World) -> None:
     assert obj.owner is not None
     assert obj.owner.name == "a"
     assert world.count == 0
+
+
+PREFETCH = "prefetch"
+
+hook_calls: list[Any] = []
+hook_results: dict[str, Any] = {}
+
+
+@json_object
+class PUser(Base):
+    class_url = "/pusers/"
+    id: int
+
+    @classmethod
+    def bulk_get_by_pks(cls, pks: set[Any], **kwargs: Any) -> dict[Any, Any]:
+        hook_calls.append(set(pks))
+        make = hook_results.get("make", lambda pk: cls(json={"id": pk}))
+        return {pk: make(pk) for pk in pks}
+
+    @classmethod
+    def bulk_get_by_urls(cls, urls: set[Any], **kwargs: Any) -> dict[Any, Any]:
+        hook_calls.append(("urls", set(urls)))
+        return {}
+
+
+class PAdmin(PUser):
+    """A result whose inherited primary key uses the base declaration."""
+
+
+@json_object
+class PPost(Base):
+    class_url = "/pposts/"
+    id: int
+    owner: PUser
+    members: list[PUser]

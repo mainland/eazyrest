@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import datetime
 import inspect
+import itertools
+import json
 import sys
 import typing
 from collections.abc import Callable, Iterable, Mapping, MutableSet, Sequence
@@ -23,10 +25,21 @@ from urllib.parse import quote
 
 import requests
 
-from ._errors import DoesNotExist, MultipleObjectsReturned, UsageError
+from ._errors import (
+    DoesNotExist,
+    MultipleObjectsReturned,
+    PrefetchNotSupported,
+    UsageError,
+)
 from .api import API
 from .dateparse import parse_duration
 from .write_mode import WriteMode, validate_write_mode
+
+PrefetchMap = dict[str, Mapping[Any, "JSONObject"]]
+"""Prefetched related objects, by field name and then by canonical key.
+
+The key is the canonical key itself, the ``int`` or the text that is sent.
+"""
 
 _api_registry: dict[type[JSONObject], API] = {}
 
@@ -160,6 +173,33 @@ def _related_key(model: type[JSONObject], value: Any) -> Any:
         f"The key must be a JSON {key_type.__name__}, "
         f"not a {type(value).__name__}"
     )
+
+
+def _json_identity(owner: type[Any], field: str, value: Any) -> str:
+    """Return a text that tells a JSON value from every other.
+
+    ``true`` and ``1`` differ, as do ``1`` and ``1.0``, which a set of the
+    values would not tell apart.
+
+    Args:
+        owner: Class of the parent objects, for the message.
+        field: Name of the relation's field, for the message.
+        value: A value that the server sent for the relation.
+
+    Returns:
+        The value's JSON text.
+
+    Raises:
+        TypeError: If the value cannot be a key at all, because it is not
+            hashable, as a list is, or is not JSON. It names the field.
+    """
+    try:
+        hash(value)
+        return json.dumps(value)
+    except (TypeError, ValueError) as err:
+        raise TypeError(
+            f"{owner.__name__}.{field}: The key is not a hashable JSON value"
+        ) from err
 
 
 def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
@@ -892,8 +932,118 @@ class JSONObject:
         return cls(json=item)
 
     @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: API, **kwargs: Any
+    ) -> Mapping[Any, Self]:
+        """Return the objects named by these keys using the supplied API."""
+        raise PrefetchNotSupported(
+            f"{cls.__name__} does not support bulk prefetch"
+        )
+
+    @classmethod
+    def _prefetch_info(
+        cls,
+        field: str,
+    ) -> tuple[JSONProperty, type[JSONObject], bool]:
+        """Return descriptor and type info for a prefetchable relation."""
+        prop = getattr(cls, field, None)
+        if not isinstance(prop, JSONProperty):
+            # The name supplied by the caller is invalid.
+            raise ValueError(  # noqa: TRY004
+                f"{cls.__name__}.{field} is not a JSON field"
+            )
+        ty = prop.ty
+        args = typing.get_args(ty)
+        origin = typing.get_origin(ty)
+        if origin is Union and len(args) == 2 and args[1] is type(None):
+            ty = args[0]
+            args = typing.get_args(ty)
+            origin = typing.get_origin(ty)
+        many = _related_container(origin, args) is not None
+        model = args[0] if many else ty
+        return prop, model, many
+
+    @classmethod
+    def _apply_prefetch(
+        cls: type[Self],
+        items: Iterable[Any],
+        fields: Sequence[str],
+        api: API,
+    ) -> PrefetchMap:
+        """Bulk-load related objects for a batch of parent JSON items.
+
+        Args:
+            items: Parent JSON objects to scan for related-object primary keys.
+            fields: Model attribute names to prefetch.
+            api: The API that the bulk request goes through.
+        """
+        prefetched_related: PrefetchMap = {}
+
+        for field in fields:
+            descriptor, model_type, many = cls._prefetch_info(field)
+
+            # Each distinct value once, by its JSON type and value, so that
+            # true and 1 stay apart.
+            raw_keys: dict[str, Any] = {}
+
+            for item in items:
+                if descriptor.json_field not in item:
+                    continue
+
+                raw_value = item[descriptor.json_field]
+
+                if raw_value is None:
+                    continue
+
+                if not many:
+                    if not isinstance(raw_value, dict):
+                        raw_keys.setdefault(
+                            _json_identity(cls, field, raw_value), raw_value
+                        )
+                    continue
+
+            if len(raw_keys) == 0:
+                continue
+
+            # The related model loads through the query's API.
+            keys: set[Any] = set()
+            for value in raw_keys.values():
+                keys.add(_related_key(model_type, value))
+            model_type.bulk_get_by_pks(keys, api=api)
+
+        return prefetched_related
+
+    @classmethod
+    def _prefetched_filter(
+        cls: type[Self],
+        items: Iterable[Any],
+        fields: Sequence[str],
+        api: API,
+    ) -> Iterable[Self]:
+        """Read distinct related keys once per field in each batch."""
+        iterator = iter(items)
+        start = 0
+        while True:
+            raw_items = list(itertools.islice(iterator, 100))
+            if len(raw_items) == 0:
+                return
+
+            parents = [
+                cls._collection_object(index, item)
+                for index, item in enumerate(raw_items, start)
+            ]
+            cls._apply_prefetch(raw_items, fields, api)
+            start += len(raw_items)
+
+            yield from parents
+
+    @classmethod
     def filter(
-        cls: type[Self], url: str | None = None, **kwargs: Any
+        cls: type[Self],
+        url: str | None = None,
+        *,
+        prefetch: Sequence[str] | None = None,
+        **kwargs: Any,
     ) -> Iterable[Self]:
         """Query objects matching request parameters.
 
@@ -902,6 +1052,7 @@ class JSONObject:
 
         Args:
             url: Optional endpoint override. Defaults to ``class_url``.
+            prefetch: Related fields to bulk-load.
             **kwargs: Query string parameters.
 
         Returns:
@@ -911,7 +1062,11 @@ class JSONObject:
             url = cls.class_url
 
         _check_api_attribute(cls, UsageError)
-        resp = cls.api.get(url, params=kwargs)
+        prefetch_fields = prefetch or ()
+        for field in prefetch_fields:
+            cls._prefetch_info(field)
+        api = cls.api
+        resp = api.get(url, params=kwargs)
         items: object = cls.collection_items_from_response(resp)
         if not isinstance(items, Iterable) or isinstance(
             items, (str, bytes, bytearray, memoryview, Mapping)
@@ -919,10 +1074,14 @@ class JSONObject:
             raise TypeError(
                 f"{cls.__name__} hook must return an iterable of items"
             )
-        return (
-            cls._collection_object(index, item)
-            for index, item in enumerate(items)
-        )
+        # Treat an empty prefetch list the same as no prefetch at all.
+        if len(prefetch_fields) == 0:
+            return (
+                cls._collection_object(index, item)
+                for index, item in enumerate(items)
+            )
+
+        return cls._prefetched_filter(items, prefetch_fields, api)
 
     @classmethod
     def all(cls: type[Self]) -> Iterable[Self]:

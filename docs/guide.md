@@ -214,6 +214,14 @@ Supported methods:
 - `put()`
 - `delete()`
 
+## Errors
+
+eazyrest raises a subclass of `EazyrestError` for each condition in the list
+below, so `except EazyrestError` catches them all:
+
+- `PrefetchNotSupported`, for a query that names a relation in `prefetch=`
+  whose model does not define `bulk_get_by_pks()`.
+
 ## Threads
 
 `eazyrest` is synchronous. Each request blocks until its response arrives, and

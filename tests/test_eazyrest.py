@@ -506,6 +506,21 @@ def test_failed_read_leaves_no_cached_value() -> None:
     assert "starts_at" not in event._field_cache
 
 
+def test_empty_prefetch_is_treated_like_no_prefetch(
+    requests_mock: Any,
+) -> None:
+    """An empty prefetch list should behave the same as no prefetch."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+
+    todos = list(Todo.filter(prefetch=[]))
+
+    assert [todo.id for todo in todos] == [1]
+    assert requests_mock.call_count == 1
+
+
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
     """A lazy object's primary key and URL are known without a ``GET``."""
     user = User(id=1)
