@@ -127,6 +127,24 @@ def test_assigning_or_refreshing_a_prefetched_field_drops_its_old_child(
     assert group.lead.pk == "old"
 
 
+def test_a_bulk_hook_cannot_supply_an_unrelated_model(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The error names both the hook and the field that used it."""
+
+    def wrong_model(*args: Any, **kwargs: Any) -> dict[int, Group]:
+        return {1: Group(id=1)}
+
+    monkeypatch.setattr(Member, "bulk_get_by_pks", classmethod(wrong_model))
+    requests_mock.get(
+        "https://bulk.example/groups/", json=[{"id": 1, "owner": "one"}]
+    )
+    with pytest.raises(
+        TypeError, match=r"Member\.bulk_get_by_pks.*Group\.lead"
+    ):
+        list(Group.filter(prefetch=["lead"]))
+
+
 def test_unresolved_key_is_checked_before_the_parent_request(
     requests_mock: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

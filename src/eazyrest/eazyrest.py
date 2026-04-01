@@ -163,6 +163,37 @@ def lenient_issubclass(cls: Any, class_or_tuple: Any) -> bool:
     return isinstance(cls, type) and issubclass(cls, class_or_tuple)
 
 
+def _check_prefetched_class(
+    obj: Any,
+    model_type: type[Any],
+    hook: str,
+    owner: type[Any],
+    field: str,
+) -> None:
+    """Refuse a prefetched object that is not of the relation's model.
+
+    A parent would otherwise read an object of another model and resource as
+    the related object.
+
+    Args:
+        obj: Object that the bulk hook returned.
+        model_type: Model that the relation's field names.
+        hook: Name of the bulk hook, for the message.
+        owner: Class of the parent objects, for the message.
+        field: Name of the relation's field, for the message.
+
+    Raises:
+        TypeError: If ``obj`` is not an instance of ``model_type``, which a
+            subclass of it is.
+    """
+    if not isinstance(obj, model_type):
+        raise TypeError(
+            f"{model_type.__name__}.{hook}() returned an object of "
+            f"{type(obj).__name__} for {owner.__name__}.{field}, which is "
+            f"not a {model_type.__name__}"
+        )
+
+
 def _copy_json(value: Any) -> Any:
     """Copy mutable JSON containers before sharing a field value."""
     return copy.deepcopy(value) if isinstance(value, (dict, list)) else value
@@ -1082,6 +1113,10 @@ class JSONObject:
             for value in raw_keys.values():
                 keys.add(_related_key(model_type, value))
             related_objects = model_type.bulk_get_by_pks(keys, api=api)
+            for obj in related_objects.values():
+                _check_prefetched_class(
+                    obj, model_type, "bulk_get_by_pks", cls, field
+                )
             prefetched_related[field] = {
                 _related_key(model_type, obj.pk): obj
                 for obj in related_objects.values()

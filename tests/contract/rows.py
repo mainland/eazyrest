@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Optional
 
+import pytest
 import requests_mock
 
 from eazyrest import API, JSONObject, json_object
@@ -162,7 +163,13 @@ class PUser(Base):
 
 @json_object
 class PAdmin(PUser):
-    """A result whose inherited primary key uses the base declaration."""
+    pass
+
+
+@json_object
+class POther(Base):
+    class_url = "/pothers/"
+    id: int
 
 
 @json_object
@@ -205,3 +212,19 @@ def parents_share_the_object_of_a_subclass(world: World) -> None:
     assert first.owner is second.owner
     assert isinstance(first.owner, PAdmin)
     assert hook_calls == [{7}]
+
+
+@row(PREFETCH)
+def an_object_of_another_model_from_the_hook_is_refused(
+    world: World,
+) -> None:
+    hook_calls.clear()
+    hook_results.clear()
+    hook_results["make"] = lambda pk: POther(json={"id": pk})
+    world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}])
+    with pytest.raises(TypeError) as caught:
+        list(PPost.filter(prefetch=["owner"]))
+    message = str(caught.value)
+    for name in ("PUser.bulk_get_by_pks", "PUser", "PPost.owner", "POther"):
+        assert name in message
+    assert world.count == 1
