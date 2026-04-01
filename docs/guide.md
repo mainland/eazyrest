@@ -120,7 +120,8 @@ todo.completed = True
 
 `obj.refresh()` discards pending changes. `obj.set_write_mode("eager")` changes
 the mode of one object. Related objects inherit the mode of the object that
-reads them.
+reads them, except prefetched ones, which keep the mode that they were loaded
+with.
 
 ## API client
 

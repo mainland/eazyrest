@@ -1,0 +1,132 @@
+"""Exercise related lookups on collection and detail responses."""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from eazyrest import API, JSONObject, json_object
+from eazyrest.eazyrest import _api_registry
+
+
+class Base(JSONObject):
+    """Resources on the mock service."""
+
+
+api = API("https://bulk.example/")
+Base.register_api(api)
+
+
+@json_object(pk="slug")
+class Member(Base):
+    """Member with a case-sensitive textual key."""
+
+    class_url = "/members/"
+    slug: str
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: API, **kwargs: Any
+    ) -> dict[Any, Member]:
+        """Load all the distinct member keys in one GET."""
+        response = api.get(cls.class_url, params={"slug": sorted(pks)})
+        return {
+            i: cls(json=item, api=api)
+            for i, item in enumerate(response.json())
+        }
+
+
+@json_object(field_map={"lead": "owner"})
+class Group(Base):
+    """Group whose lead is stored under its wire name."""
+
+    class_url = "/groups/"
+    id: int
+    lead: Member
+    members: list[Member]
+
+
+def test_prefetch_matches_returned_members_by_their_own_keys(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One bulk GET serves repeated keys, and missing children load lazily."""
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[
+            {"id": 1, "owner": "A"},
+            {"id": 2, "owner": "A"},
+            {"id": 3, "owner": "a"},
+        ],
+    )
+    bulk = requests_mock.get(
+        "https://bulk.example/members/", json=[{"slug": "A", "name": "Ada"}]
+    )
+    detail = requests_mock.get(
+        "https://bulk.example/members/a/", json={"slug": "a", "name": "Ann"}
+    )
+    groups = Group.filter(prefetch=["lead"])
+    assert requests_mock.call_count == 1
+    with monkeypatch.context() as temporary:
+        temporary.setitem(
+            _api_registry, Group, API("https://unrelated.example/")
+        )
+        first, second, third = groups
+    assert parse_qs(urlsplit(bulk.last_request.url).query) == {
+        "slug": ["A", "a"]
+    }
+    assert bulk.call_count == 1
+    assert first.lead is second.lead
+    assert first.lead.name == "Ada"
+    assert third.lead.name == "Ann"
+    assert detail.call_count == 1
+
+
+def test_an_override_can_delegate_conversion_of_a_prefetched_field(
+    requests_mock: Any,
+) -> None:
+    """Delegating to the ordinary conversion hook uses the loaded child."""
+    seen: list[Any] = []
+
+    class CustomGroup(Group):
+        def from_json(self, value: Any, ty: type[Any]) -> Any:
+            seen.append(value)
+            return super().from_json(value, ty)
+
+    requests_mock.get(
+        "https://bulk.example/groups/", json=[{"id": 1, "owner": "x"}]
+    )
+    requests_mock.get(
+        "https://bulk.example/members/", json=[{"slug": "x", "name": "Ada"}]
+    )
+    assert CustomGroup.get(prefetch=["lead"]).lead.name == "Ada"
+    assert seen == ["x"]
+
+
+def test_nested_conversion_restores_the_prefetched_field_after_failure(
+    requests_mock: Any,
+) -> None:
+    """A nested conversion on the same parent cannot consume its lead."""
+
+    class GroupWithFallback(Group):
+        def from_json(self, value: Any, ty: type[Any]) -> Any:
+            if ty == list[Member]:
+                raise ValueError("cannot convert members")
+            if ty is Member:
+                with pytest.raises(ValueError, match="cannot convert"):
+                    _ = self.members
+            return super().from_json(value, ty)
+
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[{"id": 1, "owner": "x", "members": ["x"]}],
+    )
+    requests_mock.get(
+        "https://bulk.example/members/", json=[{"slug": "x", "name": "Ada"}]
+    )
+    group = GroupWithFallback.get(prefetch=["lead"])
+    assert group.lead.name == "Ada"
+    assert group.create_related("x", Member) is not group.lead
+    assert requests_mock.call_count == 2

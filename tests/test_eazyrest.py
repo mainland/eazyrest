@@ -41,6 +41,26 @@ class User(JSONObject):
     id: int
     name: str
 
+    @classmethod
+    def bulk_get_by_pks(
+        cls,
+        pks: set[Any],
+        *,
+        api: API | None = None,
+        **kwargs: Any,
+    ) -> dict[Any, User]:
+        """Load users in one request for explicit prefetch support.
+
+        Args:
+            pks: Primary keys of the users to load.
+            api: API to load the users with, or ``None`` for the model's own.
+
+        Returns:
+            The loaded users, keyed by primary key.
+        """
+        users = list(cls.filter(id__in=sorted(pks)))
+        return {user.pk: user for user in users}
+
 
 @json_object(field_map={"user": "userId"})
 class Todo(JSONObject):
@@ -506,6 +526,26 @@ def test_failed_read_leaves_no_cached_value() -> None:
     assert "starts_at" not in event._field_cache
 
 
+def test_get_supports_prefetch_for_single_result(
+    requests_mock: Any,
+) -> None:
+    """Single-object lookups should accept the same prefetch option."""
+    User.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[{"id": 2, "name": "Ada"}],
+    )
+
+    todo = Todo.get(id=1, prefetch=["user"])
+
+    assert todo.user.name == "Ada"
+    assert requests_mock.call_count == 2
+
+
 def test_empty_prefetch_is_treated_like_no_prefetch(
     requests_mock: Any,
 ) -> None:
@@ -519,6 +559,28 @@ def test_empty_prefetch_is_treated_like_no_prefetch(
 
     assert [todo.id for todo in todos] == [1]
     assert requests_mock.call_count == 1
+
+
+def test_prefetch_reuses_related_instances_within_a_batch(
+    requests_mock: Any,
+) -> None:
+    """Prefetch should share one related instance across matching parents."""
+    User.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[
+            {"id": 1, "userId": 2, "title": "a", "completed": False},
+            {"id": 2, "userId": 2, "title": "b", "completed": True},
+        ],
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[{"id": 2, "name": "Ada"}],
+    )
+
+    first, second = list(Todo.filter(prefetch=["user"]))
+
+    assert first.user is second.user
 
 
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:

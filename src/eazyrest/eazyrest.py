@@ -12,6 +12,7 @@ import typing
 from collections.abc import Callable, Iterable, Mapping, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
 from functools import cached_property
+from threading import local
 from typing import (
     Any,
     ClassVar,
@@ -42,6 +43,15 @@ The key is the canonical key itself, the ``int`` or the text that is sent.
 """
 
 _api_registry: dict[type[JSONObject], API] = {}
+
+
+class _FieldRead(local):
+    """The model and field whose synchronous conversion is in progress."""
+
+    current: tuple[JSONObject, str] | None = None
+
+
+_field_read = _FieldRead()
 
 
 class APIDescriptor:
@@ -443,9 +453,15 @@ class JSONProperty:
         else:
             assert self.ty is not None
             if self.field not in obj._field_cache:
-                obj._field_cache[self.field] = obj.from_json(
-                    obj.json[self.json_field], self.ty
-                )
+                raw = obj.json[self.json_field]
+                # Keep both conversion hooks' call signatures. A nested read
+                # gets its own field and restores this one before returning.
+                previous = _field_read.current
+                _field_read.current = (obj, self.field)
+                try:
+                    obj._field_cache[self.field] = obj.from_json(raw, self.ty)
+                finally:
+                    _field_read.current = previous
             return obj._field_cache[self.field]
 
     def __set__(self, obj: JSONObject, value: Any) -> None:
@@ -517,6 +533,9 @@ class JSONObject:
     _field_cache: dict[str, Any]
     """Converted field values cached by Python attribute name."""
 
+    _prefetched_related: PrefetchMap
+    """Prefetched related objects keyed by field name and primary key."""
+
     _json: Any | None
     """Object's JSON representation."""
 
@@ -554,6 +573,7 @@ class JSONObject:
             except UsageError:
                 write_mode = "lazy"
         self._write_mode = validate_write_mode(write_mode)
+        self._prefetched_related = {}
         self._field_cache = {}
         self._pending_updates: dict[str, Any] = {}
         self._json = json
@@ -564,6 +584,21 @@ class JSONObject:
             names.add(primary_key.field)
         for name in sorted(kwargs, key=lambda name: name not in names):
             setattr(self, name, kwargs[name])
+
+    def _set_prefetched_related(
+        self,
+        prefetched_related: Mapping[str, Mapping[Any, JSONObject]],
+    ) -> None:
+        """Attach prefetched related-object mappings to this instance.
+
+        Args:
+            prefetched_related: Mapping from each prefetched field name to the
+                related objects loaded for it, keyed by their canonical key,
+                the ``int`` or the text that is sent for it.
+        """
+        # Copy the outer mapping so each parent can drop an entire prefetched
+        # field cache independently while still sharing the related objects.
+        self._prefetched_related = dict(prefetched_related)
 
     def create_related(self, arg: Any, ty: type[T]) -> T:
         """Create a related object from embedded JSON or a foreign key.
@@ -585,6 +620,11 @@ class JSONObject:
             )
         else:
             key = _related_key(ty, arg)
+            reading = _field_read.current
+            if reading is not None and reading[0] is self:
+                found = self._prefetched_related.get(reading[1], {}).get(key)
+                if isinstance(found, ty):
+                    return found
             return ty(
                 pk=key,
                 api=self._api_override,
@@ -1009,7 +1049,11 @@ class JSONObject:
             keys: set[Any] = set()
             for value in raw_keys.values():
                 keys.add(_related_key(model_type, value))
-            model_type.bulk_get_by_pks(keys, api=api)
+            related_objects = model_type.bulk_get_by_pks(keys, api=api)
+            prefetched_related[field] = {
+                _related_key(model_type, obj.pk): obj
+                for obj in related_objects.values()
+            }
 
         return prefetched_related
 
@@ -1032,10 +1076,12 @@ class JSONObject:
                 cls._collection_object(index, item)
                 for index, item in enumerate(raw_items, start)
             ]
-            cls._apply_prefetch(raw_items, fields, api)
+            prefetched_related = cls._apply_prefetch(raw_items, fields, api)
             start += len(raw_items)
 
-            yield from parents
+            for obj in parents:
+                obj._set_prefetched_related(prefetched_related)
+                yield obj
 
     @classmethod
     def filter(
