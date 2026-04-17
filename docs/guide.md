@@ -265,7 +265,7 @@ Python types are converted automatically:
   naive `datetime` encodes without an offset. ISO 8601 offsets are whole
   minutes, so a `datetime` whose offset has seconds, as the historical local
   mean time of some time zones gives, raises `FieldConversionError` when it is
-  assigned. See `parse_datetime()`.
+  assigned or written. See `parse_datetime()`.
 - `datetime.date` values decode from extended ISO 8601 dates in `YYYY-MM-DD`
   form, such as `2024-04-01`, and encode back to that form on every supported
   Python. Basic and week dates are rejected. A date with a time is rejected,
@@ -306,14 +306,14 @@ its type, so `T | None` does not change conversion. A server that sends `null`
 for a field typed `list[int]` therefore reads as `None`, and assigning `None`
 to that field writes `null`.
 
-A value that a field cannot convert raises `FieldConversionError` when it is
-read or assigned. Its message names the model and field, as in
-`Booking.day: Date has a year, month, or day out of range`, but not the value,
-the same on every Python version, and the conversion's own error is its
-`__cause__`. It is both a `TypeError` and a `ValueError`, so code that catches
-either one keeps working. Assigning a string or a number to a field of another
-scalar type, such as `"x"` to a `datetime.date` field, does not raise. The
-value is sent as it is.
+A value that a field cannot convert, when it is read, assigned, or passed to
+`create()`, raises `FieldConversionError`. Its message names the model and
+field, as in `Booking.day: Date has a year, month, or day out of range`, but
+not the value, the same on every Python version, and the conversion's own error
+is its `__cause__`. It is both a `TypeError` and a `ValueError`, so code that
+catches either one keeps working. Assigning a string or a number to a field of
+another scalar type, such as `"x"` to a `datetime.date` field, does not raise.
+The value is sent as it is.
 
 An enum field reads a JSON scalar as a member and writes the member's value. A
 boolean and a number name different values.
@@ -476,6 +476,12 @@ a list to iterate more than once:
 users = list(User.all())
 admins = list(User.filter(role="admin"))
 ```
+
+Creation encodes declared fields with the same conversion used by assignment.
+Pass them by their Python names. The POST uses their mapped JSON keys. For
+example, creating a task with `owner=user` sends the related user's key. An
+extra key and its JSON value pass through to the POST. Two names that map to
+the same JSON key raise `TypeError` before the request.
 
 `get_or_create()` is not atomic. It sends a `GET` and then, if nothing matched,
 a `POST`, so two clients can both create the object. Rely on a uniqueness

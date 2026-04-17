@@ -65,6 +65,7 @@ def assign(field: str, value: Any, mode: str) -> None:
 WRITES: dict[str, Callable[[str, Any], Any]] = {
     "assignment": lambda f, v: assign(f, v, "lazy"),
     "eager assignment": lambda f, v: assign(f, v, "eager"),
+    "create": lambda f, v: Labeled.create(**{f: v}),
 }
 WORDS = ["labels", "queue"]
 SETS: dict[str, Callable[[], Any]] = {

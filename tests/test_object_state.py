@@ -176,6 +176,15 @@ class ObjectStateMachine(RuleBasedStateMachine):
     VALUES: ClassVar[dict[str, st.SearchStrategy[Any]]] = VALUES
     """JSON values of each field in ``DECLARED``."""
 
+    OWNED: ClassVar[tuple[str, ...]] = (
+        "title",
+        "count",
+        "tags",
+        "meta",
+        "extra",
+    )
+    """Fields whose JSON values a caller passes to ``create()`` as they are."""
+
     def python_value(self, field: str, value: Any) -> Any:
         """Return the Python value whose JSON is a field's JSON value.
 
@@ -355,9 +364,20 @@ class ObjectStateMachine(RuleBasedStateMachine):
             self.obj.update_from_json(pushed)
             return
 
-        self.caller = copy.deepcopy(self.fake)
         self.create_body = "full" if how == "create-full" else "key"
-        self.obj = self.MODEL.create(id=1, **self.caller)
+        # The caller passes the fields that need no conversion as the JSON
+        # values themselves, so that changing them afterwards would change
+        # the object's JSON if create() kept them.
+        self.caller = {
+            field: copy.deepcopy(self.fake[field]) for field in self.OWNED
+        }
+        converted = {
+            field: self.python_value(field, copy.deepcopy(self.fake[field]))
+            for field in self.FIELDS
+            if field not in self.OWNED
+        }
+        extra: dict[str, Any] = {"owner": Owner(id=self.fake["owner"])}
+        self.obj = self.MODEL.create(id=1, **self.caller, **converted, **extra)
 
     def detect_in_place_changes(self) -> None:
         """Model the detection of in-place changes as pending updates.

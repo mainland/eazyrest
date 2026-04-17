@@ -70,6 +70,7 @@ class World:
 
     def __init__(self, mocker: Any) -> None:
         self.mocker = mocker
+        mocker.post(requests_mock.ANY, json={"postId": 9, "id": 9})
         mocker.patch(requests_mock.ANY, json={})
 
     @property
@@ -236,6 +237,10 @@ def assigned_owner_update(value: Any, world: World) -> Any:
     return world.body(obj.save, "PATCH")
 
 
+def created_owner_body(value: Any, world: World) -> Any:
+    return world.body(lambda: Post.create(owner=value), "POST")
+
+
 SETSEQ = "a-set-given-to-a-plain-sequence-field"
 
 
@@ -259,11 +264,15 @@ def a_set_given_to_a_plain_sequence_is_refused(world: World) -> None:
 def a_key_or_object_of_the_model_is_sent_as_its_key(world: World) -> None:
     for value in (8, User(id=8), Admin(id=8)):
         assert assigned_owner_update(value, world) == {"owner": 8}
+        assert created_owner_body(value, world) == {"owner": 8}
 
 
 @row(OWNER)
 def none_is_sent_as_null(world: World) -> None:
     assert assigned_owner_update(None, world) == {"owner": None}
+    assert world.body(lambda: Post.create(owner=None), "POST") == {
+        "owner": None
+    }
 
 
 @row(OWNER)
@@ -280,6 +289,20 @@ def an_embedded_object_is_read_without_a_request(world: World) -> None:
     assert obj.owner is not None
     assert obj.owner.name == "a"
     assert world.count == 0
+
+
+@row("creation")
+def a_related_object_is_posted_as_its_key(world: World) -> None:
+    assert world.body(lambda: Post.create(tag=Tag(slug="a")), "POST") == {
+        "tag": "a"
+    }
+    assert world.body(lambda: Post.create(tag="a"), "POST") == {"tag": "a"}
+
+
+@row("creation")
+def related_objects_are_posted_as_keys(world: World) -> None:
+    body = world.body(lambda: PPost.create(members=[PUser(id=7)]), "POST")
+    assert body == {"members": [7]}
 
 
 PREFETCH = "prefetch"
