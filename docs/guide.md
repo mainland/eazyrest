@@ -190,9 +190,16 @@ including inside a nested sequence, raises `FieldConversionError`.
 A set or frozenset field reads its items using their declared type. An abstract
 `Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
 items in order: null, booleans, numbers by value, strings by code point, and
-arrays and objects by their JSON text with sorted keys, which spells equal
-numbers inside them alike. That spelling only orders the items, and the values
-are written as given. Assigning the same set in a different order leaves the
-field unchanged. A set's item type must have a hash. A known unhashable item
-type is refused at decoration, and a forward reference is checked when it
-resolves.
+arrays and objects by their JSON text with sorted keys. Assigning the same set
+in a different order leaves the field unchanged. A set's item type must have a
+hash. A known unhashable item type is refused at decoration, and a forward
+reference is checked when it resolves.
+
+An enum field reads a JSON scalar as a member and writes the member's value. A
+boolean and a number name different values. An enum can define `_missing_()` to
+return a member for an unknown value. Reading this fallback leaves the server's
+value in the object's JSON. Assigning the fallback member writes its own value.
+
+Enum members must have values that JSON can carry. A member whose value is
+`None` would never be read because every field reads JSON null as `None`.
+Declaring a field of such an enum raises `TypeError`.

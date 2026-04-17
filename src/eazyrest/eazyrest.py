@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import enum
 import inspect
 import itertools
 import json
@@ -39,7 +40,7 @@ from urllib.parse import quote
 
 import requests
 
-from ._conversion import _conversion_of
+from ._conversion import _check_member_values, _conversion_of
 from ._errors import (
     DoesNotExist,
     EazyrestError,
@@ -470,10 +471,24 @@ def _unhashable_item(ty: Any) -> str | None:
     return None
 
 
-def _check_set_items(ty: Any, model: type[JSONObject], name: str) -> None:
-    """Refuse a set field whose declared item has no hash."""
+def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
+    """Check enum members and the hashability of set items."""
     field_type = _classify_type(ty)
     if field_type.container is None:
+        scalar = field_type.value_type
+        if isinstance(scalar, type) and issubclass(scalar, enum.Enum):
+            where = f"{model.__name__}.{name}"
+            _check_member_values(
+                f"{where}: {scalar.__name__}",
+                (member.value for member in scalar),
+            )
+            for member in scalar:
+                if member.value is None:
+                    raise TypeError(
+                        f"{where}: The member {member.name} of "
+                        f"{scalar.__name__} has the value None, which "
+                        "every field reads as no value"
+                    )
         return
     if field_type.container in (set, frozenset):
         kind = _unhashable_item(field_type.item_type)
@@ -482,7 +497,7 @@ def _check_set_items(ty: Any, model: type[JSONObject], name: str) -> None:
                 f"{model.__name__}.{name}: A set holds items that have a "
                 f"hash, and {kind} has none"
             )
-    _check_set_items(field_type.item_type, model, name)
+    _check_field_type(field_type.item_type, model, name)
 
 
 # An unevaluated ClassVar annotation, such as "ClassVar[int]" or
@@ -760,7 +775,7 @@ class JSONProperty:
         }
         localns[self.cls.__name__] = self.cls
         resolved = typing.get_type_hints(holder, localns=localns)[self.field]
-        _check_set_items(resolved, self.cls, self.field)
+        _check_field_type(resolved, self.cls, self.field)
         return resolved
 
     def __get__(

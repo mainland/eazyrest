@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import enum
 import json
 import typing
 from collections import deque
@@ -985,3 +986,199 @@ def test_ordered_relations_read_each_item_through_the_related_factory() -> (
     with pytest.raises(FieldConversionError, match=r"members: \[1\]: The key"):
         _ = team.members
     assert decoded == [Sequence[User]]
+
+
+class IssueStatus(str, enum.Enum):  # noqa: UP042
+    """Status values for enum conversion tests."""
+
+    OPEN = "open"
+    CLOSED = "closed"
+
+
+class Priority(str, enum.Enum):  # noqa: UP042
+    """Priority values whose enum maps unknown values to ``UNKNOWN``."""
+
+    LOW = "low"
+    HIGH = "high"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Priority:
+        """Map a value the enum lacks to ``UNKNOWN``.
+
+        Args:
+            value: Value that matches no member. It is not inspected.
+
+        Returns:
+            The ``UNKNOWN`` member.
+        """
+        return cls.UNKNOWN
+
+
+@json_object
+class PrioritizedTask(JSONObject):
+    """Model with an enum field that accepts unknown values."""
+
+    class_url = "/prioritized-tasks/"
+
+    id: int
+    title: str
+    priority: Priority
+
+
+@json_object
+class Issue(JSONObject):
+    """Model with an enum field."""
+
+    class_url = "/issues/"
+
+    id: int
+    status: IssueStatus
+
+
+@json_object
+class MaybeIssue(JSONObject):
+    """Model with an optional enum field."""
+
+    class_url = "/maybe-issues/"
+
+    id: int
+    status: IssueStatus | None
+
+
+@json_object
+class IssueSnapshot(JSONObject):
+    """Model with a tuple of enums."""
+
+    class_url = "/issue-snapshots/"
+
+    id: int
+    statuses: tuple[IssueStatus, ...]
+
+
+Issue.register_api(API(ROOT))
+PrioritizedTask.register_api(API(ROOT))
+
+
+def test_enum_field_decodes_from_json() -> None:
+    """Enum fields should decode JSON values using the declared type."""
+    issue = Issue(json={"id": 1, "status": "open"})
+
+    assert issue.status is IssueStatus.OPEN
+
+
+def test_optional_enum_field_decodes_from_json() -> None:
+    """Optional enum fields should decode values and preserve ``None``."""
+    with_status = MaybeIssue(json={"id": 1, "status": "closed"})
+    without_status = MaybeIssue(json={"id": 2, "status": None})
+
+    assert with_status.status is IssueStatus.CLOSED
+    assert without_status.status is None
+
+
+def test_enum_tuple_field_decodes_nested_items() -> None:
+    """Collection items should use nested enum conversion."""
+    snapshot = IssueSnapshot(json={"id": 1, "statuses": ["open", "closed"]})
+
+    # eazyrest reads tuple[IssueStatus] as a tuple of any length, but
+
+    # mypy reads it as a tuple of one item.
+
+    statuses: tuple[IssueStatus, ...] = snapshot.statuses
+
+    assert statuses == (IssueStatus.OPEN, IssueStatus.CLOSED)
+
+
+def test_assigning_enum_field_encodes_value(requests_mock: Any) -> None:
+    """Enum assignment should write the enum value to JSON."""
+    requests_mock.get(
+        "https://example.com/issues/1/",
+        json={"id": 1, "status": "open"},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/issues/1/",
+        json={"id": 1, "status": "closed"},
+    )
+
+    issue = Issue(pk=1, write_mode="eager")
+    issue.status = IssueStatus.CLOSED
+
+    assert patch.called
+    assert patch.last_request.json() == {"status": "closed"}
+
+
+def test_enum_fallback_keeps_the_server_value(requests_mock: Any) -> None:
+    """A value mapped by ``_missing_()`` is not written back."""
+    patch = requests_mock.patch(
+        "https://example.com/prioritized-tasks/1/",
+        json={"id": 1, "priority": "urgent", "title": "b"},
+    )
+    task = PrioritizedTask(json={"id": 1, "title": "a", "priority": "urgent"})
+
+    assert task.priority is Priority.UNKNOWN
+    task.title = "b"
+    task.save()
+
+    assert patch.last_request.json() == {"title": "b"}
+    assert task.json["priority"] == "urgent"
+
+
+def test_enum_members_are_not_read_across_booleans_and_numbers() -> None:
+    """JSON true is not the member whose value is 1, nor 1 the member true.
+
+    Python finds them equal, but the schema, which lists the members'
+    values, does not.
+    """
+
+    class Level(enum.IntEnum):
+        LOW = 1
+
+    class Flag(enum.Enum):
+        ON = True
+
+    for cls, value in ((Level, True), (Flag, 1)):
+        model: Any = json_object(
+            type(
+                "Holder",
+                (JSONObject,),
+                {"__annotations__": {"id": int, "v": cls}},
+            )
+        )
+        with pytest.raises(FieldConversionError, match="not a valid"):
+            _ = model(json={"id": 1, "v": value}).v
+
+    level: Any = json_object(
+        type(
+            "Holder",
+            (JSONObject,),
+            {"__annotations__": {"id": int, "v": Level}},
+        )
+    )
+    assert level(json={"id": 1, "v": 1}).v is Level.LOW
+
+
+class Strict(enum.Enum):
+    """An enum whose ``_missing_()`` has a message of its own."""
+
+    A = "a"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Any:
+        raise ValueError("no such status in the catalog")
+
+
+def test_an_enums_own_value_error_keeps_its_message() -> None:
+    """Only the message that Python writes, which quotes the value, goes."""
+
+    @json_object
+    class Holder(JSONObject):
+        """A model with a field of the enum."""
+
+        class_url = "/holders/"
+        id: int
+        value: Strict
+
+    with pytest.raises(FieldConversionError) as caught:
+        _ = Holder(json={"id": 1, "value": "zzz"}).value
+    assert str(caught.value).endswith("no such status in the catalog")
+    assert "zzz" not in str(caught.value)
