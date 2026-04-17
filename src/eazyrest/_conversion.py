@@ -2,13 +2,14 @@
 
 A conversion describes one Python type's JSON form: how to read the type
 from JSON, and how to write it. The default table holds eazyrest's
-conversions for ``datetime`` and ``timedelta``. JSON scalars need
+conversions for ``datetime``, ``timedelta``, and enums. JSON scalars need
 none.
 """
 
 from __future__ import annotations
 
 import datetime
+import enum
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -34,6 +35,64 @@ class Conversion:
     assigned to a ``datetime`` field, is written as it is."""
 
 
+def _names_member_value(member_value: Any, value: Any) -> bool:
+    """Return whether a JSON value is a member's value.
+
+    Args:
+        member_value: The JSON value of a member.
+        value: JSON value read.
+
+    Returns:
+        Whether the two are equal, where a boolean equals no number, although
+        Python finds them equal.
+    """
+    return member_value == value and isinstance(member_value, bool) == (
+        isinstance(value, bool)
+    )
+
+
+def _decode_enum(cls: type[enum.Enum], value: Any) -> enum.Enum:
+    """Read a member, keeping JSON booleans distinct from numbers."""
+    try:
+        member = cls(value)
+    except ValueError as err:
+        if repr(value) in str(err):
+            raise ValueError(f"Value is not a valid {cls.__name__}") from err
+        raise
+    if not isinstance(member, cls) or (
+        member.value == value and not _names_member_value(member.value, value)
+    ):
+        raise ValueError(f"Value is not a valid {cls.__name__}")
+    return member
+
+
+def _decode_enum_value(value: Any, cls: type[Any]) -> enum.Enum:
+    """Decode a JSON value as a member of the declared enum.
+
+    Args:
+        value: Value of a member of ``cls``.
+        cls: The field's enum type.
+
+    Returns:
+        The member of ``cls`` whose value is ``value``.
+    """
+    return _decode_enum(cls, value)
+
+
+def _encode_enum(value: Any, cls: type[Any]) -> Any:
+    """Encode an enum member as its value.
+
+    Args:
+        value: Member of ``cls``.
+        cls: The field's enum type.
+
+    Returns:
+        The member's value.
+    """
+    del cls
+    return value.value
+
+
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
     {
         datetime.datetime: Conversion(
@@ -46,13 +105,16 @@ DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
             decode=lambda value, _: parse_duration(value),
             encode=lambda value, _: str(value),
         ),
+        enum.Enum: Conversion(decode=_decode_enum_value, encode=_encode_enum),
     }
 )
 """eazyrest's conversions, keyed by the type they convert."""
 
 
 def _conversion_of(ty: Any) -> Conversion | None:
-    """Find the built-in conversion for an exact scalar type."""
+    """Find the built-in conversion for a scalar type."""
     if isinstance(ty, type):
+        if issubclass(ty, enum.Enum):
+            return DEFAULT_CONVERSIONS[enum.Enum]
         return DEFAULT_CONVERSIONS.get(ty)
     return None

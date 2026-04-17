@@ -84,6 +84,25 @@ and its `__cause__` is the converter's exception. Handlers for `TypeError` and
 platform raises `OverflowError` or `OSError` instead, and reading an ISO 8601
 duration of too many days raises `OverflowError`.
 
+A JSON value that an enum lacks, such as a status that the server added after
+the client was written, raises `FieldConversionError`. Python calls an enum's
+`_missing_()` classmethod for a value it lacks, so an enum can map such values
+to a member of its own instead:
+
+```python
+import enum
+
+
+class TicketStatus(str, enum.Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, value):
+        return cls.UNKNOWN
+```
+
 An ordered collection converts each item according to its annotation, including
 items of a nested collection. An `Iterable` or a `Collection` of related
 objects is not converted, so declare a `Sequence` or a `list` of them. A list,
@@ -97,12 +116,10 @@ raises `FieldConversionError`.
 A set or frozenset field reads its items using their declared type. An abstract
 `Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
 items in order: null, booleans, numbers by value, strings by code point, and
-arrays and objects by their JSON text with sorted keys, which spells equal
-numbers inside them alike. That spelling only orders the items, and the values
-are written as given. Assigning the same set in a different order leaves the
-field unchanged. A set's item type must have a hash. A known unhashable item
-type is refused at decoration, and a forward reference is checked when it
-resolves.
+arrays and objects by their JSON text with sorted keys. Assigning the same set
+in a different order leaves the field unchanged. A set's item type must have a
+hash. A known unhashable item type is refused at decoration, and a forward
+reference is checked when it resolves.
 
 Repeated reads of a converted field return the same Python object. Assigning a
 different value invalidates that field after the write succeeds. A refresh
@@ -114,6 +131,9 @@ to the field.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
+
+An enum field reads a JSON scalar as a member and writes the member's value. A
+boolean and a number name different values.
 
 ## Collections
 
