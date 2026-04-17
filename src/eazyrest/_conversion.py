@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import datetime
 import enum
-from collections.abc import Callable, Mapping
+import math
+import sys
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -91,6 +93,26 @@ def _encode_enum(value: Any, cls: type[Any]) -> Any:
     """
     del cls
     return value.value
+
+
+def _check_member_values(name: str, values: Iterable[Any]) -> None:
+    """Refuse member values that JSON cannot carry."""
+    for value in values:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise TypeError(f"{name} has a float that is not finite")
+        if isinstance(value, int):
+            try:
+                str(int.__index__(value))
+            except ValueError as err:
+                raise TypeError(
+                    f"{name} has an integer of more than "
+                    f"{sys.get_int_max_str_digits()} digits"
+                ) from err
+        elif value is not None and not isinstance(value, (str, float)):
+            raise TypeError(
+                f"{name} has a value of type {type(value).__name__}, "
+                "which is not a JSON scalar"
+            )
 
 
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(

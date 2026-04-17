@@ -84,6 +84,13 @@ and its `__cause__` is the converter's exception. Handlers for `TypeError` and
 platform raises `OverflowError` or `OSError` instead, and reading an ISO 8601
 duration of too many days raises `OverflowError`.
 
+An enum field reads a JSON scalar as a member and writes the member's value. A
+boolean and a number name different values.
+
+Enum members must have values that JSON can carry. A member whose value is
+`None` would never be read because every field reads JSON null as `None`.
+Declaring a field of such an enum raises `TypeError`.
+
 A JSON value that an enum lacks, such as a status that the server added after
 the client was written, raises `FieldConversionError`. Python calls an enum's
 `_missing_()` classmethod for a value it lacks, so an enum can map such values
@@ -131,9 +138,6 @@ to the field.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
-
-An enum field reads a JSON scalar as a member and writes the member's value. A
-boolean and a number name different values.
 
 ## Collections
 
