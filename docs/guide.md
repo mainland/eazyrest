@@ -235,6 +235,12 @@ method argument. A name in the mapping goes to the server even when it is
 for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
 can accompany either mapping. Giving one name both ways raises `TypeError`.
 
+Creation encodes declared fields with the same conversion used by assignment.
+Pass them by their Python names. The POST uses their mapped JSON keys. For
+example, creating a task with `owner=user` sends the related user's key. An
+extra key and its JSON value pass through to the POST. Two names that map to
+the same JSON key raise `TypeError` before the request.
+
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave

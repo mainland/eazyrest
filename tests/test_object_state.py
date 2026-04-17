@@ -264,7 +264,10 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.mocker.post(
             "https://state.example.com/docs/", text=self.handle_post
         )
-        self.obj = self.MODEL.create(id=1, **self.caller)
+        creation_fields = dict(self.caller)
+        creation_fields["days"] = python_value("days", self.caller["days"])
+        creation_fields["owner"] = Owner(id=self.caller["owner"])
+        self.obj = self.MODEL.create(id=1, **creation_fields)
 
     def handle_post(self, request: Any, context: Any) -> str:
         """Store the fields sent at creation and return the chosen response.

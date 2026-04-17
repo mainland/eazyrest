@@ -2729,8 +2729,8 @@ class JSONObject:
         Args:
             api: Optional client for the request and the returned object.
             request_options: Transport options for the creation request.
-            fields: Fields supplied as a mapping of wire names to values.
-            **kwargs: Fields submitted as JSON in the ``POST`` request.
+            fields: Field names and values, with any additional JSON members.
+            **kwargs: Declared fields in Python form and extra JSON members.
 
         Returns:
             Newly created object instance.
@@ -2738,7 +2738,22 @@ class JSONObject:
         _check_inherited_fields(cls)
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
-        payload = _query_params(fields, kwargs, "Field", "fields", frozenset())
+        values = _query_params(fields, kwargs, "Field", "fields", frozenset())
+        # Conversion and response merging use the model's instance hooks
+        # before the server supplies an identity for the returned object.
+        reader = object.__new__(cls)
+        JSONObject.__init__(reader, json={}, api=query.api)
+        payload: dict[str, Any] = {}
+        for name, value in values.items():
+            if name in cls._json_fields:
+                descriptor: JSONProperty = getattr(cls, name)
+                key = descriptor.json_field
+                value = descriptor._encode_value(reader, value)
+            else:
+                key = name
+            if key in payload:
+                raise TypeError(f"Multiple fields use the JSON key {key}")
+            payload[key] = value
         names = {getattr(cls, field).json_field for field in cls._json_fields}
         sent = {
             name: _copy_json(value, collection_root=True)
@@ -2746,10 +2761,6 @@ class JSONObject:
             if name in names
         }
         resp = query.client.post(cls.class_url, json=payload, **options)
-        # The response identifies the new object. Run the hook before calling
-        # its constructor with the returned identity.
-        reader = object.__new__(cls)
-        JSONObject.__init__(reader, json={}, api=query.api)
         result = reader._merged_response(resp, {}, sent)
         obj = (
             cls(json=result)
