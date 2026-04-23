@@ -1242,7 +1242,7 @@ class JSONProperty:
 
         if self.is_primary_key and obj._json is None:
             return getattr(obj, "_pk_value", None)
-        elif self.json_field not in obj.json:
+        elif not obj._has_json_field(self.json_field):
             raise AttributeError
         else:
             assert self.ty is not None
@@ -1273,7 +1273,7 @@ class JSONProperty:
         """
         if self.is_primary_key and obj._json is None:
             obj._pk_value = value
-        elif self.json_field not in obj.json:
+        elif not obj._has_json_field(self.json_field):
             raise AttributeError
         else:
             assert self.ty is not None
@@ -1377,6 +1377,9 @@ class JSONObject:
     _json: Any | None
     """Object's JSON representation."""
 
+    _json_is_partial: bool
+    """Whether ``_json`` holds only some of the object's fields."""
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Refuse a class attribute that shadows the API descriptor."""
         super().__init_subclass__(**kwargs)
@@ -1427,6 +1430,7 @@ class JSONObject:
             self._json = _copy_json(dict(json), caller_json=True)
         else:
             self._json = None
+        self._json_is_partial = False
 
         # Assigning another field may load the object, which needs its key.
         names = {"pk"}
@@ -1640,6 +1644,7 @@ class JSONObject:
             ):
                 stale.append(field)
         self._json = result
+        self._json_is_partial = False
         for field in stale:
             self._field_cache.pop(field, None)
             self._prefetched_related.pop(field, None)
@@ -1654,6 +1659,7 @@ class JSONObject:
 
         Incoming members replace pending writes to those fields. An unchanged
         relation keeps its related object and that object's unsaved changes.
+        On an unloaded object, reading a missing field loads the full record.
 
         Args:
             json: Full or partial JSON object for this instance.
@@ -1713,6 +1719,8 @@ class JSONObject:
                     continue
             stale.append(field)
         self._json = backing | payload
+        if old is None:
+            self._json_is_partial = True
         for field in stale:
             self._field_cache.pop(field, None)
             self._prefetched_related.pop(field, None)
@@ -1728,6 +1736,7 @@ class JSONObject:
         self._prefetched_related.clear()
         # Clear JSON
         self._json = None
+        self._json_is_partial = False
 
     @classmethod
     def register_api(cls, api: API) -> None:
@@ -1832,6 +1841,18 @@ class JSONObject:
         if self._json is None:
             self._load_json()
         return self._json
+
+    def _has_json_field(self, name: str) -> bool:
+        """Load a partial object once if the requested member is missing."""
+        if (
+            name not in self.json
+            and self._json_is_partial
+            and hasattr(type(self), "_pk")
+        ):
+            # The partial payload from update_from_json() does not say whether
+            # the server has this field, so load the full object.
+            self._load_json()
+        return name in self.json
 
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""

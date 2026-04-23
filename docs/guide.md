@@ -57,6 +57,11 @@ With the default conversion methods, assigning a related object to a single
 related field keeps that object and its unsaved changes. If the server returns
 a different key or an embedded record, the field reads the returned value.
 
+Merging a payload into an unloaded object with `obj.update_from_json(payload)`
+makes the supplied fields available without a request. Reading a missing field
+fetches the full record once. A detail response that omits the key keeps the
+key used for the request.
+
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary
