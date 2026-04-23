@@ -1620,7 +1620,12 @@ class JSONObject:
         """Replace the local state after a successful update."""
         resp = self._request_api().patch(self.url, json=changes)
         result = self._object_from_response(resp.json())
-        current = self.json
+        self._replace_json(result)
+        self._pending_updates.clear()
+
+    def _replace_json(self, result: dict[str, Any]) -> None:
+        """Install a complete response after comparing its field inputs."""
+        current = self._json or {}
         default_reader = self._uses_default_reader()
         stale = []
         for field in (
@@ -1635,7 +1640,6 @@ class JSONObject:
             ):
                 stale.append(field)
         self._json = result
-        self._pending_updates.clear()
         for field in stale:
             self._field_cache.pop(field, None)
             self._prefetched_related.pop(field, None)
@@ -1756,11 +1760,22 @@ class JSONObject:
             TypeError: If the extracted value is not a JSON object.
         """
         if self._json is None:
-            data = self._request_api().get(self.url).json()
-            self._json = self._object_from_response(data)
-            del self._pk_value
-
+            self._load_json()
         return self._json
+
+    def _load_json(self) -> None:
+        """Load the detail record, keeping its key and pending writes."""
+        data = self._request_api().get(self.url).json()
+        result = self._object_from_response(data)
+        prop = getattr(type(self), "_pk", None)
+        if prop is not None and prop.json_field not in result:
+            if self._json is not None and prop.json_field in self._json:
+                result[prop.json_field] = self._json[prop.json_field]
+            elif hasattr(self, "_pk_value"):
+                result[prop.json_field] = self.to_json(self._pk_value, prop.ty)
+        self._replace_json(result | self._pending_updates)
+        if hasattr(self, "_pk_value"):
+            del self._pk_value
 
     @classmethod
     def object_json(cls, payload: Any) -> Any:

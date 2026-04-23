@@ -106,6 +106,24 @@ def test_absolute_url_keeps_absolute_class_url() -> None:
     assert item.absolute_url == item.url
 
 
+def test_detail_response_without_primary_key_keeps_identity(
+    requests_mock: Any,
+) -> None:
+    """A loaded object keeps the key it was loaded by."""
+    User.register_api(API("https://example.com/v1/"))
+    requests_mock.get("https://example.com/v1/users/3/", json={"name": "Ada"})
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/3/", json={"id": 3, "name": "Grace"}
+    )
+    user = User(id=3)
+
+    assert user.name == "Ada"
+    assert user.pk == 3
+    user.name = "Grace"
+    user.save()
+    assert patch.last_request.json() == {"name": "Grace"}
+
+
 @json_object
 class Team(JSONObject):
     """Model with a lazy collection of related users."""
