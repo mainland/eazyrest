@@ -1649,6 +1649,76 @@ class JSONObject:
         if self._pending_updates:
             self._patch_fields(dict(self._pending_updates))
 
+    def update_from_json(self, json: Mapping[str, Any]) -> None:
+        """Merge a full or partial server payload without making a request.
+
+        Incoming members replace pending writes to those fields. An unchanged
+        relation keeps its related object and that object's unsaved changes.
+
+        Args:
+            json: Full or partial JSON object for this instance.
+
+        Raises:
+            TypeError: If ``json`` is not a mapping of string names, or this
+                object's class is not decorated with ``@json_object``, so that
+                it has no fields to merge.
+            ValueError: If the payload names a different primary key.
+        """
+        given: object = json
+        if not isinstance(given, Mapping) or not all(
+            isinstance(name, str) for name in given
+        ):
+            raise TypeError("json must be a mapping with string keys")
+        if not hasattr(type(self), "_json_fields"):
+            raise TypeError(
+                f"{type(self).__name__} is not decorated, so it has no "
+                "fields to merge a payload into. Decorate it with "
+                "@json_object"
+            )
+        payload = dict(json)
+        old = self._json
+        backing = {} if old is None else old
+        prop = getattr(type(self), "_pk", None)
+        if prop is not None:
+            name = prop.json_field
+            if old is None and hasattr(self, "_pk_value"):
+                backing[name] = self.to_json(self._pk_value, prop.ty)
+            if name in backing and name in payload:
+                current = self.from_json(backing[name], prop.ty)
+                if self.from_json(payload[name], prop.ty) != current:
+                    raise ValueError(
+                        "Incoming JSON primary key does not match this object"
+                    )
+
+        stale = []
+        default_reader = self._uses_default_reader()
+        for field in (
+            self._field_cache.keys() | self._prefetched_related.keys()
+        ):
+            descriptor: JSONProperty = getattr(type(self), field)
+            name = descriptor.json_field
+            if default_reader and name not in payload:
+                continue
+            if (
+                default_reader
+                and name in backing
+                and name not in self._pending_updates
+            ):
+                field_type = _classify_type(descriptor.ty)
+                if (
+                    field_type.model is not None
+                    and field_type.container is None
+                    and _same_representation(((backing[name], payload[name]),))
+                ):
+                    continue
+            stale.append(field)
+        self._json = backing | payload
+        for field in stale:
+            self._field_cache.pop(field, None)
+            self._prefetched_related.pop(field, None)
+        for name in payload:
+            self._pending_updates.pop(name, None)
+
     def refresh(self) -> None:
         """Discard pending changes and reload on the next field read."""
         # Store value of primary key
