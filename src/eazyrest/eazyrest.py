@@ -1167,7 +1167,7 @@ class JSONProperty:
 
         if self.is_primary_key and obj._json is None:
             return getattr(obj, "_pk_value", None)
-        elif self.json_field not in obj.json:
+        elif not obj._has_json_field(self.json_field):
             raise AttributeError
         else:
             assert self.ty is not None
@@ -1198,7 +1198,7 @@ class JSONProperty:
         """
         if self.is_primary_key and obj._json is None:
             obj._pk_value = value
-        elif self.json_field not in obj.json:
+        elif not obj._has_json_field(self.json_field):
             raise AttributeError
         else:
             assert self.ty is not None
@@ -1318,6 +1318,7 @@ class JSONObject:
         self._prefetched: dict[str, dict[Any, JSONObject]] = {}
         self._field_cache: dict[str, Any] = {}
         self._pending_updates: dict[str, Any] = {}
+        self._json_is_partial = False
         if isinstance(json, _OwnedJSON):
             self._json: Any = dict(json)
         elif json is not None:
@@ -1494,7 +1495,12 @@ class JSONObject:
         """Replace the local state after a successful update."""
         resp = self._request_api().patch(self.url, json=changes)
         result = self._object_from_response(resp.json())
-        current = self.json
+        self._replace_json(result)
+        self._pending_updates.clear()
+
+    def _replace_json(self, result: dict[str, Any]) -> None:
+        """Install a complete response after comparing its field inputs."""
+        current = self._json or {}
         default_reader = self._uses_default_reader()
         stale = []
         for field in self._field_cache.keys() | self._prefetched.keys():
@@ -1507,7 +1513,7 @@ class JSONObject:
             ):
                 stale.append(field)
         self._json = result
-        self._pending_updates.clear()
+        self._json_is_partial = False
         for field in stale:
             self._field_cache.pop(field, None)
             self._prefetched.pop(field, None)
@@ -1516,6 +1522,76 @@ class JSONObject:
         """Send pending fields in one PATCH if the object has changes."""
         if self._pending_updates:
             self._patch_fields(dict(self._pending_updates))
+
+    def update_from_json(self, json: Mapping[str, Any]) -> None:
+        """Merge a full or partial server payload without making a request.
+
+        Incoming members replace pending writes to those fields. An unchanged
+        relation keeps its related object and that object's unsaved changes.
+        On an unloaded object, reading a missing field loads the full record.
+
+        Args:
+            json: Members of this object's server representation. The model
+                takes a deep copy using the same rules as its constructor.
+
+        Raises:
+            TypeError: If the payload is not a mapping with string keys, or
+                the model has no decorated fields.
+            ValueError: If the payload names a different primary key.
+        """
+        given: object = json
+        if not isinstance(given, Mapping) or not all(
+            isinstance(name, str) for name in given
+        ):
+            raise TypeError("json must be a mapping with string keys")
+        if not hasattr(type(self), "_json_fields"):
+            raise TypeError(
+                f"{type(self).__name__} is not decorated, so it has no "
+                "fields to merge a payload into. Decorate it with @json_object"
+            )
+        payload = _copy_json(dict(json), caller_json=True)
+        old = self._json
+        backing = {} if old is None else old
+        prop = getattr(type(self), "_pk", None)
+        if prop is not None:
+            name = prop.json_field
+            if old is None and hasattr(self, "_pk_value"):
+                backing[name] = self.to_json(self._pk_value, prop.ty)
+            if name in backing and name in payload:
+                current = self.from_json(backing[name], prop.ty)
+                if self.from_json(payload[name], prop.ty) != current:
+                    raise ValueError(
+                        "Incoming JSON primary key does not match this object"
+                    )
+
+        stale = []
+        default_reader = self._uses_default_reader()
+        for field in self._field_cache.keys() | self._prefetched.keys():
+            descriptor: JSONProperty = getattr(type(self), field)
+            name = descriptor.json_field
+            if default_reader and name not in payload:
+                continue
+            if (
+                default_reader
+                and name in backing
+                and name not in self._pending_updates
+            ):
+                field_type = _classify_type(descriptor.ty)
+                if (
+                    field_type.model is not None
+                    and field_type.container is None
+                    and _same_representation(((backing[name], payload[name]),))
+                ):
+                    continue
+            stale.append(field)
+        self._json = backing | payload
+        if old is None:
+            self._json_is_partial = True
+        for field in stale:
+            self._field_cache.pop(field, None)
+            self._prefetched.pop(field, None)
+        for name in payload:
+            self._pending_updates.pop(name, None)
 
     def refresh(self) -> None:
         """Discard pending changes and reload on the next field read."""
@@ -1611,11 +1687,32 @@ class JSONObject:
             TypeError: If the extracted value is not a JSON object.
         """
         if self._json is None:
-            data = self._request_api().get(self.url).json()
-            self._json = self._object_from_response(data)
-            del self._pk_value
-
+            self._load_json()
         return self._json
+
+    def _has_json_field(self, name: str) -> bool:
+        """Load a partial object once if the requested member is missing."""
+        if (
+            name not in self.json
+            and self._json_is_partial
+            and hasattr(type(self), "_pk")
+        ):
+            self._load_json()
+        return name in self.json
+
+    def _load_json(self) -> None:
+        """Load the detail record, keeping its key and pending writes."""
+        data = self._request_api().get(self.url).json()
+        result = self._object_from_response(data)
+        prop = getattr(type(self), "_pk", None)
+        if prop is not None and prop.json_field not in result:
+            if self._json is not None and prop.json_field in self._json:
+                result[prop.json_field] = self._json[prop.json_field]
+            elif hasattr(self, "_pk_value"):
+                result[prop.json_field] = self.to_json(self._pk_value, prop.ty)
+        self._replace_json(result | self._pending_updates)
+        if hasattr(self, "_pk_value"):
+            del self._pk_value
 
     @classmethod
     def object_json(cls, payload: Any) -> Any:

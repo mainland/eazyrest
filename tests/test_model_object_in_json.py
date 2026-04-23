@@ -1,4 +1,9 @@
-"""Caller JSON is copied in order and cannot hold a model object."""
+"""A model object in the JSON that an object is given is no JSON value.
+
+A model object cannot be copied, but that is not why ``json=`` and
+``update_from_json()`` refuse one inside a mapping. The message says that the
+object is no JSON value and tells what to give instead.
+"""
 
 from __future__ import annotations
 
@@ -54,6 +59,15 @@ BUILDS: dict[str, Callable[[Any], Any]] = {
     "json dict in tuple": lambda obj: Thing(
         json={"id": 2, "tags": ({"k": [obj]},)}
     ),
+    "update_from_json tuple": lambda obj: Thing(
+        json={"id": 2, "name": "a"}
+    ).update_from_json({"tags": (obj,)}),
+    "update_from_json list": lambda obj: Thing(
+        json={"id": 2, "name": "a"}
+    ).update_from_json({"tags": [obj]}),
+    "update_from_json value": lambda obj: Thing(
+        json={"id": 2, "name": "a"}
+    ).update_from_json({"name": obj}),
 }
 
 
@@ -164,6 +178,15 @@ def module_slot_exposure(
 EXTERNAL_OWNER = Owner(pk=7)
 
 
+class CopiesExternalObject:
+    """A copy hook that tries to copy a model outside its own value."""
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> CopiesExternalObject:
+        """Try an unrelated copy without returning a model in this value."""
+        copy.deepcopy(EXTERNAL_OWNER)
+        return self
+
+
 class ReturnsExternalObject:
     """A copy hook that returns a model absent from the original value."""
 
@@ -227,9 +250,16 @@ DEPTHS: dict[str, Callable[[Any], Any]] = {
 }
 
 
-def _given(held: Any) -> Thing:
-    """Construct an object whose payload holds the supplied value."""
-    return Thing(json={"id": 2, "name": "a", "tags": held})
+def _given(entry: str, held: Any) -> Thing:
+    """Give ``held`` as a field's JSON to the entry point named ``entry``."""
+    if entry == "json=":
+        return Thing(json={"id": 2, "name": "a", "tags": held})
+    thing = Thing(json={"id": 2, "name": "a"})
+    thing.update_from_json({"tags": held})
+    return thing
+
+
+ENTRY_POINTS = ["json=", "update_from_json()"]
 
 
 class ContainerContents:
@@ -270,19 +300,23 @@ class RecordsCopy:
         return self.name
 
 
-def test_a_dictionary_value_is_copied_before_its_key() -> None:
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_a_dictionary_value_is_copied_before_its_key(entry: str) -> None:
     """The two hooks run in the same order as Python's dictionary copy."""
     events: list[str] = []
     source = {RecordsCopy("key", events): RecordsCopy("value", events)}
 
-    result = _given(source).json["tags"]
+    result = _given(entry, source).json["tags"]
 
     assert events == ["value", "key"]
     assert result == {"key": "value"}
 
 
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize("source_first", [True, False], ids=["source", "hook"])
-def test_a_copy_hook_reads_a_complete_sibling(source_first: bool) -> None:
+def test_a_copy_hook_reads_a_complete_sibling(
+    entry: str, source_first: bool
+) -> None:
     """A copy hook reads the complete shared list in either sibling order."""
     shared = [1, 2]
     fields: list[tuple[str, Any]] = [
@@ -293,7 +327,7 @@ def test_a_copy_hook_reads_a_complete_sibling(source_first: bool) -> None:
     payload["lookup"] = {ContainerLengthKey(shared): "stored"}
 
     expected = copy.deepcopy(payload)
-    result = _given(payload).json["tags"]
+    result = _given(entry, payload).json["tags"]
 
     assert result["snapshot"] == expected["snapshot"] == (1, 2)
     key = next(iter(result["lookup"]))
@@ -301,26 +335,32 @@ def test_a_copy_hook_reads_a_complete_sibling(source_first: bool) -> None:
     assert result["lookup"][key] == "stored"
 
 
-def test_a_copy_hook_can_read_the_active_prefix_of_an_ancestor() -> None:
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_a_copy_hook_can_read_the_active_prefix_of_an_ancestor(
+    entry: str,
+) -> None:
     """A true cycle sees the same copied prefix as Python's copy."""
     source: list[Any] = ["first"]
     source.extend([ContainerContents(source), "last", source])
 
-    result = _given(source).json["tags"]
+    result = _given(entry, source).json["tags"]
 
     assert result[:3] == copy.deepcopy(source)[:3]
     assert result[3] is result
 
 
-def test_a_deep_plain_branch_can_be_copied_alongside_a_hook() -> None:
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_a_deep_plain_branch_can_be_copied_alongside_a_hook(
+    entry: str,
+) -> None:
     """A deep plain branch remains iterative when a sibling has a hook."""
     source: Any = "bottom"
     for _ in range(1500):
         source = [{"child": source}]
 
-    result = _given({"deep": source, "hook": ContainerContents([1, 2])}).json[
-        "tags"
-    ]
+    result = _given(
+        entry, {"deep": source, "hook": ContainerContents([1, 2])}
+    ).json["tags"]
 
     assert result["hook"] == (1, 2)
     child = result["deep"]
@@ -331,36 +371,109 @@ def test_a_deep_plain_branch_can_be_copied_alongside_a_hook() -> None:
     assert child == "bottom"
 
 
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+@pytest.mark.parametrize("holder", [ModuleHolder, ShadowedModuleHolder])
+@pytest.mark.usefixtures("module_slot_exposure")
+def test_a_model_in_a_module_subclass_slot_is_no_json_value(
+    entry: str, holder: type[ModuleHolder]
+) -> None:
+    """An original slot is checked even when the copy hook would omit it."""
+    module = _module_with_slot(holder, EXTERNAL_OWNER)
+    vars(module)["omit_slot"] = True
+
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(entry, module)
+
+
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+@pytest.mark.usefixtures("module_slot_exposure")
+def test_a_copy_hook_cannot_add_a_model_in_a_module_slot(entry: str) -> None:
+    """The completed copy's shadowed slot is subject to the same check."""
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(entry, ReturnsModuleWithModel())
+
+
+@pytest.mark.usefixtures("module_slot_exposure")
+def test_refusing_a_module_slot_preserves_pending_changes() -> None:
+    """A refused update leaves the stored payload and pending field intact."""
+    thing = Thing(json={"id": 2, "name": "before", "tags": ["original"]})
+    thing.name = "pending"
+    before = thing.json
+
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        thing.update_from_json(
+            {"name": "incoming", "tags": ReturnsModuleWithModel()}
+        )
+
+    assert thing.json == before
+    assert thing.name == "pending"
+
+
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+@pytest.mark.usefixtures("module_slot_exposure")
+def test_copying_a_module_slot_leaves_the_module_namespace_alone(
+    entry: str,
+) -> None:
+    """A module's regular slot copies even when its namespace holds a model."""
+    module = _module_with_slot(ShadowedModuleHolder, "plain")
+    vars(module)["in_module_namespace"] = EXTERNAL_OWNER
+
+    result = _given(entry, module).json["tags"]
+
+    assert result is not module
+    assert MODULE_SLOT.__get__(result) == "plain"
+    assert result.in_module_namespace is EXTERNAL_OWNER
+    assert not hasattr(result, "unset")
+
+
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+@pytest.mark.usefixtures("module_slot_exposure")
+def test_a_slot_can_hold_the_module_namespace_as_a_value(entry: str) -> None:
+    """The ordinary slot edge reaches a model in the native namespace."""
+    module = ModuleHolder("example")
+    namespace = vars(module)
+    namespace["held"] = EXTERNAL_OWNER
+    namespace["omit_slot"] = True
+    MODULE_SLOT.__set__(module, namespace)
+
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(entry, module)
+
+
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize("depth", DEPTHS.values(), ids=DEPTHS.keys())
 @pytest.mark.parametrize("hold", HOLDERS.values(), ids=HOLDERS.keys())
 def test_a_model_object_anywhere_in_caller_json_is_no_json_value(
-    depth: Callable[[Any], Any], hold: Callable[[Any], Any]
+    entry: str, depth: Callable[[Any], Any], hold: Callable[[Any], Any]
 ) -> None:
     """Any container or object that a deep copy enters gives the same error."""
     with pytest.raises(TypeError, match="Owner object is no JSON value") as e:
-        _given(depth(hold(Owner(pk=3))))
+        _given(entry, depth(hold(Owner(pk=3))))
     assert "copied" not in str(e.value)
 
 
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize("hold", SHALLOW_HOLDERS.values(), ids=SHALLOW_HOLDERS)
 def test_a_shallow_container_copy_cannot_keep_a_model_in_caller_json(
-    hold: Callable[[Any], Any],
+    entry: str, hold: Callable[[Any], Any]
 ) -> None:
     """A custom copy hook cannot hide a model that the input holds."""
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
-        _given(hold(Owner(pk=3)))
+        _given(entry, hold(Owner(pk=3)))
 
 
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize("hold", METHOD_HOLDERS.values(), ids=METHOD_HOLDERS)
 def test_a_callable_that_copies_a_model_is_no_json_value(
-    hold: Callable[[Owner], Any],
+    entry: str, hold: Callable[[Owner], Any]
 ) -> None:
     """A callable that holds the model must give the caller JSON error."""
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
-        _given(hold(Owner(pk=3)))
+        _given(entry, hold(Owner(pk=3)))
 
 
-def test_a_function_closure_is_shared_by_deepcopy() -> None:
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_a_function_closure_is_shared_by_deepcopy(entry: str) -> None:
     """A function's captured model is not copied as part of caller JSON."""
     owner = Owner(pk=3)
 
@@ -368,7 +481,7 @@ def test_a_function_closure_is_shared_by_deepcopy() -> None:
         return owner
 
     assert copy.deepcopy(saved_owner) is saved_owner
-    assert _given(saved_owner).json["tags"] is saved_owner
+    assert _given(entry, saved_owner).json["tags"] is saved_owner
 
 
 class LocalZone(datetime.tzinfo):
@@ -419,6 +532,7 @@ TIME_VALUES: dict[str, TimeMaker] = {
 }
 
 
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize(
     "make",
     [*TIME_VALUES.values(), lambda zone: ShadowedTime(10, tzinfo=zone)],
@@ -426,13 +540,13 @@ TIME_VALUES: dict[str, TimeMaker] = {
 )
 @pytest.mark.parametrize("zone_type", [LocalZone, ShallowZone])
 def test_a_model_in_a_timezone_is_refused_before_copying(
-    make: TimeMaker, zone_type: type[LocalZone]
+    entry: str, make: TimeMaker, zone_type: type[LocalZone]
 ) -> None:
     """Both timezone descriptors belong to the input's stored state."""
     zone = zone_type(Owner(pk=3))
 
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
-        _given(make(zone))
+        _given(entry, make(zone))
 
     if isinstance(zone, ShallowZone):
         assert zone.copies == 0
@@ -450,28 +564,50 @@ class ReturnsTimeWithModel:
         return self.make(ShallowZone(EXTERNAL_OWNER))
 
 
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize("make", TIME_VALUES.values(), ids=TIME_VALUES)
 def test_a_copy_hook_cannot_add_a_timezone_that_holds_a_model(
-    make: TimeMaker,
+    entry: str, make: TimeMaker
 ) -> None:
     """The completed copy is subject to the same check as the input."""
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
-        _given(ReturnsTimeWithModel(make))
+        _given(entry, ReturnsTimeWithModel(make))
 
 
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize("make", TIME_VALUES.values(), ids=TIME_VALUES)
 @pytest.mark.parametrize("zone", [None, datetime.UTC, LocalZone()])
 def test_a_time_with_no_model_is_copied(
-    make: TimeMaker, zone: datetime.tzinfo | None
+    entry: str, make: TimeMaker, zone: datetime.tzinfo | None
 ) -> None:
     """Naive values and timezones with model-free state can be copied."""
     value = make(zone)
-    stored = _given(value).json["tags"]
+    stored = _given(entry, value).json["tags"]
 
     assert stored == value
     assert stored is not value
     if isinstance(zone, LocalZone):
         assert stored.tzinfo is not zone
+
+
+def test_refusing_a_copied_timezone_preserves_pending_changes() -> None:
+    """The update leaves pending and stored values intact after refusal."""
+    thing = Thing(
+        json={"id": 2, "name": "a", "tags": ["x"]}, write_mode="lazy"
+    )
+    thing.name = "pending"
+    before = thing.json
+
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        thing.update_from_json(
+            {
+                "name": "incoming",
+                "tags": ReturnsTimeWithModel(TIME_VALUES["time"]),
+            }
+        )
+
+    assert thing.json == before
+    assert thing.name == "pending"
 
 
 CALLBACK_VALUES: dict[str, Callable[[Owner], Any]] = {
@@ -485,22 +621,26 @@ CALLBACK_VALUES: dict[str, Callable[[Owner], Any]] = {
 }
 
 
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize("hold", CALLBACK_VALUES.values(), ids=CALLBACK_VALUES)
 def test_a_model_in_a_strongly_held_callback_is_refused(
-    hold: Callable[[Owner], Any],
+    entry: str, hold: Callable[[Owner], Any]
 ) -> None:
     """The receiver of a bound callback belongs to the callback's state."""
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
-        _given(hold(Owner(pk=3)))
+        _given(entry, hold(Owner(pk=3)))
 
 
-def test_a_weak_target_and_model_free_callbacks_can_be_shared() -> None:
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_a_weak_target_and_model_free_callbacks_can_be_shared(
+    entry: str,
+) -> None:
     """A weak target is outside the payload and ordinary callbacks can pass."""
     owner = Owner(pk=3)
     prop = property(str.upper)
     reference = weakref.ref(owner, lambda ref: None)
 
-    stored = _given([prop, reference]).json["tags"]
+    stored = _given(entry, [prop, reference]).json["tags"]
 
     assert stored[0] is prop
     assert stored[1] is reference
@@ -545,15 +685,16 @@ class ComparedString(CopyingString, metaclass=CheckedMeta):
     """A string whose class checks for metaclass dispatch."""
 
 
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize("kind", [CheckedString, ComparedString])
 def test_copying_uses_the_actual_type_without_calling_class_hooks(
-    kind: type[CopyingString],
+    entry: str, kind: type[CopyingString]
 ) -> None:
     """Validation can classify the string without interceptable lookups."""
     value = kind("label")
     assert type(copy.deepcopy(value)) is str
 
-    stored = _given(value).json["tags"]
+    stored = _given(entry, value).json["tags"]
 
     assert type(stored) is str
     assert stored == "label"
@@ -573,10 +714,43 @@ def test_a_generator_is_not_traversed_before_its_copy_fails() -> None:
     assert next(generator) is owner
 
 
-def test_a_copy_hook_cannot_insert_a_model_into_caller_json() -> None:
+def test_a_refused_shallow_copy_leaves_the_object_unchanged() -> None:
+    """The update does not apply a field before refusing the model value."""
+    thing = Thing(json={"id": 2, "name": "a", "tags": ["x"]})
+    before = copy.deepcopy(thing.json)
+
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        thing.update_from_json(
+            {"name": "b", "tags": ShallowDict(k=Owner(pk=3))}
+        )
+
+    assert thing.json == before
+
+
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_a_copy_hook_cannot_insert_a_model_into_caller_json(
+    entry: str,
+) -> None:
     """The copied result must not contain a newly returned model."""
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
-        _given(ReturnsExternalObject())
+        _given(entry, ReturnsExternalObject())
+
+
+@pytest.mark.parametrize(
+    "hold", [HOLDERS["a list"], HOLDERS["a defaultdict"]], ids=["list", "dd"]
+)
+def test_update_from_json_that_refuses_a_model_object_changes_nothing(
+    hold: Callable[[Any], Any],
+) -> None:
+    """The object is as it was before the call."""
+    thing = Thing(json={"id": 2, "name": "a", "tags": ["x"]})
+    before = copy.deepcopy(thing.json)
+
+    with pytest.raises(TypeError, match="no JSON value"):
+        thing.update_from_json({"name": "b", "tags": hold(Owner(pk=3))})
+
+    assert thing.json == before
+    assert thing.name == "a"
 
 
 class Uncopyable:
@@ -587,13 +761,14 @@ class Uncopyable:
         raise RuntimeError("uncopyable")
 
 
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize("hold", HOLDERS.values(), ids=HOLDERS.keys())
 def test_an_error_of_the_copy_of_a_container_without_a_model_propagates(
-    hold: Callable[[Any], Any],
+    entry: str, hold: Callable[[Any], Any]
 ) -> None:
     """The copy's own exception is not replaced by another message."""
     with pytest.raises(RuntimeError, match="uncopyable"):
-        _given([hold(Uncopyable())])
+        _given(entry, [hold(Uncopyable())])
 
 
 class BuildsAnObjectWhenCopied:
@@ -613,50 +788,3 @@ def test_a_copy_inside_the_copy_of_caller_json_leaves_the_rule_in_force() -> (
 
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
         Thing(json={"id": 2, "tags": [BuildsAnObjectWhenCopied(), owner]})
-
-
-@pytest.mark.parametrize("holder", [ModuleHolder, ShadowedModuleHolder])
-@pytest.mark.usefixtures("module_slot_exposure")
-def test_a_model_in_a_module_subclass_slot_is_no_json_value(
-    holder: type[ModuleHolder],
-) -> None:
-    """An original slot is checked even when the copy hook would omit it."""
-    module = _module_with_slot(holder, EXTERNAL_OWNER)
-    vars(module)["omit_slot"] = True
-
-    with pytest.raises(TypeError, match="Owner object is no JSON value"):
-        _given(module)
-
-
-@pytest.mark.usefixtures("module_slot_exposure")
-def test_a_copy_hook_cannot_add_a_model_in_a_module_slot() -> None:
-    """The completed copy's shadowed slot is subject to the same check."""
-    with pytest.raises(TypeError, match="Owner object is no JSON value"):
-        _given(ReturnsModuleWithModel())
-
-
-@pytest.mark.usefixtures("module_slot_exposure")
-def test_copying_a_module_slot_leaves_the_module_namespace_alone() -> None:
-    """A module's regular slot copies even when its namespace holds a model."""
-    module = _module_with_slot(ShadowedModuleHolder, "plain")
-    vars(module)["in_module_namespace"] = EXTERNAL_OWNER
-
-    result = _given(module).json["tags"]
-
-    assert result is not module
-    assert MODULE_SLOT.__get__(result) == "plain"
-    assert result.in_module_namespace is EXTERNAL_OWNER
-    assert not hasattr(result, "unset")
-
-
-@pytest.mark.usefixtures("module_slot_exposure")
-def test_a_slot_can_hold_the_module_namespace_as_a_value() -> None:
-    """The ordinary slot edge reaches a model in the native namespace."""
-    module = ModuleHolder("example")
-    namespace = vars(module)
-    namespace["held"] = EXTERNAL_OWNER
-    namespace["omit_slot"] = True
-    MODULE_SLOT.__set__(module, namespace)
-
-    with pytest.raises(TypeError, match="Owner object is no JSON value"):
-        _given(module)

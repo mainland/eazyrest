@@ -116,6 +116,16 @@ changes in one PATCH. `obj.refresh()` discards them. Set
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.
 
+Use `obj.update_from_json(payload)` to apply a full or partial server record,
+for example one received over a websocket. The object copies the payload. Its
+members replace pending writes to the same fields. Other pending writes
+survive. A supplied key must identify the same object. An unchanged single
+relation keeps its related object, including unsaved edits to that object.
+
+Merging a payload into an unloaded object makes the supplied fields available
+without a request. Reading a missing field fetches the full record once. A
+detail response that omits the key keeps the key used for the request.
+
 A single related field reads a key using the related model's declared primary
 key, even when that field has a different JSON name. Assign the key or a
 related object to send the key on the next update.
