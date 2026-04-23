@@ -1662,7 +1662,9 @@ class JSONObject:
         On an unloaded object, reading a missing field loads the full record.
 
         Args:
-            json: Full or partial JSON object for this instance.
+            json: Full or partial JSON object for this instance. The object
+                keeps a deep copy of the mapping's entries. Other Python values
+                inside the payload follow their own copy protocol.
 
         Raises:
             TypeError: If ``json`` is not a mapping of string names, or this
@@ -1681,7 +1683,7 @@ class JSONObject:
                 "fields to merge a payload into. Decorate it with "
                 "@json_object"
             )
-        payload = dict(json)
+        payload = _copy_json(dict(json), caller_json=True)
         old = self._json
         backing = {} if old is None else old
         prop = getattr(type(self), "_pk", None)

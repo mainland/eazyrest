@@ -28,11 +28,15 @@ same exceptions as one, such as `requests.HTTPError` or
 returning `False`.
 
 A model object inside caller JSON raises `TypeError`. Supply its key or JSON
-instead. The constructor checks the supplied entries and their copies, so a
-custom copy hook cannot hide a model in its input or return one in its result.
-The check follows stored values, including bound callbacks and the timezone of
-a time or datetime. It checks the stored slots of a module subclass, including
-a slot whose descriptor is wrapped.
+instead.
+
+A model object is no JSON value. `json=` and `update_from_json()` check the
+mapping's entries before copying and check the completed copy before using it.
+They follow container keys and values, sequence and set elements, ordinary
+instance attributes and slots, and a `datetime` or `time` value's timezone.
+They also follow a `defaultdict` factory, a partial's callable and arguments,
+and the receiver of a bound method, including a method held by a property
+accessor or by a weak reference's callback.
 
 Functions and classes shared by Python's copy protocol are kept by identity.
 The check leaves function closures and class state alone. It follows a weak
@@ -57,10 +61,15 @@ With the default conversion methods, assigning a related object to a single
 related field keeps that object and its unsaved changes. If the server returns
 a different key or an embedded record, the field reads the returned value.
 
-Merging a payload into an unloaded object with `obj.update_from_json(payload)`
-makes the supplied fields available without a request. Reading a missing field
-fetches the full record once. A detail response that omits the key keeps the
-key used for the request.
+Use `obj.update_from_json(payload)` to apply a full or partial server record,
+for example one received over a websocket. The object copies the payload. Its
+members replace pending writes to the same fields. Other pending writes
+survive. A supplied key must identify the same object. An unchanged single
+relation keeps its related object, including unsaved edits to that object.
+
+Merging a payload into an unloaded object makes the supplied fields available
+without a request. Reading a missing field fetches the full record once. A
+detail response that omits the key keeps the key used for the request.
 
 ## Resource URLs
 
