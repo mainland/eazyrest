@@ -84,6 +84,16 @@ and its `__cause__` is the converter's exception. Handlers for `TypeError` and
 platform raises `OverflowError` or `OSError` instead, and reading an ISO 8601
 duration of too many days raises `OverflowError`.
 
+An ordered collection converts each item according to its annotation, including
+items of a nested collection. An `Iterable` or a `Collection` of related
+objects is not converted, so declare a `Sequence` or a `list` of them. A list,
+deque, or variable-length tuple reads as its declared type. `Sequence[T]`,
+`Iterable[T]`, and `Collection[T]` of ordinary values read as tuples, and
+`MutableSequence[T]` reads as a list. Assignment writes a JSON array in the
+supplied order. A set, frozenset, or view of a dictionary's keys has no order
+to write to such a field. Assigning one, including inside a nested sequence,
+raises `FieldConversionError`.
+
 Repeated reads of a converted field return the same Python object. Assigning a
 different value invalidates that field after the write succeeds. A refresh
 clears cached fields, as does a successful PATCH.
@@ -94,14 +104,6 @@ to the field.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
-
-An ordered collection converts each item according to its annotation, including
-items of a nested collection. An `Iterable` or a `Collection` of related
-objects is not converted, so declare a `Sequence` or a `list` of them. A list,
-deque, or variable-length tuple reads as its declared type. `Sequence[T]`,
-`Iterable[T]`, and `Collection[T]` of ordinary values read as tuples, and
-`MutableSequence[T]` reads as a list. Assignment writes a JSON array in the
-supplied order.
 
 ## Collections
 

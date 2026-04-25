@@ -973,6 +973,11 @@ class JSONObject:
                 return [
                     self.to_json(arg, field_type.item_type) for arg in value
                 ]
+            if isinstance(value, AbstractSet):
+                raise TypeError(
+                    "A set has no order to write as a sequence. Give a "
+                    "list or a tuple, or declare the field as a set"
+                )
             return _ordered_items(
                 value, lambda arg: self.to_json(arg, field_type.item_type)
             )
