@@ -5,7 +5,8 @@ from __future__ import annotations
 import datetime
 import json
 import typing
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Collection, Iterable, MutableSequence, Sequence
 from http.cookiejar import CookieJar
 from typing import Any, ClassVar, Optional, cast
 
@@ -156,6 +157,23 @@ SequenceTeam.register_api(Todo.api)
 
 
 @json_object
+class Timeline(JSONObject):
+    """Timestamp fields with several ordered collection annotations."""
+
+    class_url = "/timelines/"
+
+    id: int
+    starts_at: list[datetime.datetime]
+    codes: tuple[datetime.datetime, ...]
+    ordered: Sequence[datetime.datetime]
+    stream: Iterable[datetime.datetime]
+    collection: Collection[datetime.datetime]
+    mutable: MutableSequence[datetime.datetime]
+    queue: deque[datetime.datetime]
+    nested: list[tuple[datetime.datetime, ...]]
+
+
+@json_object
 class NoBulkUser(JSONObject):
     """Related model without bulk prefetch support."""
 
@@ -166,6 +184,68 @@ class NoBulkUser(JSONObject):
 
 
 NoBulkUser.register_api(Todo.api)
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("starts_at", list),
+        ("codes", tuple),
+        ("ordered", tuple),
+        ("stream", tuple),
+        ("collection", tuple),
+        ("mutable", list),
+        ("queue", deque),
+    ],
+)
+def test_ordered_collection_fields_convert_each_item(
+    name: str, kind: type
+) -> None:
+    """Each collection reads as its declared concrete form."""
+    timeline = Timeline(json={"id": 1, name: [1, 2]})
+    values = getattr(timeline, name)
+    assert type(values) is kind
+    assert isinstance(values, Iterable)
+    assert [item.timestamp() for item in values] == [1, 2]
+
+
+def test_nested_sequence_field_writes_its_converted_items(
+    requests_mock: Any,
+) -> None:
+    """Nested timestamps write as numbers in the assigned order."""
+    patch = requests_mock.patch(ROOT + "timelines/1/", json={"id": 1})
+    timeline = Timeline(json={"id": 1, "nested": [[1, 2]]}, api=API(ROOT))
+    assert [item.timestamp() for item in timeline.nested[0]] == [1, 2]
+    timeline.nested = [tuple(reversed(timeline.nested[0]))]
+    timeline.save()
+    assert patch.last_request.json() == {"nested": [[2, 1]]}
+
+
+def test_invalid_nested_item_names_its_positions() -> None:
+    """The cause identifies the failed item at each level."""
+    timeline = Timeline(json={"id": 1, "nested": [[0], [1, {}]]})
+    with pytest.raises(
+        FieldConversionError, match=r"Timeline\.nested: \[1\]: \[1\]"
+    ) as info:
+        _ = timeline.nested
+    assert isinstance(info.value.__cause__, TypeError)
+
+
+def test_ordered_relations_read_each_item_through_the_related_factory() -> (
+    None
+):
+    """The field decoder runs once and the factory validates every key."""
+    decoded = []
+
+    class RecordedTeam(Team):
+        def from_json(self, value: Any, ty: type[Any]) -> Any:
+            decoded.append(ty)
+            return super().from_json(value, ty)
+
+    team = RecordedTeam(json={"id": 1, "members": [3, None]})
+    with pytest.raises(FieldConversionError, match=r"members: \[1\]: The key"):
+        _ = team.members
+    assert decoded == [Sequence[User]]
 
 
 @json_object(field_map={"owner": "userId"}, exclude={"other"})
@@ -524,6 +604,18 @@ def test_repeated_datetime_access_returns_cached_instance() -> None:
     assert first == datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC)
 
 
+def test_datetime_list_field_decodes_nested_items() -> None:
+    """Collection items should use nested datetime conversion."""
+    timeline = Timeline(
+        json={"id": 1, "starts_at": [1711972800.0, 1711976400.0]}
+    )
+
+    assert timeline.starts_at == [
+        datetime.datetime(2024, 4, 1, 12, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2024, 4, 1, 13, 0, tzinfo=datetime.UTC),
+    ]
+
+
 def test_sequence_field_reads_as_tuple_of_converted_items(
     requests_mock: Any,
 ) -> None:
@@ -541,6 +633,15 @@ def test_sequence_field_reads_as_tuple_of_converted_items(
     team.save()
 
     assert patch.last_request.json() == {"members": [4]}
+
+
+def test_iterable_datetime_field_is_materialized_when_not_related() -> None:
+    """Non-related iterable collections should not stay lazy."""
+    timeline = Timeline(
+        json={"id": 1, "starts_at": [1711972800.0, 1711976400.0]}
+    )
+
+    assert isinstance(timeline.starts_at, list)
 
 
 def test_assigning_field_invalidates_cached_related_value(

@@ -10,10 +10,9 @@ lazy_user = User(id=1)
 loaded_user = User(json={"id": 1, "name": "Ada"})
 ```
 
-A field declared as `Sequence[User]` or `tuple[User, ...]` reads as a tuple of
-users. A list, set, or frozenset of users reads as the declared container.
-Reading a member’s primary key needs no request. Reading another field can
-fetch the member’s details. Assign keys or related objects to update the field.
+Reading the primary key of a related object needs no request. Reading another
+field can fetch its details. Assign keys or related objects to update a
+relation.
 
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
@@ -95,6 +94,14 @@ to the field.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
+
+An ordered collection converts each item according to its annotation, including
+items of a nested collection. An `Iterable` or a `Collection` of related
+objects is not converted, so declare a `Sequence` or a `list` of them. A list,
+deque, or variable-length tuple reads as its declared type. `Sequence[T]`,
+`Iterable[T]`, and `Collection[T]` of ordinary values read as tuples, and
+`MutableSequence[T]` reads as a list. Assignment writes a JSON array in the
+supplied order.
 
 ## Collections
 

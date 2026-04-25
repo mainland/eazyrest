@@ -48,3 +48,4 @@ newer.
   children inherit the write mode their parents have when the batch loads. A
   query keeps the size it checked before its request, so changing the setting
   while a query runs does not change that query.
+- Ordered fields convert their items on reads and assignments.
