@@ -5,7 +5,8 @@ from __future__ import annotations
 import datetime
 import json
 import typing
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Collection, Iterable, MutableSequence, Sequence
 from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
@@ -906,3 +907,81 @@ def test_refused_field_write_preserves_the_value(
     assert event.json["starts_at"] == 5
     event.save()
     assert requests_mock.call_count == 0
+
+
+@json_object
+class Timeline(JSONObject):
+    """Timestamp fields with several ordered collection annotations."""
+
+    class_url = "/timelines/"
+    id: int
+    starts_at: list[datetime.datetime]
+    codes: tuple[datetime.datetime, ...]
+    ordered: Sequence[datetime.datetime]
+    stream: Iterable[datetime.datetime]
+    collection: Collection[datetime.datetime]
+    mutable: MutableSequence[datetime.datetime]
+    queue: deque[datetime.datetime]
+    nested: list[tuple[datetime.datetime, ...]]
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("starts_at", list),
+        ("codes", tuple),
+        ("ordered", tuple),
+        ("stream", tuple),
+        ("collection", tuple),
+        ("mutable", list),
+        ("queue", deque),
+    ],
+)
+def test_ordered_collection_fields_convert_each_item(
+    name: str, kind: type
+) -> None:
+    """Each collection reads as its declared concrete form."""
+    timeline = Timeline(json={"id": 1, name: [1, 2]})
+    values = getattr(timeline, name)
+    assert type(values) is kind
+    assert isinstance(values, Iterable)
+    assert [item.timestamp() for item in values] == [1, 2]
+
+
+def test_nested_sequence_field_writes_its_converted_items(
+    requests_mock: Any,
+) -> None:
+    """Nested timestamps write as numbers in the assigned order."""
+    patch = requests_mock.patch(ROOT + "timelines/1/", json={"id": 1})
+    timeline = Timeline(json={"id": 1, "nested": [[1, 2]]}, api=API(ROOT))
+    assert [item.timestamp() for item in timeline.nested[0]] == [1, 2]
+    timeline.nested = [tuple(reversed(timeline.nested[0]))]
+    timeline.save()
+    assert patch.last_request.json() == {"nested": [[2, 1]]}
+
+
+def test_invalid_nested_item_names_its_positions() -> None:
+    """The cause identifies the failed item at each level."""
+    timeline = Timeline(json={"id": 1, "nested": [[0], [1, {}]]})
+    with pytest.raises(
+        FieldConversionError, match=r"Timeline\.nested: \[1\]: \[1\]"
+    ) as info:
+        _ = timeline.nested
+    assert isinstance(info.value.__cause__, TypeError)
+
+
+def test_ordered_relations_read_each_item_through_the_related_factory() -> (
+    None
+):
+    """The field decoder runs once and the factory validates every key."""
+    decoded = []
+
+    class RecordedTeam(Team):
+        def from_json(self, value: Any, ty: type[Any]) -> Any:
+            decoded.append(ty)
+            return super().from_json(value, ty)
+
+    team = RecordedTeam(json={"id": 1, "members": [3, None]})
+    with pytest.raises(FieldConversionError, match=r"members: \[1\]: The key"):
+        _ = team.members
+    assert decoded == [Sequence[User]]

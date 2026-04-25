@@ -178,3 +178,11 @@ When reading or assigning a field fails during conversion, eazyrest raises
 `FieldConversionError`. Its `model` and `field` attributes identify the field,
 and its `__cause__` is the converter's exception. Handlers for `TypeError` and
 `ValueError` can both catch it.
+
+An ordered collection converts each item according to its annotation, including
+items of a nested collection. A list, deque, or variable-length tuple reads as
+its declared type. `Sequence[T]`, `Iterable[T]`, and `Collection[T]` of
+ordinary values read as tuples, and `MutableSequence[T]` reads as a list.
+Assignment writes a JSON array in the supplied order. A set, frozenset, or view
+of a dictionary's keys has no order to write to such a field. Assigning one,
+including inside a nested sequence, raises `FieldConversionError`.

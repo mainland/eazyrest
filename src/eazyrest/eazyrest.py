@@ -10,11 +10,14 @@ import re
 import sys
 import types
 import typing
+from collections import deque
 from collections.abc import (
     Callable,
+    Collection,
     Generator,
     Iterable,
     Mapping,
+    MutableSequence,
     MutableSet,
     Sequence,
 )
@@ -251,6 +254,53 @@ class _FieldType:
     value_type: Any
     model: type[JSONObject] | None = None
     container: type[Any] | None = None
+    item_type: Any = None
+
+
+_READ_AS = {
+    list: list,
+    tuple: tuple,
+    Sequence: tuple,
+    Iterable: tuple,
+    Collection: tuple,
+    MutableSequence: list,
+    deque: deque,
+    set: set,
+    frozenset: frozenset,
+}
+
+
+def _is_collection_value(value: object) -> typing.TypeGuard[Iterable[Any]]:
+    """Return whether a value supplies collection items."""
+    return isinstance(value, Iterable) and not isinstance(
+        value, (str, bytes, bytearray, memoryview, Mapping)
+    )
+
+
+def _ordered_items(
+    values: Iterable[Any], convert: Callable[[Any], Any]
+) -> list[Any]:
+    """Convert items in order, retaining a failed item's position and cause."""
+    result = []
+    for index, value in enumerate(values):
+        try:
+            item = convert(value)
+        except FieldConversionError as err:
+            cause = err.__cause__
+            if not isinstance(cause, (TypeError, ValueError)):
+                raise
+            kind = TypeError if isinstance(cause, TypeError) else ValueError
+            indexed = kind(f"[{index}]: {cause}")
+            indexed.__cause__ = cause
+            raise FieldConversionError(
+                err.model, err.field, indexed
+            ) from indexed
+        except TypeError as err:
+            raise TypeError(f"[{index}]: {err}") from err
+        except ValueError as err:
+            raise ValueError(f"[{index}]: {err}") from err
+        result.append(item)
+    return result
 
 
 def _classify_type(ty: Any) -> _FieldType:
@@ -267,11 +317,15 @@ def _classify_type(ty: Any) -> _FieldType:
     if origin is tuple:
         if len(args) != 2 or args[1] is not Ellipsis:
             return _FieldType(ty)
-    elif origin not in (list, set, frozenset, Sequence) or len(args) != 1:
+    elif origin not in _READ_AS or len(args) != 1:
         return _FieldType(ty)
-    if not lenient_issubclass(args[0], JSONObject):
+    item = args[0]
+    model = item if lenient_issubclass(item, JSONObject) else None
+    if origin in (set, frozenset) and model is None:
         return _FieldType(ty)
-    return _FieldType(ty, args[0], tuple if origin is Sequence else origin)
+    if origin in (Collection, Iterable) and model is not None:
+        return _FieldType(ty)
+    return _FieldType(ty, model, _READ_AS[origin], item)
 
 
 # An unevaluated ClassVar annotation, such as "ClassVar[int]" or
@@ -747,19 +801,28 @@ class JSONObject:
         field_type = _classify_type(ty)
         if field_type.value_type is not ty:
             return self.from_json(value, field_type.value_type)
-        if field_type.model is not None:
-            if field_type.container is None:
-                return self.create_related(value, field_type.model)
-            if isinstance(value, (str, bytes, Mapping)) or not isinstance(
-                value, Iterable
-            ):
-                raise TypeError(
-                    "Expected a collection of related objects, "
-                    f"got {type(value).__name__}"
+        if field_type.container is not None:
+            if not _is_collection_value(value):
+                expected = (
+                    "a collection of related objects"
+                    if field_type.model is not None
+                    else "a collection"
                 )
-            return field_type.container(
-                self.create_related(arg, field_type.model) for arg in value
-            )
+                raise TypeError(
+                    f"Expected {expected}, got {type(value).__name__}"
+                )
+
+            def read_item(item: Any) -> Any:
+                if field_type.model is not None:
+                    return self.create_related(item, field_type.model)
+                return self.from_json(item, field_type.item_type)
+
+            if field_type.container in (set, frozenset):
+                return field_type.container(map(read_item, value))
+            items = _ordered_items(value, read_item)
+            return field_type.container(items)
+        if field_type.model is not None:
+            return self.create_related(value, field_type.model)
         entry = _conversion_of(ty)
         if entry is not None:
             return entry.decode(value, ty)
@@ -780,10 +843,26 @@ class JSONObject:
         field_type = _classify_type(ty)
         if field_type.value_type is not ty:
             return self.to_json(value, field_type.value_type)
+        if field_type.container is not None:
+            if not _is_collection_value(value):
+                raise TypeError(
+                    "Collection field values must be collections, "
+                    f"got {type(value).__name__}"
+                )
+            if field_type.container in (set, frozenset):
+                return [
+                    self.to_json(arg, field_type.item_type) for arg in value
+                ]
+            if isinstance(value, AbstractSet):
+                raise TypeError(
+                    "A set has no order to write as a sequence. Give a "
+                    "list or a tuple, or declare the field as a set"
+                )
+            return _ordered_items(
+                value, lambda arg: self.to_json(arg, field_type.item_type)
+            )
         if field_type.model is not None:
-            if field_type.container is None:
-                return value.pk if isinstance(value, JSONObject) else value
-            return [self.to_json(arg, field_type.model) for arg in value]
+            return value.pk if isinstance(value, JSONObject) else value
         entry = _conversion_of(ty)
         if entry is not None and isinstance(value, ty):
             return entry.encode(value, ty)
@@ -1020,9 +1099,7 @@ class JSONObject:
     @classmethod
     def _collection_objects(cls, items: object) -> Iterable[Self]:
         """Construct each result after validating it as a JSON object."""
-        if not isinstance(items, Iterable) or isinstance(
-            items, (str, bytes, bytearray, memoryview, Mapping)
-        ):
+        if not _is_collection_value(items):
             raise TypeError(
                 f"{cls.__name__} hook must return an iterable of items"
             )
