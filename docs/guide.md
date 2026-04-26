@@ -68,3 +68,6 @@ Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
+
+The `url` property appends the percent-encoded primary key as one path segment.
+The `absolute_url` property resolves it against the object's API.

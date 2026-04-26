@@ -239,3 +239,41 @@ def test_assigned_api_stops_existing_objects_and_queries(
 
     with pytest.raises(UsageError, match="No API registered for Unbound"):
         _ = Unbound.api
+
+
+def test_absolute_url_resolves_against_api_base_url() -> None:
+    """The model path follows the API base path."""
+    user = User(id=1, api=API("https://example.com/v1/"))
+
+    assert user.url == "/users/1/"
+    assert user.absolute_url == "https://example.com/v1/users/1/"
+
+
+def test_absolute_url_keeps_absolute_class_url() -> None:
+    """An absolute collection URL keeps its host and collection path."""
+
+    @json_object
+    class Elsewhere(JSONObject):
+        class_url = "https://other.example.com/items"
+        id: int
+
+    item = Elsewhere(id=2, api=API(ROOT))
+    assert item.url == "https://other.example.com/items/2/"
+    assert item.absolute_url == item.url
+
+
+@pytest.mark.parametrize("key", ["a/b?c", "", ".", "..", None])
+def test_url_percent_encodes_primary_key(key: str | None) -> None:
+    """A key names one segment. An empty or dot segment cannot name an item."""
+
+    @json_object
+    class Org(JSONObject):
+        class_url = "/orgs/"
+        id: str
+
+    org = Org(id=key)
+    if key == "a/b?c":
+        assert org.url == "/orgs/a%2Fb%3Fc/"
+    else:
+        with pytest.raises(ValueError, match="no URL"):
+            _ = org.url

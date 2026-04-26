@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime
 import inspect
 import typing
-import urllib.parse
 from collections.abc import Callable, Mapping, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
 from functools import cached_property
@@ -18,6 +17,7 @@ from typing import (
     cast,
     overload,
 )
+from urllib.parse import quote
 
 from ._errors import DoesNotExist, MultipleObjectsReturned, UsageError
 from .api import API
@@ -332,7 +332,7 @@ class JSONProperty:
             AttributeError: If the backing JSON does not contain this field.
         """
         if self.is_primary_key and obj._json is None:
-            return obj._pk_value
+            return getattr(obj, "_pk_value", None)
         elif self.json_field not in obj.json:
             raise AttributeError
         else:
@@ -593,13 +593,21 @@ class JSONObject:
             Relative URL for this object, always ending with ``/``.
         """
         _check_api_attribute(type(self), UsageError)
-        url = urllib.parse.urljoin(self.class_url, str(self.pk))
+        pk = self.pk
+        text = str(pk)
+        if pk is None or text in ("", ".", ".."):
+            raise ValueError(
+                f"{type(self).__name__} object has primary key {pk!r}, "
+                "so it has no URL"
+            )
+        url = f"{self.class_url.rstrip('/')}/{quote(text, safe='')}"
 
-        # Ensure url has a trailing slash
-        if url[-1] != "/":
-            url += "/"
+        return url + "/"
 
-        return url
+    @property
+    def absolute_url(self) -> str:
+        """Return the resource URL resolved against this object's API."""
+        return self._request_api().resolve_url(self.url)
 
     @property
     def json(self) -> Any:
