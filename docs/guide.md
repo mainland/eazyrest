@@ -1,5 +1,25 @@
 # Guide
 
+## Resource URLs
+
+`url` returns the model resource path built from `class_url` and the primary
+key. `absolute_url` resolves that path against the base URL of the object's API
+using the same URL resolution as request methods:
+
+```python
+user = User(id=1)
+
+print(user.url)
+# /users/1/
+
+print(user.absolute_url)
+# https://api.example.com/users/1/
+```
+
+If `class_url` is already absolute, `absolute_url` leaves it absolute.
+
+The `url` property appends the percent-encoded primary key as one path segment.
+
 ## API client
 
 The `API` class wraps a `requests.Session`, resolves request URLs relative to
