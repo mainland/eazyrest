@@ -17,6 +17,7 @@ from typing import (
     Any,
     ClassVar,
     Self,
+    TypeAlias,
     TypeVar,
     Union,
     cast,
@@ -41,6 +42,9 @@ PrefetchMap = dict[str, Mapping[Any, "JSONObject"]]
 
 The key is the canonical key itself, the ``int`` or the text that is sent.
 """
+
+PrefetchFields: TypeAlias = str | Sequence[str] | None
+"""Related field names requested for explicit prefetch."""
 
 _api_registry: dict[type[JSONObject], API] = {}
 
@@ -241,6 +245,27 @@ def _json_identity(owner: type[Any], field: str, value: Any) -> str:
         raise TypeError(
             f"{owner.__name__}.{field}: The key is not a hashable JSON value"
         ) from err
+
+
+def _normalize_prefetch(prefetch: PrefetchFields) -> tuple[str, ...]:
+    """Return prefetch field names as a tuple.
+
+    Args:
+        prefetch: One field name, a sequence of field names, or ``None``.
+
+    Returns:
+        The field names, or an empty tuple if ``prefetch`` is ``None``.
+    """
+    if prefetch is None:
+        return ()
+    if isinstance(prefetch, str):
+        return (prefetch,)
+
+    # Read the sequence once, so that the names checked are the names used,
+    # even if the sequence changes as it is read.
+    names = list(prefetch)
+
+    return tuple(names)
 
 
 def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
@@ -1020,13 +1045,13 @@ class JSONObject:
         field: str,
     ) -> tuple[JSONProperty, type[JSONObject], bool]:
         """Return descriptor and type info for a prefetchable relation."""
-        prop = getattr(cls, field, None)
-        if not isinstance(prop, JSONProperty):
+        descriptor = getattr(cls, field, None)
+        if not isinstance(descriptor, JSONProperty):
             # The name supplied by the caller is invalid.
             raise ValueError(  # noqa: TRY004
                 f"{cls.__name__}.{field} is not a JSON field"
             )
-        ty = prop.ty
+        ty = descriptor.ty
         args = typing.get_args(ty)
         origin = typing.get_origin(ty)
         if origin is Union and len(args) == 2 and args[1] is type(None):
@@ -1051,7 +1076,7 @@ class JSONObject:
             raise PrefetchNotSupported(
                 f"{cls.__name__}.{field} needs an integer or text key"
             )
-        return prop, model, many
+        return descriptor, model, many
 
     @classmethod
     def _apply_prefetch(
@@ -1155,7 +1180,7 @@ class JSONObject:
         cls: type[Self],
         url: str | None = None,
         *,
-        prefetch: Sequence[str] | None = None,
+        prefetch: PrefetchFields = None,
         **kwargs: Any,
     ) -> Iterable[Self]:
         """Query objects matching request parameters.
@@ -1175,7 +1200,7 @@ class JSONObject:
             url = cls.class_url
 
         _check_api_attribute(cls, UsageError)
-        prefetch_fields = prefetch or ()
+        prefetch_fields = _normalize_prefetch(prefetch)
         for field in prefetch_fields:
             cls._prefetch_info(field)
         api = cls.api
@@ -1198,7 +1223,7 @@ class JSONObject:
 
     @classmethod
     def all(
-        cls: type[Self], *, prefetch: Sequence[str] | None = None
+        cls: type[Self], *, prefetch: PrefetchFields = None
     ) -> Iterable[Self]:
         """Return all objects for this resource type.
 
@@ -1214,7 +1239,7 @@ class JSONObject:
     def get(
         cls: type[Self],
         *,
-        prefetch: Sequence[str] | None = None,
+        prefetch: PrefetchFields = None,
         **kwargs: Any,
     ) -> Self:
         """Fetch exactly one object matching query parameters.
@@ -1230,7 +1255,7 @@ class JSONObject:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
         """
-        if prefetch:
+        if prefetch is not None:
             kwargs["prefetch"] = prefetch
         results = iter(cls.filter(**kwargs))
         first = next(results, None)

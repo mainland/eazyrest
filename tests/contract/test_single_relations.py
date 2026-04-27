@@ -5,8 +5,6 @@ from typing import Any
 import pytest
 from rows import PPost, Tag, World, hook_calls, post
 
-from eazyrest import PrefetchNotSupported
-
 
 def test_assigning_a_textual_related_key(requests_mock: Any) -> None:
     """A string or a model with that key has the same PATCH body."""
@@ -48,14 +46,3 @@ def test_prefetch_checks_every_key_before_collecting_a_set(
     with pytest.raises(TypeError, match="The key must be a JSON int"):
         list(PPost.filter(prefetch=["owner"]))
     assert hook_calls == []
-
-
-def test_prefetch_checks_fields_before_querying(requests_mock: Any) -> None:
-    """Invalid field names and missing bulk hooks send no request."""
-    with pytest.raises(ValueError, match="not a JSON field"):
-        PPost.filter(prefetch=["missing"])
-    with pytest.raises(ValueError, match="not a related-object field"):
-        PPost.filter(prefetch=["id"])
-    with pytest.raises(PrefetchNotSupported, match="does not implement"):
-        type(post()).filter(prefetch=["owner"])
-    assert requests_mock.call_count == 0

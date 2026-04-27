@@ -89,6 +89,27 @@ admins = list(User.filter(role="admin"))
 a `POST`, so two clients can both create the object. Rely on a uniqueness
 constraint on the server, and handle the error it returns.
 
+Override `collection_items(payload)` to return the items of a collection
+envelope. Override `collection_items_from_response(resp)` when the items depend
+on headers. Each item must be a mapping with string keys.
+
+## Prefetching related objects
+
+Related fields are lazy by default. If a JSON payload stores a related object
+as a primary key, `eazyrest` creates a lazy related object and fetches it when
+you first read one of its fields. That keeps initial collection queries small,
+but it can produce one HTTP request per related object.
+
+Use `prefetch=...` when you know you will access a related field for many
+objects:
+
+```python
+todos = Todo.filter(userId=1, prefetch="user")
+
+for todo in todos:
+    print(todo.title, todo.user.name)
+```
+
 Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
 `all()` to load their keys together. Implement `bulk_get_by_pks(pks, *, api)`
 on the related model and return a mapping of the loaded objects. Its values are
@@ -110,9 +131,9 @@ the wrong JSON type for an integer or text key raises before the call. Reading
 an embedded related object sends no bulk request for it. If `bulk_get_by_pks()`
 omits a key, that object loads on demand.
 
-Override `collection_items(payload)` to return the items of a collection
-envelope. Override `collection_items_from_response(resp)` when the items depend
-on headers. Each item must be a mapping with string keys.
+Give `prefetch=` one field name or a sequence of names. For example,
+`Todo.filter(prefetch="user")` and `Todo.filter(prefetch=["user"])` request the
+same field.
 
 ## Write modes
 

@@ -42,6 +42,30 @@ class MockedUser(MockedBase):
 
 
 @json_object
+class MockedDoc(MockedBase):
+    """Resource combining the new write and relation features."""
+
+    class_url = "/docs/"
+
+    id: int
+    title: str
+    body: str
+    tags: list[str]
+    owner: MockedUser
+    password: str
+
+
+DOC_URL = "https://mocked.example/docs/1/"
+DOC_JSON = {
+    "id": 1,
+    "title": "old",
+    "body": "keep",
+    "tags": ["a"],
+    "owner": 2,
+}
+
+
+@json_object
 class CountingUser(MockedBase):
     """Related resource whose bulk lookup omits one key."""
 
@@ -129,15 +153,10 @@ def test_prefetch_matches_keys_and_loads_misses(
 
 def test_api_descriptor_resolves_without_an_owner_class() -> None:
     """The descriptor falls back to the instance's class, or refuses."""
-
-    class Model(JSONObject):
-        pass
-
-    Model.register_api(API("https://example.com/"))
     descriptor = vars(JSONObject)["api"]
-    obj = Model(json={})
+    doc = MockedDoc(json=DOC_JSON)
 
-    assert descriptor.__get__(obj, None) is Model.api
+    assert descriptor.__get__(doc, None) is MockedBase.api
     with pytest.raises(UsageError, match="owner class"):
         descriptor.__get__(None, None)
 
