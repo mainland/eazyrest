@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
+import pytest
 import requests_mock
 
 from eazyrest import API, JSONObject, json_object
@@ -196,3 +197,12 @@ def parents_share_the_object_of_a_subclass(world: World) -> None:
     assert first.owner is second.owner
     assert isinstance(first.owner, PAdmin)
     assert hook_calls == [{7}]
+
+
+@row("prefetch")
+def a_field_named_twice_is_refused(world: World) -> None:
+    hook_calls.clear()
+    with pytest.raises(ValueError, match=r"owner.*twice"):
+        PPost.filter(prefetch=["owner", "owner"])
+    assert world.count == 0
+    assert hook_calls == []

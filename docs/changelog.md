@@ -43,3 +43,6 @@ newer.
 - Editing a list or dictionary read from an ordinary JSON field leaves the
   stored JSON intact. Assign the edited value to save it.
 - Use `prefetch=` to load related objects by key in bulk.
+- A prefetch accepts a single field name or a sequence of distinct names. A
+  query reads the sequence once, so the fields it checks are the fields it
+  prefetches.

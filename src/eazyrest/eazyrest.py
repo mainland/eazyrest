@@ -178,6 +178,61 @@ def _related_key(model: type[JSONObject], value: Any) -> Any:
     )
 
 
+def _prefetch_type_error(prefetch: object) -> TypeError:
+    """Return the error for a ``prefetch=`` that names no field."""
+    return TypeError(
+        "prefetch= must be a field name or a sequence of field names, "
+        f"got {type(prefetch).__name__}"
+    )
+
+
+def _normalize_prefetch(
+    prefetch: str | Sequence[str] | None,
+) -> tuple[str, ...]:
+    """Return prefetch field names as a tuple.
+
+    Args:
+        prefetch: One field name, a sequence of field names, or ``None``.
+
+    Returns:
+        The field names, or an empty tuple if ``prefetch`` is ``None``.
+
+    Raises:
+        TypeError: If ``prefetch`` is neither a ``str`` nor a sequence of
+            ``str``, so that a mapping does not prefetch its keys, and bytes
+            are not read as integers.
+        ValueError: If a name is given more than once, since the field would be
+            bulk-loaded once for each copy.
+    """
+    if prefetch is None:
+        return ()
+    if isinstance(prefetch, str):
+        return (prefetch,)
+
+    # The caller's value may be of any type, whatever the annotation says.
+    given: object = prefetch
+    # Bytes-like values are sequences of integers, whatever their length.
+    if isinstance(given, (bytes, bytearray, memoryview, Mapping)) or not (
+        isinstance(given, Sequence)
+    ):
+        raise _prefetch_type_error(prefetch)
+
+    # Read the sequence once, so that the names checked are the names used,
+    # even if the sequence changes as it is read.
+    names: list[str] = []
+    for name in given:
+        if not isinstance(name, str):
+            raise _prefetch_type_error(prefetch)
+        names.append(name)
+    for position, name in enumerate(names):
+        if name in names[:position]:
+            raise ValueError(
+                f"prefetch names {name!r} twice. Name each field once"
+            )
+
+    return tuple(names)
+
+
 def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
     """Return the read type of a homogeneous collection of related objects."""
     if origin is tuple:
@@ -982,7 +1037,7 @@ class JSONObject:
         cls: type[Self],
         url: str | None = None,
         *,
-        prefetch: Sequence[str] | None = None,
+        prefetch: str | Sequence[str] | None = None,
         **kwargs: Any,
     ) -> Iterable[Self]:
         """Query objects matching request parameters.
@@ -999,7 +1054,9 @@ class JSONObject:
             url = cls.class_url
 
         _check_api_attribute(cls, UsageError)
-        fields = [cls._prefetch_field(name) for name in (prefetch or ())]
+        fields = [
+            cls._prefetch_field(name) for name in _normalize_prefetch(prefetch)
+        ]
         api = cls.api
         resp = api.get(url, params=kwargs)
         items = cls.collection_items_from_response(resp)
@@ -1010,7 +1067,7 @@ class JSONObject:
 
     @classmethod
     def all(
-        cls: type[Self], *, prefetch: Sequence[str] | None = None
+        cls: type[Self], *, prefetch: str | Sequence[str] | None = None
     ) -> Iterable[Self]:
         """Return all objects for this resource type.
 
@@ -1020,7 +1077,7 @@ class JSONObject:
         Returns:
             Iterable of all objects.
         """
-        if prefetch:
+        if prefetch is not None:
             return cls.filter(prefetch=prefetch)
         return cls.filter()
 
@@ -1028,7 +1085,7 @@ class JSONObject:
     def get(
         cls: type[Self],
         *,
-        prefetch: Sequence[str] | None = None,
+        prefetch: str | Sequence[str] | None = None,
         **kwargs: Any,
     ) -> Self:
         """Fetch exactly one object matching query parameters.
@@ -1044,7 +1101,7 @@ class JSONObject:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
         """
-        if prefetch:
+        if prefetch is not None:
             kwargs["prefetch"] = prefetch
         results = iter(cls.filter(**kwargs))
         first = next(results, None)

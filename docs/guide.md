@@ -145,3 +145,9 @@ The lookup receives distinct keys from the parent response. A value of the
 wrong JSON type for an integer or text key raises before the lookup. Reading an
 embedded member sends no bulk request for it. If the lookup omits a key, that
 member loads on demand.
+
+Give `prefetch=` one field name or a sequence of distinct names. For example,
+`Group.filter(prefetch="lead")` and `Group.filter(prefetch=["lead"])` request
+the same field. Duplicate names raise `ValueError`. A mapping, bytes, a
+generator, or a sequence containing a non-string raises `TypeError` before the
+query sends a request.
