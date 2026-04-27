@@ -184,3 +184,21 @@ def test_prefetch_skips_embedded_objects(requests_mock: Any) -> None:
     assert team.lead.name == "Eve"
     assert [member.name for member in team.members] == ["Ada"]
     assert requests_mock.call_count == 1
+
+
+@pytest.mark.parametrize("method", ["filter", "all", "get"])
+@pytest.mark.parametrize(
+    "make", [lambda: ["owner", "owner"], lambda: ("owner", "owner")]
+)
+def test_prefetch_refuses_a_field_named_twice(
+    method: str, make: Any, requests_mock: Any
+) -> None:
+    """A field is bulk-loaded once, so naming it twice is refused."""
+    requests_mock.get("https://mocked.example/docs/", json=[])
+    query = getattr(MockedDoc, method)
+    kwargs = {} if method == "all" else {"id": 1} if method == "get" else {}
+
+    with pytest.raises(ValueError, match=r"owner.*twice"):
+        list(query(prefetch=make(), **kwargs))
+
+    assert requests_mock.call_count == 0

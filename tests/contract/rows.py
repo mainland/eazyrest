@@ -228,3 +228,12 @@ def an_object_of_another_model_from_the_hook_is_refused(
     for name in ("PUser.bulk_get_by_pks", "PUser", "PPost.owner", "POther"):
         assert name in message
     assert world.count == 1
+
+
+@row(PREFETCH)
+def a_field_named_twice_is_refused(world: World) -> None:
+    hook_calls.clear()
+    with pytest.raises(ValueError, match=r"owner.*twice"):
+        PPost.filter(prefetch=["owner", "owner"])
+    assert world.count == 0
+    assert hook_calls == []

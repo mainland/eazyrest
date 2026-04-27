@@ -247,6 +247,14 @@ def _json_identity(owner: type[Any], field: str, value: Any) -> str:
         ) from err
 
 
+def _prefetch_type_error(prefetch: object) -> TypeError:
+    """Return the error for a ``prefetch=`` that names no field."""
+    return TypeError(
+        "prefetch= must be a field name or a sequence of field names, "
+        f"got {type(prefetch).__name__}"
+    )
+
+
 def _normalize_prefetch(prefetch: PrefetchFields) -> tuple[str, ...]:
     """Return prefetch field names as a tuple.
 
@@ -255,15 +263,39 @@ def _normalize_prefetch(prefetch: PrefetchFields) -> tuple[str, ...]:
 
     Returns:
         The field names, or an empty tuple if ``prefetch`` is ``None``.
+
+    Raises:
+        TypeError: If ``prefetch`` is neither a ``str`` nor a sequence of
+            ``str``, so that a mapping does not prefetch its keys, and bytes
+            are not read as integers.
+        ValueError: If a name is given more than once, since the field would be
+            bulk-loaded once for each copy.
     """
     if prefetch is None:
         return ()
     if isinstance(prefetch, str):
         return (prefetch,)
 
+    # The caller's value may be of any type, whatever the annotation says.
+    given: object = prefetch
+    # Bytes-like values are sequences of integers, whatever their length.
+    if isinstance(given, (bytes, bytearray, memoryview, Mapping)) or not (
+        isinstance(given, Sequence)
+    ):
+        raise _prefetch_type_error(prefetch)
+
     # Read the sequence once, so that the names checked are the names used,
     # even if the sequence changes as it is read.
-    names = list(prefetch)
+    names: list[str] = []
+    for name in given:
+        if not isinstance(name, str):
+            raise _prefetch_type_error(prefetch)
+        names.append(name)
+    for position, name in enumerate(names):
+        if name in names[:position]:
+            raise ValueError(
+                f"prefetch names {name!r} twice. Name each field once"
+            )
 
     return tuple(names)
 

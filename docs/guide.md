@@ -89,6 +89,17 @@ admins = list(User.filter(role="admin"))
 a `POST`, so two clients can both create the object. Rely on a uniqueness
 constraint on the server, and handle the error it returns.
 
+`filter()`, `all()`, and `get()` also accept `prefetch=...` for explicit
+bulk-loading of related fields when the related model implements
+`bulk_get_by_pks()` and annotates its key `int` or `str`, alone or inside
+`Annotated`. Another annotation of the key raises `PrefetchNotSupported`. Pass
+a single field name as a string, or multiple field names as a sequence of
+strings. Anything else, such as a mapping, a set, or an integer, raises
+`TypeError` naming `prefetch=`, and a field named twice raises `ValueError`,
+both before any request. Prefetched related objects may be shared by identity
+across parent objects in the same batch, similar to Django's
+`prefetch_related()`.
+
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
 on headers. Each item must be a mapping with string keys.
@@ -130,10 +141,6 @@ def bulk_get_by_pks(cls, pks, *, api, **kwargs):
 the wrong JSON type for an integer or text key raises before the call. Reading
 an embedded related object sends no bulk request for it. If `bulk_get_by_pks()`
 omits a key, that object loads on demand.
-
-Give `prefetch=` one field name or a sequence of names. For example,
-`Todo.filter(prefetch="user")` and `Todo.filter(prefetch=["user"])` request the
-same field.
 
 ## Write modes
 
