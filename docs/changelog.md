@@ -57,3 +57,6 @@ newer.
   enum's fallback rule.
 - An integral float reads as the corresponding integer for a flag combination.
   A literal of flag members observes the flag's boundary and fallback.
+- Duration parsing accepts Django's day-and-clock form and reads Python's
+  negative timedelta strings correctly. It preserves microseconds and refuses
+  calendar durations with years or months.

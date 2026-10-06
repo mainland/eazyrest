@@ -26,7 +26,7 @@ from eazyrest import (
     WriteMode,
     json_object,
 )
-from eazyrest.dateparse import parse_datetime, parse_duration
+from eazyrest.dateparse import parse_datetime
 from eazyrest.eazyrest import _api_registry
 
 ROOT = "https://example.com/"
@@ -1152,10 +1152,8 @@ def test_session(requests_mock: Any) -> None:
     api.close()
 
 
-def test_date_helpers() -> None:
-    """Parse durations in both grammars and dates with and without zones."""
-    assert parse_duration("1h 30m") == datetime.timedelta(minutes=90)
-    assert parse_duration("PT1H") == datetime.timedelta(hours=1)
+def test_datetime_parser() -> None:
+    """Parse dates with and without zones."""
     assert parse_datetime("2024-01-01").tzinfo is not None
     assert parse_datetime("2024-01-01T00:00:00Z", False).year == 2024
     with pytest.raises(ValueError, match="Could not parse"):

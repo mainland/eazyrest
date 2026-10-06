@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import pytest
 
-from eazyrest import JSONObject, json_object
+from eazyrest import FieldConversionError, JSONObject, json_object
 from eazyrest.dateparse import parse_duration
 
 
@@ -163,6 +163,36 @@ def test_parse_duration_inverts_str(delta: datetime.timedelta) -> None:
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "bogus",
+        "",
+        "-",
+        "1h30",
+        "1h -30m",
+        "1 hour and 30 minutes",
+        "1:60",
+        "1:60:00",
+        "\u0661h",
+        "\u0661\u0662",
+        "\u0661:\u0663\u0660",
+        "\u0661\u0662 days, 1:00:00",
+        "1:00:00.\u0661",
+    ],
+)
+def test_parse_duration_rejects_unsupported_durations(text: str) -> None:
+    """Strings in no supported form raise ``ValueError`` without quoting them.
+
+    Args:
+        text: String that is not a supported duration.
+    """
+    with pytest.raises(ValueError, match="not in a supported format") as info:
+        parse_duration(text)
+
+    assert repr(text) not in str(info.value)
+
+
+@pytest.mark.parametrize(
     "delta",
     [
         "99999999999999999999",
@@ -211,6 +241,12 @@ def test_parse_duration_rejects_other_types(delta: Any) -> None:
 @pytest.mark.parametrize(
     "text",
     [
+        "P1M",
+        "P1Y",
+        "P1Y2M3D",
+        "P0Y1D",
+        "P0M1D",
+        "-P0,0YT1M",
         "0 months 1 day",
         "1 month",
         "1mo",
@@ -284,6 +320,43 @@ DOTTED_CAPITAL_I = chr(0x0130)
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        f"1w{KELVIN}",
+        "1 " + "weeks".replace("k", KELVIN),
+        f"1{KELVIN}",
+        f"1m{LONG_S}",
+        f"1{LONG_S}",
+        f"1{CAPITAL_MU}s",
+        f"1{FULLWIDTH_H}",
+        f"1{DOTLESS_I}",
+        f"1{DOTTED_CAPITAL_I}",
+    ],
+    ids=[
+        "kelvin sign for k in wk",
+        "kelvin sign in weeks",
+        "kelvin sign alone",
+        "long s after m",
+        "long s alone",
+        "capital Greek mu",
+        "fullwidth h",
+        "dotless i",
+        "dotted capital i",
+    ],
+)
+def test_parse_duration_reads_no_non_ascii_letter_as_a_unit_letter(
+    text: str,
+) -> None:
+    """A letter that case folding turns into an ASCII letter is no unit.
+
+    Args:
+        text: Duration whose unit holds such a letter.
+    """
+    with pytest.raises(ValueError, match="Duration"):
+        parse_duration(text)
+
+
+@pytest.mark.parametrize(
     ("text", "expected"),
     [
         ("1wk", datetime.timedelta(weeks=1)),
@@ -307,3 +380,41 @@ def test_parse_duration_reads_both_cases_of_the_ascii_unit_letters(
         expected: The duration it names.
     """
     assert parse_duration(text) == expected
+
+
+@json_object
+class Timer(JSONObject):
+    """A model with a duration field."""
+
+    id: int
+    span: datetime.timedelta
+
+
+@pytest.mark.parametrize("sign", ["", "+", "-"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "PT10000000000.000001S",
+        "PT10000000000,000001S",
+        "P115740DT17H46M40.000001S",
+    ],
+)
+def test_equivalent_iso_durations_keep_microseconds(
+    sign: str, text: str
+) -> None:
+    """Equivalent spellings keep their exact microsecond in both readers."""
+    expected = datetime.timedelta(seconds=10_000_000_000, microseconds=1)
+    if sign == "-":
+        expected = -expected
+    value = sign + text
+    assert parse_duration(value) == expected
+    assert Timer(json={"id": 1, "span": value}).span == expected
+
+
+@pytest.mark.parametrize("text", ["PT", "P1DT", "-P2WT", "PT1.2.3S", "PT2S1H"])
+def test_invalid_iso_duration_is_refused(text: str) -> None:
+    """A time designator needs components in ISO order."""
+    with pytest.raises(ValueError, match="Duration is not in ISO 8601 format"):
+        parse_duration(text)
+    with pytest.raises(FieldConversionError, match="Duration is not in ISO"):
+        _ = Timer(json={"id": 1, "span": text}).span

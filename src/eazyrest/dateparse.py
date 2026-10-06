@@ -53,6 +53,15 @@ _UNITS = {
     for name in names.split()
 }
 
+_ISO_NUMBER = r"[0-9]+(?:[.,][0-9]+)?"
+_ISO_RE = re.compile(
+    rf"(?P<sign>[+-]?)P(?=[0-9T])"
+    rf"(?P<years>{_ISO_NUMBER}Y)?(?P<months>{_ISO_NUMBER}M)?"
+    rf"(?P<w>{_ISO_NUMBER}W)?(?P<d>{_ISO_NUMBER}D)?"
+    rf"(?:T(?=[0-9])(?P<h>{_ISO_NUMBER}H)?(?P<m>{_ISO_NUMBER}M)?"
+    rf"(?P<s>{_ISO_NUMBER}S)?)?"
+)
+
 # Units recognized only to reject them, because they have no fixed length.
 _CALENDAR_UNITS = frozenset(
     {"y", "yr", "yrs", "year", "years"}
@@ -151,6 +160,46 @@ def _parse_terms(text: str) -> datetime.timedelta | None:
     return datetime.timedelta(microseconds=round(total))
 
 
+def _parse_iso_duration(text: str) -> datetime.timedelta:
+    """Parse the fixed-length components of an ISO 8601 duration.
+
+    Args:
+        text: Duration beginning with an optional sign and ``P``.
+
+    Returns:
+        Parsed ``timedelta`` rounded once to the nearest microsecond.
+
+    Raises:
+        ValueError: If the syntax is invalid or uses years or months.
+        OverflowError: If the total is out of range for ``timedelta``.
+    """
+    match = _ISO_RE.fullmatch(text)
+    if match is None:
+        # Preserve the calendar-unit error for the alternative ISO duration
+        # spelling that uses a date and a time.
+        if text.startswith("P"):
+            try:
+                isodate.parse_datetime(text[1:])
+            except ValueError:
+                pass
+            else:
+                raise _calendar_units_error()
+        raise ValueError("Duration is not in ISO 8601 format")
+
+    if match["years"] is not None or match["months"] is not None:
+        raise _calendar_units_error()
+
+    total = Fraction(0)
+    for unit in ("w", "d", "h", "m", "s"):
+        component = match[unit]
+        if component is not None:
+            number = Decimal(component[:-1].replace(",", "."))
+            total += Fraction(number) * _UNITS[unit]
+    if match["sign"] == "-":
+        total = -total
+    return datetime.timedelta(microseconds=round(total))
+
+
 def parse_duration(delta: str | float) -> datetime.timedelta:
     """Parse a duration.
 
@@ -165,14 +214,15 @@ def parse_duration(delta: str | float) -> datetime.timedelta:
       (``h``), minutes (``m``), seconds (``s``), milliseconds (``ms``), and
       microseconds (``us``), also written as words such as ``hours``. A leading
       sign applies to the whole duration.
-    - Other strings go to ``isodate``.
+    - ISO 8601 durations, such as ``"P1DT2H3M4S"`` or ``"-PT1H"``.
 
-    Decimal seconds strings and terms with units are rounded to the nearest
-    microsecond after summing their contributions, with ties rounded to even.
+    Decimal seconds strings, terms with units, and ISO 8601 durations are
+    rounded to the nearest microsecond after summing their contributions, with
+    ties rounded to even.
 
-    Terms with years or months are rejected, including zero years or months,
-    because those units have no fixed length. A day is 24 hours, as in
-    ``datetime.timedelta``.
+    Durations with years or months are rejected in every form, including zero
+    years or months, because those units have no fixed length. A day is 24
+    hours, as in ``datetime.timedelta``.
 
     Args:
         delta: Duration to parse.
@@ -243,7 +293,7 @@ def _parse_duration(delta: str | float) -> datetime.timedelta:
     if duration is not None:
         return duration
 
-    # isodate is untyped. It returns an isodate.Duration, which is not a
-    # timedelta, for a duration with years or months.
-    parsed: datetime.timedelta = isodate.parse_duration(delta)
-    return parsed
+    if re.fullmatch(r"[+-]?P.*", text):
+        return _parse_iso_duration(text)
+
+    raise ValueError("Duration is not in a supported format")
