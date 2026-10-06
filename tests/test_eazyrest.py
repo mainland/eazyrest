@@ -155,6 +155,32 @@ def test_fields_and_conversions() -> None:
     assert obj.to_json(obj.from_json(2, optional), optional) == 2
 
 
+@json_object(field_map={"id": "ID"})
+class LegacyUser(JSONObject):
+    """Model whose primary key has a different JSON name."""
+
+    class_url = "/legacy-users/"
+
+    id: int
+    name: str
+
+
+LegacyUser.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class LegacyTodo(JSONObject):
+    """Model related to a model with a renamed primary key."""
+
+    class_url = "/legacy-todos/"
+
+    id: int
+    owner: LegacyUser
+
+
+LegacyTodo.register_api(LegacyUser.api)
+
+
 def test_filter_returns_iterable_and_preserves_base_path_prefix(
     requests_mock: Any,
 ) -> None:
@@ -509,6 +535,19 @@ def test_switching_to_eager_flushes_pending_lazy_changes(
 
     assert patch.called
     assert patch.last_request.json() == {"title": "new", "completed": True}
+
+
+def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
+    """A related key works when the primary key has a JSON name mapping."""
+    requests_mock.get(
+        "https://example.com/v1/legacy-users/5/",
+        json={"ID": 5, "name": "Ada"},
+    )
+
+    todo = LegacyTodo(json={"id": 1, "owner": 5})
+
+    assert todo.owner.pk == 5
+    assert todo.owner.name == "Ada"
 
 
 def test_related_object_inherits_instance_api_override(
