@@ -68,6 +68,9 @@ from ._errors import (
 from .api import API
 from .write_mode import WriteMode, validate_write_mode
 
+if sys.version_info >= (3, 14):
+    from annotationlib import Format
+
 PrefetchMap = dict[str, Mapping[Any, "JSONObject"]]
 """Prefetched related objects, by field name and then by canonical key.
 
@@ -1034,17 +1037,29 @@ def _is_class_var(annotation: Any) -> bool:
     return annotation is ClassVar or typing.get_origin(annotation) is ClassVar
 
 
-def get_annotations(obj: Any) -> dict[str, type]:
-    """Get direct annotations from an object without resolving inheritance.
+def _annotations(cls: type) -> dict[str, Any]:
+    """Return the annotations made directly on a class.
+
+    The annotations are not evaluated. A field type may refer to a class that
+    is not defined yet, including the class being decorated, so
+    ``JSONProperty`` resolves field types when they are first used. An
+    annotation may therefore be a string or a ``typing.ForwardRef``.
 
     Args:
-        obj: Object whose ``__annotations__`` dictionary should be read.
+        cls: Class whose annotations are read.
 
     Returns:
-        The object's direct annotations dictionary, or an empty mapping when no
-        annotations are defined.
+        Mapping from each name annotated directly on ``cls`` to its annotation,
+        in declaration order.
     """
-    return inspect.get_annotations(obj)
+    if sys.version_info >= (3, 14):
+        # Python 3.14 evaluates annotations on demand, and the default VALUE
+        # format raises NameError for a forward reference.
+        return inspect.get_annotations(cls, format=Format.FORWARDREF)
+    else:
+        # Mypy skips the branch a version check rules out, but it would report
+        # code after the check as unreachable on Python 3.14.
+        return inspect.get_annotations(cls)
 
 
 T = TypeVar("T", bound="JSONObject")
@@ -1081,10 +1096,76 @@ def _refuse_unassignable_name(obj: JSONObject, name: str) -> None:
         )
 
 
+def _declared_fields(
+    cls: type[JSONObject], exclude: AbstractSet[str]
+) -> list[str]:
+    """Return the fields that ``cls`` declares, in declaration order.
+
+    Args:
+        cls: Model class whose annotations are read.
+        exclude: Names to leave out.
+
+    Returns:
+        Names annotated directly on ``cls`` that are not ``ClassVar``
+        annotations and are not in ``exclude``.
+    """
+    return [
+        field
+        for field, annotation in _annotations(cls).items()
+        if field not in exclude and not _is_class_var(annotation)
+    ]
+
+
+def _check_options(
+    cls: type[JSONObject],
+    pk: str | None,
+    field_map: Mapping[str, str],
+    exclude: AbstractSet[str],
+) -> None:
+    """Check that ``json_object()`` options name fields of ``cls``.
+
+    A misspelled option would otherwise be ignored, leaving a field mapped to
+    the wrong JSON key or a model without the intended primary key.
+
+    Args:
+        cls: Class being decorated.
+        pk: Explicit primary-key field name, or ``None``.
+        field_map: Mapping from Python attribute name to JSON key.
+        exclude: Annotated attribute names to ignore.
+    """
+    annotations = _annotations(cls)
+    declared = _declared_fields(cls, exclude)
+
+    unknown_excluded = sorted(set(exclude) - set(annotations))
+    if unknown_excluded:
+        raise ValueError(
+            f"json_object(exclude=...) names {unknown_excluded}, which "
+            f"{cls.__name__} does not annotate"
+        )
+
+    unknown_mapped = sorted(set(field_map).difference(declared))
+    if unknown_mapped:
+        raise ValueError(
+            f"json_object(field_map=...) maps {unknown_mapped}, which are not "
+            f"fields declared on {cls.__name__}"
+        )
+
+    inherited_pk: JSONProperty | None = getattr(cls, "_pk", None)
+    if (
+        pk is not None
+        and pk not in declared
+        and (inherited_pk is None or inherited_pk.field != pk)
+    ):
+        raise ValueError(
+            f"json_object(pk={pk!r}) names no field declared on "
+            f"{cls.__name__} and is not the primary key it inherits"
+        )
+
+
 @overload
 def json_object(
     cls: type[T],
-    pk: str = "id",
+    pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
 ) -> type[T]: ...
@@ -1093,7 +1174,7 @@ def json_object(
 @overload
 def json_object(
     cls: None = None,
-    pk: str = "id",
+    pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
 ) -> Callable[[type[T]], type[T]]: ...
@@ -1101,7 +1182,7 @@ def json_object(
 
 def json_object(
     cls: type[T] | None = None,
-    pk: str = "id",
+    pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
 ) -> type[T] | Callable[[type[T]], type[T]]:
@@ -1132,25 +1213,27 @@ def json_object(
         Returns:
             The same class after descriptor installation.
         """
+        annotations = _annotations(cls)
+        declared = {
+            field: ty
+            for field, ty in annotations.items()
+            if field not in exclude and not _is_class_var(ty)
+        }
+        _check_options(cls, pk, field_map, exclude)
+
         fields: MutableSet[str] = set()
-
-        # Install descriptors only for annotations declared on this class.
-        for field, ty in get_annotations(cls).items():
-            if field not in exclude and not _is_class_var(ty):
-                json_field = field_map.get(field, field)
-
-                is_primary_key = field == pk
-
-                prop = JSONProperty(
-                    cls, json_field, field, ty, is_primary_key=is_primary_key
-                )
-
-                # An unresolved field retries when it is first used.
-                with contextlib.suppress(NameError, AttributeError):
-                    _ = prop.ty
-                setattr(cls, field, prop)
-
-                fields.add(field)
+        for field, ty in declared.items():
+            prop = JSONProperty(
+                cls,
+                field_map.get(field, field),
+                field,
+                ty,
+                is_primary_key=field == ("id" if pk is None else pk),
+            )
+            with contextlib.suppress(NameError, AttributeError):
+                _ = prop.ty
+            setattr(cls, field, prop)
+            fields.add(field)
 
         # pylint: disable=protected-access
         cls._json_fields = fields
@@ -2444,12 +2527,11 @@ class JSONObject:
         field: str,
     ) -> tuple[JSONProperty, type[JSONObject], bool]:
         """Return descriptor and type info for a prefetchable relation."""
-        descriptor = getattr(cls, field, None)
-        if not isinstance(descriptor, JSONProperty):
-            # The name supplied by the caller is invalid.
-            raise ValueError(  # noqa: TRY004
-                f"{cls.__name__}.{field} is not a JSON field"
-            )
+        descriptor = inspect.getattr_static(cls, field, None)
+        if field not in getattr(cls, "_json_fields", ()) or not isinstance(
+            descriptor, JSONProperty
+        ):
+            raise ValueError(f"{cls.__name__}.{field} is not a JSON field")
         field_type = _classify_type(descriptor.ty)
         model = field_type.model
         if model is None:

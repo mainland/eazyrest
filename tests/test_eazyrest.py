@@ -2358,6 +2358,60 @@ def test_class_var_annotations_are_not_fields() -> None:
     assert widget.kind == "widget"
 
 
+def test_pk_and_exclude_options() -> None:
+    """``pk=`` names the key field and ``exclude=`` skips annotations."""
+
+    @json_object(pk="uuid", exclude={"display"})
+    class Thing(JSONObject):
+        """Model with a non-default primary key and an excluded field."""
+
+        class_url = "/things/"
+
+        uuid: str
+        display: str
+
+    thing = Thing(uuid="abc")
+
+    assert thing.pk == "abc"
+    assert thing.url == "/things/abc/"
+    with pytest.raises(AttributeError):
+        thing.display = "label"
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"pk": "uid"}, "pk='uid'"),
+        ({"pk": "name", "exclude": {"name"}}, "pk='name'"),
+        ({"field_map": {"emial": "emailAddress"}}, "'emial'"),
+        ({"field_map": {"label": "Label"}}, "'label'"),
+        ({"exclude": {"dispaly"}}, "'dispaly'"),  # codespell:ignore dispaly
+    ],
+)
+def test_json_object_rejects_options_that_name_no_field(
+    options: dict[str, Any], match: str
+) -> None:
+    """A misspelled option is an error, not silently ignored.
+
+    Args:
+        options: Keyword arguments to ``json_object()``, one of which names no
+            field.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+
+    class Thing(JSONObject):
+        """Model whose decoration fails."""
+
+        class_url = "/things/"
+        label: ClassVar[str] = "Thing"
+
+        id: int
+        name: str
+
+    with pytest.raises(ValueError, match=match):
+        json_object(**options)(Thing)
+
+
 def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
     """A related key works when the primary key has a JSON name mapping."""
     requests_mock.get(
