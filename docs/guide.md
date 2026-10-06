@@ -82,7 +82,7 @@ Python types are converted automatically:
   seconds strings and unit terms round their total to the nearest microsecond,
   with ties rounded to even. Durations with years or months are rejected in
   every format, even when the component is zero, because those units have no
-  fixed length. See `eazyrest.dateparse.parse_duration()`.
+  fixed length. See `parse_duration()`.
 - `JSONObject` subclasses decode from embedded objects or primary keys.
 
 Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
@@ -95,10 +95,9 @@ read or assigned. Its message names the model and field, as in
 `Booking.day: Date has a year, month, or day out of range`, but not the value,
 the same on every Python version, and the conversion's own error is its
 `__cause__`. It is both a `TypeError` and a `ValueError`, so code that catches
-either one keeps working. Reading a Unix timestamp too large for the platform
-raises `OverflowError` or `OSError` instead. Assigning a string or a number to
-a field of another scalar type, such as `"x"` to a `datetime.date` field, does
-not raise. The value is sent as it is.
+either one keeps working. Assigning a string or a number to a field of another
+scalar type, such as `"x"` to a `datetime.date` field, does not raise. The
+value is sent as it is.
 
 An enum field reads a JSON scalar as a member and writes the member's value. A
 boolean and a number name different values.

@@ -20,7 +20,7 @@ from typing import Any
 
 import isodate
 
-from .dateparse import parse_duration
+from .dateparse import parse_datetime, parse_duration
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -240,9 +240,7 @@ def _check_member_values(name: str, values: Iterable[Any]) -> None:
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
     {
         datetime.datetime: Conversion(
-            decode=lambda value, _: datetime.datetime.fromtimestamp(
-                value, datetime.UTC
-            ),
+            decode=lambda value, _: parse_datetime(value),
             encode=lambda value, _: value.timestamp(),
         ),
         datetime.date: Conversion(
