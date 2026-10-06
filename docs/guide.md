@@ -70,12 +70,14 @@ Field annotations drive JSON conversion when values are read from or written to
 model instances. Scalar fields preserve normal JSON values, while a few common
 Python types are converted automatically:
 
-- A `datetime.timedelta` field reads seconds, fixed-length ISO durations such
-  as `P1DT2H`, the clock forms written by Django and Python, and unit terms
-  such as `1h 30m`. Decimal seconds and unit terms are summed before rounding
-  to the nearest microsecond, with ties rounded to even. Years and months have
-  no fixed length and raise `ValueError` in
-  `eazyrest.dateparse.parse_duration()`, even when their count is zero.
+- `datetime.timedelta` values decode from duration strings and encode to ISO
+  8601 durations such as `P1DT2H`. Decoding accepts ISO 8601, Django's
+  `DurationField` format, the format of `str(timedelta)`, unit forms such as
+  `1h 30m`, `2 weeks`, or Go's `1h30m0s`, and numbers of seconds. Decimal
+  seconds strings and unit terms round their total to the nearest microsecond,
+  with ties rounded to even. Durations with years or months are rejected in
+  every format, even when the component is zero, because those units have no
+  fixed length. See `eazyrest.dateparse.parse_duration()`.
 - `JSONObject` subclasses decode from embedded objects or primary keys.
 
 Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
