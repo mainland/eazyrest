@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
+import isodate
+
 from .dateparse import parse_duration
 
 
@@ -196,7 +198,7 @@ DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
         ),
         datetime.timedelta: Conversion(
             decode=lambda value, _: parse_duration(value),
-            encode=lambda value, _: str(value),
+            encode=lambda value, _: isodate.duration_isoformat(value),
         ),
         enum.Enum: Conversion(decode=_decode_enum_value, encode=_encode_enum),
     }

@@ -70,6 +70,14 @@ Field annotations drive JSON conversion when values are read from or written to
 model instances. Scalar fields preserve normal JSON values, while a few common
 Python types are converted automatically:
 
+- `datetime.timedelta` values decode from duration strings and encode to ISO
+  8601 durations such as `P1DT2H`. Decoding accepts ISO 8601, Django's
+  `DurationField` format, the format of `str(timedelta)`, unit forms such as
+  `1h 30m`, `2 weeks`, or Go's `1h30m0s`, and numbers of seconds. Decimal
+  seconds strings and unit terms round their total to the nearest microsecond,
+  with ties rounded to even. Durations with years or months are rejected in
+  every format, even when the component is zero, because those units have no
+  fixed length. See `eazyrest.dateparse.parse_duration()`.
 - `JSONObject` subclasses decode from embedded objects or primary keys.
 
 Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
@@ -81,8 +89,7 @@ When reading or assigning a field fails during conversion, eazyrest raises
 `FieldConversionError`. Its `model` and `field` attributes identify the field,
 and its `__cause__` is the converter's exception. Handlers for `TypeError` and
 `ValueError` can both catch it. Reading a Unix timestamp too large for the
-platform raises `OverflowError` or `OSError` instead, and reading an ISO 8601
-duration of too many days raises `OverflowError`.
+platform raises `OverflowError` or `OSError` instead.
 
 An enum field reads a JSON scalar as a member and writes the member's value. A
 boolean and a number name different values.
