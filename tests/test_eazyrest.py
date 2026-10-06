@@ -25,7 +25,7 @@ from eazyrest import (
     WriteMode,
     json_object,
 )
-from eazyrest.dateparse import parse_datetime, parse_duration
+from eazyrest.dateparse import parse_datetime
 
 if TYPE_CHECKING:
     from fractions import Fraction
@@ -117,7 +117,7 @@ def test_fields_and_conversions() -> None:
     assert obj.to_json(instant, datetime.datetime) == 1
     delta = datetime.timedelta(seconds=1)
     assert obj.from_json("1s", datetime.timedelta) == delta
-    assert obj.to_json(delta, datetime.timedelta) == str(delta)
+    assert obj.to_json(delta, datetime.timedelta) == "PT1S"
     users = obj.from_json([2, {"id": 3}], list[User])
     assert obj.to_json(users, list[User]) == [2, 3]
     assert obj.to_json(users[0], User) == 2
@@ -141,10 +141,8 @@ def test_session(requests_mock: Any) -> None:
     api.close()
 
 
-def test_date_helpers() -> None:
-    """Parse durations in both grammars and dates with and without zones."""
-    assert parse_duration("1h 30m") == datetime.timedelta(minutes=90)
-    assert parse_duration("PT1H") == datetime.timedelta(hours=1)
+def test_datetime_parser() -> None:
+    """Parse dates with and without zones."""
     assert parse_datetime("2024-01-01").tzinfo is not None
     assert parse_datetime("2024-01-01T00:00:00Z", False).year == 2024
     with pytest.raises(ValueError, match="Could not parse"):
@@ -1182,3 +1180,40 @@ def test_an_enums_own_value_error_keeps_its_message() -> None:
         _ = Holder(json={"id": 1, "value": "zzz"}).value
     assert str(caught.value).endswith("no such status in the catalog")
     assert "zzz" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("duration", "encoded"),
+    [
+        (datetime.timedelta(), "P0D"),
+        (datetime.timedelta(hours=-1), "-PT1H"),
+        (
+            datetime.timedelta(days=1, hours=2, minutes=3, seconds=4),
+            "P1DT2H3M4S",
+        ),
+        (datetime.timedelta(microseconds=1), "PT0.000001S"),
+    ],
+)
+def test_timedelta_field_decodes_and_encodes_iso_8601(
+    requests_mock: Any, duration: datetime.timedelta, encoded: str
+) -> None:
+    """An assigned timedelta writes ISO text that the same field reads."""
+
+    @json_object
+    class Timer(JSONObject):
+        class_url = "/timers/"
+        id: int
+        span: datetime.timedelta
+
+    patch = requests_mock.patch(
+        ROOT + "timers/1/", json={"id": 1, "span": encoded}
+    )
+    timer = Timer(
+        json={"id": 1, "span": "1 02:03:04"}, write_mode="eager", api=API(ROOT)
+    )
+    assert timer.span == datetime.timedelta(
+        days=1, hours=2, minutes=3, seconds=4
+    )
+    timer.span = duration
+    assert patch.last_request.json() == {"span": encoded}
+    assert timer.span == duration
