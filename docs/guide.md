@@ -128,8 +128,11 @@ admins = User.filter(role="admin")
 print(f"{admins.count} admins")
 ```
 
-`filter()` takes `count` from the iterable that the collection hooks return. A
-hook of your own can return any iterable with an integer `count` attribute.
+`filter()` takes `count` from the iterable that the collection hooks return.
+The default `collection_items_from_response()` returns one with the page's
+`count` member, and a hook of your own can return any iterable with an integer
+`count` attribute. A size is an integer that is not negative, and anything else
+reads as `None`.
 
 `Model.get_or_create(defaults=..., **lookup)` returns a matching object
 unchanged. On a miss, the creation payload combines the lookup fields with the
@@ -138,6 +141,16 @@ values in `defaults`, which take precedence.
 Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
+
+A collection response may be a list or one page in Django REST Framework's
+shape, a `results` list with a `next` member. `filter()` and `all()` read it
+through `follow_next_links()`, which yields the items of a list, or of a page,
+lazily. A page whose `next` member is null, empty, or absent is the last page.
+A page with a next link raises `PaginationError`, rather than ending the
+collection after its first page. A page that has no `results` list, and a
+payload that is neither a list nor a page, raise `ResponseShapeError`.
+`follow_next_links()` takes other member names as `results_key=` and
+`next_key=`.
 
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend

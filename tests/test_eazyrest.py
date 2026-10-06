@@ -663,7 +663,7 @@ def test_collection_hook_requires_items(
     with pytest.raises(TypeError, match="must return an iterable of JSON"):
         list(Wrapped.filter())
     User.register_api(API(ROOT))
-    with pytest.raises(TypeError, match="expected a list"):
+    with pytest.raises(TypeError, match="no 'results' member"):
         list(User.filter())
 
 

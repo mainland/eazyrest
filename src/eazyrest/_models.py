@@ -83,6 +83,7 @@ from .api import (
     _ScopedAPI,
     _takes_kwargs,
 )
+from .pagination import follow_next_links
 from .write_mode import WriteMode, validate_write_mode
 
 if sys.version_info >= (3, 14):
@@ -3422,24 +3423,42 @@ class JSONObject:
     def collection_items_from_response(
         cls, resp: Response, *, api: Client, **kwargs: Any
     ) -> Iterable[Any]:
-        """Extract items from the response, including its headers when needed.
+        """Iterate the JSON objects of a collection response.
+
+        ``filter()`` calls this hook with the response to its request, and
+        ``all()`` through it. The default reads the response with
+        ``follow_next_links()``, so it accepts a list or one page in Django
+        REST Framework's shape and raises ``PaginationError`` for a page that
+        links to a next page. If the class overrides ``collection_items()``,
+        the default passes the decoded payload to it instead. Override this
+        hook to read a collection from more than its decoded payload, such as
+        its headers.
 
         Args:
             resp: Response to the collection request.
             api: Client selected for the collection request.
-            **kwargs: Context a later release may pass.
+            **kwargs: Context a later release may pass. The default passes it
+                on to ``collection_items()``.
 
         Returns:
-            The items from the model's decoded-payload hook.
+            Iterable of JSON objects used to construct model instances.
+
+        Raises:
+            ResponseShapeError: If the payload is neither a list nor a page.
+            PaginationError: If the payload is a page that links to a next
+                page.
         """
-        return cast(
-            "Iterable[Any]",
-            _hook_result(
-                cls,
-                "collection_items",
-                cls.collection_items(api.json(resp), api=api, **kwargs),
-            ),
-        )
+        if cls._overrides_hook("collection_items"):
+            return cast(
+                "Iterable[Any]",
+                _hook_result(
+                    cls,
+                    "collection_items",
+                    cls.collection_items(api.json(resp), api=api, **kwargs),
+                ),
+            )
+
+        return follow_next_links(api, api.json(resp))
 
     @classmethod
     def _collection_objects(

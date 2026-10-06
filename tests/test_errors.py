@@ -528,7 +528,7 @@ def test_a_hook_that_refuses_decoded_json_holds_no_response(
     """A refusal raised from decoded JSON has no response to hold."""
     requests_mock.get("https://example.com/v1/notes/", json="not a page")
 
-    with pytest.raises(ResponseShapeError, match="expected a list") as info:
+    with pytest.raises(ResponseShapeError, match="must be lists") as info:
         list(Note.filter())
 
     assert info.value.response is None
