@@ -36,7 +36,6 @@ classifiers = [
 dependencies = [
     "dateparser>=1.4.3",
     "tzlocal>=5.4.5",
-    "pytimeparse2>=1.7.1",
     "isodate>=0.7.2",
     "python-dateutil>=2.9.0.post0",
     "requests>=2.33.0",
@@ -173,7 +172,7 @@ pretty = true
 
 # isodate ships no type information.
 [[tool.mypy.overrides]]
-module = ["isodate", "pytimeparse2"]
+module = ["isodate"]
 ignore_missing_imports = true
 
 # The DRF recipe tests use Django, DRF, and django-filter, which only the drf
@@ -246,7 +245,6 @@ base_python = ["3.11"]
 deps = [
   "dateparser==1.4.3",
   "tzlocal==5.4.5",
-  "pytimeparse2==1.7.1",
   "isodate==0.7.2",
   "python-dateutil==2.9.0.post0",
   "requests==2.33.0",
@@ -260,7 +258,6 @@ base_python = ["3.15"]
 deps = [
   "dateparser==1.4.3",
   "tzlocal==5.4.5",
-  "pytimeparse2==1.7.1",
   "isodate==0.7.2",
   "python-dateutil==2.9.0.post0",
   "requests==2.33.0",
