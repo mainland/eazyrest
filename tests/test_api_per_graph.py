@@ -482,6 +482,68 @@ def test_relation_across_apis_is_refused_after_update_from_json(
     assert world.log == []
 
 
+PREFETCHING_QUERIES: dict[str, Callable[..., Any]] = {
+    "filter()": lambda **kw: Thing.filter(prefetch="owner", **kw),
+    "all()": lambda **kw: Thing.all(prefetch="owner", **kw),
+    "get()": lambda **kw: Thing.get(id=1, prefetch="owner", **kw),
+    "get_page()": lambda **kw: Thing.get_page(prefetch="owner", **kw),
+    "a to-many relation": lambda **kw: Thing.filter(prefetch="owners", **kw),
+}
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_models_on_no_api_use_the_given_one(
+    world: World, monkeypatch: pytest.MonkeyPatch, given: bool
+) -> None:
+    """A class with no registered API agrees with any, if ``api=`` is given.
+
+    Args:
+        given: Whether the query is given ``api=``. Without it, the root has no
+            API and the query is refused.
+    """
+    register(monkeypatch, None, None, None)
+    if not given:
+        with pytest.raises(UsageError, match="No API registered for Thing"):
+            Thing.filter()
+        with pytest.raises(UsageError, match="No API registered for Owner"):
+            Thing.filter(prefetch="owner")
+        assert world.log == []
+        return
+
+    for query in (
+        Thing.filter(prefetch=["owner", "owners"], api=world.apis["G"]),
+        Thing.all(api=world.apis["G"]),
+    ):
+        for thing in list(query):
+            use(world, thing)
+
+    assert world.reached() == {"G"}
+
+
+def test_related_models_without_an_api_are_refused_without_api_given(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prefetch has no client for a class that has no API of its own."""
+    register(monkeypatch, world.apis["A"], None, None)
+
+    with pytest.raises(UsageError, match="No API registered for Owner"):
+        Thing.filter(prefetch="owner")
+
+    assert world.log == []
+
+
+def test_related_models_without_an_api_use_the_registered_root_with_api_given(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The given API serves the related models that have none."""
+    register(monkeypatch, world.apis["A"], None, None)
+
+    thing = next(Thing.filter(prefetch="owner", api=world.apis["G"]))
+    use(world, thing)
+
+    assert world.reached() == {"G"}
+
+
 def other_api(world: World) -> API:
     """Return an API that no model is registered on."""
     return world.apis["C"]

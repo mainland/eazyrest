@@ -4692,6 +4692,25 @@ def test_query_request_options_reach_the_query_and_bulk_lookup(
     assert "X-Trace" not in detail.last_request.headers
 
 
+@pytest.mark.parametrize("options", [None, {"timeout": 5}])
+def test_prefetch_across_apis_is_refused_before_any_request(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, Any] | None,
+) -> None:
+    """A bulk lookup has no API to go to when the models use different ones.
+
+    Args:
+        options: The query's ``request_options``, or ``None`` for none.
+    """
+    monkeypatch.setitem(_api_registry, User, API("https://users.example.net/"))
+
+    with pytest.raises(UsageError, match="different APIs"):
+        Todo.filter(prefetch="user", request_options=options)
+
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize(
     ("options", "match"),
     [
@@ -6493,6 +6512,77 @@ def test_full_save_checks_the_api_of_an_existing_object(
         del Base.api
     assert not requests_mock.called
     assert record._pending_updates == {"name": "new"}
+
+
+class WriterBase(JSONObject):
+    """Base of a related model, whose ``api`` the tests assign."""
+
+
+class ArticleBase(JSONObject):
+    """Base of a model that relates to a ``Writer``."""
+
+
+WriterBase.register_api(API("https://alice.example.com"))
+ArticleBase.register_api(API("https://alice.example.com"))
+
+
+@json_object
+class Writer(WriterBase):
+    """Related model that implements bulk lookup."""
+
+    class_url = "/writers/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: Any, *, api: Any, **kwargs: Any
+    ) -> dict[Any, Any]:
+        """Send a bulk request through ``api``."""
+        api.get("/writers/bulk/")
+        return {}
+
+
+@json_object
+class Article(ArticleBase):
+    """Model with a relation to a ``Writer``."""
+
+    class_url = "/articles/"
+
+    id: int
+    author: Writer
+
+
+@pytest.mark.parametrize("query", ["filter", "get_page"])
+def test_a_prefetch_of_a_model_with_an_assigned_api_is_refused(
+    requests_mock: Any, query: str
+) -> None:
+    """A prefetch raises before any request when the related ``api`` is set.
+
+    The bulk request would go through the assigned API.
+
+    Args:
+        query: The query that prefetches.
+    """
+    requests_mock.register_uri(
+        "GET", re.compile(".*"), json=[{"id": 1, "author": 1}]
+    )
+    WriterBase.api = API("https://mallory.example.com")
+
+    def send() -> None:
+        if query == "filter":
+            list(Article.filter(prefetch="author"))
+        else:
+            Article.get_page(prefetch="author")
+
+    try:
+        with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+            send()
+    finally:
+        del WriterBase.api
+
+    assert requests_mock.call_count == 0
 
 
 _READ_ONLY_VALUE = (

@@ -545,7 +545,9 @@ def _registered_api_of(model: type[Any]) -> API | None:
     return None
 
 
-def _check_related_apis(parent: type[Any], related: type[Any]) -> None:
+def _check_related_apis(
+    parent: type[Any], related: type[Any], *, required: bool = False
+) -> None:
     """Refuse a relation to a model that is registered on another API.
 
     A relation to a model that is registered on another API than the model that
@@ -556,10 +558,12 @@ def _check_related_apis(parent: type[Any], related: type[Any]) -> None:
     Args:
         parent: The model that holds the relation.
         related: The model that the relation names.
+        required: Whether ``related`` must be registered, as for a bulk lookup
+            that no ``api=`` gives a client for.
 
     Raises:
         UsageError: If ``parent`` and ``related`` are registered on different
-            ``API`` objects.
+            ``API`` objects, or ``required`` and ``related`` is not registered.
     """
     parent_api = _registered_api_of(parent)
     related_api = _registered_api_of(related)
@@ -575,6 +579,8 @@ def _check_related_apis(parent: type[Any], related: type[Any]) -> None:
             f"{parent.__name__}, or read the key and call "
             f"{related.__name__}.get()"
         )
+    if required and related_api is None:
+        raise UsageError(f"No API registered for {related.__name__}")
 
 
 @dataclass(frozen=True)
@@ -8890,7 +8896,7 @@ class JSONObject:
         # Check the fields before the request, so a misspelled field or a model
         # without bulk lookup fails even when the query matches nothing.
         for field in prefetch_fields:
-            cls._prefetch_info(field)
+            cls._prefetch_info(field, api)
         batch_size = (
             cls._checked_prefetch_batch_size() if prefetch_fields else None
         )
@@ -8923,8 +8929,28 @@ class JSONObject:
     def _prefetch_info(
         cls,
         field: str,
+        api: Client | None,
     ) -> tuple[JSONProperty, _Relation]:
-        """Return descriptor and type info for a prefetchable relation."""
+        """Return descriptor and type info for a prefetchable relation.
+
+        Args:
+            field: Model attribute name to inspect for prefetch support.
+            api: The ``api=`` of the query that prefetches, which the bulk
+                request goes through, or ``None`` if the query has none.
+
+        Returns:
+            The JSON field descriptor and relation metadata.
+
+        Raises:
+            ValueError: If ``field`` is not a JSON-backed related-object field.
+            PrefetchNotSupported: If the related model does not override
+                ``bulk_get_by_pks()``.
+            UsageError: If a class in the MRO of the related model had ``api``
+                assigned, because the bulk request would be sent through it, or
+                if the related model is registered on another API than this
+                model, or the query has no ``api=`` and no API is registered
+                for the related model.
+        """
         descriptor = inspect.getattr_static(cls, field, None)
         if field not in getattr(cls, "_json_fields", ()) or not isinstance(
             descriptor, JSONProperty
@@ -8947,6 +8973,14 @@ class JSONObject:
             raise PrefetchNotSupported(
                 f"{cls.__name__}.{field} needs an integer or text key"
             )
+        # The bulk request goes through the related model's class API, which an
+        # assignment to its ``api`` would replace.
+        _check_api_attribute(model_type, UsageError)
+        # The bulk request goes through the query's API, so the related model
+        # is registered on it or on none. Without an ``api=``, the query's API
+        # is the one that the related model is registered on, which must exist
+        # before the request for the parents is sent.
+        _check_related_apis(cls, model_type, required=api is None)
 
         return descriptor, relation
 
@@ -8981,7 +9015,7 @@ class JSONObject:
         prefetched_related: PrefetchMap = {}
 
         for field in fields:
-            descriptor, relation = cls._prefetch_info(field)
+            descriptor, relation = cls._prefetch_info(field, query.api)
 
             # Each distinct value once, by its JSON type and value, so that
             # true and 1 stay apart.
@@ -9291,8 +9325,9 @@ class JSONObject:
                 ``prefetch`` is given.
             UsageError: If the model declares no ``class_url``, so it has no
                 collection to read, or no API is registered for it and no
-                ``api=`` is given, or a class had ``api`` assigned. No request
-                is sent.
+                ``api=`` is given, or a ``prefetch`` field's related model has
+                none or is registered on another API, or a class had ``api``
+                assigned. No request is sent.
             PrefetchNotSupported: If the related model of a ``prefetch`` field
                 does not implement its bulk lookup.
             PaginationError: If ``url`` has another origin, or is a URL that

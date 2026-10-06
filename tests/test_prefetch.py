@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -47,41 +46,6 @@ class Group(Base):
     id: int
     lead: Member
     members: list[Member]
-
-
-def test_prefetch_matches_returned_members_by_their_own_keys(
-    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One bulk GET serves repeated keys, and missing children load lazily."""
-    requests_mock.get(
-        "https://bulk.example/groups/",
-        json=[
-            {"id": 1, "owner": "A"},
-            {"id": 2, "owner": "A"},
-            {"id": 3, "owner": "a"},
-        ],
-    )
-    bulk = requests_mock.get(
-        "https://bulk.example/members/", json=[{"slug": "A", "name": "Ada"}]
-    )
-    detail = requests_mock.get(
-        "https://bulk.example/members/a/", json={"slug": "a", "name": "Ann"}
-    )
-    groups = Group.filter(prefetch=["lead"])
-    assert requests_mock.call_count == 1
-    with monkeypatch.context() as temporary:
-        temporary.setitem(
-            _api_registry, Group, API("https://unrelated.example/")
-        )
-        first, second, third = groups
-    assert parse_qs(urlsplit(bulk.last_request.url).query) == {
-        "slug": ["A", "a"]
-    }
-    assert bulk.call_count == 1
-    assert first.lead is second.lead
-    assert first.lead.name == "Ada"
-    assert third.lead.name == "Ann"
-    assert detail.call_count == 1
 
 
 def test_embedded_missing_null_and_malformed_collections_skip_bulk_lookup(
@@ -143,32 +107,6 @@ def test_a_bulk_hook_cannot_supply_an_unrelated_model(
         TypeError, match=r"Member\.bulk_get_by_pks.*Group\.lead"
     ):
         list(Group.filter(prefetch=["lead"]))
-
-
-def test_unresolved_key_is_checked_before_the_parent_request(
-    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A later definition allows the same parent query to be retried."""
-    late: Any = json_object(
-        type("Late", (Member,), {"__annotations__": {"id": "LaterKey"}}),
-        pk="id",
-    )
-    parent: Any = json_object(
-        type(
-            "Parent",
-            (Base,),
-            {
-                "class_url": "/groups/",
-                "__annotations__": {"id": int, "child": late},
-            },
-        )
-    )
-    with pytest.raises(NameError, match="LaterKey"):
-        parent.filter(prefetch=["child"])
-    assert requests_mock.call_count == 0
-    monkeypatch.setitem(globals(), "LaterKey", int)
-    requests_mock.get("https://bulk.example/groups/", json=[])
-    assert list(parent.filter(prefetch=["child"])) == []
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])

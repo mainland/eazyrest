@@ -56,6 +56,7 @@ QUERIES: dict[str, Callable[[Any], object]] = {
     "filter": lambda value: list(Team.filter(prefetch=value)),
     "all": lambda value: list(Team.all(prefetch=value)),
     "get": lambda value: Team.get(prefetch=value),
+    "get_page": lambda value: Team.get_page(prefetch=value),
 }
 
 REFUSED: dict[str, Any] = {
