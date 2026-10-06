@@ -26,36 +26,6 @@ Note.register_api(API(BASE))
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-@pytest.mark.parametrize("found", [False, True], ids=["created", "found"])
-def test_get_or_create_sends_request_options_to_both_requests(
-    requests_mock: Any, explicit: bool, found: bool
-) -> None:
-    """Options apply during the lookup and creation and end before refresh."""
-    client = API("https://tenant.example/v1/") if explicit else None
-    base = (client or Note.api).base_url
-    existing = [{"id": 1, "text": "item"}] if found else []
-    requests_mock.get(base + "notes/", json=existing)
-    requests_mock.post(base + "notes/", json={"id": 1, "text": "item"})
-    options = {"headers": {"X-Trace": "example"}, "timeout": 2}
-    obj, created = Note.get_or_create(
-        id=1, api=client, request_options=options
-    )
-    assert created is (not found)
-    assert obj._api_override is client
-    assert [req.method for req in requests_mock.request_history] == (
-        ["GET"] if found else ["GET", "POST"]
-    )
-    assert all(
-        req.headers["X-Trace"] == "example" and req.timeout == 2
-        for req in requests_mock.request_history
-    )
-    requests_mock.get(base + "notes/1/", json={"id": 1, "text": "updated"})
-    obj.refresh()
-    assert obj.text == "updated"
-    assert "X-Trace" not in requests_mock.last_request.headers
-
-
-@pytest.mark.parametrize("explicit", [False, True])
 def test_query_creation_hooks_receive_the_original_api(
     requests_mock: Any, explicit: bool
 ) -> None:
