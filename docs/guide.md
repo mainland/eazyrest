@@ -369,3 +369,9 @@ Pass decorator options by keyword. An explicit `pk=` identifies a declared
 field or the inherited primary key. Each name in `field_map=` identifies a
 field declared on the class, and each name in `exclude=` identifies a direct
 annotation.
+
+A decorated subclass keeps the fields and primary key of its base. Set `pk=` on
+the subclass to choose another key. The former key then behaves as an ordinary
+field on instances of the subclass. A model can inherit from a chain of
+decorated classes and from undecorated mixins. A class that inherits from two
+independent decorated models raises `TypeError` at its definition.

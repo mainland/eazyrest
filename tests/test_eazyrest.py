@@ -1749,3 +1749,185 @@ def test_json_object_rejects_fields_that_share_a_json_key() -> None:
         json_object(field_map={"label": "name"})(Alias)
     with pytest.raises(ValueError, match=r"Renamed\.name and Renamed\.title"):
         json_object(field_map={"title": "name"})(Renamed)
+
+
+@json_object
+class Admin(User):
+    """Decorated subclass of a decorated model."""
+
+    role: str
+
+
+@json_object(pk="slug")
+class Org(JSONObject):
+    """Model with a string primary key."""
+
+    class_url = "/orgs/"
+
+    slug: str
+    name: str
+
+
+Org.register_api(API(ROOT))
+
+
+def test_json_object_accepts_inherited_primary_key() -> None:
+    """A subclass may name the primary key that it inherits."""
+
+    @json_object(pk="slug")
+    class Department(Org):
+        """Subclass that restates its inherited primary key."""
+
+        size: int
+
+    assert Department(slug="core").url == "/orgs/core/"
+
+
+def test_subclass_keeps_inherited_primary_key(requests_mock: Any) -> None:
+    """Without ``pk=``, a subclass keeps the primary key it inherits."""
+
+    @json_object
+    class Renamed(Org):
+        """Subclass that redeclares its inherited primary key."""
+
+        slug: str
+
+    @json_object
+    class Numbered(Org):
+        """Subclass that declares a field named ``id``."""
+
+        id: int
+
+    assert Renamed(slug="core").url == "/orgs/core/"
+    assert Numbered(slug="core").url == "/orgs/core/"
+    assert Numbered._pk.field == "slug"
+    assert requests_mock.call_count == 0
+
+
+def test_subclass_with_another_key_reads_the_old_key_as_a_field(
+    requests_mock: Any,
+) -> None:
+    """A field that is the base class's key is a plain field of the subclass.
+
+    The subclass's change must not change the base class either.
+    """
+
+    @json_object
+    class Thing(JSONObject):
+        """Model keyed by ``id``."""
+
+        class_url = "/things/"
+
+        id: int
+
+    @json_object(pk="slug")
+    class Slugged(Thing):
+        """Subclass keyed by ``slug``."""
+
+        slug: str
+
+    requests_mock.get(
+        "https://example.com/things/abc/", json={"id": 7, "slug": "abc"}
+    )
+
+    Thing.register_api(API(ROOT))
+    slugged = Slugged(slug="abc")
+
+    assert slugged.pk == "abc"
+    assert requests_mock.call_count == 0
+    assert slugged.id == 7
+    assert slugged.slug == "abc"
+    assert requests_mock.call_count == 1
+    assert Thing(id=3).id == 3
+    assert Thing._pk is Thing.id
+    assert requests_mock.call_count == 1
+
+
+@json_object
+class Dated(JSONObject):
+    """Model with a creation time, used to test mixed inheritance."""
+
+    class_url = "/dated/"
+
+    id: int
+    created: str
+
+
+def test_mixed_model_inheritance_is_rejected() -> None:
+    """A class cannot inherit fields from two separate models."""
+    # The class is rejected when it is created, before any decorator runs.
+    with pytest.raises(TypeError, match="both User and Dated"):
+        type("Both", (User, Dated), {})
+
+
+def test_undecorated_mixins_and_chains_are_accepted() -> None:
+    """Bases without fields mix in, and decorated chains are allowed."""
+
+    class Hooks(JSONObject):
+        """Mixin that declares no fields."""
+
+        prefetch_batch_size = 10
+
+    @json_object
+    class Member(User, Hooks):
+        """Model with a mixin."""
+
+        role: str
+
+    @json_object
+    class Admin(Member):
+        """Model two decorated classes below ``User``."""
+
+        level: int
+
+    assert Admin._json_fields == {"id", "name", "role", "level"}
+
+
+def test_subclass_accepts_inherited_and_own_fields(
+    requests_mock: Any,
+) -> None:
+    """A decorated subclass keeps the fields of its decorated base."""
+    patch = requests_mock.patch(
+        "https://example.com/users/1/",
+        json={"id": 1, "name": "Grace", "role": "owner"},
+    )
+
+    Admin.register_api(API(ROOT))
+    by_pk = Admin(pk=1)
+    by_id = Admin(id=1)
+    admin = Admin(json={"id": 1, "name": "Ada", "role": "staff"})
+    admin.name = "Grace"
+    admin.role = "owner"
+    admin.save()
+
+    assert by_pk.pk == 1
+    assert by_id.pk == 1
+    assert patch.last_request.json() == {"name": "Grace", "role": "owner"}
+
+
+def test_update_from_json_invalidates_inherited_fields() -> None:
+    """Incoming JSON replaces cached values of inherited fields."""
+    admin = Admin(json={"id": 1, "name": "old", "role": "staff"})
+    assert admin.name == "old"
+
+    admin.update_from_json({"name": "new"})
+
+    assert admin.name == "new"
+
+
+def test_a_mixin_after_the_base_class_may_define_an_unrelated_api() -> None:
+    """An ``api`` that a model never reads does not shadow the model's.
+
+    ``JSONObject`` precedes the mixin in the MRO, so ``User.api`` is eazyrest's
+    attribute and the mixin's is never read.
+    """
+
+    class Helper:
+        api = "unrelated"
+
+    class User(JSONObject, Helper):  # type: ignore[misc]
+        pass
+
+    api = API("https://good.example.com")
+    User.register_api(api)
+    assert User.api is api
