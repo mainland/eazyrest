@@ -62,3 +62,7 @@ newer.
   calendar durations with years or months.
 - A timedelta field writes an ISO 8601 duration such as `P1DT2H`.
 - Date fields read and write extended ISO 8601 calendar dates.
+- Datetime fields read ISO 8601 strings and Unix timestamps and write ISO text.
+  The date parser uses the offset in the text and reads an offset-free string
+  as naive. Its `use_dateparser` and `tzinfo` arguments are removed. The guide
+  shows how a model can continue writing numeric timestamps.

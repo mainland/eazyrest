@@ -229,3 +229,23 @@ assigning one day and two hours sends `"P1DT2H"`.
 
 A `datetime.date` field reads and writes a calendar date in `YYYY-MM-DD` form.
 A datetime assigned to a date field raises `FieldConversionError`.
+
+A `datetime.datetime` field reads an ISO 8601 string or a Unix timestamp. It
+writes ISO 8601 text. An offset-free string reads as a naive datetime and
+writes without an offset. An offset used for writing must be a whole number of
+minutes. `parse_datetime()` accepts the same inputs as a field.
+
+For an API that expects timestamp writes, override the model's encoder:
+
+```python
+import datetime
+
+from eazyrest import JSONObject
+
+
+class TimestampObject(JSONObject):
+    def to_json(self, value, ty):
+        if ty is datetime.datetime and isinstance(value, datetime.datetime):
+            return value.timestamp()
+        return super().to_json(value, ty)
+```
