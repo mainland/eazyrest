@@ -78,6 +78,11 @@ service that expects an object path such as `/users/1`.
 Reading a declared field on the model class returns its descriptor. Reading the
 field on an instance returns the value of that field.
 
+An object constructed with `json=` copies the mapping's entries. Later edits to
+a nested dict or list stay with the caller. The copy preserves shared
+references within the entries. Other Python values use their own
+`copy.deepcopy()` behavior.
+
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
 

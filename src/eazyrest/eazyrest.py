@@ -18,6 +18,7 @@ from collections.abc import (
     Collection,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
     MutableSequence,
     MutableSet,
@@ -178,9 +179,111 @@ def lenient_issubclass(cls: Any, class_or_tuple: Any) -> bool:
     return isinstance(cls, type) and issubclass(cls, class_or_tuple)
 
 
+class _OwnedJSON(dict[str, Any]):
+    """JSON object that the library owns, so a constructor need not copy it.
+
+    A mapping passed to ``JSONObject(json=...)`` by a caller is copied deeply,
+    because the caller may change it later. Internal construction from a
+    response or a parent's JSON wraps the mapping in this class instead.
+    """
+
+
+def _is_json_scalar(kind: type) -> bool:
+    """Return whether an exact scalar type is shared by the JSON copier."""
+    return (
+        kind is str
+        or kind is int
+        or kind is float
+        or kind is bool
+        or kind is type(None)
+    )
+
+
+@dataclass(slots=True)
+class _JSONCopyFrame:
+    """An active container whose children are copied before it returns."""
+
+    target: dict[Any, Any] | list[Any]
+    members: Iterator[Any]
+    key: Any = None
+
+
 def _copy_json(value: Any) -> Any:
-    """Copy mutable JSON containers before sharing a field value."""
-    return copy.deepcopy(value) if isinstance(value, (dict, list)) else value
+    """Copy the JSON in a dict or list.
+
+    Plain dicts and lists are copied depth-first with an explicit stack, so a
+    hook sees completed earlier siblings and the copied prefix of an active
+    ancestor. The stack handles nesting beyond Python's recursion limit. A
+    container that the value holds more than once is copied once. Other nested
+    values follow ``copy.deepcopy()`` with the same memo.
+
+    Args:
+        value: JSON value to copy.
+
+    Returns:
+        A deep copy of a dict or list, and ``value`` itself otherwise.
+    """
+    if not isinstance(value, (dict, list)):
+        return value
+
+    memo: dict[int, Any] = {}
+    originals: list[Any] = []
+    stack: list[_JSONCopyFrame] = []
+    pending = object()
+
+    def copy_item(item: Any) -> Any:
+        """Copy an item or descend into a new plain container."""
+        kind = type(item)
+        if _is_json_scalar(kind):
+            return item
+        identity = id(item)
+        copied = memo.get(identity, pending)
+        if copied is not pending:
+            return copied
+        if kind is dict:
+            frame = _JSONCopyFrame({}, iter(item.items()))
+        elif kind is list:
+            frame = _JSONCopyFrame([], iter(item))
+        else:
+            return copy.deepcopy(item, memo)
+        # A hook can edit its input graph. Keep the memo's identities alive
+        # until the copy is complete, as deepcopy does for delegated items.
+        originals.append(item)
+        memo[identity] = frame.target
+        stack.append(frame)
+        return pending
+
+    result = copy_item(value)
+    while stack:
+        frame = stack[-1]
+        target = frame.target
+        if isinstance(target, list):
+            if result is not pending:
+                target.append(result)
+            for item in frame.members:
+                result = copy_item(item)
+                if result is pending:
+                    break
+                target.append(result)
+            else:
+                result = target
+        else:
+            # Python copies the value before the key. A key cannot be an exact
+            # dict or list, so copying it cannot suspend this frame.
+            if result is not pending:
+                target[copy_item(frame.key)] = result
+            for key, item in frame.members:
+                result = copy_item(item)
+                if result is pending:
+                    frame.key = key
+                    break
+                target[copy_item(key)] = result
+            else:
+                result = target
+
+        if result is not pending:
+            stack.pop()
+    return result
 
 
 def _related_key(model: type[JSONObject], value: Any) -> Any:
@@ -947,7 +1050,7 @@ class JSONObject:
     # pylint: disable=redefined-outer-name
     def __init__(
         self,
-        json: Any | None = None,
+        json: Mapping[str, Any] | None = None,
         api: API | None = None,
         write_mode: WriteMode | None = None,
         **kwargs: Any,
@@ -955,7 +1058,9 @@ class JSONObject:
         """Create a JSON-backed object.
 
         Args:
-            json: Optional JSON payload for eager initialization.
+            json: Optional JSON payload for eager initialization. The object
+                keeps a deep copy of the mapping's entries. Other Python values
+                inside the payload follow their own copy protocol.
             api: Optional API instance overriding the class-level API.
             write_mode: Per-object override of the API's default write mode.
                 Without a registered API, the default is lazy.
@@ -972,7 +1077,12 @@ class JSONObject:
         self._prefetched: dict[str, dict[Any, JSONObject]] = {}
         self._field_cache: dict[str, Any] = {}
         self._pending_updates: dict[str, Any] = {}
-        self._json = json
+        if isinstance(json, _OwnedJSON):
+            self._json: Any = dict(json)
+        elif json is not None:
+            self._json = _copy_json(dict(json))
+        else:
+            self._json = None
 
         # Assigning another field may load the object, which needs its key.
         names = {"pk"}
@@ -995,7 +1105,9 @@ class JSONObject:
         # If the argument is a dict, we treat it as JSON
         if isinstance(arg, dict):
             return ty(
-                json=arg, api=self._api_override, write_mode=self.write_mode
+                json=_OwnedJSON(arg),
+                api=self._api_override,
+                write_mode=self.write_mode,
             )
         else:
             key = _related_key(ty, arg)
@@ -1350,7 +1462,7 @@ class JSONObject:
                 f"Item [{index}] of {cls.__name__} must be an object "
                 "whose names are all strings"
             )
-        return cls(json=item)
+        return cls(json=_OwnedJSON(item))
 
     @classmethod
     def bulk_get_by_pks(

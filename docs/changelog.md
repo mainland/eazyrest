@@ -71,5 +71,5 @@ newer.
 - Decimal fields read finite decimal strings and JSON numbers, and write
   decimal strings in positional notation.
 - UUID fields read hyphenated, compact, braced, and URN strings and write
-  lowercase hyphenated strings. A field writes a `UUID` subclass by its value,
-  where `str()` of the subclass might print other text.
+  lowercase hyphenated strings.
+- A model takes a deep copy of the entries in its caller's JSON mapping.
