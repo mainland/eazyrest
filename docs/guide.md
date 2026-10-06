@@ -977,6 +977,16 @@ different host. `api.resolve_url(uri)` returns the resolved URL as text.
 `filter()` takes `count` from the iterable that the collection hooks return. A
 hook of your own can return any iterable with an integer `count` attribute.
 
+A collection response may be a list or one page in Django REST Framework's
+shape, a `results` list with a `next` member. `filter()` and `all()` read it
+through `follow_next_links()`, which yields the items of a list, or of a page,
+lazily. A page whose `next` member is null, empty, or absent is the last page.
+A page with a next link raises `PaginationError`, rather than ending the
+collection after its first page. A page that has no `results` list, and a
+payload that is neither a list nor a page, raise `ResponseShapeError`.
+`follow_next_links()` takes other member names as `results_key=` and
+`next_key=`.
+
 Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
 to set headers, a timeout, or other transport options for the query. The
 collection request, requests sent by collection and bulk hooks through their
