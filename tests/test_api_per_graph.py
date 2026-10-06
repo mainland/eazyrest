@@ -343,6 +343,74 @@ def test_models_on_one_api_send_every_request_through_the_graph_api(
             assert request.query_header == "q"
 
 
+RELATION_READS: dict[str, Callable[[Any], Any]] = {
+    "a key": lambda thing: thing.owner,
+    "a collection of keys": lambda thing: thing.owners,
+}
+
+
+@pytest.mark.parametrize("read", RELATION_READS)
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_relation_across_apis_is_refused_when_it_is_read(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    read: str,
+    given: bool,
+) -> None:
+    """A relation to a class on another API raises before any request.
+
+    Args:
+        read: How the relation is read.
+        given: Whether the object is built with ``api=``.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    own = world.apis["G"] if given else None
+    thing = Thing(json=dict(THING), api=own)
+
+    with pytest.raises(UsageError, match="different APIs"):
+        RELATION_READS[read](thing)
+
+    assert world.log == []
+
+
+@pytest.mark.parametrize("read", RELATION_READS)
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_relation_across_apis_is_refused_before_the_object_loads(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    read: str,
+    given: bool,
+) -> None:
+    """A relation read of an object not loaded yet sends no request.
+
+    Args:
+        read: How the relation is read.
+        given: Whether the object is built with ``api=``.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    own = world.apis["G"] if given else None
+    thing = Thing(id=1, api=own)
+
+    with pytest.raises(UsageError, match="different APIs"):
+        RELATION_READS[read](thing)
+
+    assert world.log == []
+
+
+def test_relation_across_apis_is_refused_before_a_partial_object_loads(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relation that a partial payload lacks is refused before it loads."""
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    thing = Thing(id=1)
+    thing.update_from_json({"id": 1, "name": "a"})
+
+    with pytest.raises(UsageError, match="different APIs"):
+        _ = thing.owner
+
+    assert world.log == []
+
+
 @json_object
 class Pending(JSONObject):
     """A model with a relation to a class that is not defined."""
@@ -383,6 +451,33 @@ def test_a_field_that_does_not_resolve_raises_before_the_load(
 
     with pytest.raises(NameError):
         _ = plain.name
+
+    assert world.log == []
+
+
+def test_embedded_relation_across_apis_is_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An embedded related object is a relation too."""
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    thing = Thing(json=dict(THING, owner=owner_json(5)))
+
+    with pytest.raises(UsageError, match="different APIs"):
+        _ = thing.owner
+
+    assert world.log == []
+
+
+def test_relation_across_apis_is_refused_after_update_from_json(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A payload that names a related object reads it as any relation is."""
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    thing = Thing(id=1)
+    thing.update_from_json(dict(THING))
+
+    with pytest.raises(UsageError, match="different APIs"):
+        _ = thing.owner
 
     assert world.log == []
 

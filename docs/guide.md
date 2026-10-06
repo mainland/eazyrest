@@ -1121,8 +1121,7 @@ for todo in todos:
 ```
 
 Related objects inherit their parent's write mode, including when they are
-prefetched. That holds even if the related model's API has a different default
-write mode. A prefetched object is shared by the parents in its batch, so it
+prefetched. A prefetched object is shared by the parents in its batch, so it
 takes the write mode that they have when the batch is loaded. Changing one
 parent's write mode afterward does not change the mode of its prefetched
 related objects.

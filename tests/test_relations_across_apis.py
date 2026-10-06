@@ -263,6 +263,20 @@ def test_a_full_save_leaves_a_read_only_relation_across_apis_unchecked(
     assert "owner" not in mock.request_history[0].json()
 
 
+def test_a_relation_across_apis_is_refused_at_a_read_after_registering_later(
+    mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The classes are compared at each use, not when they are declared."""
+    register(monkeypatch, thing=A, owner=A)
+    thing = loaded(THING)
+    assert read(thing, "owner").pk == 5
+
+    monkeypatch.setitem(_api_registry, Owner, B)
+
+    with pytest.raises(UsageError, match="different APIs"):
+        _ = thing.owner
+
+
 # How the org, which no API is registered for, is reached from the root.
 ORGS: dict[str, Callable[[API | None], Any]] = {
     "built with an embedded org": lambda api: (

@@ -529,6 +529,54 @@ PrefetchFields: TypeAlias = str | Sequence[str] | None
 _api_registry: dict[type[JSONObject], API] = {}
 
 
+def _registered_api_of(model: type[Any]) -> API | None:
+    """Return the API that a class is registered on, if it has one.
+
+    Args:
+        model: A model class.
+
+    Returns:
+        The API registered for the nearest class in the MRO of ``model``, or
+        ``None`` if no class in it is registered.
+    """
+    for cls in model.__mro__:
+        if cls in _api_registry:
+            return _api_registry[cls]
+    return None
+
+
+def _check_related_apis(parent: type[Any], related: type[Any]) -> None:
+    """Refuse a relation to a model that is registered on another API.
+
+    A relation to a model that is registered on another API than the model that
+    holds it has no API to load through. A model with no registered API agrees
+    with any. The check reads the two classes' registrations and nothing else,
+    so it gives the same answer whatever the objects hold.
+
+    Args:
+        parent: The model that holds the relation.
+        related: The model that the relation names.
+
+    Raises:
+        UsageError: If ``parent`` and ``related`` are registered on different
+            ``API`` objects.
+    """
+    parent_api = _registered_api_of(parent)
+    related_api = _registered_api_of(related)
+    if (
+        parent_api is not None
+        and related_api is not None
+        and parent_api is not related_api
+    ):
+        raise UsageError(
+            f"{parent.__name__} and {related.__name__} are registered on "
+            "different APIs, so a relation between them has no API to load "
+            f"through. Register {related.__name__} on the API of "
+            f"{parent.__name__}, or read the key and call "
+            f"{related.__name__}.get()"
+        )
+
+
 @dataclass(frozen=True)
 class _Query:
     """The client of a query and the API override its objects keep."""
@@ -688,9 +736,8 @@ class APIDescriptor:
 
             objtype = type(obj)
 
-        for cls in objtype.__mro__:
-            if cls in _api_registry:
-                return _api_registry[cls]
+        if (registered := _registered_api_of(objtype)) is not None:
+            return registered
 
         raise UsageError(f"No API registered for {objtype.__name__}")
 
@@ -5913,6 +5960,7 @@ class JSONProperty:
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
+        self._check_relation_apis(type(obj))
         raw = obj._working_value(self.json_field)
         if raw is _MISSING:
             raw = obj._json_having(self.json_field)
@@ -5978,6 +6026,30 @@ class JSONProperty:
         }
         if positions:
             obj._field_occurrences[self.field] = positions
+
+    def _check_relation_apis(self, model: type[JSONObject]) -> None:
+        """Refuse a relation to another API's model, whatever the field holds.
+
+        Every use of a relation field checks its two classes here, before any
+        request: a read, whether the object is loaded or not, an assignment, a
+        creation, and a full write. So the field's type is resolved first, and
+        a field whose type cannot be resolved yet raises, relation or not,
+        without a request.
+
+        Args:
+            model: The model that holds the field.
+
+        Raises:
+            UsageError: If the field is a relation to a model that is
+                registered on another API than ``model``.
+            NameError: As ``analyzed_type`` raises it.
+            AttributeError: As ``analyzed_type`` raises it.
+            TypeError: As ``analyzed_type`` raises it.
+            FieldConversionError: As ``analyzed_type`` raises it.
+        """
+        relation = _relation_of(self.analyzed_type)
+        if relation is not None:
+            _check_related_apis(model, relation.related.model_type)
 
     def __set__(self, obj: JSONObject, value: Any) -> None:
         """Set a field value using the object's configured write mode.
@@ -6672,12 +6744,13 @@ class JSONObject:
         """
         # Refuse an assigned ``api`` before the object is built.
         _check_api_attribute(ty, UsageError)
+        # Pass on the instance override. Without one, the API is the one that
+        # both classes are registered on.
+        api = self._api_override
         # If the argument is a dict, we treat it as JSON.
         if isinstance(arg, dict):
             return ty(
-                json=_OwnedJSON(arg),
-                api=self._api_override,
-                write_mode=self.write_mode,
+                json=_OwnedJSON(arg), api=api, write_mode=self.write_mode
             )
         else:
             key = _related_key(ty, arg)
@@ -6685,11 +6758,7 @@ class JSONObject:
                 prefetched = self._prefetched_related[field].get(key)
                 if prefetched is not None:
                     return cast(T, prefetched)
-            return ty(
-                pk=key,
-                api=self._api_override,
-                write_mode=self.write_mode,
-            )
+            return ty(pk=key, api=api, write_mode=self.write_mode)
 
     def _read_at(
         self,
@@ -7829,8 +7898,21 @@ class JSONObject:
             assignment encodes it, and each pending write-only field.
 
         Raises:
+            UsageError: If a relation field names a model that is registered on
+                another API than this object's model, which is refused before
+                the load.
             FieldConversionError: If a field's value cannot be converted.
         """
+        for field in sorted(getattr(self, "_json_fields", ())):
+            descriptor = getattr(type(self), field)
+            if descriptor.write_only or descriptor.read_only:
+                continue
+            # A field that the object lacks is skipped and needs no type, so
+            # one that cannot be resolved is left to the loop below.
+            with contextlib.suppress(
+                NameError, AttributeError, TypeError, FieldConversionError
+            ):
+                descriptor._check_relation_apis(type(self))
         if self._json_is_partial:
             self._load_json()
         json = self.json

@@ -16,7 +16,7 @@ import sys
 import types
 import typing
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from http.cookiejar import CookieJar
 from typing import (
@@ -71,6 +71,15 @@ test_api = API("https://example.com/v1/")
 ModelBase.register_api(test_api)
 
 
+@pytest.fixture(autouse=True)
+def _restore_registered_apis() -> Iterator[None]:
+    """Keep a registration that one test makes from reaching the next."""
+    saved = dict(_api_registry)
+    yield
+    _api_registry.clear()
+    _api_registry.update(saved)
+
+
 @json_object
 class User(JSONObject):
     """User with an integer key and a display name."""
@@ -114,6 +123,12 @@ class Todo(JSONObject):
 
 
 Todo.register_api(API("https://example.com/v1/"))
+
+
+@pytest.fixture
+def user_with_no_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leave ``User`` with no registered API, which agrees with any."""
+    monkeypatch.delitem(_api_registry, User, raising=False)
 
 
 def test_absolute_url_resolves_against_api_base_url() -> None:
@@ -615,6 +630,34 @@ class LegacyTodo(JSONObject):
 LegacyTodo.register_api(LegacyUser.api)
 
 
+class AccountBase(JSONObject):
+    """Base object for test models served by a second API."""
+
+
+accounts_api = API("https://accounts.example.com/")
+AccountBase.register_api(accounts_api)
+
+
+@json_object
+class Account(AccountBase):
+    """Model served by the second API."""
+
+    class_url = "/accounts/"
+
+    id: int
+    name: str
+
+
+@json_object
+class Invoice(ModelBase):
+    """Model served by the first API with a related account."""
+
+    class_url = "/invoices/"
+
+    id: int
+    account: Account
+
+
 @json_object(field_map={"user": "userId"})
 class NoBulkTodo(JSONObject):
     """Todo model whose relation does not opt into bulk prefetch."""
@@ -1044,6 +1087,7 @@ def test_datetime_list_field_decodes_nested_items() -> None:
     ]
 
 
+@pytest.mark.usefixtures("user_with_no_api")
 def test_annotated_field_types_convert_like_their_types(
     requests_mock: Any,
 ) -> None:
@@ -3691,6 +3735,18 @@ def test_embedded_related_object_does_not_share_parent_json() -> None:
     assert task.json["userId"] == {"id": 2, "name": "Ada"}
 
 
+def test_relation_to_a_model_of_another_api_is_refused(
+    requests_mock: Any,
+) -> None:
+    """A related model registered on another API has no API to load through."""
+    invoice = Invoice(json={"id": 1, "account": 5})
+
+    with pytest.raises(UsageError, match="different APIs"):
+        _ = invoice.account
+
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
 def test_related_assignment_follows_a_response_that_changes_it(
     requests_mock: Any, write_mode: WriteMode
@@ -3756,6 +3812,7 @@ CREW_JSON = {
 }
 
 
+@pytest.mark.usefixtures("user_with_no_api")
 @pytest.mark.parametrize("server_name", ["old", "new"])
 def test_load_keeps_unchanged_related_objects(
     requests_mock: Any, server_name: str
@@ -3791,6 +3848,7 @@ def test_load_keeps_unchanged_related_objects(
     assert lead._pending_updates == {"name": "local"}
 
 
+@pytest.mark.usefixtures("user_with_no_api")
 def test_assigning_a_related_list_keeps_its_objects(
     requests_mock: Any,
 ) -> None:
@@ -5687,6 +5745,7 @@ def _model_with_field(annotation: Any) -> Any:
         (frozenset[User], [2]),
     ],
 )
+@pytest.mark.usefixtures("user_with_no_api")
 def test_other_collections_of_relations_are_accepted(
     annotation: Any, links: list[Any], requests_mock: Any
 ) -> None:
