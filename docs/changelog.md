@@ -89,3 +89,6 @@ newer.
   `Model(json=obj.json, api=api)` or read it from the server.
 - Pass decorator options such as `pk=` by keyword. Pass the constructor's
   `json=`, `api=`, and `write_mode=` by keyword as well.
+- A field that would replace a model attribute, an option that names no
+  applicable field, or two fields with one JSON key raise `ValueError`. A field
+  default in the class body raises `TypeError`.

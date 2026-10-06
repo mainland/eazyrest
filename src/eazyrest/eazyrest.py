@@ -1162,6 +1162,27 @@ def _check_options(
         )
 
 
+def _check_json_keys(
+    cls: type[JSONObject],
+    field_map: Mapping[str, str],
+    exclude: AbstractSet[str],
+) -> None:
+    """Refuse two fields that would cache different values for the same key."""
+    declared = _declared_fields(cls, exclude)
+    by_key: dict[str, str] = {}
+    for name in sorted(set(getattr(cls, "_json_fields", ())) - set(declared)):
+        prop = inspect.getattr_static(cls, name, None)
+        if isinstance(prop, JSONProperty):
+            by_key[prop.json_field] = name
+    for field in declared:
+        key = field_map.get(field, field)
+        if (other := by_key.setdefault(key, field)) != field:
+            raise ValueError(
+                f"Fields {cls.__name__}.{other} and "
+                f"{cls.__name__}.{field} both map to the JSON key {key!r}"
+            )
+
+
 @overload
 def json_object(
     cls: type[T],
@@ -1219,17 +1240,22 @@ def json_object(
         Returns:
             The same class after descriptor installation.
         """
-        annotations = _annotations(cls)
-        declared = {
-            field: ty
-            for field, ty in annotations.items()
-            if field not in exclude and not _is_class_var(ty)
-        }
+        reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
         _check_options(cls, pk, field_map, exclude)
+        _check_json_keys(cls, field_map, exclude)
 
         fields: MutableSet[str] = set()
         defaulted: list[str] = []
-        for field, ty in declared.items():
+        for field, annotation in _annotations(cls).items():
+            if field in exclude or _is_class_var(annotation):
+                continue
+
+            if field in reserved:
+                raise ValueError(
+                    f"Field {cls.__name__}.{field} would replace "
+                    f"JSONObject.{field}. Use another attribute name and map "
+                    f"it to the JSON key {field!r} with field_map."
+                )
             given = vars(cls).get(field, _MISSING)
             if given is not _MISSING and not isinstance(given, JSONProperty):
                 defaulted.append(field)
@@ -1237,7 +1263,7 @@ def json_object(
                 cls,
                 field_map.get(field, field),
                 field,
-                ty,
+                annotation,
                 is_primary_key=field == ("id" if pk is None else pk),
             )
             with contextlib.suppress(NameError, AttributeError):

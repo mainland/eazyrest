@@ -2314,6 +2314,68 @@ def test_update_from_json_rejects_mismatched_primary_key() -> None:
         todo.update_from_json({"id": 2, "title": "new"})
 
 
+def test_reserved_field_name_is_rejected() -> None:
+    """A field must not replace a ``JSONObject`` attribute such as ``url``."""
+    with pytest.raises(ValueError, match="field_map"):
+
+        @json_object
+        class Hyperlinked(JSONObject):
+            """Model with a field that would replace ``JSONObject.url``."""
+
+            class_url = "/hyperlinked/"
+
+            id: int
+            url: str
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_field_named_api_is_rejected_before_or_after_registration(
+    registered: bool,
+) -> None:
+    """A field named ``api`` raises ``ValueError`` in either order.
+
+    Args:
+        registered: Whether an API is registered before the class is decorated.
+    """
+
+    class Base(JSONObject):
+        """Base class of the model, with or without an API."""
+
+    if registered:
+        Base.register_api(API("https://api.example.com/"))
+
+    with pytest.raises(ValueError, match="field_map"):
+
+        @json_object
+        class Service(Base):
+            """Model with a field that would replace ``JSONObject.api``."""
+
+            class_url = "/services/"
+
+            id: int
+            api: str  # type: ignore[assignment, misc]
+
+
+def test_reserved_json_key_can_be_mapped_to_another_attribute() -> None:
+    """A reserved JSON key is usable through ``field_map``."""
+
+    @json_object(field_map={"resource_url": "url"})
+    class Hyperlinked(JSONObject):
+        """Model that maps the ``url`` JSON key to another attribute."""
+
+        class_url = "/hyperlinked/"
+
+        id: int
+        resource_url: str
+
+    obj = Hyperlinked(
+        json={"id": 1, "url": "https://example.com/v1/hyperlinked/1/"}
+    )
+
+    assert obj.resource_url == "https://example.com/v1/hyperlinked/1/"
+    assert obj.url == "/hyperlinked/1/"
+
+
 def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
     """Only a field's own annotation must resolve when the field is read."""
 
@@ -2410,6 +2472,29 @@ def test_json_object_rejects_options_that_name_no_field(
 
     with pytest.raises(ValueError, match=match):
         json_object(**options)(Thing)
+
+
+def test_json_object_rejects_fields_that_share_a_json_key() -> None:
+    """Two attributes backed by one JSON key are rejected."""
+
+    class Alias(JSONObject):
+        """Model mapping a second attribute to the key of the first."""
+
+        class_url = "/aliases/"
+
+        id: int
+        name: str
+        label: str
+
+    class Renamed(User):
+        """Subclass mapping a new attribute to an inherited key."""
+
+        title: str
+
+    with pytest.raises(ValueError, match=r"Alias\.name and Alias\.label"):
+        json_object(field_map={"label": "name"})(Alias)
+    with pytest.raises(ValueError, match=r"Renamed\.name and Renamed\.title"):
+        json_object(field_map={"title": "name"})(Renamed)
 
 
 def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
