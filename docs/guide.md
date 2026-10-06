@@ -223,3 +223,6 @@ A `datetime.timedelta` field reads seconds, fixed-length ISO durations such as
 nearest microsecond, with ties rounded to even. Years and months have no fixed
 length and raise `ValueError` in `eazyrest.dateparse.parse_duration()`, even
 when their count is zero.
+
+Assigning a `datetime.timedelta` writes an ISO 8601 duration. For example,
+assigning one day and two hours sends `"P1DT2H"`.

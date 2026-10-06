@@ -60,3 +60,4 @@ newer.
 - Duration parsing accepts Django's day-and-clock form and reads Python's
   negative timedelta strings correctly. It preserves microseconds and refuses
   calendar durations with years or months.
+- A timedelta field writes an ISO 8601 duration such as `P1DT2H`.
