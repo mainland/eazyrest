@@ -81,8 +81,7 @@ When reading or assigning a field fails during conversion, eazyrest raises
 `FieldConversionError`. Its `model` and `field` attributes identify the field,
 and its `__cause__` is the converter's exception. Handlers for `TypeError` and
 `ValueError` can both catch it. Reading a Unix timestamp too large for the
-platform raises `OverflowError` or `OSError` instead, and reading an ISO 8601
-duration of too many days raises `OverflowError`.
+platform raises `OverflowError` or `OSError` instead.
 
 An enum field reads a JSON scalar as a member and writes the member's value. A
 boolean and a number name different values.
