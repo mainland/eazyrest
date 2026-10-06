@@ -1,5 +1,6 @@
 """HTTP API client primitives for eazyrest."""
 
+from collections.abc import Callable
 from http.cookiejar import CookieJar
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -155,6 +156,28 @@ class API:
         resp.raise_for_status()
         return resp
 
+    def _send(
+        self,
+        send: Callable[..., requests.Response],
+        uri: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> requests.Response:
+        """Send a request with this client's defaults and check the response.
+
+        Args:
+            send: Session method that sends the request.
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``send``.
+            **kwargs: Keyword arguments forwarded to ``send``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        kwargs.setdefault("timeout", self.timeout)
+        resp = send(urljoin(self.base_url, uri), *args, **kwargs)
+        return self._check_response(resp)
+
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``GET`` request.
 
@@ -166,9 +189,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault("timeout", self.timeout)
-        req = self.session.get(urljoin(self.base_url, uri), *args, **kwargs)
-        return self._check_response(req)
+        return self._send(self.session.get, uri, *args, **kwargs)
 
     def post(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``POST`` request.
@@ -181,9 +202,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault("timeout", self.timeout)
-        req = self.session.post(urljoin(self.base_url, uri), *args, **kwargs)
-        return self._check_response(req)
+        return self._send(self.session.post, uri, *args, **kwargs)
 
     def patch(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``PATCH`` request.
@@ -198,9 +217,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault("timeout", self.timeout)
-        req = self.session.patch(urljoin(self.base_url, uri), *args, **kwargs)
-        return self._check_response(req)
+        return self._send(self.session.patch, uri, *args, **kwargs)
 
     def delete(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``DELETE`` request.
@@ -215,6 +232,4 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault("timeout", self.timeout)
-        req = self.session.delete(urljoin(self.base_url, uri), *args, **kwargs)
-        return self._check_response(req)
+        return self._send(self.session.delete, uri, *args, **kwargs)
