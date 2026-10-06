@@ -1,4 +1,11 @@
-"""A default in the class body is refused."""
+"""A class that cannot hold fields, or declares a default, is refused.
+
+``@json_object`` gives a ``JSONObject`` subclass its fields. A class that is
+not one would build and then fail with a ``TypeError`` about arguments and with
+bare ``AttributeError`` for each field. A default in the class body is never
+applied, so the field would raise ``AttributeError`` when the JSON lacks it,
+and 1.0 has no defaults.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +14,33 @@ from typing import Any, ClassVar
 import pytest
 
 from eazyrest import JSONObject, json_object
+
+
+class Plain:
+    """A class that forgot to derive from ``JSONObject``."""
+
+    id: int
+    name: str
+
+
+def test_a_class_that_is_no_jsonobject_is_refused() -> None:
+    """The error names the class and ``JSONObject``."""
+    with pytest.raises(TypeError, match=r"Plain .*JSONObject") as caught:
+        json_object(Plain)  # type: ignore[type-var]
+    assert not isinstance(caught.value, AttributeError)
+
+
+def test_a_class_that_is_no_jsonobject_is_refused_with_options() -> None:
+    """The decorator with arguments refuses it too."""
+    with pytest.raises(TypeError, match=r"Plain .*JSONObject"):
+        json_object(pk="id")(Plain)  # type: ignore[type-var]
+
+
+def test_an_object_that_is_no_class_is_refused() -> None:
+    """A value that is no class is named by its representation."""
+    with pytest.raises(TypeError, match="JSONObject"):
+        json_object(7)  # type: ignore[call-overload]
+
 
 DEFAULTS: dict[str, Any] = {
     "a string": "anonymous",

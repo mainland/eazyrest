@@ -87,3 +87,5 @@ newer.
   `TypeError`. Existing model pickles no longer load. Pass the object's key or
   JSON to a process pool or cache. Build another object with
   `Model(json=obj.json, api=api)` or read it from the server.
+- Pass decorator options such as `pk=` by keyword. Pass the constructor's
+  `json=`, `api=`, and `write_mode=` by keyword as well.

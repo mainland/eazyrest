@@ -1165,6 +1165,8 @@ def _check_options(
 @overload
 def json_object(
     cls: type[T],
+    /,
+    *,
     pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
@@ -1174,6 +1176,8 @@ def json_object(
 @overload
 def json_object(
     cls: None = None,
+    /,
+    *,
     pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
@@ -1182,6 +1186,8 @@ def json_object(
 
 def json_object(
     cls: type[T] | None = None,
+    /,
+    *,
     pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
@@ -1272,6 +1278,12 @@ def json_object(
 
     def wrap(cls: type[T]) -> type[T]:
         """Restore field declarations if a model fails validation."""
+        if not lenient_issubclass(cls, JSONObject):
+            raise TypeError(
+                f"{getattr(cls, '__name__', repr(cls))} is not a JSONObject "
+                "subclass, so @json_object cannot give it fields. Derive it "
+                "from JSONObject"
+            )
         original = vars(cls).copy()
         try:
             return install(cls)
@@ -1656,6 +1668,7 @@ class JSONObject:
     # pylint: disable=redefined-outer-name
     def __init__(
         self,
+        *,
         json: Mapping[str, Any] | None = None,
         api: API | None = None,
         write_mode: WriteMode | None = None,
