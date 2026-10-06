@@ -1658,3 +1658,94 @@ def test_embedded_related_object_does_not_share_parent_json() -> None:
     task = Task(json={"id": 1, "userId": {"id": 2, "name": "Ada"}})
     task.owner.name = "Grace"
     assert task.json["userId"] == {"id": 2, "name": "Ada"}
+
+
+def test_reserved_field_name_is_rejected() -> None:
+    """A field must not replace a ``JSONObject`` attribute such as ``url``."""
+    with pytest.raises(ValueError, match="field_map"):
+
+        @json_object
+        class Hyperlinked(JSONObject):
+            """Model with a field that would replace ``JSONObject.url``."""
+
+            class_url = "/hyperlinked/"
+
+            id: int
+            url: str
+
+
+def test_reserved_json_key_can_be_mapped_to_another_attribute() -> None:
+    """A reserved JSON key is usable through ``field_map``."""
+
+    @json_object(field_map={"resource_url": "url"})
+    class Hyperlinked(JSONObject):
+        """Model that maps the ``url`` JSON key to another attribute."""
+
+        class_url = "/hyperlinked/"
+
+        id: int
+        resource_url: str
+
+    obj = Hyperlinked(
+        json={"id": 1, "url": "https://example.com/v1/hyperlinked/1/"}
+    )
+
+    assert obj.resource_url == "https://example.com/v1/hyperlinked/1/"
+    assert obj.url == "/hyperlinked/1/"
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"pk": "uid"}, "pk='uid'"),
+        ({"pk": "name", "exclude": {"name"}}, "pk='name'"),
+        ({"field_map": {"emial": "emailAddress"}}, "'emial'"),
+        ({"field_map": {"label": "Label"}}, "'label'"),
+        ({"exclude": {"dispaly"}}, "'dispaly'"),  # codespell:ignore dispaly
+    ],
+)
+def test_json_object_rejects_options_that_name_no_field(
+    options: dict[str, Any], match: str
+) -> None:
+    """A misspelled option is an error, not silently ignored.
+
+    Args:
+        options: Keyword arguments to ``json_object()``, one of which names no
+            field.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+
+    class Thing(JSONObject):
+        """Model whose decoration fails."""
+
+        class_url = "/things/"
+        label: ClassVar[str] = "Thing"
+
+        id: int
+        name: str
+
+    with pytest.raises(ValueError, match=match):
+        json_object(**options)(Thing)
+
+
+def test_json_object_rejects_fields_that_share_a_json_key() -> None:
+    """Two attributes backed by one JSON key are rejected."""
+
+    class Alias(JSONObject):
+        """Model mapping a second attribute to the key of the first."""
+
+        class_url = "/aliases/"
+
+        id: int
+        name: str
+        label: str
+
+    class Renamed(User):
+        """Subclass mapping a new attribute to an inherited key."""
+
+        title: str
+
+    with pytest.raises(ValueError, match=r"Alias\.name and Alias\.label"):
+        json_object(field_map={"label": "name"})(Alias)
+    with pytest.raises(ValueError, match=r"Renamed\.name and Renamed\.title"):
+        json_object(field_map={"title": "name"})(Renamed)

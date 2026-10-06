@@ -351,3 +351,21 @@ class TimestampObject(JSONObject):
             return value.timestamp()
         return super().to_json(value, ty)
 ```
+
+## Declaring model fields
+
+Decorate a subclass of `JSONObject` and declare its fields with annotations. A
+class-body default such as `name: str = "guest"` raises `TypeError`. A
+`ClassVar` or an attribute named in `exclude=` may have a value in the class
+body.
+
+Use `field_map={"resource_url": "url"}` to read the JSON key `url` through the
+field `resource_url`. The name `url` on the model already computes the object
+URL. The decorator refuses a field that replaces a model attribute. Two fields
+that read the same JSON key would cache separate values, so the decorator
+refuses those too.
+
+Pass decorator options by keyword. An explicit `pk=` identifies a declared
+field or the inherited primary key. Each name in `field_map=` identifies a
+field declared on the class, and each name in `exclude=` identifies a direct
+annotation.
