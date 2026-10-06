@@ -470,10 +470,8 @@ class JSONObject:
                 json=arg, api=self._api_override, write_mode=self.write_mode
             )
         else:
-            assert issubclass(ty, JSONObject)
-            kwargs = {ty._pk_json_field: arg}  # pylint: disable=protected-access
             return ty(
-                api=self._api_override, write_mode=self.write_mode, **kwargs
+                pk=arg, api=self._api_override, write_mode=self.write_mode
             )
 
     def from_json(self, value: Any, ty: type[Any]) -> Any:
@@ -529,11 +527,7 @@ class JSONObject:
         ty_args = typing.get_args(ty)
 
         if lenient_issubclass(ty, JSONObject):
-            # If value is an int, assume it is a primary key already
-            if isinstance(value, int):
-                return value
-            else:
-                return value.pk
+            return value.pk if isinstance(value, JSONObject) else value
         elif ty is datetime.datetime:
             return value.timestamp()
         elif ty is datetime.timedelta:

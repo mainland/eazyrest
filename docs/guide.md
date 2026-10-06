@@ -101,3 +101,7 @@ changes in one PATCH. `obj.refresh()` discards them. Set
 `API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to send
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.
+
+A single related field reads a key using the related model's declared primary
+key, even when that field has a different JSON name. Assign the key or a
+related object to send the key on the next update.
