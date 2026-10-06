@@ -1,0 +1,718 @@
+"""Every object that a query reaches uses the query's API.
+
+An object that a query builds, and each object that a relation, an embedded
+object, a prefetch, or a bulk hook reaches from it, sends its requests through
+one API: the ``api=`` that the query was given, or else the API registered for
+the class that the query reads. A relation between classes that are registered
+on different APIs is refused before any request. An object that a caller gives
+another API than its parent's is no error, and each request goes through the
+client of the object that sends it.
+
+Each test runs the entry points of the rule over models that are registered on
+one API, on two, and on none, with and without ``api=`` and
+``request_options=``. Every API has its own origin, its own mounted adapter,
+and its own ``Authorization`` header, and the log records which adapter
+received each request.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import unquote
+
+import pytest
+import requests_mock
+
+from eazyrest import API, JSONObject, UsageError, json_object
+from eazyrest._models import _api_registry
+
+THING = {"id": 1, "name": "a", "owner": 5, "owners": [5, 6]}
+QUERY_HEADER = {"headers": {"X-Query": "q"}}
+HOOK = {"mode": "plain"}
+
+
+@dataclass
+class Request:
+    """A request that an adapter received."""
+
+    adapter: str
+    method: str
+    path: str
+    auth: str | None
+    query_header: str | None
+    phase: str
+
+
+@dataclass
+class World:
+    """The APIs of a test and the requests that they received."""
+
+    log: list[Request] = field(default_factory=list)
+    phase: str = "query"
+    apis: dict[str, API] = field(default_factory=dict)
+
+    def make(self, name: str) -> API:
+        """Return an API on its own origin whose requests are logged.
+
+        Args:
+            name: Name of the API, which its credential carries.
+
+        Returns:
+            The API.
+        """
+        api = API(f"https://{name.lower()}.test/")
+        api.session.headers["Authorization"] = f"Bearer {name}"
+        adapter = requests_mock.Adapter()
+        adapter.register_uri(
+            requests_mock.ANY, requests_mock.ANY, json=self._answer(name)
+        )
+        api.session.mount("https://", adapter)
+        self.apis[name] = api
+        return api
+
+    def _answer(self, name: str) -> Callable[[Any, Any], Any]:
+        """Return the answer of the server behind the API called ``name``."""
+
+        def answer(request: Any, context: Any) -> Any:
+            self.log.append(
+                Request(
+                    name,
+                    request.method,
+                    request.path,
+                    request.headers.get("Authorization"),
+                    request.headers.get("X-Query"),
+                    self.phase,
+                )
+            )
+            home = f"https://{request.hostname}"
+            path, query = request.path.rstrip("/"), request.query
+            if path.startswith("/owners"):
+                if path == "/owners":
+                    return [owner_json(i) for i in ids_of(query)]
+                return owner_json(int(path.rsplit("/", 1)[1]))
+            if path.startswith("/orgs"):
+                if path == "/orgs":
+                    return [{"id": i, "title": "t"} for i in ids_of(query)]
+                return {"id": int(path.rsplit("/", 1)[1]), "title": "t"}
+            if request.method == "POST":
+                return dict(THING, id=2, name="n")
+            if path != "/things":
+                return dict(THING, id=int(path.rsplit("/", 1)[1]))
+            if "name=zzz" in query:
+                return {"results": [], "next": None}
+            if "page=2" in query:
+                return {"results": [dict(THING, id=3)], "next": None}
+            if query and "page" not in query:
+                return {"results": [THING], "next": None}
+            return {"results": [THING], "next": f"{home}/things/?page=2"}
+
+        return answer
+
+    def reached(self) -> set[str]:
+        """Return the names of the APIs that received a request."""
+        return {request.adapter for request in self.log}
+
+
+def owner_json(pk: int) -> dict[str, Any]:
+    """Return the JSON of the owner with key ``pk``."""
+    return {"id": pk, "label": f"o{pk}", "org": 9}
+
+
+def ids_of(query: str) -> list[int]:
+    """Return the keys that a query string asks for with ``id__in``."""
+    for part in query.split("&"):
+        if part.startswith("id__in="):
+            return [int(x) for x in unquote(part[7:]).split(",") if x]
+    return []
+
+
+@json_object
+class Org(JSONObject):
+    """The model at the end of the chain, with a plain bulk lookup."""
+
+    class_url = "/orgs/"
+    id: int
+    title: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Any, **kwargs: Any
+    ) -> dict[Any, Org]:
+        """Read the orgs with the client that the query gave."""
+        return {o.pk: o for o in cls.filter(api=api, id__in=sorted(pks))}
+
+
+@json_object
+class Owner(JSONObject):
+    """A model whose bulk lookup passes its ``api`` on, as the guide says."""
+
+    class_url = "/owners/"
+    id: int
+    label: str
+    org: Org
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Any, **kwargs: Any
+    ) -> dict[Any, Owner]:
+        """Read the owners, and prefetch or read their orgs as set."""
+        prefetch = "org" if HOOK["mode"] == "prefetch" else None
+        owners = list(
+            cls.filter(api=api, id__in=sorted(pks), prefetch=prefetch)
+        )
+        if HOOK["mode"] == "read":
+            for owner in owners:
+                _ = owner.org.title
+        return {owner.pk: owner for owner in owners}
+
+
+@json_object(write_only={"boss"})
+class Thing(JSONObject):
+    """The root of the graph."""
+
+    class_url = "/things/"
+    id: int
+    name: str
+    owner: Owner
+    owners: list[Owner]
+    boss: Owner
+
+
+@pytest.fixture
+def world() -> World:
+    """Return a world with the APIs A, B, and C, and G for ``api=``."""
+    HOOK["mode"] = "plain"
+    made = World()
+    for name in "ABCG":
+        made.make(name)
+    return made
+
+
+def register(
+    monkeypatch: pytest.MonkeyPatch,
+    thing: API | None,
+    owner: API | None,
+    org: API | None,
+) -> None:
+    """Register the three models on the given APIs, and none for ``None``."""
+    for model, api in ((Thing, thing), (Owner, owner), (Org, org)):
+        monkeypatch.delitem(_api_registry, model, raising=False)
+        if api is not None:
+            monkeypatch.setitem(_api_registry, model, api)
+
+
+def use(world: World, thing: Thing) -> None:
+    """Send every later request of an object and of the objects it relates."""
+    world.phase = "after"
+    thing.refresh()
+    owner = thing.owner
+    owner.refresh()
+    owner.label = "x"
+    owner.save()
+    org = owner.org
+    org.title = "y"
+    org.save()
+    org.refresh()
+    for other in thing.owners:
+        other.refresh()
+        other.org.refresh()
+    thing.name = "z"
+    thing.save()
+    thing.save(full=True)
+    Thing(json=thing.json, api=thing._api_override).refresh()
+    thing.set_write_mode("eager")
+    thing.name = "y"
+    thing.delete()
+
+
+def pages(**kwargs: Any) -> list[Thing]:
+    """Return the objects of two pages, which are read before any is used."""
+    page = Thing.get_page(**kwargs)
+    following = page.next_page()
+    assert following is not None
+    return [*page.items, *following.items]
+
+
+# Each entry point takes the keyword arguments of the query, which are ``api=``
+# when one is given, and returns the root objects that it builds. The flag says
+# whether the entry point sends ``request_options=``.
+ENTRY_POINTS: dict[str, tuple[bool, Callable[..., list[Thing]]]] = {
+    "filter()": (False, lambda **kw: list(Thing.filter(**kw))),
+    "all()": (False, lambda **kw: list(Thing.all(**kw))),
+    "get()": (False, lambda **kw: [Thing.get(id=1, **kw)]),
+    "get_page() and next_page()": (False, pages),
+    "create()": (False, lambda **kw: [Thing.create(name="n", **kw)]),
+    "get_or_create() that finds": (
+        False,
+        lambda **kw: [Thing.get_or_create(name="a", **kw)[0]],
+    ),
+    "get_or_create() that creates": (
+        False,
+        lambda **kw: [Thing.get_or_create(name="zzz", **kw)[0]],
+    ),
+    "Thing(id=1)": (False, lambda **kw: [Thing(id=1, **kw)]),
+    "filter(prefetch=to-one)": (
+        False,
+        lambda **kw: list(Thing.filter(prefetch="owner", **kw)),
+    ),
+    "filter(prefetch=both)": (
+        False,
+        lambda **kw: list(Thing.filter(prefetch=["owner", "owners"], **kw)),
+    ),
+    "all(prefetch=to-many)": (
+        False,
+        lambda **kw: list(Thing.all(prefetch="owners", **kw)),
+    ),
+    "get_page(prefetch=) and next_page()": (
+        False,
+        lambda **kw: pages(prefetch="owner", **kw),
+    ),
+    "filter(request_options=)": (
+        True,
+        lambda **kw: list(Thing.filter(request_options=QUERY_HEADER, **kw)),
+    ),
+    "filter(prefetch=, request_options=)": (
+        True,
+        lambda **kw: list(
+            Thing.filter(
+                prefetch=["owner", "owners"],
+                request_options=QUERY_HEADER,
+                **kw,
+            )
+        ),
+    ),
+    "get_page(prefetch=, request_options=)": (
+        True,
+        lambda **kw: pages(
+            prefetch="owner", request_options=QUERY_HEADER, **kw
+        ),
+    ),
+    "get_or_create(request_options=)": (
+        True,
+        lambda **kw: [
+            Thing.get_or_create(
+                name="zzz", request_options=QUERY_HEADER, **kw
+            )[0]
+        ],
+    ),
+    "create(request_options=)": (
+        True,
+        lambda **kw: [
+            Thing.create(name="n", request_options=QUERY_HEADER, **kw)
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("hook", ["plain", "prefetch", "read"])
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_models_on_one_api_send_every_request_through_the_graph_api(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    given: bool,
+    hook: str,
+) -> None:
+    """The registered API, or the given one, sends every request of a graph.
+
+    Args:
+        entry: The entry point, which builds the root of the graph.
+        given: Whether the query is given ``api=``.
+        hook: What the bulk hook of ``Owner`` does besides reading owners.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+    HOOK["mode"] = hook
+    sends_options, action = ENTRY_POINTS[entry]
+    expected = "G" if given else "A"
+
+    objects = action(**({"api": world.apis["G"]} if given else {}))
+    for thing in objects:
+        use(world, thing)
+
+    assert objects
+    assert world.log
+    assert world.reached() == {expected}
+    for request in world.log:
+        assert request.auth == f"Bearer {expected}"
+        if request.phase == "after":
+            assert request.query_header is None
+        elif sends_options:
+            assert request.query_header == "q"
+
+
+RELATION_READS: dict[str, Callable[[Any], Any]] = {
+    "a key": lambda thing: thing.owner,
+    "a collection of keys": lambda thing: thing.owners,
+}
+
+
+@pytest.mark.parametrize("read", RELATION_READS)
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_relation_across_apis_is_refused_when_it_is_read(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    read: str,
+    given: bool,
+) -> None:
+    """A relation to a class on another API raises before any request.
+
+    Args:
+        read: How the relation is read.
+        given: Whether the object is built with ``api=``.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    own = world.apis["G"] if given else None
+    thing = Thing(json=dict(THING), api=own)
+
+    with pytest.raises(UsageError, match="different APIs"):
+        RELATION_READS[read](thing)
+
+    assert world.log == []
+
+
+@pytest.mark.parametrize("read", RELATION_READS)
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_relation_across_apis_is_refused_before_the_object_loads(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    read: str,
+    given: bool,
+) -> None:
+    """A relation read of an object not loaded yet sends no request.
+
+    Args:
+        read: How the relation is read.
+        given: Whether the object is built with ``api=``.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    own = world.apis["G"] if given else None
+    thing = Thing(id=1, api=own)
+
+    with pytest.raises(UsageError, match="different APIs"):
+        RELATION_READS[read](thing)
+
+    assert world.log == []
+
+
+def test_relation_across_apis_is_refused_before_a_partial_object_loads(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relation that a partial payload lacks is refused before it loads."""
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    thing = Thing(id=1)
+    thing.update_from_json({"id": 1, "name": "a"})
+
+    with pytest.raises(UsageError, match="different APIs"):
+        _ = thing.owner
+
+    assert world.log == []
+
+
+@json_object
+class Pending(JSONObject):
+    """A model with a relation to a class that is not defined."""
+
+    class_url = "/things/"
+    id: int
+    owner: NotDefinedYet  # type: ignore[name-defined]  # noqa: F821
+
+
+def test_a_relation_that_does_not_resolve_raises_before_the_load(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relation whose type is not defined yet sends no request."""
+    monkeypatch.setitem(_api_registry, Pending, world.apis["A"])
+    pending = Pending(id=1)
+
+    with pytest.raises(NameError):
+        _ = pending.owner
+
+    assert world.log == []
+
+
+@json_object
+class Plain(JSONObject):
+    """A model with a plain field whose class is not defined."""
+
+    class_url = "/things/"
+    id: int
+    name: NotDefinedYet  # type: ignore[name-defined]  # noqa: F821
+
+
+def test_a_field_that_does_not_resolve_raises_before_the_load(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A field whose type is not defined yet sends no request."""
+    monkeypatch.setitem(_api_registry, Plain, world.apis["A"])
+    plain = Plain(id=1)
+
+    with pytest.raises(NameError):
+        _ = plain.name
+
+    assert world.log == []
+
+
+def test_embedded_relation_across_apis_is_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An embedded related object is a relation too."""
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    thing = Thing(json=dict(THING, owner=owner_json(5)))
+
+    with pytest.raises(UsageError, match="different APIs"):
+        _ = thing.owner
+
+    assert world.log == []
+
+
+def test_relation_across_apis_is_refused_after_update_from_json(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A payload that names a related object reads it as any relation is."""
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    thing = Thing(id=1)
+    thing.update_from_json(dict(THING))
+
+    with pytest.raises(UsageError, match="different APIs"):
+        _ = thing.owner
+
+    assert world.log == []
+
+
+PREFETCHING_QUERIES: dict[str, Callable[..., Any]] = {
+    "filter()": lambda **kw: Thing.filter(prefetch="owner", **kw),
+    "all()": lambda **kw: Thing.all(prefetch="owner", **kw),
+    "get()": lambda **kw: Thing.get(id=1, prefetch="owner", **kw),
+    "get_page()": lambda **kw: Thing.get_page(prefetch="owner", **kw),
+    "a to-many relation": lambda **kw: Thing.filter(prefetch="owners", **kw),
+}
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_models_on_no_api_use_the_given_one(
+    world: World, monkeypatch: pytest.MonkeyPatch, given: bool
+) -> None:
+    """A class with no registered API agrees with any, if ``api=`` is given.
+
+    Args:
+        given: Whether the query is given ``api=``. Without it, the root has no
+            API and the query is refused.
+    """
+    register(monkeypatch, None, None, None)
+    if not given:
+        with pytest.raises(UsageError, match="No API registered for Thing"):
+            Thing.filter()
+        with pytest.raises(UsageError, match="No API registered for Owner"):
+            Thing.filter(prefetch="owner")
+        assert world.log == []
+        return
+
+    for query in (
+        Thing.filter(prefetch=["owner", "owners"], api=world.apis["G"]),
+        Thing.all(api=world.apis["G"]),
+    ):
+        for thing in list(query):
+            use(world, thing)
+
+    assert world.reached() == {"G"}
+
+
+def test_related_models_without_an_api_are_refused_without_api_given(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prefetch has no client for a class that has no API of its own."""
+    register(monkeypatch, world.apis["A"], None, None)
+
+    with pytest.raises(UsageError, match="No API registered for Owner"):
+        Thing.filter(prefetch="owner")
+
+    assert world.log == []
+
+
+def test_related_models_without_an_api_use_the_registered_root_with_api_given(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The given API serves the related models that have none."""
+    register(monkeypatch, world.apis["A"], None, None)
+
+    thing = next(Thing.filter(prefetch="owner", api=world.apis["G"]))
+    use(world, thing)
+
+    assert world.reached() == {"G"}
+
+
+def other_api(world: World) -> API:
+    """Return an API that no model is registered on."""
+    return world.apis["C"]
+
+
+ASSIGNMENTS: dict[str, Callable[[Thing, Owner], None]] = {
+    "a related object": lambda thing, owner: setattr(thing, "owner", owner),
+    "a collection of them": lambda thing, owner: setattr(
+        thing, "owners", [Owner(id=7, api=thing._api_override), owner]
+    ),
+    "a write-only related object": lambda thing, owner: setattr(
+        thing, "boss", owner
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("parent_api", "owner_api"),
+    [(None, None), ("G", "G"), ("G", None), (None, "G")],
+    ids=[
+        "both registered",
+        "both given",
+        "parent given, owner registered",
+        "owner given, parent registered",
+    ],
+)
+@pytest.mark.parametrize("field", ["owner", "boss"])
+def test_a_constructor_takes_a_related_object_of_another_api(
+    world: World,
+    field: str,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_api: str | None,
+    owner_api: str | None,
+) -> None:
+    """A field given to the constructor sends only the parent's requests.
+
+    Args:
+        parent_api: The ``api=`` of the parent, or ``None`` for none.
+        owner_api: The ``api=`` of the related object, or ``None`` for none.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+    apis = world.apis
+    owner = Owner(id=6, api=apis[owner_api] if owner_api else None)
+    api = apis[parent_api] if parent_api else None
+
+    # The name is assigned first, and loads the object.
+    given: dict[str, Any] = {field: owner}
+    thing = Thing(id=1, api=api, name="x", **given)
+
+    assert thing.pk == 1
+    assert world.reached() <= {parent_api or "A"}
+
+
+CREATIONS: dict[str, Callable[..., Any]] = {
+    "create()": lambda owner, **kw: Thing.create(name="n", owner=owner, **kw),
+    "create(), write-only": lambda owner, **kw: Thing.create(
+        name="n", boss=owner, **kw
+    ),
+    "create(fields=)": lambda owner, **kw: Thing.create(
+        fields={"name": "n", "owners": [owner]}, **kw
+    ),
+    "get_or_create() lookup": lambda owner, **kw: Thing.get_or_create(
+        owner=owner, **kw
+    ),
+    "get_or_create() defaults": lambda owner, **kw: Thing.get_or_create(
+        name="zzz", defaults={"owner": owner}, **kw
+    ),
+}
+
+
+def test_a_view_of_the_parents_api_is_the_same_api(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request-scoped view of an API is that API, for a related object."""
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+    view = world.apis["G"]._scoped(QUERY_HEADER)
+    thing = Thing(json=dict(THING), api=world.apis["G"])
+
+    thing.owner = Owner(id=6, api=view)
+
+    assert thing.owner.pk == 6
+
+
+@json_object
+class Member(JSONObject):
+    """A model whose bulk lookup builds its objects with a client it picks."""
+
+    class_url = "/owners/"
+    id: int
+    label: str
+    org: Org
+
+
+@json_object(field_map={"member": "owner"})
+class Task(JSONObject):
+    """A model that prefetches its member."""
+
+    class_url = "/things/"
+    id: int
+    member: Member
+
+
+QUERIES: dict[str, Callable[..., Any]] = {
+    "filter()": lambda **kw: Thing.filter(**kw),
+    "all()": lambda **kw: Thing.all(**kw),
+    "get()": lambda **kw: Thing.get(id=1, **kw),
+    "get_page()": lambda **kw: Thing.get_page(**kw),
+    "create()": lambda **kw: Thing.create(name="n", **kw),
+    "get_or_create()": lambda **kw: Thing.get_or_create(name="a", **kw),
+}
+
+
+@pytest.mark.parametrize("query", QUERIES)
+def test_a_query_refuses_a_client_that_is_no_api_before_any_request(
+    world: World, monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    """Only an API, or a view of one, can send a query's requests.
+
+    Args:
+        query: The query method that is given the client.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+
+    with pytest.raises(TypeError, match="only through an API"):
+        QUERIES[query](api=object())
+
+    assert world.log == []
+
+
+def test_absolute_url_is_refused_when_a_subclass_overrides_url(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal does not depend on how ``url`` is computed."""
+
+    class Fixed(Thing):
+        """A model whose URL is not built from its API."""
+
+        @property
+        def url(self) -> str:
+            """Return a URL that reads no API."""
+            return "/fixed/1/"
+
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+    fixed = Fixed(id=1)
+    monkeypatch.setattr(Fixed, "api", other_api(world), raising=False)
+
+    with pytest.raises(UsageError, match=r"register_api"):
+        _ = fixed.absolute_url
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: Thing.create(name=object()),
+        lambda: Thing.get_or_create(name=object()),
+    ],
+    ids=["create()", "get_or_create()"],
+)
+def test_a_missing_api_is_refused_before_a_refused_field_value(
+    world: World, monkeypatch: pytest.MonkeyPatch, call: Callable[[], Any]
+) -> None:
+    """The class's API is chosen before the fields are encoded.
+
+    Args:
+        call: A creating call whose field value is refused.
+    """
+    register(monkeypatch, None, None, None)
+
+    with pytest.raises(UsageError, match="No API registered for Thing"):
+        call()
+
+    assert world.log == []
