@@ -17,6 +17,12 @@ class User(JSONObject):
     name: str
 ```
 
+A decorated subclass keeps the fields and primary key of its base. Set `pk=` on
+the subclass to choose another key. The former key then behaves as an ordinary
+field on instances of the subclass. A model can inherit from a chain of
+decorated classes and from undecorated mixins. A class that inherits from two
+independent decorated models raises `TypeError` at its definition.
+
 The decorator also accepts options for common API naming differences:
 
 ```python

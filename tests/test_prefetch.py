@@ -150,7 +150,8 @@ def test_unresolved_key_is_checked_before_the_parent_request(
 ) -> None:
     """A later definition allows the same parent query to be retried."""
     late: Any = json_object(
-        type("Late", (Member,), {"__annotations__": {"id": "LaterKey"}})
+        type("Late", (Member,), {"__annotations__": {"id": "LaterKey"}}),
+        pk="id",
     )
     parent: Any = json_object(
         type(

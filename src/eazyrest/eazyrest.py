@@ -1219,6 +1219,11 @@ def json_object(
     descriptors, enabling lazy conversion between JSON payload values and typed
     Python values.
 
+    Fields declared on a decorated base class remain fields of a decorated
+    subclass. An attribute annotated with ``ClassVar``, such as
+    ``class_url: ClassVar[str] = "/users/"``, is a class attribute rather than
+    a field.
+
     Args:
         cls: Class being decorated when used as ``@json_object``.
         pk: Name of the primary-key field in the class.
@@ -1244,7 +1249,17 @@ def json_object(
         _check_options(cls, pk, field_map, exclude)
         _check_json_keys(cls, field_map, exclude)
 
-        fields: MutableSet[str] = set()
+        fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
+        inherited_pk: JSONProperty | None = getattr(cls, "_pk", None)
+        if pk is not None:
+            pk_field = pk
+        elif inherited_pk is not None:
+            # A subclass keeps its primary key, also when it redeclares the
+            # field, rather than switching to a new field named id.
+            pk_field = inherited_pk.field
+        else:
+            pk_field = "id"
+
         defaulted: list[str] = []
         for field, annotation in _annotations(cls).items():
             if field in exclude or _is_class_var(annotation):
@@ -1264,7 +1279,7 @@ def json_object(
                 field_map.get(field, field),
                 field,
                 annotation,
-                is_primary_key=field == ("id" if pk is None else pk),
+                is_primary_key=field == pk_field,
             )
             with contextlib.suppress(NameError, AttributeError):
                 _ = prop.ty
@@ -1272,7 +1287,7 @@ def json_object(
             fields.add(field)
 
         # pylint: disable=protected-access
-        cls._json_fields = fields
+        cls._json_fields = frozenset(fields)
 
         if defaulted:
             raise TypeError(
@@ -1430,7 +1445,11 @@ class JSONProperty:
     """Name of JSON field corresponding to this property."""
 
     is_primary_key: bool = False
-    """Is this a primary key?"""
+    """Whether this property is the primary key of the class that owns it.
+
+    A subclass can choose another key, so this does not say whether the
+    property is the key of an instance of a subclass.
+    """
 
     def __init__(
         self,
@@ -1461,6 +1480,22 @@ class JSONProperty:
         if self.is_primary_key:
             cls._pk = self
             cls._pk_json_field = json_field
+
+    def _is_key_of(self, obj: JSONObject) -> bool:
+        """Return whether this property is the primary key of ``obj``.
+
+        A subclass can choose another field as its key, so a property that is
+        its own class's key need not be the key of an instance of a subclass.
+
+        Args:
+            obj: Instance of the class that owns this property, or of a
+                subclass.
+
+        Returns:
+            Whether this property is the primary key of ``obj``'s class.
+        """
+        # A model without a key field has none.
+        return getattr(type(obj), "_pk", None) is self
 
     @cached_property
     def ty(self) -> Any:
@@ -1513,7 +1548,7 @@ class JSONProperty:
         if obj is None:
             return self
 
-        if self.is_primary_key and obj._json is None:
+        if self._is_key_of(obj) and obj._json is None:
             return getattr(obj, "_pk_value", None)
         elif (raw := obj._json_having(self.json_field)) is _MISSING:
             raise AttributeError
@@ -1559,7 +1594,7 @@ class JSONProperty:
         Raises:
             AttributeError: If the backing JSON does not contain this field.
         """
-        if self.is_primary_key and obj._json is None:
+        if self._is_key_of(obj) and obj._json is None:
             obj._pk_value = value
             return
         self._apply_assignment(obj, value, self._encode_assignment(obj, value))
@@ -1687,9 +1722,24 @@ class JSONObject:
     """Whether ``_json`` holds only some of the object's fields."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Refuse a class attribute that shadows the API descriptor."""
+        """Check the API descriptor and the chain of decorated bases."""
         super().__init_subclass__(**kwargs)
         _check_api_attribute(cls, TypeError)
+
+        # A decorated class records its fields in its own namespace.
+        decorated = [
+            base for base in cls.__mro__[1:] if "_json_fields" in vars(base)
+        ]
+        # In a single chain, the MRO lists each decorated ancestor before the
+        # decorated ancestors it inherits from.
+        for derived, base in itertools.pairwise(decorated):
+            if not issubclass(derived, base):
+                raise TypeError(
+                    f"{cls.__name__} inherits fields from both "
+                    f"{derived.__name__} and {base.__name__}, which are not "
+                    "subclasses of one another. Declare the shared fields on "
+                    "one decorated base class instead."
+                )
 
     # pylint: disable=redefined-outer-name
     def __init__(
@@ -1756,7 +1806,7 @@ class JSONObject:
                 primary if name == "pk" else getattr(type(self), name, None)
             )
             if isinstance(descriptor, JSONProperty):
-                if descriptor.is_primary_key and self._json is None:
+                if descriptor is primary and self._json is None:
                     self._pk_value = value
                     continue
                 encoded = descriptor._encode_assignment(self, value)
@@ -2227,11 +2277,8 @@ class JSONObject:
     @property
     def pk(self) -> Any:
         """Return this object's primary key value."""
-        # If the primary key is another JSON object, return its primary key.
-        if isinstance(self._pk, JSONObject):
-            return self._pk.pk
-        else:
-            return self._pk
+        value = type(self)._pk.__get__(self, type(self))
+        return value.pk if isinstance(value, JSONObject) else value
 
     @pk.setter
     def pk(self, value: Any) -> None:

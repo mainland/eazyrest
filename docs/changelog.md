@@ -92,3 +92,5 @@ newer.
 - A field that would replace a model attribute, an option that names no
   applicable field, or two fields with one JSON key raise `ValueError`. A field
   default in the class body raises `TypeError`.
+- A decorated subclass keeps its inherited fields and primary key. Classes that
+  inherit from separate decorated models raise `TypeError`.
