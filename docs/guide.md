@@ -10,6 +10,11 @@ lazy_user = User(id=1)
 loaded_user = User(json={"id": 1, "name": "Ada"})
 ```
 
+An object constructed with `json=` copies the mapping's entries. Later edits to
+a nested dict or list stay with the caller. The copy preserves shared
+references within the entries. Other Python values use their own
+`copy.deepcopy()` behavior.
+
 Reading the primary key of a related object needs no request. Reading another
 field can fetch its details. Assign keys or related objects to update a
 relation.
