@@ -604,7 +604,27 @@ class _Query:
         api: Client | None,
         options: Mapping[str, Any] | None = None,
     ) -> _Query:
-        """Select an explicit client or the model's registered API."""
+        """Choose the client of a query, which is the API of its whole graph.
+
+        Every object that the query builds, and every related object, a
+        prefetch, or a bulk hook reaches from one, uses this API: the ``api=``
+        that the query was given, or else the API registered for ``model``.
+
+        Args:
+            model: The class that the query reads or creates.
+            api: The ``api=`` that the query was given, if any.
+            options: Request options that the query's own requests send.
+
+        Returns:
+            The query, whose client is the chosen API with ``options``.
+
+        Raises:
+            TypeError: If ``api`` is neither an ``API`` nor a scoped view of
+                one.
+            UsageError: If a class in the MRO of ``model`` had ``api``
+                assigned, or no ``api=`` is given and no API is registered for
+                ``model``.
+        """
         # A class's api can be assigned after the class is defined, and the
         # request must not be sent with it.
         _check_api_attribute(model, UsageError)
@@ -6535,7 +6555,8 @@ class JSONObject:
             json: Optional JSON payload for eager initialization. The object
                 keeps a deep copy of the mapping's entries. Other Python values
                 inside the payload follow their own copy protocol.
-            api: Optional API instance overriding the class-level API.
+            api: Optional API instance overriding the class-level API. Related
+                objects created from this object use the same override.
             write_mode: Optional write mode override. When omitted, the
                 instance inherits ``api.default_write_mode`` and otherwise
                 falls back to ``"lazy"`` when no API is bound. ``"lazy"``
@@ -9178,6 +9199,11 @@ class JSONObject:
         not query parameters. ``get_page()`` takes ``url``, and the other
         methods reserve it, so ``filter(url=...)`` raises ``TypeError``. Pass a
         parameter with one of these names in ``params``.
+
+        ``request_options`` are sent with every request of the query: the
+        collection request, the requests for later pages that the collection
+        hooks send with their ``api``, and the bulk lookups of ``prefetch``,
+        which go through the query's API. Returned objects do not keep them.
 
         Args:
             prefetch: Optional related field name or field names to bulk-load

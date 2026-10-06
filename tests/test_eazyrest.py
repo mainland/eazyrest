@@ -4837,6 +4837,111 @@ def test_params_sends_request_options_parameter(requests_mock: Any) -> None:
     }
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_query_creation_hooks_receive_the_original_api(
+    requests_mock: Any, explicit: bool
+) -> None:
+    """The POST uses the query options while creation uses the object's API."""
+    seen: list[tuple[str, object]] = []
+    registered = test_api
+    selected = API("https://tenant.example/v1/") if explicit else registered
+    argument = selected if explicit else None
+
+    class Observed(Todo):
+        @classmethod
+        def create(cls, **kwargs: Any) -> Any:
+            seen.append(("create", kwargs["api"]))
+            return super().create(**kwargs)
+
+        def merge_response(self, *args: Any, **kwargs: Any) -> Any:
+            seen.append(("merge", self.api))
+            return super().merge_response(*args, **kwargs)
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            seen.append(("constructor", self.api))
+
+    Observed.register_api(registered)
+    url = selected.resolve_url("/todos/")
+    requests_mock.get(url, json=[])
+    requests_mock.post(url, json={"id": 1})
+    obj, created = Observed.get_or_create(
+        id=1, api=argument, request_options={"timeout": 2}
+    )
+    assert created
+    assert obj.api is selected
+    assert seen == [
+        ("create", argument),
+        ("merge", selected),
+        ("constructor", selected),
+    ]
+    assert [request.timeout for request in requests_mock.request_history] == [
+        2,
+        2,
+    ]
+
+
+def test_create_keeps_transport_options_out_of_the_wire_fields(
+    requests_mock: Any,
+) -> None:
+    """A wire field can have the same name as the transport argument."""
+    post = requests_mock.post("https://example.com/v1/todos/", json={"id": 1})
+    record = Todo.create(
+        fields={"request_options": "wire"},
+        request_options={"params": {"format": "json"}, "timeout": 2},
+    )
+    assert record.id == 1
+    assert post.last_request.json() == {"request_options": "wire"}
+    assert post.last_request.qs == {"format": ["json"]}
+    assert post.last_request.timeout == 2
+
+
+def test_lookup_keeps_an_explicit_false_stream_for_the_post(
+    requests_mock: Any,
+) -> None:
+    """A lookup reads its response and the write receives its own options."""
+    seen: list[dict[str, Any]] = []
+
+    class ObservedAPI(API):
+        def post(
+            self, uri: str, *args: Any, **kwargs: Any
+        ) -> requests.Response:
+            seen.append(kwargs.copy())
+            return super().post(uri, *args, **kwargs)
+
+    client = ObservedAPI("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/todos/", json=[])
+    requests_mock.post("https://example.com/v1/todos/", json={"id": 1})
+    _, created = Todo.get_or_create(
+        id=1, api=client, request_options={"stream": False}
+    )
+    assert created
+    assert seen == [{"json": {"id": 1}, "stream": False}]
+
+
+def test_collection_hook_uses_current_header_values(
+    requests_mock: Any,
+) -> None:
+    """Each request reads the values in the query's supplied headers."""
+    headers = {"X-Trace": "first"}
+
+    class Rows(Todo):
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            headers["X-Trace"] = "second"
+            return api.get(payload["next"]).json()
+
+    requests_mock.get("https://example.com/v1/todos/", json={"next": "more/"})
+    requests_mock.get("https://example.com/v1/more/", json=[{"id": 3}])
+    assert Rows.get(request_options={"headers": headers}).id == 3
+    assert [r.headers["X-Trace"] for r in requests_mock.request_history] == [
+        "first",
+        "second",
+    ]
+
+
 def test_get_or_create_sends_reserved_names(requests_mock: Any) -> None:
     """Defaults and lookup fields keep their wire names during creation."""
     User.register_api(API(ROOT))
@@ -5073,6 +5178,33 @@ def test_delete_sends_request_options(requests_mock: Any) -> None:
     Todo(id=1).delete(request_options={"headers": {"If-Match": '"v2"'}})
 
     assert deleted.last_request.headers["If-Match"] == '"v2"'
+
+
+@pytest.mark.parametrize("method", ["save", "delete"])
+def test_object_write_sends_options(requests_mock: Any, method: str) -> None:
+    """A call's headers and query parameters reach the request."""
+    http_method = "PATCH" if method == "save" else "DELETE"
+    sent = requests_mock.register_uri(
+        http_method, "https://example.com/v1/todos/1/", status_code=204
+    )
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    todo.title = "b"
+    options = {"headers": {"If-Match": '"v1"'}, "params": {"rev": 2}}
+    getattr(todo, method)(request_options=options)
+    assert sent.call_count == 1
+    assert sent.last_request.headers["If-Match"] == '"v1"'
+    assert sent.last_request.qs == {"rev": ["2"]}
+    if method == "save":
+        assert sent.last_request.json() == {"title": "b"}
+
+
+def test_save_checks_options_even_without_changes(requests_mock: Any) -> None:
+    """An invalid option is refused before checking whether a PATCH is due."""
+    with pytest.raises(TypeError, match="unknown"):
+        Todo(
+            json={"id": 1, "userId": 2, "title": "a", "completed": False}
+        ).save(request_options={"unknown": None})
+    assert not requests_mock.called
 
 
 @pytest.mark.parametrize("name", ["json", "data", "files"])
