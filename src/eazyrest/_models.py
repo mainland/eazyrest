@@ -4450,7 +4450,8 @@ class JSONObject:
             Iterator over objects built from the response payload. Its
             ``count`` is the size of the whole collection, if the iterable that
             ``collection_items_from_response()`` returns has a ``count``
-            attribute that is an integer, and ``None`` otherwise.
+            attribute, as the default's does for a page that reports one, and
+            ``None`` otherwise.
         """
         _check_inherited_fields(cls)
         options = _checked_request_options(request_options, "query")

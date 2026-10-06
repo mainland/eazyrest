@@ -7,7 +7,7 @@ from typing import Any
 
 from ._errors import PaginationError, ResponseShapeError
 from ._protocols import Client
-from ._results import Results
+from ._results import Results, _valid_count
 
 __all__ = ["follow_next_links"]
 
@@ -48,6 +48,22 @@ def _page_results(page: Any, results_key: str) -> list[Any] | None:
     return results
 
 
+def _count_of(payload: Any, count_key: str) -> int | None:
+    """Return the collection size that a page reports.
+
+    Args:
+        payload: Decoded JSON payload of a page.
+        count_key: Member of a page that holds the collection's size.
+
+    Returns:
+        The member's value, if the payload is a mapping and the value is a
+        valid size as ``_valid_count()`` reads it, and ``None`` otherwise.
+    """
+    if not isinstance(payload, Mapping):
+        return None
+    return _valid_count(payload.get(count_key))
+
+
 def follow_next_links(
     api: Client,
     payload: Any,
@@ -70,6 +86,11 @@ def follow_next_links(
     ``CursorPagination``. Return the iterator from ``collection_items()`` to
     read a collection that has one page.
 
+    The returned iterator's ``count`` is the page's ``count`` member, the
+    number of items in the whole collection that ``PageNumberPagination`` and
+    ``LimitOffsetPagination`` report, or ``None`` if the page has none or an
+    invalid one. ``filter()`` passes it on.
+
     Args:
         api: Client of the query that the payload answers.
         payload: Decoded JSON payload of the response.
@@ -86,6 +107,7 @@ def follow_next_links(
             message does not quote it, since the server chose it.
     """
     del api
+    count = _count_of(payload, "count")
 
     def items() -> Iterator[Any]:
         """Yield the items of the page.
@@ -108,4 +130,4 @@ def follow_next_links(
             )
         yield from results
 
-    return Results(items(), None)
+    return Results(items(), count)

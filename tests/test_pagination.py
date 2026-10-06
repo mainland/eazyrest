@@ -12,6 +12,7 @@ from eazyrest import (
     JSONObject,
     PaginationError,
     Response,
+    Results,
     follow_next_links,
     json_object,
 )
@@ -127,6 +128,83 @@ def test_other_payload_raises_type_error() -> None:
 
     with pytest.raises(TypeError, match="str"):
         list(follow_next_links(api, "items"))
+
+
+def test_filter_reports_the_collection_count(requests_mock: Any) -> None:
+    """``filter()`` passes on the page's ``count``, and stays lazy."""
+    requests_mock.get(
+        "https://example.com/v1/items/",
+        json={
+            "count": 3,
+            "next": None,
+            "results": [{"id": 1}, {"id": 2}, {"id": 3}],
+        },
+    )
+
+    items = Item.filter()
+
+    assert isinstance(items, Results)
+    assert items.count == 3
+    assert [item.id for item in items] == [1, 2, 3]
+
+
+def test_filter_refuses_a_page_with_a_next_link(requests_mock: Any) -> None:
+    """The default hook raises for a link rather than ending the collection."""
+    requests_mock.get(
+        "https://example.com/v1/items/",
+        json={
+            "count": 3,
+            "next": "https://example.com/v1/items/?page=2",
+            "results": [{"id": 1}, {"id": 2}],
+        },
+    )
+
+    items = Item.filter()
+
+    assert items.count == 3
+    with pytest.raises(PaginationError):
+        next(items)
+    assert requests_mock.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [{"id": 1}],
+        {"next": None, "results": []},
+        {"count": "3"},
+        {"count": -1},
+        {"count": -5, "results": []},
+    ],
+    ids=[
+        "a list",
+        "no count",
+        "a text",
+        "minus one",
+        "a negative count",
+    ],
+)
+def test_count_is_none_when_the_response_has_none(payload: Any) -> None:
+    """A list, a page without ``count``, or no size gives None.
+
+    A size is an integer that is not negative.
+
+    Args:
+        payload: First response of the collection.
+    """
+    api = API("https://example.com/v1/")
+
+    assert follow_next_links(api, payload).count is None
+
+
+@pytest.mark.parametrize("count", [0, 1, 10**6])
+def test_a_count_that_is_not_negative_is_kept(count: int) -> None:
+    """A collection that has no item has a size of zero."""
+    api = API("https://example.com/v1/")
+
+    page = follow_next_links(api, {"count": count, "results": []})
+
+    assert page.count == count
 
 
 def test_collection_items_override_still_receives_the_payload(

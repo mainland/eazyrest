@@ -198,7 +198,7 @@ the hook. `cls.api` continues to return the registered API.
   response to use requests' other members, such as `ok` or `links`.
 - `filter()` and `all()` return a `Results` iterator. Its `count` is the size
   of the whole collection when the iterable that the collection hooks return
-  has an integer `count` attribute, and `None` otherwise.
+  has an integer `count` attribute that is not negative, and `None` otherwise.
 - `filter()` reads a Django REST Framework page, a `results` list with a `next`
   link, by default, where `v1.0.0a5` raised `ResponseShapeError`. A page whose
   `next` link is not null or empty raises `PaginationError`. An override of
