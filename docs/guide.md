@@ -8,3 +8,20 @@ session sends `Accept: application/json`, so that a server that negotiates
 content, such as Django REST Framework's browsable API, answers with JSON.
 Change `api.session.headers["Accept"]`, or pass a request's own headers, to ask
 for another type.
+
+Pass `proxy=` to send requests through a proxy. The proxy takes precedence over
+proxy environment variables such as `HTTPS_PROXY`.
+
+A SOCKS proxy, such as the one that `ssh -D` opens, needs the `socks` extra,
+`pip install "eazyrest[socks]"`. Without it, the first request raises
+`requests.exceptions.InvalidSchema`. Use the `socks5h` scheme so that the proxy
+resolves host names. With `socks5`, names are resolved locally, which fails for
+a host that only the far side of the tunnel can resolve and sends the lookups
+outside the tunnel:
+
+```python
+# After: ssh -D 1080 gateway.example.com
+api = API(
+    "https://internal.example.com/api/", proxy="socks5h://localhost:1080"
+)
+```
