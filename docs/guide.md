@@ -113,6 +113,9 @@ with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
+You may give constructor fields in any order. eazyrest sets the primary key
+before assigning a field that may need to load the object.
+
 Supported methods:
 
 - `get()`
