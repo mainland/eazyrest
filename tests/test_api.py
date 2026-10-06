@@ -1,7 +1,9 @@
 """Tests of the API client and its session."""
 
 from typing import cast
+from unittest.mock import patch
 
+import pytest
 import requests
 
 from eazyrest import API
@@ -16,3 +18,54 @@ def test_api_mounts_adapter_with_retries() -> None:
         api.session.get_adapter("https://example.com/users/"),
     )
     assert adapter.max_retries.total == 3
+
+
+def test_api_reset_session_keeps_client_configuration() -> None:
+    """Resetting the session keeps the session's configuration."""
+    api = API("https://example.com/", proxy="http://proxy.example.com:3128")
+    old_session = api.session
+    old_session.headers["Authorization"] = "Bearer token"
+    old_session.auth = ("user", "password")
+    old_session.cookies.set("session", "abc")
+    old_session.params = {"format": "json"}
+    old_session.cert = "/path/to/client.pem"
+    closed = False
+
+    def close() -> None:
+        nonlocal closed
+        closed = True
+
+    old_session.close = close  # type: ignore[method-assign]
+
+    api.reset_session(pool_maxsize=4)
+
+    assert api.session is not old_session
+    assert closed
+    assert api.session.headers["Authorization"] == "Bearer token"
+    assert api.session.auth == ("user", "password")
+    assert api.session.cookies.get("session") == "abc"
+    assert api.session.proxies["https"] == "http://proxy.example.com:3128"
+    assert api.session.params == {"format": "json"}
+    assert api.session.cert == "/path/to/client.pem"
+
+
+def test_api_reset_session_that_fails_keeps_the_old_session() -> None:
+    """The old session keeps its adapters, and the replacement is closed.
+
+    So the caller can correct the configuration and keep using the client.
+    """
+    api = API("https://example.com/")
+    old = api.session
+    adapter = requests.adapters.HTTPAdapter()
+    old.mount("https://example.com/", adapter)
+    replacement = requests.Session()
+    with (
+        patch.object(requests, "Session", return_value=replacement),
+        patch.object(replacement, "close", wraps=replacement.close) as discard,
+        patch.object(adapter, "close", wraps=adapter.close) as retire,
+    ):
+        with pytest.raises(TypeError):
+            api.reset_session(unknown_argument=True)
+        assert api.session is old
+        retire.assert_not_called()
+        discard.assert_called_once_with()

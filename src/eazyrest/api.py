@@ -7,6 +7,20 @@ from urllib.parse import urljoin, urlparse
 import requests
 import urllib3
 
+_SESSION_SETTINGS = (
+    "headers",
+    "cookies",
+    "auth",
+    "proxies",
+    "hooks",
+    "params",
+    "verify",
+    "cert",
+    "stream",
+    "trust_env",
+    "max_redirects",
+)
+
 
 class API:
     """HTTP client wrapper for REST APIs.
@@ -71,30 +85,56 @@ class API:
 
         self.session.proxies.update(proxies)
 
-    def reset_session(self, verify: bool = True, **kwargs: Any) -> None:
-        """Create and configure a fresh underlying ``requests.Session``.
+    def reset_session(self, verify: bool | None = None, **kwargs: Any) -> None:
+        """Replace the underlying ``requests.Session``.
+
+        The new session keeps the configuration of the session it replaces,
+        including its headers, authentication, cookies, proxies, query
+        parameters, hooks, and TLS settings. It does not keep connection pools
+        or mounted adapters. The replaced session is closed once the new one is
+        set up. A reset that raises closes the new session and leaves the
+        client's session as it was.
 
         Args:
-            verify: Whether TLS certificates should be verified.
+            verify: Whether TLS certificates should be verified. If omitted,
+                the new session keeps the replaced session's setting, and a
+                first session verifies certificates. When ``False``, urllib3
+                warnings are suppressed for the whole process.
             kwargs: If present, these are forwarded to a new
                 ``requests.adapters.HTTPAdapter`` and mounted on the session.
                 This allows for configuring connection pooling parameters,
                 e.g., ``pool_connections`` and ``pool_maxsize``.
+
+        Raises:
+            TypeError: If ``kwargs`` name an argument that ``HTTPAdapter`` does
+                not take.
         """
-        self.session = requests.Session()
+        session = requests.Session()
 
-        if verify:
-            self.session.verify = True
-        else:
-            self.session.verify = False
-            urllib3.disable_warnings()
+        old_session: requests.Session | None = getattr(self, "session", None)
+        try:
+            if old_session is not None:
+                for name in _SESSION_SETTINGS:
+                    setattr(session, name, getattr(old_session, name))
 
-        # Adapt session for multiple connections
-        if len(kwargs) != 0:
-            url = urlparse(self.base_url)
+            if verify is not None:
+                session.verify = verify
+                if not verify:
+                    urllib3.disable_warnings()
 
-            adapter = requests.adapters.HTTPAdapter(**kwargs)
-            self.session.mount(url.scheme + "://", adapter)
+            # Adapt session for multiple connections
+            if len(kwargs) != 0:
+                url = urlparse(self.base_url)
+
+                adapter = requests.adapters.HTTPAdapter(**kwargs)
+                session.mount(url.scheme + "://", adapter)
+        except BaseException:
+            session.close()
+            raise
+
+        self.session = session
+        if old_session is not None:
+            old_session.close()
 
     def close(self) -> None:
         """Close the underlying HTTP session."""
