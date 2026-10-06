@@ -297,13 +297,15 @@ def test_ordered_collection_fields_convert_each_item(
 def test_nested_sequence_field_writes_its_converted_items(
     requests_mock: Any,
 ) -> None:
-    """Nested timestamps write as numbers in the assigned order."""
+    """Nested timestamps write as ISO text in the assigned order."""
     patch = requests_mock.patch(ROOT + "timelines/1/", json={"id": 1})
     timeline = Timeline(json={"id": 1, "nested": [[1, 2]]}, api=API(ROOT))
     assert [item.timestamp() for item in timeline.nested[0]] == [1, 2]
     timeline.nested = [tuple(reversed(timeline.nested[0]))]
     timeline.save()
-    assert patch.last_request.json() == {"nested": [[2, 1]]}
+    assert patch.last_request.json() == {
+        "nested": [["1970-01-01T00:00:02+00:00", "1970-01-01T00:00:01+00:00"]]
+    }
 
 
 def test_invalid_nested_item_names_its_positions() -> None:
@@ -422,7 +424,7 @@ def test_fields_and_conversions() -> None:
     assert obj.from_json(None, str) is None
     instant = datetime.datetime.fromtimestamp(1, datetime.UTC)
     assert obj.from_json(1, datetime.datetime) == instant
-    assert obj.to_json(instant, datetime.datetime) == 1
+    assert obj.to_json(instant, datetime.datetime) == instant.isoformat()
     delta = datetime.timedelta(seconds=1)
     assert obj.from_json("1s", datetime.timedelta) == delta
     assert obj.to_json(delta, datetime.timedelta) == "PT1S"
@@ -787,6 +789,35 @@ def test_datetime_field_rejects_out_of_range_timestamps(value: float) -> None:
 
     with pytest.raises(ValueError, match="out of range"):
         _ = event.starts_at
+
+
+@pytest.mark.parametrize("mode", ["eager", "lazy"])
+def test_datetime_field_writes_iso_text(
+    requests_mock: Any, mode: WriteMode
+) -> None:
+    """A naive datetime round-trips without acquiring a time zone."""
+    value = datetime.datetime(2024, 4, 1, 12)  # noqa: DTZ001
+    event = Event(
+        json={"id": 1, "starts_at": 1}, write_mode=mode, api=API(ROOT)
+    )
+    patch = requests_mock.patch(
+        ROOT + "events/1/", json={"id": 1, "starts_at": value.isoformat()}
+    )
+    event.starts_at = value
+    event.save()
+    assert patch.last_request.json() == {"starts_at": "2024-04-01T12:00:00"}
+    assert event.starts_at == value
+
+
+def test_datetime_field_refuses_subminute_offsets(requests_mock: Any) -> None:
+    """An offset the reader cannot represent fails before a request."""
+    event = Event(
+        json={"id": 1, "starts_at": 1}, write_mode="eager", api=API(ROOT)
+    )
+    tz = datetime.timezone(datetime.timedelta(minutes=19, seconds=32))
+    with pytest.raises(FieldConversionError, match="whole minutes"):
+        event.starts_at = datetime.datetime(1900, 1, 1, 12, tzinfo=tz)
+    assert requests_mock.request_history == []
 
 
 def test_sequence_field_reads_as_tuple_of_converted_items(
@@ -1700,11 +1731,11 @@ def test_field_conversion_error_names_the_field_and_keeps_the_cause(
 def test_refused_field_write_preserves_the_value(
     requests_mock: Any, mode: WriteMode
 ) -> None:
-    """A failed timestamp write preserves the value and sends no request."""
-    reason = ValueError("timestamp unavailable")
+    """A failed datetime write preserves the value and sends no request."""
+    reason = ValueError("datetime unavailable")
 
-    class BrokenTimestamp(datetime.datetime):
-        def timestamp(self) -> float:
+    class BrokenDatetime(datetime.datetime):
+        def utcoffset(self) -> datetime.timedelta | None:
             raise reason
 
     event = Event(
@@ -1713,7 +1744,7 @@ def test_refused_field_write_preserves_the_value(
     with pytest.raises(
         FieldConversionError, match=r"^Event\.starts_at: "
     ) as info:
-        event.starts_at = BrokenTimestamp(2026, 1, 1)
+        event.starts_at = BrokenDatetime(2026, 1, 1)
     assert info.value.__cause__ is reason
     assert event.json["starts_at"] == 5
     event.save()

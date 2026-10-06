@@ -70,6 +70,13 @@ Field annotations drive JSON conversion when values are read from or written to
 model instances. Scalar fields preserve normal JSON values, while a few common
 Python types are converted automatically:
 
+- `datetime.datetime` values decode from ISO 8601 strings, such as
+  `2024-04-01T12:00:00Z`, or from Unix timestamps, and encode to ISO 8601
+  strings. A string without a UTC offset decodes to a naive `datetime`, and a
+  naive `datetime` encodes without an offset. ISO 8601 offsets are whole
+  minutes, so a `datetime` whose offset has seconds, as the historical local
+  mean time of some time zones gives, raises `FieldConversionError` when it is
+  assigned. See `parse_datetime()`.
 - `datetime.date` values decode from extended ISO 8601 dates in `YYYY-MM-DD`
   form, such as `2024-04-01`, and encode back to that form on every supported
   Python. Basic and week dates are rejected. A date with a time is rejected,
@@ -200,6 +207,21 @@ to the field.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
+
+For an API that expects timestamp writes, override the model's encoder:
+
+```python
+import datetime
+
+from eazyrest import JSONObject
+
+
+class TimestampObject(JSONObject):
+    def to_json(self, value, ty):
+        if ty is datetime.datetime and isinstance(value, datetime.datetime):
+            return value.timestamp()
+        return super().to_json(value, ty)
+```
 
 ## Collections
 
