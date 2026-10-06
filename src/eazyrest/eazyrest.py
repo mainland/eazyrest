@@ -1204,7 +1204,7 @@ def json_object(
     if field_map is None:
         field_map = {}
 
-    def wrap(cls: type[T]) -> type[T]:
+    def install(cls: type[T]) -> type[T]:
         """Install JSON descriptors on a ``JSONObject`` subclass.
 
         Args:
@@ -1222,7 +1222,11 @@ def json_object(
         _check_options(cls, pk, field_map, exclude)
 
         fields: MutableSet[str] = set()
+        defaulted: list[str] = []
         for field, ty in declared.items():
+            given = vars(cls).get(field, _MISSING)
+            if given is not _MISSING and not isinstance(given, JSONProperty):
+                defaulted.append(field)
             prop = JSONProperty(
                 cls,
                 field_map.get(field, field),
@@ -1237,6 +1241,15 @@ def json_object(
 
         # pylint: disable=protected-access
         cls._json_fields = fields
+
+        if defaulted:
+            raise TypeError(
+                f"Field {cls.__name__}.{defaulted[0]} has a default in the "
+                "class body, which eazyrest does not apply, so reading the "
+                "field when the JSON lacks it raises AttributeError. Remove "
+                "the default, and declare the field optional if the server "
+                "may leave it out"
+            )
 
         def _setattr(self: JSONObject, name: str, value: Any) -> None:
             """Restrict arbitrary attribute assignment on JSON-backed models.
@@ -1256,6 +1269,27 @@ def json_object(
         cls.__setattr__ = _setattr  # type: ignore[assignment,method-assign]
 
         return cls
+
+    def wrap(cls: type[T]) -> type[T]:
+        """Restore field declarations if a model fails validation."""
+        original = vars(cls).copy()
+        try:
+            return install(cls)
+        except (TypeError, ValueError):
+            # Installing a key also writes its two class attributes. Restore
+            # just the descriptors and metadata installed by the decorator.
+            for name, value in list(vars(cls).items()):
+                if type(value) is not JSONProperty and name not in {
+                    "_pk",
+                    "_pk_json_field",
+                    "_json_fields",
+                }:
+                    continue
+                if name not in original:
+                    delattr(cls, name)
+                elif value is not original[name]:
+                    setattr(cls, name, original[name])
+            raise
 
     # See if we're being called as @json_object or @json_object().
     if cls is None:
