@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import datetime
+import decimal
 from typing import Any, cast
 
 import pytest
 
+from eazyrest import JSONObject, json_object
 from eazyrest.dateparse import parse_duration
 
 
@@ -56,6 +58,19 @@ def test_parse_duration_returns_timedelta() -> None:
         ("P2W", datetime.timedelta(days=14)),
         ("P1D", datetime.timedelta(days=1)),
         ("PT0S", datetime.timedelta(0)),
+        ("1h 30m", datetime.timedelta(hours=1, minutes=30)),
+        ("1h30m0s", datetime.timedelta(hours=1, minutes=30)),
+        ("1H30M", datetime.timedelta(hours=1, minutes=30)),
+        ("1.5 hours", datetime.timedelta(hours=1, minutes=30)),
+        ("1 day, 2 hours", datetime.timedelta(days=1, hours=2)),
+        ("2 weeks", datetime.timedelta(days=14)),
+        ("10m", datetime.timedelta(minutes=10)),
+        ("500ms", datetime.timedelta(milliseconds=500)),
+        ("10us", datetime.timedelta(microseconds=10)),
+        ("3\u00b5s", datetime.timedelta(microseconds=3)),
+        ("3\u03bcs", datetime.timedelta(microseconds=3)),
+        ("-1h30m", datetime.timedelta(hours=-1, minutes=-30)),
+        ("- 1 hour", datetime.timedelta(hours=-1)),
         ("90", datetime.timedelta(seconds=90)),
         ("-1.5", datetime.timedelta(seconds=-1.5)),
         (90, datetime.timedelta(seconds=90)),
@@ -77,6 +92,9 @@ def test_parse_duration_formats(
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        ("0.5us0.5us", datetime.timedelta(microseconds=1)),
+        ("-0.5us0.5us", datetime.timedelta(microseconds=-1)),
+        ("0.4us0.4us0.4us", datetime.timedelta(microseconds=1)),
         ("8640000000.000001", datetime.timedelta(days=100000, microseconds=1)),
         (
             "-8640000000.000001",
@@ -84,8 +102,11 @@ def test_parse_duration_formats(
         ),
         ("0.0000005", datetime.timedelta(0)),
         ("0.0000015", datetime.timedelta(microseconds=2)),
+        ("-0.5us1us", datetime.timedelta(microseconds=-2)),
         ("86399999999999.999999", datetime.timedelta.max),
+        ("999999999d23h59m59.9999994s", datetime.timedelta.max),
         ("-86399999913600.0000005", datetime.timedelta.min),
+        ("-999999999d0.5us", datetime.timedelta.min),
         ("P999999999DT23H59M59.999999S", datetime.timedelta.max),
         ("-P999999999DT0.0000005S", datetime.timedelta.min),
         (
@@ -99,6 +120,27 @@ def test_decimal_duration_rounds_the_exact_total_once(
 ) -> None:
     """Keep every decimal contribution until the final microsecond rounding."""
     assert parse_duration(text) == expected
+
+
+def test_decimal_duration_arithmetic_ignores_the_decimal_context() -> None:
+    """A caller's decimal precision does not round the terms or their sum."""
+    with decimal.localcontext() as context:
+        context.prec = 2
+        value = parse_duration("100000d1.234567s0.6us")
+    assert value == datetime.timedelta(days=100000, microseconds=1234568)
+
+
+def test_a_duration_field_reads_the_exact_sum_of_terms() -> None:
+    """The default field conversion uses the duration parser's arithmetic."""
+
+    @json_object
+    class Timer(JSONObject):
+        id: int
+        span: datetime.timedelta
+
+    assert Timer(json={"id": 1, "span": "0.5us0.5us"}).span == (
+        datetime.timedelta(microseconds=1)
+    )
 
 
 @pytest.mark.parametrize(
@@ -127,9 +169,11 @@ def test_parse_duration_inverts_str(delta: datetime.timedelta) -> None:
         1e20,
         float("inf"),
         "1000000000 days, 0:00:00",
+        "999999999999 weeks",
         "P999999999999D",
         "86399999999999.9999995",
         "-86399999913600.0000006",
+        "-999999999d0.6us",
         "P999999999DT23H59M59.9999995S",
         "-P999999999DT0.0000006S",
     ],
@@ -147,6 +191,12 @@ def test_parse_duration_rejects_out_of_range_durations(
         parse_duration(delta)
 
 
+def test_parse_duration_names_unknown_unit() -> None:
+    """An unknown unit is named in the error."""
+    with pytest.raises(ValueError, match="unknown unit"):
+        parse_duration("1 fortnight")
+
+
 @pytest.mark.parametrize("delta", [None, True, ["1h"]])
 def test_parse_duration_rejects_other_types(delta: Any) -> None:
     """Only strings and numbers are durations.
@@ -156,6 +206,28 @@ def test_parse_duration_rejects_other_types(delta: Any) -> None:
     """
     with pytest.raises(TypeError):
         parse_duration(cast(Any, delta))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "0 months 1 day",
+        "1 month",
+        "1mo",
+        "2 years",
+        "1.5y",
+        "-1 month",
+        "1 day 1 year",
+    ],
+)
+def test_parse_duration_rejects_calendar_units(text: str) -> None:
+    """Years and months have no fixed length, in any format.
+
+    Args:
+        text: Duration that has years or months.
+    """
+    with pytest.raises(ValueError, match="years or months"):
+        parse_duration(text)
 
 
 @pytest.mark.parametrize(
@@ -199,3 +271,39 @@ def test_parse_duration_keeps_whitespace_inside_a_duration(text: str) -> None:
         text: Duration written with whitespace between its parts.
     """
     assert isinstance(parse_duration(text), datetime.timedelta)
+
+
+MICRO = chr(0x00B5)
+GREEK_MU = chr(0x03BC)
+KELVIN = chr(0x212A)
+LONG_S = chr(0x017F)
+CAPITAL_MU = chr(0x039C)
+FULLWIDTH_H = chr(0xFF48)
+DOTLESS_I = chr(0x0131)
+DOTTED_CAPITAL_I = chr(0x0130)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("1wk", datetime.timedelta(weeks=1)),
+        ("1WK", datetime.timedelta(weeks=1)),
+        ("1Wk", datetime.timedelta(weeks=1)),
+        ("1 Hours", datetime.timedelta(hours=1)),
+        ("2 SECONDS", datetime.timedelta(seconds=2)),
+        (f"1{MICRO}s", datetime.timedelta(microseconds=1)),
+        (f"1{GREEK_MU}s", datetime.timedelta(microseconds=1)),
+        (f"1{MICRO}S", datetime.timedelta(microseconds=1)),
+        ("1 mS", datetime.timedelta(milliseconds=1)),
+    ],
+)
+def test_parse_duration_reads_both_cases_of_the_ascii_unit_letters(
+    text: str, expected: datetime.timedelta
+) -> None:
+    """Units are spelled in either case, and the micro signs stay.
+
+    Args:
+        text: Duration with a unit.
+        expected: The duration it names.
+    """
+    assert parse_duration(text) == expected
