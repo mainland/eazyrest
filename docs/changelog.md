@@ -5,6 +5,8 @@ newer.
 
 ## Migrating from 0.9.0
 
+- `reset_session()` keeps the session's headers, cookies, and query parameters,
+  which 0.9.0 dropped. A reset that raises leaves the session as it was.
 - The second positional argument of `API()` is `proxy`, not `pool_connections`.
   Pass connection-pool settings, and other `requests.adapters.HTTPAdapter`
   arguments such as `max_retries=`, as keyword arguments.
