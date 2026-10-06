@@ -434,9 +434,12 @@ class JSONObject:
         self._api_override = api
         self._json = json
 
-        # Set all attributes passed in as keyword arguments
-        for k, v in kwargs.items():
-            setattr(self, k, v)
+        # Assigning another field may load the object, which needs its key.
+        names = {"pk"}
+        if (primary_key := getattr(type(self), "_pk", None)) is not None:
+            names.add(primary_key.field)
+        for name in sorted(kwargs, key=lambda name: name not in names):
+            setattr(self, name, kwargs[name])
 
     def create_related(self, arg: Any, ty: type[T]) -> T:
         """Create a related object from embedded JSON or a foreign key.

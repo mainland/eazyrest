@@ -321,3 +321,29 @@ def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
     user.pk = 2
     assert user.id == 2
     assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("key", ["id", "pk"])
+def test_keyword_arguments_set_primary_key_first(
+    requests_mock: Any, key: str
+) -> None:
+    """An assignment may precede the field name or the generic key alias."""
+    user_url = ROOT + "users/1/"
+    get = requests_mock.get(user_url, json={"id": 1, "name": "Ada"})
+    patch = requests_mock.patch(user_url, json={"id": 1, "name": "Grace"})
+
+    obj = User(api=API(ROOT), **{"name": "Grace", key: 1})
+
+    assert obj.pk == 1
+    assert get.call_count == patch.call_count == 1
+    assert patch.last_request.json() == {"name": "Grace"}
+
+
+def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
+    """A lazy object's primary key and URL are known without a ``GET``."""
+    user = User(id=1)
+
+    assert user.id == 1
+    assert user.pk == 1
+    assert user.url == "/users/1/"
+    assert requests_mock.call_count == 0

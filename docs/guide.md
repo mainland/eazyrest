@@ -77,3 +77,6 @@ service that expects an object path such as `/users/1`.
 
 Reading a declared field on the model class returns its descriptor. Reading the
 field on an instance returns the value of that field.
+
+You may give constructor fields in any order. eazyrest sets the primary key
+before assigning a field that may need to load the object.
