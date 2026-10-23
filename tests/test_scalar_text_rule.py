@@ -8,6 +8,7 @@ other scalar as the text of its plain value, whatever a subclass's own
 import enum
 import re
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 import requests_mock
@@ -85,6 +86,16 @@ def _id(case: tuple[str, Any, str]) -> str:
     return f"{case[0]}-{case[2]}"
 
 
+def sent_in_a_query(field: str, value: Any) -> str:
+    """Return the text that a query on a field sends for a value."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(BASE + "things/", json=[])
+        list(Thing.filter(**{field: value}))
+        query = parse_qsl(urlsplit(mocker.request_history[-1].url).query)
+    assert [name for name, _ in query] == [field]
+    return str(query[0][1])
+
+
 def sent_in_a_form(field: str, value: Any) -> str:
     """Return the text that a multipart write sends for a field's value."""
     with requests_mock.Mocker() as mocker:
@@ -97,6 +108,15 @@ def sent_in_a_form(field: str, value: Any) -> str:
     )
     assert found is not None
     return found.group(1).decode()
+
+
+@pytest.mark.parametrize("case", CASES, ids=_id)
+def test_a_query_sends_the_text_of_the_plain_value(
+    case: tuple[str, Any, str],
+) -> None:
+    """A query sends a boolean as JSON does, and others as plain text."""
+    field, value, text = case
+    assert sent_in_a_query(field, value) == text
 
 
 @pytest.mark.parametrize("case", CASES, ids=_id)

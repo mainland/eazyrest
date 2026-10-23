@@ -8,6 +8,7 @@ agree on which items that is.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 import requests_mock
@@ -43,6 +44,14 @@ WRITTEN: list[tuple[list[Any], list[Any]]] = [
     ([[1], [1.5], [1.0]], [[1.5], [1]]),
     ([{"v": 1}, {"v": 1.5}, {"v": 1.0}], [{"v": 1.5}, {"v": 1}]),
     ([[True], [1], [1.0]], [[1], [True]]),
+]
+
+
+# Items given, and the text that a query sends for each.
+QUERIED: list[tuple[list[Any], list[str]]] = [
+    ([3, 1, 2, 1], ["1", "2", "3"]),
+    (["b", "a", "b", "A"], ["A", "a", "b"]),
+    ([2, 1.5, 1, 1], ["1", "1.5", "2"]),
 ]
 
 
@@ -87,6 +96,18 @@ def test_a_write_is_a_change_if_an_item_differs(
         obj.items = items  # type: ignore[assignment]
         obj.save()
         assert mocker.request_history[-1].json() == {"items": expected}
+
+
+@pytest.mark.parametrize(("items", "texts"), QUERIED, ids=repr)
+def test_a_query_sends_the_items_sorted_and_distinct(
+    items: list[Any], texts: list[str]
+) -> None:
+    """A query on a set field repeats the parameter in written order."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(BASE + "bags/", json=[])
+        list(Bag.filter(items=items))
+        query = parse_qsl(urlsplit(mocker.request_history[-1].url).query)
+        assert query == [("items", text) for text in texts]
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])

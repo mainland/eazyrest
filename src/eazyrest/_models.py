@@ -616,6 +616,44 @@ def _checked_request_options(
     return {name: value for name, value in options.items() if name != "stream"}
 
 
+@dataclass(frozen=True)
+class _Parameter:
+    """What a query parameter's name means, resolved once."""
+
+    wire: str
+    """The name that the parameter is sent under."""
+
+    field: str | None
+    """The field that its errors name, or ``None`` for a name of no field."""
+
+    conversion: AnalyzedType | None
+    """The conversion of each operand, or ``None`` to send it as given."""
+
+    collection: CollectionType | None
+    """A collection field's own type, for its own parameter."""
+
+
+def _query_operand_text(operand: Any) -> Any:
+    """Return an operand of a query as the text that the query sends.
+
+    requests converts a query value with ``str()``, which writes Python's
+    ``True`` and ``False``, and which gives a subclass's own text. Send the
+    text that ``_scalar_text()`` gives instead, as the field's value would be
+    written in a request body.
+
+    Args:
+        operand: Field value, already encoded as JSON, or a value of a name
+            that names no field, which is not converted.
+
+    Returns:
+        The text of a scalar, and ``operand`` unchanged otherwise, for requests
+        to send.
+    """
+    if isinstance(operand, (str, int, float)):
+        return _scalar_text(operand)
+    return operand
+
+
 # The options of the query methods. Each method reserves those it does not
 # take, so that a later release can give any of them to any method without
 # changing what a call that works now sends. 0.9.0's filter() took url.
@@ -891,6 +929,25 @@ def _plain_scalar(value: Any) -> Any:
     return value
 
 
+def _scalar_text(value: Any) -> str:
+    """Return the text of a scalar that is sent outside a JSON body.
+
+    A query string and a multipart form send a field's scalar as text, where
+    ``True`` and ``False`` are written as JSON writes them.
+
+    Args:
+        value: A JSON scalar that is not ``None``, possibly of a subclass of
+            ``str``, ``int``, or ``float``.
+
+    Returns:
+        ``"true"`` or ``"false"`` for a boolean, and for any other scalar the
+        text of its plain value, which no ``__str__()`` of a subclass changes.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(_plain_scalar(value))
+
+
 def _form_value(name: str, value: Any, place: str = "[key]") -> Any:
     """Return a JSON value as a multipart form field's value.
 
@@ -925,9 +982,7 @@ def _form_value(name: str, value: Any, place: str = "[key]") -> Any:
                 f"{sys.get_int_max_str_digits()} digits, which Python cannot "
                 "write as JSON"
             )
-        if isinstance(plain, bool):
-            return "true" if plain else "false"
-        return str(plain)
+        return _scalar_text(plain)
     if (
         isinstance(value, list)
         and value
@@ -944,6 +999,48 @@ def _form_value(name: str, value: Any, place: str = "[key]") -> Any:
     )
 
 
+def _parameter_refusal(
+    cls: type, names: str | tuple[str, str], reason: str
+) -> ValueError:
+    """Build the refusal of a query parameter, or of two that clash.
+
+    This is the one place that writes how a refusal begins, so that every
+    refusal names the parameter and the model the same way.
+
+    Args:
+        cls: Model whose query is refused.
+        names: The parameter's name, with the position of an item after it if
+            the refusal is of one item, or the names of two parameters.
+        reason: What is wrong, which continues the sentence that names the
+            parameter.
+
+    Returns:
+        The error to raise.
+    """
+    if isinstance(names, str):
+        subject = f"Query parameter {names}"
+    else:
+        subject = f"Query parameters {names[0]} and {names[1]}"
+    return ValueError(f"{subject} for {cls.__name__} {reason}")
+
+
+def _unsendable_parameter(
+    cls: type, names: str | tuple[str, str], because: str
+) -> ValueError:
+    """Build the refusal of a query parameter that cannot be sent.
+
+    Args:
+        cls: Model whose query is refused.
+        names: As for ``_parameter_refusal()``.
+        because: Why the parameter cannot be sent, as the clause after
+            "because".
+
+    Returns:
+        The error to raise.
+    """
+    return _parameter_refusal(cls, names, f"cannot be sent, because {because}")
+
+
 def _query_params(
     params: Mapping[str, Any] | None,
     kwargs: Mapping[str, Any],
@@ -951,12 +1048,29 @@ def _query_params(
     argument: str = "params",
     reserved: AbstractSet[str] = _QUERY_OPTIONS,
 ) -> dict[str, Any]:
-    """Combine two sources of wire arguments, preserving their names."""
+    """Return the parameters given as a mapping and as keywords.
+
+    Args:
+        params: Parameters passed as a mapping, whose names may be anything,
+            including the names that the methods reserve.
+        kwargs: Parameters passed as keyword arguments.
+        kind: What a parameter is, for the error message.
+        argument: Name of the mapping argument, for the error message.
+        reserved: Names that a keyword argument may not have, although the
+            method does not use them. The query methods reserve all of their
+            options, those that a method takes being keyword arguments of its
+            own.
+
+    Returns:
+        Every parameter, keyed by name.
+
+    Raises:
+        TypeError: If ``params`` is not a mapping or has a name that is not a
+            string, a name is given both ways, or a keyword argument has a
+            reserved name.
+    """
     if params is not None:
-        if not isinstance(params, Mapping):
-            raise TypeError(f"{argument} must be a mapping")
-        if not all(isinstance(name, str) for name in params):
-            raise TypeError(f"{argument} must contain only string names")
+        _check_names_mapping(params, argument)
     clash = sorted(reserved & set(kwargs))
     if clash:
         raise TypeError(
@@ -7783,6 +7897,183 @@ class JSONObject:
         return key.field
 
     @classmethod
+    def _query_collection(
+        cls, descriptor: JSONProperty
+    ) -> CollectionType | None:
+        """Return the collection that a field's query values are items of.
+
+        Args:
+            descriptor: The field.
+
+        Returns:
+            The field's ``CollectionType``, inside any optional or ``NewType``,
+            or ``None`` for a field that does not convert as a collection.
+        """
+        # A NewType is analyzed as one only around a structure, and no
+        # conversion can be registered for such a NewType, so the field's own
+        # structure is always its collection.
+        analyzed = _inside_wrappers(descriptor.analyzed_type)
+        return analyzed if isinstance(analyzed, CollectionType) else None
+
+    @classmethod
+    def _field_parameter(cls, field: str, wire: str) -> _Parameter:
+        """Resolve a parameter that compares the values of a field.
+
+        Args:
+            field: Python name of the field.
+            wire: The name that the parameter is sent under.
+
+        Returns:
+            The parameter.
+
+        Raises:
+            FieldConversionError: If the field's type cannot be resolved.
+        """
+        descriptor = getattr(cls, field)
+        with _converting(cls, field):
+            collection = cls._query_collection(descriptor)
+            analyzed = (
+                descriptor.analyzed_type
+                if collection is None
+                else collection.item_type
+            )
+            descriptor._admit(cls)
+        return _Parameter(wire, field, analyzed, collection)
+
+    @classmethod
+    def _parameter(cls, name: str) -> _Parameter:
+        """Resolve a query parameter's name, once, to what its operands are.
+
+        A field's own name compares the field's values. Any other name compares
+        something else, and its operands are sent as given, a model as its key.
+
+        Args:
+            name: Name of the parameter.
+
+        Returns:
+            The parameter.
+
+        Raises:
+            FieldConversionError: If the type of the field that the parameter
+                compares cannot be resolved.
+        """
+        descriptor = getattr(cls, name, None)
+        if isinstance(descriptor, JSONProperty):
+            return cls._field_parameter(name, descriptor.json_field)
+        return _Parameter(name, None, None, None)
+
+    @classmethod
+    def _query_operands(cls, name: str, value: Any) -> list[Any]:
+        """Return the operands that a query sends for a parameter.
+
+        An iterable that is not a string, bytes, or a mapping is read once and
+        gives an operand for each of its items. A parameter named after a field
+        encodes its operands as the field does. Any other parameter is not
+        converted, except that a model is its primary key.
+
+        Args:
+            name: Name of the parameter.
+            value: Query value.
+
+        Returns:
+            A nonempty list of scalars, which requests sends as one parameter
+            repeated.
+
+        Raises:
+            ValueError: If the value is a mapping or ``None``, an empty
+                collection, or holds ``None`` or another collection, which
+                requests would omit, flatten, or send as its keys, so the query
+                would ignore or change its constraint.
+            FieldConversionError: If the parameter's conversion refuses an
+                operand.
+        """
+        parameter = cls._parameter(name)
+        guard = (
+            contextlib.nullcontext()
+            if parameter.field is None
+            else _converting(cls, parameter.field)
+        )
+
+        def convert(item: Any) -> Any:
+            conversion = parameter.conversion
+            if conversion is not None:
+                return cls._to_json(item, conversion)
+            if not isinstance(item, JSONObject):
+                return item
+            return cls._to_json(item, RelatedType(type(item)))
+
+        with guard:
+            if value is None or not _is_collection_value(value):
+                operands, repeated = [convert(value)], False
+            else:
+                operands, repeated = _ordered_items(value, convert), True
+                if parameter.collection is not None and _READ_AS[
+                    parameter.collection.collection_type
+                ] in (set, frozenset):
+                    operands = _distinct_sorted(operands)
+        problem = None
+        if not repeated and operands[0] is None:
+            problem = "is None, and requests omits it"
+        elif not repeated and isinstance(operands[0], Mapping):
+            problem = "is a mapping, and requests sends only its keys"
+        elif not operands:
+            problem = "is an empty collection, and requests omits it"
+        elif any(operand is None for operand in operands):
+            problem = "contains None, and requests omits that item"
+        elif any(
+            isinstance(operand, Mapping) or _is_collection_value(operand)
+            for operand in operands
+        ):
+            problem = "contains a collection, and requests flattens it"
+        if problem is not None:
+            raise _unsendable_parameter(cls, name, f"its value {problem}")
+
+        def sent(operand: Any) -> Any:
+            # A value that the field's conversion wrote is sent as the text of
+            # its JSON. Any other is sent as it was given.
+            if parameter.conversion is None:
+                return operand
+            return _query_operand_text(operand)
+
+        return [sent(operand) for operand in operands]
+
+    @classmethod
+    def _encode_query(cls, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Encode query parameters as ``create()`` encodes fields.
+
+        Each parameter becomes a list of operands, which requests sends as the
+        parameter repeated. A parameter named after a field is encoded by the
+        field's conversion, and a value for a collection field may be a single
+        item, which matches the objects whose collection holds it. A boolean
+        field value is sent as ``true`` or ``false``, as in JSON.
+
+        Args:
+            params: Query parameter values keyed by field name or by wire name.
+
+        Returns:
+            Operands by JSON key.
+
+        Raises:
+            ValueError: If two parameters are sent under one name, or a
+                parameter has a value that requests would not send intact, so
+                the query would ignore or change its constraint.
+        """
+        payload: dict[str, Any] = {}
+        senders: dict[str, str] = {}
+        for name, value in params.items():
+            parameter = cls._parameter(name)
+            if parameter.wire in senders:
+                raise _parameter_refusal(
+                    cls,
+                    (senders[parameter.wire], name),
+                    f"both send {parameter.wire}",
+                )
+            senders[parameter.wire] = name
+            payload[parameter.wire] = cls._query_operands(name, value)
+
+        return payload
+
+    @classmethod
     def create(
         cls: type[Self],
         *,
@@ -8125,12 +8416,14 @@ class JSONObject:
         # The collection's URL is read whether or not a page's own URL is
         # given, so that a class that cannot name its collection sends nothing.
         collection = _class_url_of(cls)
-        if url is not None:
+        if url is None:
+            request_params = cls._encode_query(parameters)
+        else:
             url = _resolve_page_url(query.client, url)
         query = query.with_options(options)
         if url is None:
             resp = _check_final_response(
-                query.client.get(collection, params=parameters),
+                query.client.get(collection, params=request_params),
                 "the query has no collection to read",
             )
         else:
@@ -8292,6 +8585,22 @@ class JSONObject:
         **kwargs: Any,
     ) -> Results[Self]:
         """Query objects matching request parameters.
+
+        Query parameters are encoded the same way as a ``create()`` payload.
+        Parameters named after JSON-backed fields are renamed by ``field_map``
+        and converted to JSON values, so ``user=User(id=2)`` is sent as
+        ``userId=2`` when ``field_map={"user": "userId"}``. Other parameters
+        are sent unchanged, except that a model instance, also as an item of a
+        collection, is sent as its primary key.
+
+        Every parameter must have a value that requests sends intact. It must
+        not be ``None``, an empty collection, or a mapping, and a collection
+        must not hold ``None`` or another collection. requests omits ``None``
+        and empty collections, sends only a mapping's keys, and flattens nested
+        collections, so the query would ignore or change that constraint. Any
+        iterable other than a string, bytes, or a mapping, such as a generator
+        or a ``deque``, is a collection.
+
 
         The keyword arguments ``api``, ``prefetch``, ``defaults``,
         ``request_options``, ``params``, and ``url`` of the query methods are
@@ -8459,6 +8768,8 @@ class JSONObject:
     ) -> Self:
         """Fetch exactly one object matching query parameters.
 
+        Query parameters are encoded as in ``filter()``.
+
         Args:
             prefetch: Related fields to bulk-load.
             api: Optional client for the query and its returned objects.
@@ -8514,6 +8825,11 @@ class JSONObject:
     ) -> tuple[Self, bool]:
         """Get one object by fields or create it if absent.
 
+        As in ``filter()``, a lookup parameter must have a value that requests
+        sends intact, because the query would otherwise ignore or change it
+        while the creation payload sends it as given. Such a value in
+        ``defaults`` is sent only on creation and is allowed.
+
         Args:
             defaults: Values applied only to the creation payload.
             api: Optional client for the lookup, creation, and returned object.
@@ -8531,11 +8847,18 @@ class JSONObject:
                 creation would send is a relation to a model that is registered
                 on another API than this model, which the creation refuses.
             MultipleObjectsReturned: If lookup matches multiple objects.
+            ValueError: If a lookup parameter has a value that requests would
+                not send intact.
+            TypeError: If a parameter is given both as a keyword argument and
+                in ``params``, or ``params`` or ``defaults`` is not a mapping
+                or has a name that is not a string.
             PaginationError: If a next-page link of the lookup leads to another
                 origin, or to a page that was already read.
         """
         _require_decorated(cls)
         _refuse_keyless_request(cls, "create")
+        if defaults is not None:
+            _check_names_mapping(defaults, "defaults")
         query = _query_params(params, kwargs)
         options = _checked_request_options(request_options, "query")
         lookup: dict[str, Any] = {"api": api, "params": query}

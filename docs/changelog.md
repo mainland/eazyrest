@@ -35,11 +35,27 @@ the hook. `cls.api` continues to return the registered API.
   when automatic redirects were disabled.
 - `filter(url=...)` is removed, and raises `TypeError`. Override `class_url`,
   or call the API directly.
+- Query parameters named after JSON-backed fields are encoded as `create()`
+  encodes them: renamed by `field_map`, converted to JSON, and with booleans
+  sent as `true` and `false`.
+- A query parameter whose value requests would drop or change raises
+  `ValueError` before the request: `None`, an empty collection or iterator, a
+  mapping, or a collection holding `None` or another collection. In 0.9.0, such
+  a constraint was silently omitted, so `get()` could return an object that
+  does not match it.
 - Each query method refuses the options of the query methods that it does not
   take, `api`, `prefetch`, `defaults`, `request_options`, `params`, and `url`,
   as keyword arguments. Pass a query parameter with one of these names in
   `params=`. `create()` reserves `api`, `fields`, `files`, and
   `request_options` and takes field values with those names in `fields=`.
+- A query argument is read the same way whether or not its name is a field's.
+  An iterable other than a string, bytes, or a mapping repeats the parameter,
+  and its items are encoded by the field's conversion. A generator, `deque`,
+  `range`, set, or dictionary view for the name of a collection field now
+  repeats the parameter where it raised `FieldConversionError`, and a
+  collection of models for a collection of related objects sends each primary
+  key. A query argument must be finite, because the whole of it is read before
+  the request is sent.
 - A raw GET with `allow_redirects=False` returns a redirect unless requests
   fails to prepare its next request with a value error. Then it raises
   `RedirectError` with the response.

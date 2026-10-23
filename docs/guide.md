@@ -222,6 +222,12 @@ The default `collection_items_from_response()`, which reads pages through
 `collection_page()`, returns one with the first page's `count` member, and a
 hook of your own can return any iterable with an integer `count` attribute.
 
+`filter()` and `get()` encode a keyword argument named after a JSON-backed
+field with the same JSON field name and conversion as `create()`. For example,
+`Todo.filter(user=user)` sends the user's primary key under the field's JSON
+key, a `datetime.datetime` value is sent as an ISO 8601 string, and a boolean
+is sent as `true` or `false`, as JSON writes it.
+
 `Model.get_or_create(defaults=..., **lookup)` returns a matching object
 unchanged. On a miss, the creation payload combines the lookup fields with the
 values in `defaults`, which take precedence.
@@ -397,6 +403,21 @@ as `api`, `fields`, or `request_options`, which `create()` reserves for itself:
 todos = Todo.filter(params={"api": "v2"}, completed=False)
 todo = Todo.create(fields={"api": "v2"}, title="Write docs")
 ```
+
+Every keyword argument to `filter()`, `get()`, or the lookup of
+`get_or_create()` must have a value that requests sends intact. It must not be
+`None`, an empty collection, or a mapping, and a collection must not hold
+`None` or another collection. requests omits `None` and empty collections,
+sends only a mapping's keys, and flattens nested collections, so the query
+would ignore or change the constraint, and `get()` could return an object that
+does not match. These methods raise `ValueError` instead of sending such a
+query. Any iterable other than a string, bytes, or a mapping, such as a
+generator, a `deque`, a `range`, or a set, counts as a collection, and is read
+once, whether or not the name is a field's. A field's conversion encodes each
+item. A collection must be finite, because eazyrest reads all of it before it
+sends the request, so an endless generator never returns. Use the API's own
+null filter, such as `parent__isnull=True` in django-filter, to match objects
+whose field is null.
 
 Other keywords can accompany either mapping. Giving one name both ways raises
 `TypeError`.

@@ -49,6 +49,35 @@ class MockedUser(MockedBase):
         return {pk: cls(json={"id": pk, "name": "Ada"}, api=api) for pk in pks}
 
 
+@json_object(write_only={"password"}, write_map={"owner": "owner_id"})
+class MockedDoc(MockedBase):
+    """Resource combining the new write and relation features."""
+
+    class_url = "/docs/"
+
+    id: int
+    title: str
+    body: str
+    tags: list[str]
+    owner: MockedUser
+    password: str
+
+
+def test_query_rejects_colliding_read_names(requests_mock: Any) -> None:
+    """A raw alias must not replace a converted query constraint."""
+
+    @json_object(field_map={"owner": "owner_id"})
+    class Mapped(MockedDoc):
+        owner: MockedUser
+
+    with pytest.raises(
+        ValueError, match=r"owner and owner_id .* send owner_id"
+    ):
+        Mapped.filter(owner=MockedUser(id=2), owner_id=3)
+
+    assert not requests_mock.called
+
+
 def test_api_descriptor_resolves_without_an_owner_class() -> None:
     """The descriptor falls back to the instance's class, or refuses."""
 
