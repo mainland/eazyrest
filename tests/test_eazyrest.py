@@ -3434,6 +3434,11 @@ def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
             "https://example.com/v1/readings/",
             {"values": ["1", "2"]},
         ),
+        (
+            lambda: Todo.filter(completed=False, archived=True),
+            "https://example.com/v1/todos/",
+            {"completed": ["false"], "archived": ["True"]},
+        ),
     ],
 )
 def test_filter_encodes_parameters_like_create(
@@ -4743,13 +4748,18 @@ def test_hooks_without_kwargs_are_refused(name: str) -> None:
 
 
 def test_params_are_encoded_as_keyword_arguments(requests_mock: Any) -> None:
-    """The two forms send the same values to the server."""
-    User.register_api(API(ROOT))
-    lookup = requests_mock.get(URL, json=[{"id": 1}])
-    assert User.get(params={"id": 1}).pk == User.get(id=1).pk
-    assert [request.qs for request in lookup.request_history] == [
-        {"id": ["1"]}
-    ] * 2
+    """A field named in ``params`` is renamed and converted as usual."""
+    lookup = requests_mock.get(
+        "https://example.com/v1/todos/", json=[{"id": 1, "userId": 2}]
+    )
+
+    todo = Todo.get(params={"user": User(id=2), "completed": True})
+
+    assert todo.id == 1
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "userId": ["2"],
+        "completed": ["true"],
+    }
 
 
 def test_name_given_both_ways_raises(requests_mock: Any) -> None:

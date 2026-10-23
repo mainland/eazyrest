@@ -2817,6 +2817,27 @@ def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
     return distinct
 
 
+def _query_operand_text(operand: Any) -> Any:
+    """Return an operand of a query as the text that the query sends.
+
+    requests converts a query value with ``str()``, which writes Python's
+    ``True`` and ``False``, and which gives a subclass's own text. Send the
+    text that ``_scalar_text()`` gives instead, as the field's value would be
+    written in a request body.
+
+    Args:
+        operand: Field value, already encoded as JSON, or a value of a name
+            that names no field, which is not converted.
+
+    Returns:
+        The text of a scalar, and ``operand`` unchanged otherwise, for requests
+        to send.
+    """
+    if isinstance(operand, (str, int, float)):
+        return _scalar_text(operand)
+    return operand
+
+
 # The options of the query methods. Each method reserves those it does not
 # take, so that a later release can give any of them to any method without
 # changing what a call that works now sends. 0.9.0's filter() took url.
@@ -3051,25 +3072,12 @@ def _form_value(name: str, value: Any, place: str = "[key]") -> Any:
             list that holds anything but scalars, which a form field cannot
             express.
         ValueError: If a scalar is a float that is not finite or an integer
-            that Python cannot write as text, in a form field. The message
+            that Python cannot write as text, as for a JSON body. The message
             names the value by ``place``, since its name can be a secret.
     """
     if isinstance(value, (str, int, float)):
-        plain = _plain_scalar(value)
-        if isinstance(plain, float) and not math.isfinite(plain):
-            raise ValueError(
-                f"The value at {place} is a float that is not finite, "
-                "which JSON cannot write"
-            )
-        if isinstance(plain, int) and not _is_writable_int(plain):
-            raise ValueError(
-                f"The value at {place} is an integer of more than "
-                f"{sys.get_int_max_str_digits()} digits, which Python cannot "
-                "write as JSON"
-            )
-        if isinstance(plain, bool):
-            return "true" if plain else "false"
-        return str(plain)
+        _check_json_leaf(value, _own_place, place)
+        return _scalar_text(value)
     if (
         isinstance(value, list)
         and value
@@ -4488,6 +4496,25 @@ def _plain_scalar(value: Any) -> Any:
     if isinstance(value, float):
         return float.__float__(value)
     return value
+
+
+def _scalar_text(value: Any) -> str:
+    """Return the text of a scalar that is sent outside a JSON body.
+
+    A query string and a multipart form send a field's scalar as text, where
+    ``True`` and ``False`` are written as JSON writes them.
+
+    Args:
+        value: A JSON scalar that is not ``None``, possibly of a subclass of
+            ``str``, ``int``, or ``float``.
+
+    Returns:
+        ``"true"`` or ``"false"`` for a boolean, and for any other scalar the
+        text of its plain value, which no ``__str__()`` of a subclass changes.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(_plain_scalar(value))
 
 
 def _reduced_json(value: Any) -> Any:
@@ -8596,7 +8623,14 @@ class JSONObject:
                 ] in (set, frozenset):
                     operands = _distinct_sorted(operands)
 
-        return operands
+        def sent(operand: Any) -> Any:
+            # A value that the field's conversion wrote is sent as the text of
+            # its JSON. Any other is sent as it was given.
+            if parameter.conversion is None:
+                return operand
+            return _query_operand_text(operand)
+
+        return [sent(operand) for operand in operands]
 
     @classmethod
     def _encode_query(cls, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -8605,7 +8639,8 @@ class JSONObject:
         Each parameter becomes a list of operands, which requests sends as the
         parameter repeated. A parameter named after a field is encoded by the
         field's conversion, and a value for a collection field may be a single
-        item, which matches the objects whose collection holds it.
+        item, which matches the objects whose collection holds it. A boolean
+        field value is sent as ``true`` or ``false``, as in JSON.
 
         Args:
             params: Query parameter values keyed by field name or by wire name.

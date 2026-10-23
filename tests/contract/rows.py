@@ -209,6 +209,15 @@ class World:
         assert [r.method for r in sent] == [method], [r.method for r in sent]
         return json.loads(sent[0].text) if sent[0].text else None
 
+    def bodies(self, call: Callable[[], Any]) -> list[tuple[str, Any]]:
+        """Run a call and return every write that it sent."""
+        before = self.count
+        call()
+        return [
+            (r.method, json.loads(r.text) if r.text else None)
+            for r in self.requests[before:]
+        ]
+
 
 def names(message: str, *named: str) -> None:
     """Assert that a message holds each text as a whole name.
@@ -1702,6 +1711,21 @@ def the_write_schema_requires_nothing(world: World) -> None:
 
 
 SUBCLASS = "a-plain-field-given-a-subclasss-value"
+
+
+@row(SUBCLASS)
+def a_subclass_is_sent_as_its_plain_value_in_a_query(world: World) -> None:
+    for call in queries(Colored, level=Level.HIGH):
+        assert world.query(call) == "Level=3"
+
+
+@row(SUBCLASS)
+def a_lookup_and_a_creation_send_the_plain_value(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"id": 9, "Level": 3})
+    sent = world.bodies(lambda: Colored.get_or_create(level=Level.HIGH))
+    assert sent == [("GET", None), ("POST", {"Level": 3})]
+    assert unquote(urlsplit(world.requests[-2].url).query) == "Level=3"
 
 
 @row(SUBCLASS)
