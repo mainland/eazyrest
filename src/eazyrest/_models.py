@@ -2916,6 +2916,31 @@ def _check_files(files: Any) -> None:
         _check_names_mapping(files, "files")
 
 
+def _parameter_refusal(
+    cls: type, names: str | tuple[str, str], reason: str
+) -> ValueError:
+    """Build the refusal of a query parameter, or of two that clash.
+
+    This is the one place that writes how a refusal begins, so that every
+    refusal names the parameter and the model the same way.
+
+    Args:
+        cls: Model whose query is refused.
+        names: The parameter's name, with the position of an item after it if
+            the refusal is of one item, or the names of two parameters.
+        reason: What is wrong, which continues the sentence that names the
+            parameter.
+
+    Returns:
+        The error to raise.
+    """
+    if isinstance(names, str):
+        subject = f"Query parameter {names}"
+    else:
+        subject = f"Query parameters {names[0]} and {names[1]}"
+    return ValueError(f"{subject} for {cls.__name__} {reason}")
+
+
 def _query_params(
     params: Mapping[str, Any] | None,
     kwargs: Mapping[str, Any],
@@ -8652,10 +8677,16 @@ class JSONObject:
             ValueError: If two parameters are sent under one name.
         """
         payload: dict[str, Any] = {}
+        senders: dict[str, str] = {}
         for name, value in params.items():
             parameter = cls._parameter(name)
-            if parameter.wire in payload:
-                raise ValueError(f"Two query parameters send {parameter.wire}")
+            if parameter.wire in senders:
+                raise _parameter_refusal(
+                    cls,
+                    (senders[parameter.wire], name),
+                    f"both send {parameter.wire}",
+                )
+            senders[parameter.wire] = name
             payload[parameter.wire] = cls._query_operands(name, value)
 
         return payload

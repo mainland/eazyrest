@@ -286,6 +286,21 @@ def test_create_rejects_colliding_write_names(requests_mock: Any) -> None:
     assert not requests_mock.called
 
 
+def test_query_rejects_colliding_read_names(requests_mock: Any) -> None:
+    """A raw alias must not replace a converted query constraint."""
+
+    @json_object(field_map={"owner": "owner_id"})
+    class Mapped(MockedDoc):
+        owner: MockedUser
+
+    with pytest.raises(
+        ValueError, match=r"owner and owner_id .* send owner_id"
+    ):
+        Mapped.filter(owner=MockedUser(id=2), owner_id=3)
+
+    assert not requests_mock.called
+
+
 def test_redeclared_fields_keep_their_options() -> None:
     """Narrowing or repeating an annotation preserves its wire policy."""
 
