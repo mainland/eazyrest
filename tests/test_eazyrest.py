@@ -7,7 +7,7 @@ import json
 import typing
 from collections.abc import Sequence
 from http.cookiejar import CookieJar
-from typing import Any, Optional, cast
+from typing import Any, ClassVar, Optional, cast
 
 import pytest
 import requests
@@ -1148,6 +1148,8 @@ def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
         """Model with annotations that name a type-checking-only import."""
 
         class_url = "/measurements/"
+        default_ratio: ClassVar[Fraction]
+
         id: int
         name: str
         excluded_ratio: Fraction
@@ -1159,6 +1161,27 @@ def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
     assert measurement.name == "x"
     with pytest.raises(NameError, match="Fraction"):
         _ = measurement.ratio
+
+
+def test_class_var_annotations_are_not_fields() -> None:
+    """``ClassVar`` annotations declare class attributes, not fields."""
+
+    @json_object
+    class Widget(JSONObject):
+        """Model with annotated class attributes."""
+
+        class_url: ClassVar[str] = "/widgets/"
+        prefetch_batch_size: typing.ClassVar[int] = 5
+        kind: ClassVar[str] = "widget"
+
+        id: int
+
+    widget = Widget(json={"id": 1})
+
+    assert Widget._json_fields == {"id"}
+    assert widget.url == "/widgets/1/"
+    assert Widget.prefetch_batch_size == 5
+    assert widget.kind == "widget"
 
 
 def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:

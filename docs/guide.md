@@ -44,6 +44,9 @@ Reading a field resolves its own annotation. A type imported only for type
 checking can remain undefined until a field annotated with it is read or
 assigned.
 
+An attribute annotated with `ClassVar` belongs to the model class. The
+decorator leaves it available under its declared name.
+
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary
