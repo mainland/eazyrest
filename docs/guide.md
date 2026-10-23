@@ -82,6 +82,11 @@ Python types are converted automatically:
   Python. Basic and week dates are rejected. A date with a time is rejected,
   and so is a `datetime.datetime` assigned to the field, although it is also a
   `datetime.date`.
+- `uuid.UUID` values decode from ASCII hex digits in either case: hyphenated
+  text, 32 digits without hyphens, hyphenated text in braces, and hyphenated
+  text prefixed with `urn:uuid:`. Other spellings raise `FieldConversionError`.
+  They encode to lowercase hyphenated text, whatever a subclass's `str()`
+  prints.
 - `datetime.timedelta` values decode from duration strings and encode to ISO
   8601 durations such as `P1DT2H`. Decoding accepts ISO 8601, Django's
   `DurationField` format, the format of `str(timedelta)`, unit forms such as

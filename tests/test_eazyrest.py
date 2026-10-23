@@ -1076,6 +1076,43 @@ def test_sequence_field_reads_as_tuple_of_converted_items(
     assert patch.last_request.json() == {"members": [4]}
 
 
+BOOKING_TOKEN = uuid.UUID("6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40")
+
+
+def test_date_and_uuid_fields_decode() -> None:
+    """Date and UUID strings decode to ``date`` and ``UUID`` values."""
+    booking = Booking(
+        json={"id": 1, "day": "2026-01-02", "token": str(BOOKING_TOKEN)}
+    )
+
+    assert booking.day == datetime.date(2026, 1, 2)
+    assert booking.token == BOOKING_TOKEN
+
+
+def test_date_and_uuid_fields_encode(requests_mock: Any) -> None:
+    """Assigned ``date`` and ``UUID`` values are sent as strings."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/bookings/1/",
+        json={
+            "id": 1,
+            "day": "2026-01-03",
+            "token": "6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40",
+        },
+    )
+    booking = Booking(
+        json={"id": 1, "day": "2026-01-02", "token": str(uuid.UUID(int=0))}
+    )
+
+    booking.day = datetime.date(2026, 1, 3)
+    booking.token = BOOKING_TOKEN
+    booking.save()
+
+    assert patch.last_request.json() == {
+        "day": "2026-01-03",
+        "token": "6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40",
+    }
+
+
 def test_enum_fallback_keeps_the_server_value(requests_mock: Any) -> None:
     """A value mapped by ``_missing_()`` is not written back."""
     patch = requests_mock.patch(
@@ -1104,6 +1141,35 @@ def test_date_field_rejects_datetime() -> None:
         )
 
     assert booking.day == datetime.date(2026, 1, 2)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("day", "2026-01-02T00:00:00", ValueError),
+        ("day", "2026-01", ValueError),
+        ("day", 20260102, TypeError),
+        ("token", "not-a-uuid", ValueError),
+        ("token", 5, TypeError),
+    ],
+)
+def test_date_and_uuid_fields_reject_other_values(
+    field: str, value: Any, error: type[Exception]
+) -> None:
+    """A date field holds a complete date, and a UUID field a UUID string.
+
+    Args:
+        field: Name of the field to read, ``"day"`` or ``"token"``.
+        value: Invalid JSON value of the field.
+        error: Exception type that reading the field should raise.
+    """
+    booking = Booking(
+        json={"id": 1, "day": "2026-01-02", "token": str(BOOKING_TOKEN)}
+        | {field: value}
+    )
+
+    with pytest.raises(error):
+        getattr(booking, field)
 
 
 def test_iterable_datetime_field_is_materialized_when_not_related() -> None:
