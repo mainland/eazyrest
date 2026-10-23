@@ -2885,12 +2885,29 @@ def _query_params(
     argument: str = "params",
     reserved: AbstractSet[str] = _QUERY_OPTIONS,
 ) -> dict[str, Any]:
-    """Combine two sources of wire arguments, preserving their names."""
+    """Return the parameters given as a mapping and as keywords.
+
+    Args:
+        params: Parameters passed as a mapping, whose names may be anything,
+            including the names that the methods reserve.
+        kwargs: Parameters passed as keyword arguments.
+        kind: What a parameter is, for the error message.
+        argument: Name of the mapping argument, for the error message.
+        reserved: Names that a keyword argument may not have, although the
+            method does not use them. The query methods reserve all of their
+            options, those that a method takes being keyword arguments of its
+            own.
+
+    Returns:
+        Every parameter, keyed by name.
+
+    Raises:
+        TypeError: If ``params`` is not a mapping or has a name that is not a
+            string, a name is given both ways, or a keyword argument has a
+            reserved name.
+    """
     if params is not None:
-        if not isinstance(params, Mapping):
-            raise TypeError(f"{argument} must be a mapping")
-        if not all(isinstance(name, str) for name in params):
-            raise TypeError(f"{argument} must contain only string names")
+        _check_names_mapping(params, argument)
     clash = sorted(reserved & set(kwargs))
     if clash:
         raise TypeError(
@@ -9546,6 +9563,9 @@ class JSONObject:
                 registered on another API than this model. No request is sent.
 
             MultipleObjectsReturned: If lookup matches multiple objects.
+            TypeError: If a parameter is given both as a keyword argument and
+                in ``params``, or ``params`` or ``defaults`` is not a mapping
+                or has a name that is not a string.
             RedirectError: If a response is a redirect that was not followed.
             APIError: If the server returns an HTTP error status, as
                 ``NotFound`` for a 404.
@@ -9560,6 +9580,8 @@ class JSONObject:
         _checked_request_options(request_options, "query")
         _checked_request_options(request_options, "write")
 
+        if defaults is not None:
+            _check_names_mapping(defaults, "defaults")
         query = _query_params(params, kwargs)
         if request_options is not None:
             request_options = _reusable_response_hooks(
