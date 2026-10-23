@@ -6,6 +6,7 @@ import copy
 import datetime
 import inspect
 import itertools
+import re
 import sys
 import typing
 from collections.abc import Callable, Iterable, Mapping, MutableSet, Sequence
@@ -245,6 +246,31 @@ def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
     return tuple if origin is Sequence else cast(type[Any], origin)
 
 
+# An unevaluated ClassVar annotation, such as "ClassVar[int]" or
+# "typing.ClassVar[int]". Like dataclasses, this recognizes ClassVar by name
+# instead of evaluating the annotation.
+_CLASS_VAR_RE = re.compile(r"\s*(?:\w+\s*\.\s*)*ClassVar\b")
+
+
+def _is_class_var(annotation: Any) -> bool:
+    """Return whether an annotation, evaluated or not, is a ``ClassVar``.
+
+    Args:
+        annotation: Annotation to test, as a type, a string, or a
+            ``typing.ForwardRef``.
+
+    Returns:
+        Whether ``annotation`` is ``ClassVar`` or a parameterized ``ClassVar``.
+    """
+    if isinstance(annotation, typing.ForwardRef):
+        annotation = annotation.__forward_arg__
+
+    if isinstance(annotation, str):
+        return _CLASS_VAR_RE.match(annotation) is not None
+
+    return annotation is ClassVar or typing.get_origin(annotation) is ClassVar
+
+
 def get_annotations(obj: Any) -> dict[str, type]:
     """Get direct annotations from an object without resolving inheritance.
 
@@ -319,7 +345,7 @@ def json_object(
         # to delay resolving references, whereas typing.get_type_hints *does*
         # resolve references.
         for field, ty in get_annotations(cls).items():
-            if field not in exclude:
+            if field not in exclude and not _is_class_var(ty):
                 json_field = field_map.get(field, field)
 
                 is_primary_key = field == pk

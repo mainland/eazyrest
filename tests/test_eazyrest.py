@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import typing
 from collections.abc import Sequence
 from http.cookiejar import CookieJar
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
 import pytest
 import requests
@@ -786,3 +787,18 @@ def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
     assert measurement.name == "x"
     with pytest.raises(NameError, match="Fraction"):
         _ = measurement.ratio
+
+
+def test_class_var_annotations_remain_class_attributes() -> None:
+    """Decoration preserves class attributes and defers field types."""
+
+    @json_object
+    class Item(JSONObject):
+        class_url: ClassVar[str] = "/items/"
+        kind: typing.ClassVar[str] = "item"
+        id: int
+        weight: Fraction
+
+    assert Item._json_fields == {"id", "weight"}
+    assert Item.kind == "item"
+    assert Item(json={"id": 7}).url == "/items/7/"
