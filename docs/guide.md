@@ -226,3 +226,44 @@ when their count is zero.
 
 Assigning a `datetime.timedelta` writes an ISO 8601 duration. For example,
 assigning one day and two hours sends `"P1DT2H"`.
+
+A `decimal.Decimal` field reads a decimal string or a finite JSON number. A
+float converts from its shortest decimal text. Writing a decimal preserves its
+digits in positional notation, so `Decimal("2.50")` writes `"2.50"`. For a
+nonzero value, the exponent of the most significant digit must be between -4300
+and 4300. A zero may have a larger positive exponent because it still writes
+one digit. NaN, infinity, spaces, and underscores are refused.
+
+A `datetime.time` field reads ISO 8601 times such as `09:30` or
+`09:30:00.5+02:00` and writes times such as `09:30:00`. A time without an
+offset reads as a naive time. Writing an offset with seconds raises
+`FieldConversionError`.
+
+A `uuid.UUID` field reads ASCII hex digits in either case. It accepts
+hyphenated text, 32 digits without hyphens, hyphenated text in braces, and
+hyphenated text prefixed with `urn:uuid:`. Other spellings raise
+`FieldConversionError`. Assign a UUID to write its lowercase hyphenated text,
+whatever a subclass's `str()` prints.
+
+A `datetime.date` field reads and writes a calendar date in `YYYY-MM-DD` form.
+A datetime assigned to a date field raises `FieldConversionError`.
+
+A `datetime.datetime` field reads an ISO 8601 string or a Unix timestamp. It
+writes ISO 8601 text. An offset-free string reads as a naive datetime and
+writes without an offset. An offset used for writing must be a whole number of
+minutes. `parse_datetime()` accepts the same inputs as a field.
+
+For an API that expects timestamp writes, override the model's encoder:
+
+```python
+import datetime
+
+from eazyrest import JSONObject
+
+
+class TimestampObject(JSONObject):
+    def to_json(self, value, ty):
+        if ty is datetime.datetime and isinstance(value, datetime.datetime):
+            return value.timestamp()
+        return super().to_json(value, ty)
+```

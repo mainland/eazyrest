@@ -34,8 +34,6 @@ classifiers = [
 # 2.9.0 is the first release that imports without a DeprecationWarning on
 # Python 3.12.
 dependencies = [
-    "dateparser>=1.4.3",
-    "tzlocal>=5.4.5",
     "isodate>=0.7.2",
     "python-dateutil>=2.9.0.post0",
     "requests>=2.33.0",
@@ -91,7 +89,6 @@ dev = [
   "twine",
   "types-python-dateutil",
   "types-requests",
-  "types-dateparser",
   "zizmor==1.32.0",
 ]
 
@@ -243,8 +240,6 @@ commands = [
 [tool.tox.env.min-deps]
 base_python = ["3.11"]
 deps = [
-  "dateparser==1.4.3",
-  "tzlocal==5.4.5",
   "isodate==0.7.2",
   "python-dateutil==2.9.0.post0",
   "requests==2.33.0",
@@ -256,8 +251,6 @@ deps = [
 [tool.tox.env.min-deps-py315]
 base_python = ["3.15"]
 deps = [
-  "dateparser==1.4.3",
-  "tzlocal==5.4.5",
   "isodate==0.7.2",
   "python-dateutil==2.9.0.post0",
   "requests==2.33.0",

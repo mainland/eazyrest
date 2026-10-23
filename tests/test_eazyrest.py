@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import datetime
+import decimal
 import enum
 import json
+import math
 import typing
 from collections import deque
 from collections.abc import Collection, Iterable, MutableSequence, Sequence
@@ -25,7 +27,6 @@ from eazyrest import (
     WriteMode,
     json_object,
 )
-from eazyrest.dateparse import parse_datetime
 
 if TYPE_CHECKING:
     from fractions import Fraction
@@ -114,7 +115,7 @@ def test_fields_and_conversions() -> None:
     assert obj.from_json(None, str) is None
     instant = datetime.datetime.fromtimestamp(1, datetime.UTC)
     assert obj.from_json(1, datetime.datetime) == instant
-    assert obj.to_json(instant, datetime.datetime) == 1
+    assert obj.to_json(instant, datetime.datetime) == instant.isoformat()
     delta = datetime.timedelta(seconds=1)
     assert obj.from_json("1s", datetime.timedelta) == delta
     assert obj.to_json(delta, datetime.timedelta) == "PT1S"
@@ -139,14 +140,6 @@ def test_session(requests_mock: Any) -> None:
     with pytest.raises(requests.HTTPError):
         api.get(URL)
     api.close()
-
-
-def test_datetime_parser() -> None:
-    """Parse dates with and without zones."""
-    assert parse_datetime("2024-01-01").tzinfo is not None
-    assert parse_datetime("2024-01-01T00:00:00Z", False).year == 2024
-    with pytest.raises(ValueError, match="Could not parse"):
-        parse_datetime("not a date")
 
 
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(
@@ -888,11 +881,11 @@ def test_field_conversion_error_names_the_field_and_keeps_the_cause(
 def test_refused_field_write_preserves_the_value(
     requests_mock: Any, mode: WriteMode
 ) -> None:
-    """A failed timestamp write preserves the value and sends no request."""
-    reason = ValueError("timestamp unavailable")
+    """A failed datetime write preserves the value and sends no request."""
+    reason = ValueError("datetime unavailable")
 
-    class BrokenTimestamp(datetime.datetime):
-        def timestamp(self) -> float:
+    class BrokenDatetime(datetime.datetime):
+        def utcoffset(self) -> datetime.timedelta | None:
             raise reason
 
     event = Event(
@@ -901,7 +894,7 @@ def test_refused_field_write_preserves_the_value(
     with pytest.raises(
         FieldConversionError, match=r"^Event\.starts_at: "
     ) as info:
-        event.starts_at = BrokenTimestamp(2026, 1, 1)
+        event.starts_at = BrokenDatetime(2026, 1, 1)
     assert info.value.__cause__ is reason
     assert event.json["starts_at"] == 5
     event.save()
@@ -950,13 +943,15 @@ def test_ordered_collection_fields_convert_each_item(
 def test_nested_sequence_field_writes_its_converted_items(
     requests_mock: Any,
 ) -> None:
-    """Nested timestamps write as numbers in the assigned order."""
+    """Nested timestamps write as ISO text in the assigned order."""
     patch = requests_mock.patch(ROOT + "timelines/1/", json={"id": 1})
     timeline = Timeline(json={"id": 1, "nested": [[1, 2]]}, api=API(ROOT))
     assert [item.timestamp() for item in timeline.nested[0]] == [1, 2]
     timeline.nested = [tuple(reversed(timeline.nested[0]))]
     timeline.save()
-    assert patch.last_request.json() == {"nested": [[2, 1]]}
+    assert patch.last_request.json() == {
+        "nested": [["1970-01-01T00:00:02+00:00", "1970-01-01T00:00:01+00:00"]]
+    }
 
 
 def test_invalid_nested_item_names_its_positions() -> None:
@@ -1217,3 +1212,380 @@ def test_timedelta_field_decodes_and_encodes_iso_8601(
     timer.span = duration
     assert patch.last_request.json() == {"span": encoded}
     assert timer.span == duration
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (
+            "2024-04-01T12:00:00Z",
+            datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC),
+        ),
+        (
+            "2024-04-01T14:00:00+02:00",
+            datetime.datetime(
+                2024,
+                4,
+                1,
+                14,
+                tzinfo=datetime.timezone(datetime.timedelta(hours=2)),
+            ),
+        ),
+        (
+            "2024-04-01T12:00:00.5",
+            # A string without an offset decodes to a naive datetime.
+            datetime.datetime(2024, 4, 1, 12, 0, 0, 500000),  # noqa: DTZ001
+        ),
+        (
+            1711972800,
+            datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC),
+        ),
+    ],
+)
+def test_datetime_field_decodes_iso_8601_and_timestamps(
+    value: Any, expected: datetime.datetime
+) -> None:
+    """Datetime fields decode ISO 8601 strings and Unix timestamps.
+
+    Args:
+        value: JSON value of the datetime field, an ISO 8601 string or a Unix
+            timestamp.
+        expected: Datetime that ``value`` decodes to, including its time zone.
+    """
+    event = Event(json={"id": 1, "starts_at": value})
+
+    assert event.starts_at == expected
+    assert event.starts_at.tzinfo == expected.tzinfo
+
+
+@pytest.mark.parametrize("value", [True, {"seconds": 1}])
+def test_datetime_field_rejects_other_json_types(value: Any) -> None:
+    """Only strings and numbers decode as datetimes.
+
+    Args:
+        value: JSON value of the datetime field that is neither a string nor a
+            number.
+    """
+    event = Event(json={"id": 1, "starts_at": value})
+
+    with pytest.raises(TypeError, match="ISO 8601"):
+        _ = event.starts_at
+
+
+@pytest.mark.parametrize("value", [1e20, -1e20, float("inf")])
+def test_datetime_field_rejects_out_of_range_timestamps(value: float) -> None:
+    """A timestamp that ``datetime`` cannot represent is a ``ValueError``.
+
+    Args:
+        value: Timestamp outside the range that ``datetime`` represents.
+    """
+    event = Event(json={"id": 1, "starts_at": value})
+
+    with pytest.raises(ValueError, match="out of range"):
+        _ = event.starts_at
+
+
+@pytest.mark.parametrize("mode", ["eager", "lazy"])
+def test_datetime_field_writes_iso_text(
+    requests_mock: Any, mode: WriteMode
+) -> None:
+    """A naive datetime round-trips without acquiring a time zone."""
+    value = datetime.datetime(2024, 4, 1, 12)  # noqa: DTZ001
+    event = Event(
+        json={"id": 1, "starts_at": 1}, write_mode=mode, api=API(ROOT)
+    )
+    patch = requests_mock.patch(
+        ROOT + "events/1/", json={"id": 1, "starts_at": value.isoformat()}
+    )
+    event.starts_at = value
+    event.save()
+    assert patch.last_request.json() == {"starts_at": "2024-04-01T12:00:00"}
+    assert event.starts_at == value
+
+
+def test_datetime_field_refuses_subminute_offsets(requests_mock: Any) -> None:
+    """An offset the reader cannot represent fails before a request."""
+    event = Event(
+        json={"id": 1, "starts_at": 1}, write_mode="eager", api=API(ROOT)
+    )
+    tz = datetime.timezone(datetime.timedelta(minutes=19, seconds=32))
+    with pytest.raises(FieldConversionError, match="whole minutes"):
+        event.starts_at = datetime.datetime(1900, 1, 1, 12, tzinfo=tz)
+    assert requests_mock.request_history == []
+
+
+@json_object
+class Shop(JSONObject):
+    """A shop with prices and an opening time."""
+
+    class_url = "/shops/"
+    id: int
+    opens: datetime.time
+    price: decimal.Decimal
+    prices: list[decimal.Decimal]
+
+
+SHOP_URL = ROOT + "shops/1/"
+Shop.register_api(API(ROOT))
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("09:30", datetime.time(9, 30)),
+        ("09:30:15", datetime.time(9, 30, 15)),
+        ("09:30:15.5", datetime.time(9, 30, 15, 500000)),
+        ("09:30:15.123456", datetime.time(9, 30, 15, 123456)),
+        ("09:30Z", datetime.time(9, 30, tzinfo=datetime.UTC)),
+        (
+            "09:30:00-05:30",
+            datetime.time(
+                9,
+                30,
+                tzinfo=datetime.timezone(
+                    -datetime.timedelta(hours=5, minutes=30)
+                ),
+            ),
+        ),
+    ],
+)
+def test_time_field_reads_iso_8601(
+    value: str, expected: datetime.time
+) -> None:
+    """A time reads from ISO 8601 as documented, whatever Python reads.
+
+    ``time.fromisoformat()`` accepts different forms on different Python
+    versions, so the field checks the format itself.
+
+    Args:
+        value: ISO 8601 time.
+        expected: Time that the field reads.
+    """
+    shop = Shop(json={"id": 1, "opens": value})
+
+    assert shop.opens == expected
+    assert shop.opens.tzinfo == expected.tzinfo
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["9:30", "0930", "24:00", "09:60", "09:30:00.1234567", "09:30+24:00", ""],
+)
+def test_time_field_rejects_other_strings(value: str) -> None:
+    """A string that is not an ISO 8601 time, or is out of range, raises.
+
+    Args:
+        value: String that the field cannot read.
+    """
+    shop = Shop(json={"id": 1, "opens": value})
+
+    with pytest.raises(FieldConversionError, match=r"^Shop\.opens: "):
+        _ = shop.opens
+
+
+def test_time_field_rejects_numbers() -> None:
+    """A number is not read as seconds since midnight."""
+    shop = Shop(json={"id": 1, "opens": 3600})
+
+    with pytest.raises(FieldConversionError, match="must be strings"):
+        _ = shop.opens
+
+
+def test_time_field_writes_iso_8601(requests_mock: Any) -> None:
+    """A time is written in ISO 8601, and an offset with seconds is refused."""
+    patch = requests_mock.patch(
+        SHOP_URL, json={"id": 1, "opens": "08:15:00.000500"}
+    )
+    shop = Shop(json={"id": 1, "opens": "09:30:00"})
+    odd = datetime.timezone(datetime.timedelta(minutes=19, seconds=32))
+
+    with pytest.raises(FieldConversionError, match="whole minutes"):
+        shop.opens = datetime.time(8, tzinfo=odd)
+    shop.opens = datetime.time(8, 15, 0, 500)
+    shop.save()
+
+    assert patch.last_request.json() == {"opens": "08:15:00.000500"}
+
+
+@pytest.mark.parametrize(
+    "text", ["09:30:00+00:99", "09:30:00-00:60", "09:30+23:75"]
+)
+def test_a_time_offset_has_fewer_than_sixty_minutes(text: str) -> None:
+    """A UTC offset's minutes must be under 60.
+
+    Args:
+        text: Time with an offset out of range.
+    """
+    shop = Shop(json={"id": 1, "opens": text})
+
+    with pytest.raises(FieldConversionError, match="offset out of range"):
+        _ = shop.opens
+
+
+@pytest.mark.parametrize("text", ["09:30+24:00", "09:30+23:60", "09:30-24:00"])
+def test_a_time_with_an_offset_out_of_range_has_eazyrests_message(
+    text: str,
+) -> None:
+    """Python's own message for the offset is not the one that is raised."""
+
+    @json_object
+    class Holder(JSONObject):
+        """A model with a time."""
+
+        class_url = "/holders/"
+        id: int
+        value: datetime.time
+
+    with pytest.raises(FieldConversionError) as caught:
+        _ = Holder(json={"id": 1, "value": text}).value
+    assert str(caught.value).endswith("Time has a UTC offset out of range")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1.10", decimal.Decimal("1.10")),
+        ("-12", decimal.Decimal(-12)),
+        ("1.5e3", decimal.Decimal("1.5e3")),
+        ("1e4300", decimal.Decimal("1e4300")),
+        ("-1e-4300", decimal.Decimal("-1e-4300")),
+        ("0e999999", decimal.Decimal("0e999999")),
+        (0.1, decimal.Decimal("0.1")),
+        (2, decimal.Decimal(2)),
+    ],
+)
+def test_decimal_field_reads_strings_and_numbers(
+    value: Any, expected: decimal.Decimal
+) -> None:
+    """A decimal reads from a decimal string or a JSON number.
+
+    Args:
+        value: JSON value of the decimal field.
+        expected: Decimal that the field reads, with the same digits.
+    """
+    shop = Shop(json={"id": 1, "price": value})
+
+    assert shop.price == expected
+    assert str(shop.price) == str(expected)
+
+
+@pytest.mark.parametrize("value", ["1 000", "1_000", " 1.5", "NaN", "Inf", ""])
+def test_decimal_field_rejects_other_strings(value: str) -> None:
+    """Only a decimal number reads, not the other strings ``Decimal`` reads.
+
+    Args:
+        value: String that is not a decimal number.
+    """
+    shop = Shop(json={"id": 1, "price": value})
+
+    with pytest.raises(FieldConversionError, match=r"^Shop\.price: Decimal"):
+        _ = shop.price
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_decimal_field_rejects_a_float_that_is_not_finite(
+    value: float,
+) -> None:
+    """A NaN or an infinity in JSON that the caller passes does not read.
+
+    A response cannot carry one, but ``json=`` and a hook's return value can.
+
+    Args:
+        value: Float that is not a number.
+    """
+    shop = Shop(json={"id": 1, "price": value})
+
+    with pytest.raises(FieldConversionError, match=r"^Shop\.price: Decimal"):
+        _ = shop.price
+
+
+@pytest.mark.parametrize(
+    "value", ["1E+20000000", "1e-4302", "12.5e4300", "0e-20000", "-0E-4302"]
+)
+def test_decimal_field_rejects_exponents_too_long_to_write(
+    requests_mock: Any, value: str
+) -> None:
+    """A decimal whose positional form would be very long does not read.
+
+    So, 11 bytes of JSON cannot become megabytes when the value is written
+    back. Assigning such a decimal raises too, and sends nothing.
+
+    Args:
+        requests_mock: Mocked HTTP transport.
+        value: Decimal string with a large exponent.
+    """
+    shop = Shop(json={"id": 1, "price": value, "prices": [value]})
+
+    with pytest.raises(FieldConversionError, match="exponent beyond"):
+        _ = shop.price
+    with pytest.raises(FieldConversionError, match=r"^Shop\.prices: \[0\]"):
+        _ = shop.prices
+    with pytest.raises(FieldConversionError, match="exponent beyond"):
+        shop.price = decimal.Decimal(value)
+    assert requests_mock.call_count == 0
+
+
+def test_decimal_field_rejects_exponents_beyond_decimals_own() -> None:
+    """An exponent that Decimal itself refuses raises a conversion error."""
+    shop = Shop(json={"id": 1, "price": "1e9999999999999999999"})
+
+    with pytest.raises(FieldConversionError, match="exponent beyond"):
+        _ = shop.price
+
+
+def test_zero_decimal_with_a_large_exponent_writes_one_digit() -> None:
+    """A zero with a positive exponent writes ``"0"``, so it reads."""
+    shop = Shop(json={"id": 1, "price": "0E+20000"})
+
+    assert shop.price == 0
+    assert shop.to_json(shop.price, decimal.Decimal) == "0"
+
+
+@pytest.mark.parametrize("value", [True, [1], {"amount": 1}])
+def test_decimal_field_rejects_other_json_types(value: Any) -> None:
+    """Only strings and numbers read as decimals. A boolean is not a number.
+
+    Args:
+        value: JSON value that is neither a string nor a number.
+    """
+    shop = Shop(json={"id": 1, "price": value})
+
+    with pytest.raises(FieldConversionError, match="strings or numbers"):
+        _ = shop.price
+
+
+def test_decimal_field_writes_strings_with_their_digits(
+    requests_mock: Any,
+) -> None:
+    """A decimal is written as DRF writes one: a string in positional form."""
+    patch = requests_mock.patch(
+        SHOP_URL, json={"id": 1, "price": "2.50", "prices": ["100", "-0.001"]}
+    )
+    shop = Shop(json={"id": 1, "price": "1.10", "prices": ["1"]})
+
+    shop.price = decimal.Decimal("2.50")
+    shop.prices = [decimal.Decimal("1E+2"), decimal.Decimal("-0.001")]
+    shop.save()
+
+    assert patch.last_request.json() == {
+        "price": "2.50",
+        "prices": ["100", "-0.001"],
+    }
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+def test_decimal_field_refuses_to_write_non_finite_values(
+    requests_mock: Any, value: str
+) -> None:
+    """A decimal that JSON and DRF cannot read is refused and not sent.
+
+    Args:
+        value: Text of a decimal that is not finite.
+    """
+    shop = Shop(json={"id": 1, "price": "1.10"})
+
+    with pytest.raises(FieldConversionError, match="finite"):
+        shop.price = decimal.Decimal(value)
+
+    assert shop.price == decimal.Decimal("1.10")
+    assert requests_mock.call_count == 0

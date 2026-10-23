@@ -8,8 +8,84 @@ from typing import Any, cast
 
 import pytest
 
-from eazyrest import FieldConversionError, JSONObject, json_object
-from eazyrest.dateparse import parse_duration
+from eazyrest import (
+    FieldConversionError,
+    JSONObject,
+    json_object,
+    parse_datetime,
+    parse_duration,
+)
+
+UTC = datetime.UTC
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (
+            "2024-01-02T03:04:05Z",
+            datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC),
+        ),
+        (
+            "2024-01-02T03:04:05+02:00",
+            datetime.datetime(
+                2024,
+                1,
+                2,
+                3,
+                4,
+                5,
+                tzinfo=datetime.timezone(datetime.timedelta(hours=2)),
+            ),
+        ),
+        # A string without an offset parses to a naive datetime.
+        ("2024-01-02 03:04", datetime.datetime(2024, 1, 2, 3, 4)),  # noqa: DTZ001
+        ("2024-01-02", datetime.datetime(2024, 1, 2)),  # noqa: DTZ001
+        (1704164645, datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC)),
+        (
+            1704164645.5,
+            datetime.datetime(2024, 1, 2, 3, 4, 5, 500000, tzinfo=UTC),
+        ),
+    ],
+)
+def test_parse_datetime_reads_iso_8601_and_timestamps(
+    value: Any, expected: datetime.datetime
+) -> None:
+    """ISO 8601 strings and timestamps parse as datetime fields read them.
+
+    Args:
+        value: ISO 8601 string, or Unix timestamp, to parse.
+        expected: Datetime that ``value`` should parse to. The parsed
+            ``tzinfo`` must also have the same type as its ``tzinfo``.
+    """
+    parsed = parse_datetime(value)
+
+    assert parsed == expected
+    assert type(parsed.tzinfo) is type(expected.tzinfo)
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        ("April 1, 2024", ValueError, "not in ISO 8601 format"),
+        ("tomorrow", ValueError, "not in ISO 8601 format"),
+        (1e20, ValueError, "out of range"),
+        (True, TypeError, "got bool"),
+        (None, TypeError, "got NoneType"),
+    ],
+)
+def test_parse_datetime_rejects_other_values(
+    value: Any, error: type[Exception], message: str
+) -> None:
+    """Natural language, huge timestamps, and other types are rejected.
+
+    Args:
+        value: Value that is not a datetime that eazyrest reads.
+        error: Exception type that parsing ``value`` should raise.
+        message: Pattern that the error message should match.
+    """
+    with pytest.raises(error, match=message):
+        parse_datetime(value)
 
 
 def test_parse_duration_returns_timedelta() -> None:
@@ -264,6 +340,12 @@ def test_parse_duration_rejects_calendar_units(text: str) -> None:
     """
     with pytest.raises(ValueError, match="years or months"):
         parse_duration(text)
+
+
+def test_a_datetime_out_of_range_raises_value_error() -> None:
+    """24:00 on the last day that ``datetime`` represents is out of range."""
+    with pytest.raises(ValueError, match="out of range"):
+        parse_datetime("9999-12-31T24:00:00")
 
 
 @pytest.mark.parametrize(

@@ -8,6 +8,7 @@ from ._errors import (
     UsageError,
 )
 from .api import API
+from .dateparse import parse_datetime, parse_duration
 from .eazyrest import (
     FieldConversionError,
     JSONObject,
@@ -26,4 +27,6 @@ __all__ = [
     "UsageError",
     "WriteMode",
     "json_object",
+    "parse_datetime",
+    "parse_duration",
 ]

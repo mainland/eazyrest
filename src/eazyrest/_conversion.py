@@ -2,16 +2,19 @@
 
 A conversion describes one Python type's JSON form: how to read the type
 from JSON, and how to write it. The default table holds eazyrest's
-conversions for ``datetime``, ``timedelta``, and enums. JSON scalars need
-none.
+conversions for dates, datetimes, times, timedeltas, decimals, UUIDs, and
+enums. JSON scalars need none.
 """
 
 from __future__ import annotations
 
 import datetime
+import decimal
 import enum
 import math
+import re
 import sys
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -19,7 +22,7 @@ from typing import Any
 
 import isodate
 
-from .dateparse import parse_duration
+from .dateparse import parse_datetime, parse_duration
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -37,6 +40,341 @@ class Conversion:
     """Write a value of the declared type as JSON. It is called only for
     instances of the declared type, so any other value, such as a string
     assigned to a ``datetime`` field, is written as it is."""
+
+
+_ONE_MINUTE = datetime.timedelta(minutes=1)
+
+
+def _check_whole_minute_offset(
+    value: datetime.time | datetime.datetime, kind: str
+) -> None:
+    """Check that a value's UTC offset is a whole number of minutes.
+
+    Args:
+        value: Time or datetime to write.
+        kind: Name of its type, for the message.
+
+    Raises:
+        ValueError: If ``value`` has a UTC offset that is not a whole number of
+            minutes, which ISO 8601 cannot write.
+    """
+    offset = value.utcoffset()
+    if offset is not None and offset % _ONE_MINUTE:
+        raise ValueError(
+            f"{kind} field values must have a UTC offset of whole minutes"
+        )
+
+
+_DECIMAL = re.compile(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+"""A decimal number as JSON and Django REST Framework write it."""
+
+
+_MAX_DECIMAL_EXPONENT = 4300
+"""The largest exponent, in either direction, of a decimal that converts.
+
+A decimal is written in positional notation, so ``"1E+20000000"``, 11
+bytes, would write 20 MB. The bound is the number of digits that Python
+converts between ``int`` and ``str`` by default."""
+
+
+_DECIMAL_EXPONENT_ERROR = (
+    f"Decimal has an exponent beyond +/-{_MAX_DECIMAL_EXPONENT}, whose "
+    "positional form is too long"
+)
+"""The message that refuses a decimal for the size of its exponent."""
+
+
+def _check_decimal_exponent(value: decimal.Decimal) -> decimal.Decimal:
+    """Check that a decimal's positional form has a bounded length.
+
+    Args:
+        value: Decimal that a parse produced.
+
+    Returns:
+        ``value``.
+
+    Raises:
+        ValueError: If ``value`` is not finite, or its exponent is out of
+            range. The message does not quote ``value``.
+    """
+    if not value.is_finite():
+        raise ValueError("Decimal is not a finite number")
+    # A zero with a positive exponent writes one digit, but a zero with a
+    # negative one writes each zero after the point, as "0e-5" writes
+    # "0.00000".
+    adjusted = value.adjusted()
+    if adjusted < -_MAX_DECIMAL_EXPONENT or (
+        value and adjusted > _MAX_DECIMAL_EXPONENT
+    ):
+        raise ValueError(_DECIMAL_EXPONENT_ERROR)
+    return value
+
+
+def _decode_decimal(value: Any) -> decimal.Decimal:
+    """Decode a JSON decimal, written as a string or a number.
+
+    Django REST Framework writes a ``DecimalField`` as a string, such as
+    ``"1.10"``, which keeps its digits, or as a number when its
+    ``COERCE_DECIMAL_TO_STRING`` setting is false.
+
+    Args:
+        value: Decimal number as a string, or a JSON number.
+
+    Returns:
+        Decoded ``Decimal``. A float converts from its shortest decimal form,
+        so ``0.1`` reads as ``Decimal("0.1")``.
+
+    Raises:
+        TypeError: If ``value`` is neither a string nor a number. A boolean is
+            not a number.
+        ValueError: If a string is not a decimal number, a float is not finite,
+            or the exponent is beyond 4300 in either direction. The message
+            does not quote ``value``.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise TypeError(
+            "Decimal values must be strings or numbers, got "
+            f"{type(value).__name__}"
+        )
+    if isinstance(value, str):
+        # Decimal() also reads spaces, underscores, "NaN", and "Infinity".
+        if _DECIMAL.fullmatch(value) is None:
+            raise ValueError("Decimal is not a decimal number")
+        try:
+            parsed = decimal.Decimal(value)
+        except decimal.InvalidOperation:
+            parsed = None
+        if parsed is None or not parsed.is_finite():
+            # The text names a finite number, so Decimal() refuses it only for
+            # an exponent beyond its own limits, and returns a NaN instead
+            # under a context that does not trap InvalidOperation.
+            raise ValueError(_DECIMAL_EXPONENT_ERROR) from None
+        return _check_decimal_exponent(parsed)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            # A response cannot hold one, but JSON that a caller passes can.
+            raise ValueError("Decimal is not a finite number")
+        return _check_decimal_exponent(decimal.Decimal(repr(value)))
+    return _check_decimal_exponent(decimal.Decimal(value))
+
+
+def _encode_decimal(value: decimal.Decimal) -> str:
+    """Encode a decimal as a JSON string, as Django REST Framework does.
+
+    Args:
+        value: Decimal to encode.
+
+    Returns:
+        ``value`` in positional notation, with its digits, such as ``"1.10"``
+        or ``"100"`` for ``Decimal("1E+2")``.
+
+    Raises:
+        ValueError: If ``value`` is not finite, or its exponent is beyond 4300
+            in either direction.
+    """
+    if not value.is_finite():
+        raise ValueError("Decimal field values must be finite")
+    return format(_check_decimal_exponent(value), "f")
+
+
+_TIME = re.compile(
+    r"([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{1,6}))?)?"
+    r"(Z|[+-][0-9]{2}:[0-9]{2})?"
+)
+"""An ISO 8601 time of day, with optional seconds, fraction, and offset."""
+
+
+def _decode_time(value: Any) -> datetime.time:
+    """Decode a JSON ISO 8601 time string.
+
+    Python's ``time.fromisoformat()`` accepts different forms on different
+    versions, so the format is checked here, and the documented forms hold on
+    every version.
+
+    Args:
+        value: ISO 8601 time, such as ``"09:30"``, ``"09:30:00.5"``, or
+            ``"09:30:00+02:00"``.
+
+    Returns:
+        Decoded ``time``. A UTC offset becomes a ``datetime.timezone``.
+
+    Raises:
+        TypeError: If ``value`` is not a string.
+        ValueError: If ``value`` is not an ISO 8601 time. The message does not
+            quote ``value``.
+    """
+    if not isinstance(value, str):
+        raise TypeError(
+            f"Time values must be strings, got {type(value).__name__}"
+        )
+    match = _TIME.fullmatch(value)
+    if match is None:
+        raise ValueError(
+            "Time is not in ISO 8601 format (HH:MM[:SS[.ffffff]][+HH:MM])"
+        )
+
+    hour, minute, second, fraction, offset = match.groups()
+    tzinfo: datetime.tzinfo | None = None
+    if offset == "Z":
+        tzinfo = datetime.UTC
+    elif offset is not None:
+        hours, minutes = int(offset[1:3]), int(offset[4:6])
+        if hours > 23 or minutes > 59:
+            raise ValueError("Time has a UTC offset out of range")
+        sign = -1 if offset[0] == "-" else 1
+        tzinfo = datetime.timezone(
+            sign * datetime.timedelta(hours=hours, minutes=minutes)
+        )
+    try:
+        return datetime.time(
+            int(hour),
+            int(minute),
+            int(second or 0),
+            int((fraction or "0").ljust(6, "0")),
+            tzinfo=tzinfo,
+        )
+    except ValueError as err:
+        # Python's message names the field, and from Python 3.14 its value.
+        raise ValueError(
+            "Time has an hour, minute, or second out of range"
+        ) from err
+
+
+def _encode_time(value: datetime.time) -> str:
+    """Encode a time as an ISO 8601 string.
+
+    Args:
+        value: Time to encode.
+
+    Returns:
+        ``value`` in ISO 8601, such as ``"09:30:00"``.
+
+    Raises:
+        ValueError: If ``value`` has a UTC offset that is not a whole number of
+            minutes, which ISO 8601 cannot write.
+    """
+    _check_whole_minute_offset(value, "Time")
+    return value.isoformat()
+
+
+def _encode_datetime(value: Any) -> Any:
+    """Encode a ``datetime`` as ISO 8601.
+
+    Args:
+        value: Value of a ``datetime`` field.
+
+    Returns:
+        The ISO 8601 text.
+
+    Raises:
+        ValueError: If the UTC offset is not a whole number of minutes.
+    """
+    # isoformat() writes an offset such as +00:19:32, which a zone gives some
+    # old dates, but ISO 8601 offsets are whole minutes, so neither the field
+    # nor a server reads it.
+    _check_whole_minute_offset(value, "Datetime")
+    return value.isoformat()
+
+
+_UUID_TEXT = re.compile(
+    r"(?:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
+    r"|\{[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\}"
+    r"|urn:uuid:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
+    r"|[0-9a-fA-F]{32})"
+)
+"""The spellings of a ``UUID``'s text that eazyrest reads, in ASCII hex.
+
+These are the hyphenated, compact, braced, and URN forms. ``uuid.UUID`` reads
+more, such as a ``0x`` prefix, a sign, an underscore, hyphens anywhere,
+surrounding whitespace, and digits that are not ASCII.
+"""
+
+
+def _decode_uuid(value: Any) -> uuid.UUID:
+    """Decode a JSON UUID string.
+
+    Args:
+        value: UUID in the hyphenated, compact, braced, or URN form, in ASCII
+            hex of either case, such as
+            ``"6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40"``.
+
+    Returns:
+        Decoded ``UUID``.
+
+    Raises:
+        TypeError: If ``value`` is not a string.
+        ValueError: If ``value`` is not a UUID. The message does not quote
+            ``value``, as Python's may.
+    """
+    if not isinstance(value, str):
+        raise TypeError(
+            f"UUID values must be strings, got {type(value).__name__}"
+        )
+
+    if _UUID_TEXT.fullmatch(value) is None:
+        raise ValueError("UUID is not valid")
+    return uuid.UUID(value)
+
+
+def _uuid_wire_text(value: uuid.UUID) -> str:
+    """Return the text that a UUID field sends for a UUID.
+
+    Args:
+        value: UUID to send, of any subclass.
+
+    Returns:
+        The lowercase hyphenated form of ``value``'s integer value, whatever
+        ``str()`` of its class prints.
+    """
+    return str(uuid.UUID(int=value.int))
+
+
+def _decode_date(value: Any) -> datetime.date:
+    """Decode a JSON ISO 8601 date string.
+
+    Args:
+        value: ISO 8601 date, such as ``"2024-04-01"``.
+
+    Returns:
+        Decoded ``date``.
+
+    Raises:
+        TypeError: If ``value`` is not a string.
+        ValueError: If ``value`` is not an ISO 8601 date. The message does not
+            quote ``value``.
+    """
+    if not isinstance(value, str):
+        raise TypeError(
+            f"Date values must be strings, got {type(value).__name__}"
+        )
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
+        raise ValueError("Date is not in ISO 8601 format (YYYY-MM-DD)")
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError as err:
+        # Python's message names a field out of range, and from Python 3.14
+        # its value.
+        raise ValueError(
+            "Date has a year, month, or day out of range"
+        ) from err
+
+
+def _encode_date(value: Any) -> Any:
+    """Encode a ``date`` as an ISO 8601 date.
+
+    Args:
+        value: Value of a ``date`` field.
+
+    Returns:
+        The ISO 8601 text.
+
+    Raises:
+        TypeError: If ``value`` is a ``datetime``, whose ISO 8601 form has a
+            time, which a date field cannot read back.
+    """
+    if isinstance(value, datetime.datetime):
+        raise TypeError("Date field values must be dates, got datetime")
+    return value.isoformat()
 
 
 def _member_reading(value: Any, member_values: Iterable[Any]) -> Any:
@@ -191,11 +529,25 @@ def _check_member_values(name: str, values: Iterable[Any]) -> None:
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
     {
         enum.Enum: Conversion(decode=_decode_enum_value, encode=_encode_enum),
+        decimal.Decimal: Conversion(
+            decode=lambda value, _: _decode_decimal(value),
+            encode=lambda value, _: _encode_decimal(value),
+        ),
+        datetime.time: Conversion(
+            decode=lambda value, _: _decode_time(value),
+            encode=lambda value, _: _encode_time(value),
+        ),
+        datetime.date: Conversion(
+            decode=lambda value, _: _decode_date(value),
+            encode=lambda value, _: _encode_date(value),
+        ),
         datetime.datetime: Conversion(
-            decode=lambda value, _: datetime.datetime.fromtimestamp(
-                value, datetime.UTC
-            ),
-            encode=lambda value, _: value.timestamp(),
+            decode=lambda value, _: parse_datetime(value),
+            encode=lambda value, _: _encode_datetime(value),
+        ),
+        uuid.UUID: Conversion(
+            decode=lambda value, _: _decode_uuid(value),
+            encode=lambda value, _: _uuid_wire_text(value),
         ),
         datetime.timedelta: Conversion(
             decode=lambda value, _: parse_duration(value),
