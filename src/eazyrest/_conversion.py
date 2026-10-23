@@ -2,8 +2,8 @@
 
 A conversion describes one Python type's JSON form: how to read the type
 from JSON, and how to write it. The default table holds eazyrest's
-conversions for dates, datetimes, times, timedeltas, decimals, and enums.
-JSON scalars need none.
+conversions for dates, datetimes, times, timedeltas, decimals, UUIDs, and
+enums. JSON scalars need none.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import enum
 import math
 import re
 import sys
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -275,6 +276,59 @@ def _encode_datetime(value: Any) -> Any:
     return value.isoformat()
 
 
+_UUID_TEXT = re.compile(
+    r"(?:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
+    r"|\{[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\}"
+    r"|urn:uuid:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
+    r"|[0-9a-fA-F]{32})"
+)
+"""The spellings of a ``UUID``'s text that eazyrest reads, in ASCII hex.
+
+These are the hyphenated, compact, braced, and URN forms. ``uuid.UUID`` reads
+more, such as a ``0x`` prefix, a sign, an underscore, hyphens anywhere,
+surrounding whitespace, and digits that are not ASCII.
+"""
+
+
+def _decode_uuid(value: Any) -> uuid.UUID:
+    """Decode a JSON UUID string.
+
+    Args:
+        value: UUID in the hyphenated, compact, braced, or URN form, in ASCII
+            hex of either case, such as
+            ``"6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40"``.
+
+    Returns:
+        Decoded ``UUID``.
+
+    Raises:
+        TypeError: If ``value`` is not a string.
+        ValueError: If ``value`` is not a UUID. The message does not quote
+            ``value``, as Python's may.
+    """
+    if not isinstance(value, str):
+        raise TypeError(
+            f"UUID values must be strings, got {type(value).__name__}"
+        )
+
+    if _UUID_TEXT.fullmatch(value) is None:
+        raise ValueError("UUID is not valid")
+    return uuid.UUID(value)
+
+
+def _uuid_wire_text(value: uuid.UUID) -> str:
+    """Return the text that a UUID field sends for a UUID.
+
+    Args:
+        value: UUID to send, of any subclass.
+
+    Returns:
+        The lowercase hyphenated form of ``value``'s integer value, whatever
+        ``str()`` of its class prints.
+    """
+    return str(uuid.UUID(int=value.int))
+
+
 def _decode_date(value: Any) -> datetime.date:
     """Decode a JSON ISO 8601 date string.
 
@@ -490,6 +544,10 @@ DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
         datetime.datetime: Conversion(
             decode=lambda value, _: parse_datetime(value),
             encode=lambda value, _: _encode_datetime(value),
+        ),
+        uuid.UUID: Conversion(
+            decode=lambda value, _: _decode_uuid(value),
+            encode=lambda value, _: _uuid_wire_text(value),
         ),
         datetime.timedelta: Conversion(
             decode=lambda value, _: parse_duration(value),

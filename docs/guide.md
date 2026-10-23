@@ -239,6 +239,12 @@ A `datetime.time` field reads ISO 8601 times such as `09:30` or
 offset reads as a naive time. Writing an offset with seconds raises
 `FieldConversionError`.
 
+A `uuid.UUID` field reads ASCII hex digits in either case. It accepts
+hyphenated text, 32 digits without hyphens, hyphenated text in braces, and
+hyphenated text prefixed with `urn:uuid:`. Other spellings raise
+`FieldConversionError`. Assign a UUID to write its lowercase hyphenated text,
+whatever a subclass's `str()` prints.
+
 A `datetime.date` field reads and writes a calendar date in `YYYY-MM-DD` form.
 A datetime assigned to a date field raises `FieldConversionError`.
 
