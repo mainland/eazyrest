@@ -111,7 +111,7 @@ class User(JSONObject):
 
 
 @json_object(field_map={"user": "userId"})
-class Todo(JSONObject):
+class Todo(ModelBase):
     """Todo model used in tests."""
 
     class_url = "/todos/"
@@ -120,9 +120,6 @@ class Todo(JSONObject):
     user: User
     title: str
     completed: bool
-
-
-Todo.register_api(API("https://example.com/v1/"))
 
 
 @pytest.fixture
@@ -1833,6 +1830,37 @@ def test_reassigning_related_object_keeps_its_unsaved_changes(
     task.owner = grace
     task.save()
     assert task.owner is grace
+
+
+def test_prefetch_refuses_an_object_of_another_model_from_bulk_get_by_pks(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hook that returns an object of another model raises ``TypeError``.
+
+    The message names the hook, the model, the field, and the class returned,
+    and no parent reads the object.
+    """
+
+    def bulk_get_by_pks(
+        cls: type[User], /, pks: set[Any], *, api: Client, **kwargs: Any
+    ) -> dict[int, Any]:
+        return {pk: Team(json={"id": pk}, api=api) for pk in pks}
+
+    monkeypatch.setitem(_api_registry, User, test_api)
+    monkeypatch.setattr(User, "bulk_get_by_pks", classmethod(bulk_get_by_pks))
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"User\.bulk_get_by_pks\(\) returned an object of Team for "
+            r"Todo\.user, which is not a User"
+        ),
+    ):
+        list(Todo.filter(prefetch="user"))
 
 
 @pytest.mark.parametrize("annotation", ["name", "alias"])
@@ -5030,6 +5058,176 @@ def test_prefetch_skips_missing_null_and_malformed_relations(
     assert todos[2].user.name == "Eve"
     assert users.call_count == 1
     assert len(teams) == 2
+
+
+class BulkBase(ModelBase):
+    """Resources on a mock service of their own."""
+
+
+bulk_api = API("https://bulk.example/")
+BulkBase.register_api(bulk_api)
+
+
+@json_object(pk="slug")
+class Member(BulkBase):
+    """Member with a case-sensitive textual key."""
+
+    class_url = "/members/"
+    slug: str
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client, **kwargs: Any
+    ) -> dict[Any, Member]:
+        """Load all the distinct member keys in one GET."""
+        response = api.get(cls.class_url, params={"slug": sorted(pks)})
+        return {
+            i: cls(json=item, api=api)
+            for i, item in enumerate(response.json())
+        }
+
+
+@json_object(field_map={"lead": "owner"})
+class Group(BulkBase):
+    """Group whose lead is stored under its wire name."""
+
+    class_url = "/groups/"
+    id: int
+    lead: Member
+    members: list[Member]
+
+
+def test_embedded_missing_null_and_malformed_collections_skip_bulk_lookup(
+    requests_mock: Any,
+) -> None:
+    """Only bare keys in a collection need the bulk hook."""
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[
+            {"id": 1},
+            {"id": 2, "members": None},
+            {"id": 3, "members": "invalid"},
+            {"id": 4, "members": [{"slug": "old", "name": "Older"}]},
+        ],
+    )
+    _, null, malformed, embedded = Group.all(prefetch=["members"])
+    assert getattr(null, "members") is None  # noqa: B009
+    with pytest.raises(TypeError, match="collection"):
+        _ = malformed.members
+    assert embedded.members[0].name == "Older"
+    assert requests_mock.call_count == 1
+
+
+def test_assigning_or_refreshing_a_prefetched_field_drops_its_old_child(
+    requests_mock: Any,
+) -> None:
+    """A queued assignment and a fresh response use their own relation."""
+    requests_mock.get(
+        "https://bulk.example/groups/", json=[{"id": 1, "owner": "old"}]
+    )
+    requests_mock.get(
+        "https://bulk.example/members/", json=[{"slug": "old", "name": "Ada"}]
+    )
+    group = Group.get(prefetch=["lead"])
+    old = group.lead
+    group.lead = Member(slug="new")
+    assert group.lead.pk == "new"
+    requests_mock.get(
+        "https://bulk.example/groups/1/", json={"id": 1, "owner": "old"}
+    )
+    group.refresh()
+    assert group.lead is not old
+    assert group.lead.pk == "old"
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("prefetch", [None, "lead"])
+def test_related_assignment_uses_the_parent_write_mode(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: WriteMode,
+    prefetch: str | None,
+) -> None:
+    """Fetching a child in bulk preserves when an assignment sends PATCH."""
+    opposite: WriteMode = "eager" if mode == "lazy" else "lazy"
+    service = API("https://bulk.example/", default_write_mode=mode)
+    monkeypatch.setitem(_api_registry, Group, service)
+    monkeypatch.setitem(_api_registry, Member, service)
+
+    def members(
+        cls: type[Member], keys: set[Any], *, api: API
+    ) -> dict[Any, Member]:
+        return {
+            key: cls(
+                json={"slug": key, "name": "Ada"}, api=api, write_mode=opposite
+            )
+            for key in keys
+        }
+
+    monkeypatch.setattr(Member, "bulk_get_by_pks", classmethod(members))
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[{"id": 1, "owner": "x"}, {"id": 2, "owner": "x"}],
+    )
+    requests_mock.get(
+        "https://bulk.example/members/x/", json={"slug": "x", "name": "Ada"}
+    )
+    patch = requests_mock.patch(
+        "https://bulk.example/members/x/", json={"slug": "x", "name": "Grace"}
+    )
+    first, second = Group.all(prefetch=prefetch)
+    child = first.lead
+    if prefetch:
+        second.set_write_mode(opposite)
+        assert second.lead is child
+    assert child.write_mode == mode
+    child.name = "Grace"
+    assert patch.call_count == (1 if mode == "eager" else 0)
+    child.save()
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"name": "Grace"}
+
+
+@json_object
+class GroupWithDeputy(BulkBase):
+    """A group whose deputy and list of members may both be null."""
+
+    class_url = "/groups/"
+    id: int
+    deputy: Member | None
+    members: None | list[Member]  # noqa: RUF036
+
+
+def test_optional_relations_use_the_same_keys_for_reads_writes_and_prefetch(
+    requests_mock: Any,
+) -> None:
+    """Both orders of an optional union use the declared relation."""
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[
+            {"id": 1, "deputy": "a", "members": ["a"]},
+            {"id": 2, "deputy": None, "members": None},
+        ],
+    )
+    requests_mock.get(
+        "https://bulk.example/members/", json=[{"slug": "a", "name": "Ada"}]
+    )
+    full, empty = GroupWithDeputy.filter(prefetch=["deputy", "members"])
+    assert full.deputy is not None
+    assert full.deputy.name == "Ada"
+    assert full.members is not None
+    assert [m.name for m in full.members] == ["Ada"]
+    assert empty.deputy is None
+    assert empty.members is None
+    patch = requests_mock.patch(
+        "https://bulk.example/groups/1/",
+        json={"id": 1, "deputy": "b", "members": None},
+    )
+    full.deputy = Member(slug="b")
+    full.members = None
+    full.save()
+    assert patch.last_request.json() == {"deputy": "b", "members": None}
 
 
 def test_save_sends_request_options(requests_mock: Any) -> None:
