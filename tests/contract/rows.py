@@ -21,6 +21,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any, NewType, Optional
+from urllib.parse import unquote, urlsplit
 
 import pytest
 import requests_mock
@@ -178,6 +179,7 @@ class World:
 
     def __init__(self, mocker: Any) -> None:
         self.mocker = mocker
+        mocker.get(requests_mock.ANY, json=[{"postId": 1, "id": 1}])
         mocker.post(requests_mock.ANY, json={"postId": 9, "id": 9})
         mocker.patch(requests_mock.ANY, json={})
         mocker.put(requests_mock.ANY, json={})
@@ -189,6 +191,15 @@ class World:
     @property
     def count(self) -> int:
         return int(self.mocker.call_count)
+
+    def query(self, call: Callable[[], Any]) -> str:
+        """Run a call that sends one GET and return its decoded query."""
+        before = self.count
+        call()
+        assert self.count == before + 1, "the call sent no single request"
+        request = self.requests[-1]
+        assert request.method == "GET"
+        return unquote(urlsplit(request.url).query)
 
     def body(self, call: Callable[[], Any], method: str) -> Any:
         """Run a call that sends one write and return its JSON body."""
@@ -276,6 +287,49 @@ def refuses_assignment(
     obj.save()
     assert world.count == sent, "a refused assignment left a pending write"
     return error
+
+
+def queries(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that only look an object up: filter and get."""
+    return [
+        lambda: list(model.filter(**kw)),
+        lambda: model.get(**kw),
+        lambda: list(model.filter(params=kw)),
+        lambda: model.get(params=kw),
+    ]
+
+
+def creations(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that look an object up and may create it."""
+    return [
+        lambda: model.get_or_create(**kw),
+        lambda: model.get_or_create(params=kw),
+    ]
+
+
+def lookups(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that take one lookup: filter, get, and the others."""
+    return [*queries(model, **kw), *creations(model, **kw)]
+
+
+def sends_query(
+    world: World, model: type[JSONObject], expected: str, **kw: Any
+) -> None:
+    """Assert that every form of a lookup sends exactly one query string."""
+    for call in lookups(model, **kw):
+        assert world.query(call) == expected
+
+
+def refuses_query(
+    world: World,
+    model: type[JSONObject],
+    exc: type[Exception],
+    *named: str,
+    **kw: Any,
+) -> None:
+    """Assert that every form of a lookup raises ``exc`` before a request."""
+    for call in lookups(model, **kw):
+        raises(world, exc, call, *named)
 
 
 def declare(namespace_annotations: dict[str, Any], **extra: Any) -> Any:
@@ -1211,6 +1265,39 @@ def a_full_save_sends_sets_sorted(world: World) -> None:
     body = world.body(lambda: obj.save(full=True), "PUT")
     assert body["tagset"] == ["a", "b"]
     assert body["tagfs"] == ["a", "b"]
+
+
+REL = "queries-on-a-relation"
+
+
+@row(REL)
+def a_key_or_object_is_sent_as_the_key(world: World) -> None:
+    for value in (7, User(id=7), Admin(id=7)):
+        sends_query(world, Post, "owner=7", owner=value)
+
+
+@row(REL)
+def an_object_of_another_model_is_refused_for_the_relation(
+    world: World,
+) -> None:
+    refuses_query(
+        world, Post, FieldConversionError, "Post.owner", owner=Other(id=7)
+    )
+
+
+THROUGH = "queries-through-a-relation"
+
+
+@row(THROUGH)
+def an_object_through_a_relation_is_sent_as_its_key(world: World) -> None:
+    sends_query(world, Post, "owner__pk=8", owner__pk=User(id=8))
+
+
+@row(THROUGH)
+def an_object_of_another_model_through_a_relation_is_sent(
+    world: World,
+) -> None:
+    sends_query(world, Post, "owner__id=8", owner__id=Other(id=8))
 
 
 CREATE = "creating"

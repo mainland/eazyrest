@@ -3386,6 +3386,75 @@ def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
     assert todo.owner.name == "Ada"
 
 
+@pytest.mark.parametrize(
+    ("query", "url", "expected"),
+    [
+        (
+            lambda: Todo.filter(user=User(id=2), ordering="-id"),
+            "https://example.com/v1/todos/",
+            {"userId": ["2"], "ordering": ["-id"]},
+        ),
+        (
+            lambda: Event.filter(
+                starts_at=datetime.datetime(
+                    2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC
+                )
+            ),
+            "https://example.com/v1/events/",
+            {"starts_at": ["2026-01-02T03:04:05+00:00"]},
+        ),
+        (
+            lambda: Issue.filter(status=IssueStatus.OPEN),
+            "https://example.com/v1/issues/",
+            {"status": ["open"]},
+        ),
+        (
+            lambda: Team.filter(members=User(id=3)),
+            "https://example.com/v1/teams/",
+            {"members": ["3"]},
+        ),
+        (
+            lambda: Timeline.filter(starts_at="2026-01-02"),
+            "https://example.com/v1/timelines/",
+            {"starts_at": ["2026-01-02"]},
+        ),
+    ],
+)
+def test_filter_encodes_parameters_like_create(
+    requests_mock: Any,
+    query: Any,
+    url: str,
+    expected: dict[str, list[str]],
+) -> None:
+    """Query parameters for fields use the JSON names and values.
+
+    Args:
+        query: Callable that runs the query under test.
+        url: URL that the query requests.
+        expected: Query parameters that the request should carry, as
+            ``parse_qs`` returns them.
+    """
+    lookup = requests_mock.get(url, json=[])
+
+    list(query())
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == expected
+
+
+def test_get_encodes_parameters_like_create(requests_mock: Any) -> None:
+    """``get()`` encodes its query parameters as ``filter()`` does."""
+    lookup = requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "t", "completed": False}],
+    )
+
+    Todo.get(user=User(id=2))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "userId": ["2"]
+    }
+
+
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
 def test_collection_field_reads_and_writes_none(
     requests_mock: Any, write_mode: WriteMode
@@ -5765,7 +5834,7 @@ def test_write_map_applies_to_create_but_not_queries(
     lookup = requests_mock.get("https://example.com/v1/chores/", json=[])
 
     chore = Chore.create(title="t", owner=User(id=2))
-    list(Chore.filter(owner=2))
+    list(Chore.filter(owner=User(id=2)))
 
     assert post.last_request.json() == {"title": "t", "owner_id": 2}
     assert chore.owner.name == "Ada"

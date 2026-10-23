@@ -612,6 +612,20 @@ def test_a_query_builds_objects_whose_other_fields_read(
     scenario.check_intact(obj)
 
 
+@pytest.mark.parametrize("entry_point", QUERIES)
+def test_a_query_by_the_field_raises_before_any_request(
+    scenario: Scenario, entry_point: str
+) -> None:
+    """A lookup that compares the field's value needs its type."""
+    scenario.session.get(BASE + "things/", json=[scenario.json()])
+
+    with scenario.refused() as caught:
+        QUERIES[entry_point](scenario, bad=scenario.assigned)
+
+    scenario.check_error(caught.value)
+    assert not scenario.session.called
+
+
 def test_a_prefetch_of_another_field_loads_objects_that_hold_the_field(
     scenario: Scenario,
 ) -> None:
@@ -665,6 +679,20 @@ def test_get_or_create_finds_an_object_that_holds_the_field(
 
     assert not created
     scenario.check_intact(obj)
+
+
+def test_get_or_create_with_the_field_raises_before_any_request(
+    scenario: Scenario,
+) -> None:
+    """The lookup compares the field's value."""
+    scenario.session.get(BASE + "things/", json=[])
+    scenario.session.post(BASE + "things/", json=scenario.json())
+
+    with scenario.refused() as caught:
+        scenario.model.get_or_create(first="a", bad=scenario.assigned)
+
+    scenario.check_error(caught.value)
+    assert not scenario.session.called
 
 
 @pytest.mark.parametrize("mode", ["read", "write"])

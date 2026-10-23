@@ -2784,6 +2784,23 @@ _MISSING = object()
 """Stands for a key that a JSON object lacks."""
 
 
+@dataclass(frozen=True)
+class _Parameter:
+    """What a query parameter's name means, resolved once."""
+
+    wire: str
+    """The name that the parameter is sent under."""
+
+    field: str | None
+    """The field that its errors name, or ``None`` for a name of no field."""
+
+    conversion: AnalyzedType | None
+    """The conversion of each operand, or ``None`` to send it as given."""
+
+    collection: CollectionType | None
+    """A collection field's own type, for its own parameter."""
+
+
 def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
     """Return JSON values in the order of ``_json_order()`` without repeats.
 
@@ -8468,6 +8485,143 @@ class JSONObject:
         }
 
     @classmethod
+    def _query_collection(
+        cls, descriptor: JSONProperty
+    ) -> CollectionType | None:
+        """Return the collection that a field's query values are items of.
+
+        Args:
+            descriptor: The field.
+
+        Returns:
+            The field's ``CollectionType``, inside any optional or ``NewType``,
+            or ``None`` for a field that does not convert as a collection.
+        """
+        # A NewType is analyzed as one only around a structure, and no
+        # conversion can be registered for such a NewType, so the field's own
+        # structure is always its collection.
+        analyzed = _inside_wrappers(descriptor.analyzed_type)
+        return analyzed if isinstance(analyzed, CollectionType) else None
+
+    @classmethod
+    def _field_parameter(cls, field: str, wire: str) -> _Parameter:
+        """Resolve a parameter that compares the values of a field.
+
+        Args:
+            field: Python name of the field.
+            wire: The name that the parameter is sent under.
+
+        Returns:
+            The parameter.
+
+        Raises:
+            FieldConversionError: If the field's type cannot be resolved.
+        """
+        descriptor = getattr(cls, field)
+        with _converting(cls, field):
+            collection = cls._query_collection(descriptor)
+            analyzed = (
+                descriptor.analyzed_type
+                if collection is None
+                else collection.item_type
+            )
+            descriptor._admit(cls)
+        return _Parameter(wire, field, analyzed, collection)
+
+    @classmethod
+    def _parameter(cls, name: str) -> _Parameter:
+        """Resolve a query parameter's name, once, to what its operands are.
+
+        A field's own name compares the field's values. Any other name compares
+        something else, and its operands are sent as given, a model as its key.
+
+        Args:
+            name: Name of the parameter.
+
+        Returns:
+            The parameter.
+
+        Raises:
+            FieldConversionError: If the type of the field that the parameter
+                compares cannot be resolved.
+        """
+        descriptor = getattr(cls, name, None)
+        if isinstance(descriptor, JSONProperty):
+            return cls._field_parameter(name, descriptor.json_field)
+        return _Parameter(name, None, None, None)
+
+    @classmethod
+    def _query_operands(cls, name: str, value: Any) -> list[Any]:
+        """Return the operands that a query sends for a parameter.
+
+        An iterable that is not a string, bytes, or a mapping is read once and
+        gives an operand for each of its items. A parameter named after a field
+        encodes its operands as the field does. Any other parameter is not
+        converted, except that a model is its primary key.
+
+        Args:
+            name: Name of the parameter.
+            value: Query value.
+
+        Returns:
+            A nonempty list of scalars, which requests sends as one parameter
+            repeated.
+
+        Raises:
+            FieldConversionError: If the parameter's conversion refuses an
+                operand.
+        """
+        parameter = cls._parameter(name)
+        guard = (
+            contextlib.nullcontext()
+            if parameter.field is None
+            else _converting(cls, parameter.field)
+        )
+
+        def convert(item: Any) -> Any:
+            conversion = parameter.conversion
+            if conversion is not None:
+                return cls._to_json(item, conversion)
+            if not isinstance(item, JSONObject):
+                return item
+            return cls._to_json(item, RelatedType(type(item)))
+
+        with guard:
+            if value is None or not _is_collection_value(value):
+                operands = [convert(value)]
+            else:
+                operands = _each_item(convert, value)
+
+        return operands
+
+    @classmethod
+    def _encode_query(cls, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Encode query parameters as ``create()`` encodes fields.
+
+        Each parameter becomes a list of operands, which requests sends as the
+        parameter repeated. A parameter named after a field is encoded by the
+        field's conversion, and a value for a collection field may be a single
+        item, which matches the objects whose collection holds it.
+
+        Args:
+            params: Query parameter values keyed by field name or by wire name.
+
+        Returns:
+            Operands by JSON key.
+
+        Raises:
+            ValueError: If two parameters are sent under one name.
+        """
+        payload: dict[str, Any] = {}
+        for name, value in params.items():
+            parameter = cls._parameter(name)
+            if parameter.wire in payload:
+                raise ValueError(f"Two query parameters send {parameter.wire}")
+            payload[parameter.wire] = cls._query_operands(name, value)
+
+        return payload
+
+    @classmethod
     def create(
         cls: type[Self],
         *,
@@ -9022,7 +9176,9 @@ class JSONObject:
         # The collection's URL is read whether or not a page's own URL is
         # given, so that a class that cannot name its collection sends nothing.
         collection = _class_url_of(cls)
-        if url is not None:
+        if url is None:
+            request_params = cls._encode_query(query)
+        else:
             url = _resolve_page_url(client, url)
         # A refused lookup leaves a single-pass hook unread so a corrected
         # query can use the same options.
@@ -9030,7 +9186,7 @@ class JSONObject:
         client = context.client
         if url is None:
             resp = _check_final_response(
-                client.get(collection, params=query),
+                client.get(collection, params=request_params),
                 "the query has no collection to read",
             )
         else:
