@@ -61,3 +61,15 @@ newer.
   negative timedelta strings correctly. It preserves microseconds and refuses
   calendar durations with years or months.
 - A timedelta field writes an ISO 8601 duration such as `P1DT2H`.
+- Date fields read and write extended ISO 8601 calendar dates.
+- Datetime fields read ISO 8601 strings and Unix timestamps and write ISO text.
+  The date parser uses the offset in the text and reads an offset-free string
+  as naive. Its `use_dateparser` and `tzinfo` arguments are removed. The guide
+  shows how a model can continue writing numeric timestamps.
+- Time fields read and write ISO 8601 times. A UTC offset must be a whole
+  number of minutes.
+- Decimal fields read finite decimal strings and JSON numbers, and write
+  decimal strings in positional notation.
+- UUID fields read hyphenated, compact, braced, and URN strings and write
+  lowercase hyphenated strings. A field writes a `UUID` subclass by its value,
+  where `str()` of the subclass might print other text.

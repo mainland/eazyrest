@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from typing import Any
 
 import pytest
@@ -81,6 +82,23 @@ def test_prefetch_refuses_an_unhashable_key_naming_the_field(
 
     with pytest.raises(FieldConversionError, match=r"MockedDoc\.owner"):
         list(MockedDoc.filter(prefetch="owner"))
+
+
+@pytest.mark.parametrize(
+    "value", ["20260401", "2026-W14-3", "2026-04-01T00:00:00"]
+)
+def test_date_strings_use_the_same_format_on_every_python(value: str) -> None:
+    """Basic and week dates cannot depend on the interpreter's parser."""
+
+    @json_object
+    class Dated(MockedBase):
+        id: int
+        date: datetime.date
+
+    dated = Dated(json={"id": 1, "date": value})
+
+    with pytest.raises(FieldConversionError):
+        _ = dated.date
 
 
 @json_object

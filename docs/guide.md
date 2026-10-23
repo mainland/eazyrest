@@ -70,6 +70,23 @@ Field annotations drive JSON conversion when values are read from or written to
 model instances. Scalar fields preserve normal JSON values, while a few common
 Python types are converted automatically:
 
+- `datetime.datetime` values decode from ISO 8601 strings, such as
+  `2024-04-01T12:00:00Z`, or from Unix timestamps, and encode to ISO 8601
+  strings. A string without a UTC offset decodes to a naive `datetime`, and a
+  naive `datetime` encodes without an offset. ISO 8601 offsets are whole
+  minutes, so a `datetime` whose offset has seconds, as the historical local
+  mean time of some time zones gives, raises `FieldConversionError` when it is
+  assigned. See `parse_datetime()`.
+- `datetime.date` values decode from extended ISO 8601 dates in `YYYY-MM-DD`
+  form, such as `2024-04-01`, and encode back to that form on every supported
+  Python. Basic and week dates are rejected. A date with a time is rejected,
+  and so is a `datetime.datetime` assigned to the field, although it is also a
+  `datetime.date`.
+- `uuid.UUID` values decode from ASCII hex digits in either case: hyphenated
+  text, 32 digits without hyphens, hyphenated text in braces, and hyphenated
+  text prefixed with `urn:uuid:`. Other spellings raise `FieldConversionError`.
+  They encode to lowercase hyphenated text, whatever a subclass's `str()`
+  prints.
 - `datetime.timedelta` values decode from duration strings and encode to ISO
   8601 durations such as `P1DT2H`. Decoding accepts ISO 8601, Django's
   `DurationField` format, the format of `str(timedelta)`, unit forms such as
@@ -77,7 +94,22 @@ Python types are converted automatically:
   seconds strings and unit terms round their total to the nearest microsecond,
   with ties rounded to even. Durations with years or months are rejected in
   every format, even when the component is zero, because those units have no
-  fixed length. See `eazyrest.dateparse.parse_duration()`.
+  fixed length. See `parse_duration()`.
+- `datetime.time` values decode from ISO 8601 times such as `09:30`,
+  `09:30:00`, or `09:30:00.5+02:00`, and encode to ISO 8601 times such as
+  `09:30:00`. As for `datetime.datetime`, a time without an offset decodes to a
+  naive `time`, and an offset that is not a whole number of minutes raises
+  `FieldConversionError`.
+- `decimal.Decimal` values decode from decimal strings such as `"1.10"` or from
+  JSON numbers, and encode to strings in positional notation that keep their
+  digits, such as `"1.10"`, as Django REST Framework writes a `DecimalField`. A
+  number decodes from its shortest decimal form, so `0.1` reads as
+  `Decimal("0.1")`, but a JSON number that has more digits than a float holds
+  has already lost them, so prefer an API that writes decimals as strings.
+  `NaN`, infinities, and strings with spaces or underscores are rejected, as is
+  a decimal whose exponent is below -4300 or, unless it is zero, above 4300,
+  such as `"1E+20000000"`, whose positional form would be megabytes long, or
+  `"0E-20000"`, which writes each zero after the point.
 - `JSONObject` subclasses decode from embedded objects or primary keys.
 
 Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
@@ -85,11 +117,14 @@ its type, so `T | None` does not change conversion. A server that sends `null`
 for a field typed `list[int]` therefore reads as `None`, and assigning `None`
 to that field writes `null`.
 
-When reading or assigning a field fails during conversion, eazyrest raises
-`FieldConversionError`. Its `model` and `field` attributes identify the field,
-and its `__cause__` is the converter's exception. Handlers for `TypeError` and
-`ValueError` can both catch it. Reading a Unix timestamp too large for the
-platform raises `OverflowError` or `OSError` instead.
+A value that a field cannot convert raises `FieldConversionError` when it is
+read or assigned. Its message names the model and field, as in
+`Booking.day: Date has a year, month, or day out of range`, but not the value,
+the same on every Python version, and the conversion's own error is its
+`__cause__`. It is both a `TypeError` and a `ValueError`, so code that catches
+either one keeps working. Assigning a string or a number to a field of another
+scalar type, such as `"x"` to a `datetime.date` field, does not raise. The
+value is sent as it is.
 
 An enum field reads a JSON scalar as a member and writes the member's value. A
 boolean and a number name different values.
@@ -192,6 +227,21 @@ to the field.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
+
+For an API that expects timestamp writes, override the model's encoder:
+
+```python
+import datetime
+
+from eazyrest import JSONObject
+
+
+class TimestampObject(JSONObject):
+    def to_json(self, value, ty):
+        if ty is datetime.datetime and isinstance(value, datetime.datetime):
+            return value.timestamp()
+        return super().to_json(value, ty)
+```
 
 ## Collections
 

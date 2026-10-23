@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from collections.abc import Callable
 from typing import Any, Union
 
@@ -11,6 +12,7 @@ from typing_extensions import TypedDict
 
 from eazyrest import (
     API,
+    FieldConversionError,
     JSONObject,
     json_object,
 )
@@ -127,6 +129,31 @@ def test_an_assigned_value_changed_later_is_sent_again(
         {field: {"n": [1]}},
         {field: {"n": [1, 2]}},
     ]
+
+
+@json_object
+class Shop(EdgeBase):
+    """Model with a time field."""
+
+    class_url = "/shops/"
+
+    id: int
+    opens: datetime.time
+
+
+@pytest.mark.parametrize(
+    "text", ["09:30:00+00:99", "09:30:00-00:60", "09:30+23:75"]
+)
+def test_a_time_offset_has_fewer_than_sixty_minutes(text: str) -> None:
+    """A UTC offset's minutes must be under 60.
+
+    Args:
+        text: Time with an offset out of range.
+    """
+    shop = Shop(json={"id": 1, "opens": text})
+
+    with pytest.raises(FieldConversionError, match="offset out of range"):
+        _ = shop.opens
 
 
 SESSION_SETTINGS: dict[str, Any] = {
