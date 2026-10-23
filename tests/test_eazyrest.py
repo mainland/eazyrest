@@ -319,6 +319,17 @@ class Timeline(ModelBase):
     nested: list[tuple[datetime.datetime, ...]]
 
 
+@json_object
+class Readings(ModelBase):
+    """Model with a list that may hold nulls and a list of lists."""
+
+    class_url = "/readings/"
+
+    id: int
+    values: list[int | None]
+    rows: list[list[int]]
+
+
 T = TypeVar("T")
 Dates = TypeAliasType("Dates", list[datetime.datetime])
 ListOf = TypeAliasType("ListOf", list[T], type_params=(T,))
@@ -3417,6 +3428,11 @@ def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
             lambda: Timeline.filter(starts_at="2026-01-02"),
             "https://example.com/v1/timelines/",
             {"starts_at": ["2026-01-02"]},
+        ),
+        (
+            lambda: Readings.filter(values=[1, 2]),
+            "https://example.com/v1/readings/",
+            {"values": ["1", "2"]},
         ),
     ],
 )

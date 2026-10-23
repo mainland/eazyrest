@@ -1285,6 +1285,22 @@ def an_object_of_another_model_is_refused_for_the_relation(
     )
 
 
+@row(REL)
+def a_set_field_is_queried_by_its_distinct_keys_sorted(world: World) -> None:
+    sends_query(
+        world,
+        Post,
+        "watchers=7",
+        watchers={User(id=7), Admin(id=7)},
+    )
+    sends_query(
+        world,
+        Post,
+        "tagset=a&tagset=b",
+        tagset=[Tag(slug="b"), Tag(slug="a"), Tag(slug="b")],
+    )
+
+
 THROUGH = "queries-through-a-relation"
 
 

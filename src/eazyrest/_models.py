@@ -8591,6 +8591,10 @@ class JSONObject:
                 operands = [convert(value)]
             else:
                 operands = _each_item(convert, value)
+                if parameter.collection is not None and _READ_AS[
+                    parameter.collection.collection_type
+                ] in (set, frozenset):
+                    operands = _distinct_sorted(operands)
 
         return operands
 
