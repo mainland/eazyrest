@@ -32,6 +32,8 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
+from hypothesis import given
+from hypothesis import strategies as st
 from requests_mock import ANY as requests_mock_ANY
 from typing_extensions import TypeAliasType, TypedDict
 
@@ -239,6 +241,16 @@ class PaginatedSearchResult(JSONObject):
 
 
 PaginatedSearchResult.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class MaybeTodo(ModelBase):
+    """Model with an optional related user field."""
+
+    class_url = "/maybe-todos/"
+
+    id: int
+    user: User | None
 
 
 @json_object
@@ -3476,6 +3488,87 @@ def test_get_encodes_parameters_like_create(requests_mock: Any) -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda: MaybeTodo.filter(user=None),
+        lambda: MaybeTodo.get(user=None),
+        lambda: MaybeTodo.get_or_create(user=None),
+    ],
+)
+def test_query_rejects_none_for_json_backed_field(
+    requests_mock: Any, query: Any
+) -> None:
+    """A ``None`` field value is not silently dropped from the query.
+
+    Args:
+        query: Callable that runs a query constraining a field to ``None``.
+    """
+    with pytest.raises(ValueError, match="parameter user for"):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "match"),
+    [
+        (lambda: Todo.filter(userId=None), "parameter userId for"),
+        (lambda: Todo.get_or_create(userId=None), "parameter userId for"),
+        (lambda: Team.filter(members=[]), "parameter members for"),
+        (lambda: SetTeam.get(members=set()), "empty collection"),
+        (lambda: Team.get_or_create(members=()), "empty collection"),
+    ],
+)
+def test_query_rejects_unsendable_field_constraints(
+    requests_mock: Any, query: Any, match: str
+) -> None:
+    """A JSON-key alias or an empty collection is not silently dropped.
+
+    Args:
+        query: Callable that runs a query with a constraint that cannot be
+            sent.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "match"),
+    [
+        (lambda: Profile.filter(settings={"theme": "dark"}), "is a mapping"),
+        (lambda: Profile.get(contacts={"name": "a"}), "is a mapping"),
+        (
+            lambda: Profile.filter(contacts=[{"name": "a"}]),
+            "contains a collection",
+        ),
+        (lambda: Readings.filter(values=[None]), "contains None"),
+        (lambda: Readings.get_or_create(values=[1, None]), "contains None"),
+        (lambda: Readings.get(rows=[[1, 2]]), "contains a collection"),
+    ],
+)
+def test_query_rejects_values_requests_would_change(
+    requests_mock: Any, query: Any, match: str
+) -> None:
+    """A constraint that requests would drop or flatten is not sent.
+
+    requests sends a mapping as its keys, omits a ``None`` item, and flattens a
+    nested collection, so each of these queries would match other objects.
+
+    Args:
+        query: Callable that runs a query with a constraint that requests would
+            change.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
 def test_collection_field_reads_and_writes_none(
     requests_mock: Any, write_mode: WriteMode
@@ -3577,6 +3670,29 @@ def test_field_conversion_error_does_not_quote_the_value(
     assert str(info.value).startswith(f"Secretive.{field}: ")
     assert SECRET not in str(info.value)
     assert repr(value) not in str(info.value)
+
+
+def test_lookup_errors_name_parameters_without_values(
+    requests_mock: Any,
+) -> None:
+    """``get()`` names the lookup parameters but not their values."""
+    requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(DoesNotExist) as info:
+        Todo.get(title="a", password=SECRET)
+
+    assert str(info.value) == "No Todo matching title, password exists"
+
+
+def test_query_error_names_parameter_without_value(
+    requests_mock: Any,
+) -> None:
+    """A query value that cannot be sent is not quoted."""
+    with pytest.raises(ValueError, match="parameter settings for") as info:
+        Profile.filter(settings={"token": SECRET})
+
+    assert SECRET not in str(info.value)
+    assert requests_mock.call_count == 0
 
 
 def test_named_type_aliases_convert_as_their_types() -> None:
@@ -3731,6 +3847,45 @@ def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
         "items": {"type": "string", "format": "date-time"},
     }
     assert encode_json([when], Annotated[Dates, ListOf]) == [text]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda: Todo.filter(ordering=None),
+        lambda: Todo.get(title__iexact=None),
+        lambda: Todo.get_or_create(title="a", owner__in=iter(())),
+    ],
+)
+def test_query_rejects_unsendable_other_parameters(
+    requests_mock: Any, query: Any
+) -> None:
+    """A parameter that names no field is checked as a field's is.
+
+    requests would omit it, so ``get()`` could return an object that the
+    constraint excludes.
+
+    Args:
+        query: Callable that runs a query with an unsendable parameter.
+    """
+    with pytest.raises(ValueError, match="cannot be sent"):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
+def test_get_or_create_sends_none_defaults(requests_mock: Any) -> None:
+    """``None`` in ``defaults`` is sent only in the creation payload."""
+    requests_mock.get("https://example.com/v1/maybe-todos/", json=[])
+    post = requests_mock.post(
+        "https://example.com/v1/maybe-todos/", json={"id": 5, "user": None}
+    )
+
+    todo, created = MaybeTodo.get_or_create(defaults={"user": None}, id=5)
+
+    assert created
+    assert todo.user is None
+    assert post.last_request.json() == {"id": 5, "user": None}
 
 
 def test_get_raises_does_not_exist(requests_mock: Any) -> None:
@@ -4646,6 +4801,35 @@ def test_string_annotation_naming_its_field_resolves_to_the_type() -> None:
         2024, 4, 1, 12, tzinfo=datetime.UTC
     )
     assert obj.uuid == uuid.UUID("12345678-1234-5678-1234-567812345678")
+
+
+_QUERY_SCALARS = st.one_of(
+    st.none(), st.booleans(), st.integers(), st.text(max_size=3)
+)
+
+
+@given(value=_QUERY_SCALARS, name=st.sampled_from(["userId", "ordering"]))
+def test_query_encoding_sends_constraint_or_raises(
+    value: Any, name: str
+) -> None:
+    """Every query value is either sent intact or refused before sending.
+
+    Args:
+        value: Generated query value.
+        name: Parameter name, a JSON key or a name that is not a field.
+    """
+    try:
+        params = Todo._encode_query({name: value})
+    except ValueError:
+        return
+
+    url = requests.Request("GET", "https://example.com/", params=params)
+    sent = parse_qs(
+        urlparse(str(url.prepare().url)).query,
+        keep_blank_values=True,
+    )
+    items = params[name]
+    assert len(sent[name]) == len(items)
 
 
 @pytest.mark.parametrize(

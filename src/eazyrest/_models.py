@@ -2941,6 +2941,23 @@ def _parameter_refusal(
     return ValueError(f"{subject} for {cls.__name__} {reason}")
 
 
+def _unsendable_parameter(
+    cls: type, names: str | tuple[str, str], because: str
+) -> ValueError:
+    """Build the refusal of a query parameter that cannot be sent.
+
+    Args:
+        cls: Model whose query is refused.
+        names: As for ``_parameter_refusal()``.
+        because: Why the parameter cannot be sent, as the clause after
+            "because".
+
+    Returns:
+        The error to raise.
+    """
+    return _parameter_refusal(cls, names, f"cannot be sent, because {because}")
+
+
 def _query_params(
     params: Mapping[str, Any] | None,
     kwargs: Mapping[str, Any],
@@ -8620,6 +8637,10 @@ class JSONObject:
             repeated.
 
         Raises:
+            ValueError: If the value is a mapping or ``None``, an empty
+                collection, or holds ``None`` or another collection, which
+                requests would omit, flatten, or send as its keys, so the query
+                would ignore or change its constraint.
             FieldConversionError: If the parameter's conversion refuses an
                 operand.
         """
@@ -8640,13 +8661,29 @@ class JSONObject:
 
         with guard:
             if value is None or not _is_collection_value(value):
-                operands = [convert(value)]
+                operands, repeated = [convert(value)], False
             else:
-                operands = _each_item(convert, value)
+                operands, repeated = _each_item(convert, value), True
                 if parameter.collection is not None and _READ_AS[
                     parameter.collection.collection_type
                 ] in (set, frozenset):
                     operands = _distinct_sorted(operands)
+        problem = None
+        if not repeated and operands[0] is None:
+            problem = "is None, and requests omits it"
+        elif not repeated and isinstance(operands[0], Mapping):
+            problem = "is a mapping, and requests sends only its keys"
+        elif not operands:
+            problem = "is an empty collection, and requests omits it"
+        elif any(operand is None for operand in operands):
+            problem = "contains None, and requests omits that item"
+        elif any(
+            isinstance(operand, Mapping) or _is_collection_value(operand)
+            for operand in operands
+        ):
+            problem = "contains a collection, and requests flattens it"
+        if problem is not None:
+            raise _unsendable_parameter(cls, name, f"its value {problem}")
 
         def sent(operand: Any) -> Any:
             # A value that the field's conversion wrote is sent as the text of
@@ -8674,7 +8711,9 @@ class JSONObject:
             Operands by JSON key.
 
         Raises:
-            ValueError: If two parameters are sent under one name.
+            ValueError: If two parameters are sent under one name, or a
+                parameter has a value that requests would not send intact, so
+                the query would ignore or change its constraint.
         """
         payload: dict[str, Any] = {}
         senders: dict[str, str] = {}
@@ -9657,7 +9696,8 @@ class JSONObject:
 
         Raises:
             ValueError: If a ``prefetch`` field is not a JSON-backed
-                related-object field or is named twice, or if
+                related-object field or is named twice, if a parameter has a
+                value that requests would not send intact, or if
                 ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
             ResponseShapeError: If an item of the page is not a JSON object.
                 The message names the item's position.
@@ -9789,6 +9829,8 @@ class JSONObject:
                 registered on another API than this model. No request is sent.
 
             MultipleObjectsReturned: If lookup matches multiple objects.
+            ValueError: If a lookup parameter has a value that requests would
+                not send intact.
             TypeError: If a parameter is given both as a keyword argument and
                 in ``params``, or ``params`` or ``defaults`` is not a mapping
                 or has a name that is not a string.

@@ -329,6 +329,25 @@ def sends_query(
         assert world.query(call) == expected
 
 
+def sends_query_but_refuses_creation(
+    world: World,
+    model: type[JSONObject],
+    expected: str,
+    exc: type[Exception],
+    *named: str,
+    **kw: Any,
+) -> None:
+    """Assert that a lookup is sent, unless get_or_create() takes it.
+
+    A lookup sends a value that the creation could not send, so
+    ``get_or_create()`` raises ``exc`` before any request.
+    """
+    for call in queries(model, **kw):
+        assert world.query(call) == expected
+    for call in creations(model, **kw):
+        raises(world, exc, call, *named)
+
+
 def refuses_query(
     world: World,
     model: type[JSONObject],
@@ -1323,6 +1342,20 @@ def an_object_of_another_model_through_a_relation_is_sent(
     world: World,
 ) -> None:
     sends_query(world, Post, "owner__id=8", owner__id=Other(id=8))
+
+
+STRUCT = "value-suffix-lookups-on-a-structured-field"
+
+
+@row(STRUCT)
+def a_collection_of_structured_values_is_refused(world: World) -> None:
+    refuses_query(
+        world,
+        Post,
+        ValueError,
+        "point__gt",
+        point__gt=[(1, 2), (3, 4)],
+    )
 
 
 CREATE = "creating"
