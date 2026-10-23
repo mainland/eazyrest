@@ -153,24 +153,24 @@ def labeled(**over: Any) -> Labeled:
     return Labeled(json={**LABELED, **over})
 
 
+BODY: dict[str, Any] = {
+    "postId": 1,
+    "title": "t",
+    "owner": 7,
+    "tags": ["a"],
+    "tagt": ["a"],
+    "readers": [7],
+    "tagq": ["a"],
+    "tagset": ["b", "a"],
+    "tagfs": ["b", "a"],
+    "watchers": [7],
+    "point": [1, 2],
+}
+
+
 def post(**over: Any) -> Post:
-    """Return a post with the given field values."""
-    return Post(
-        json={
-            "postId": 1,
-            "title": "t",
-            "owner": 7,
-            "tag": "old",
-            "tags": ["a"],
-            "tagt": ["a"],
-            "tagq": ["a"],
-            "tagset": ["b", "a"],
-            "tagfs": ["b", "a"],
-            "readers": [7],
-            "watchers": [7],
-            **over,
-        }
-    )
+    """Return a post read from ``BODY`` with the given keys replaced."""
+    return Post(json={**BODY, **over})
 
 
 class World:
@@ -550,7 +550,7 @@ def an_object_rebuilt_from_the_json_keeps_the_api_given(
     world: World,
 ) -> None:
     api = API("https://given.example/")
-    original = Post(json=post().json, api=api)
+    original = Post(json=BODY, api=api)
     rebuilt = Post(json=original.json, api=api)
     assert rebuilt.api is api
     assert rebuilt.owner is not None

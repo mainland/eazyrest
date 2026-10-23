@@ -242,7 +242,7 @@ PaginatedSearchResult.register_api(API("https://example.com/v1/"))
 
 
 @json_object
-class Team(JSONObject):
+class Team(ModelBase):
     """Model with a lazy collection of related users."""
 
     class_url = "/teams/"
@@ -262,7 +262,7 @@ class TupleTeam(JSONObject):
 
 
 @json_object
-class SetTeam(JSONObject):
+class SetTeam(ModelBase):
     """Model with a set of related users."""
 
     class_url = "/set-teams/"
@@ -272,7 +272,7 @@ class SetTeam(JSONObject):
 
 
 @json_object
-class Event(JSONObject):
+class Event(ModelBase):
     """Model with a datetime field used to verify caching."""
 
     class_url = "/events/"
@@ -309,7 +309,7 @@ Booking.register_api(Todo.api)
 
 
 @json_object
-class Timeline(JSONObject):
+class Timeline(ModelBase):
     """Timestamp fields with several ordered collection annotations."""
 
     class_url = "/timelines/"
@@ -317,9 +317,6 @@ class Timeline(JSONObject):
     id: int
     starts_at: list[datetime.datetime]
     nested: list[tuple[datetime.datetime, ...]]
-
-
-Timeline.register_api(API("https://example.com/v1/"))
 
 
 T = TypeVar("T")
@@ -407,7 +404,7 @@ class PrioritizedTask(JSONObject):
 
 
 @json_object
-class Issue(JSONObject):
+class Issue(ModelBase):
     """Model with an enum field."""
 
     class_url = "/issues/"
@@ -476,7 +473,6 @@ class IssueHistory(JSONObject):
 IssueHistory.register_api(Todo.api)
 
 
-Issue.register_api(API(ROOT))
 PrioritizedTask.register_api(API(ROOT))
 
 
@@ -878,7 +874,7 @@ def test_create_encodes_datetime_fields(requests_mock: Any) -> None:
 def test_create_encodes_enum_fields(requests_mock: Any) -> None:
     """``create()`` should encode enum fields using their JSON values."""
     post = requests_mock.post(
-        "https://example.com/issues/",
+        "https://example.com/v1/issues/",
         json={"id": 1, "status": "open"},
     )
 
@@ -1652,15 +1648,15 @@ def test_enum_tuple_field_decodes_nested_items() -> None:
 def test_assigning_enum_field_encodes_value(requests_mock: Any) -> None:
     """Enum assignment should write the enum value to JSON."""
     requests_mock.get(
-        "https://example.com/issues/1/",
+        "https://example.com/v1/issues/1/",
         json={"id": 1, "status": "open"},
     )
     patch = requests_mock.patch(
-        "https://example.com/issues/1/",
+        "https://example.com/v1/issues/1/",
         json={"id": 1, "status": "closed"},
     )
 
-    issue = Issue(pk=1, write_mode="eager")
+    issue = Issue(id=1, write_mode="eager")
     issue.status = IssueStatus.CLOSED
 
     assert patch.called
@@ -2666,7 +2662,7 @@ def test_equal_json_assignment_sends_no_patch(
 
 
 @json_object
-class Profile(JSONObject):
+class Profile(ModelBase):
     """Model with JSON values that are not converted."""
 
     class_url = "/profiles/"
@@ -2674,9 +2670,6 @@ class Profile(JSONObject):
     id: int
     settings: dict[str, Any]
     contacts: list[dict[str, Any]]
-
-
-Profile.register_api(API("https://example.com/v1/"))
 
 
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
