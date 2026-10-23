@@ -85,8 +85,8 @@ as above.
 
 Use `write_map=` for a field that the API returns under one key and accepts
 under another, such as a related object returned nested under `user` and
-written as its primary key under `user_id`. Reads and the object's JSON use the
-field's key, and writes send it under the mapped key. The
+written as its primary key under `user_id`. Reads, queries, and the object's
+JSON use the field's key, and writes send it under the mapped key. The
 [Django REST Framework guide](drf.md#map-serializer-names-and-relation-shapes)
 shows an example.
 
@@ -437,13 +437,14 @@ a field's own type holds it, at decoration, and `FieldConversionError` when a
 member of a `TypedDict`, dataclass, or `NamedTuple` does, at first use.
 
 A value that a field cannot convert, when it is read, assigned, or passed to
-`create()`, raises `FieldConversionError`. Its message names the model and
-field, as in `Booking.day: Date has a year, month, or day out of range`, but
-not the value, the same on every Python version, and the conversion's own error
-is its `__cause__`. It is both a `TypeError` and a `ValueError`, so code that
-catches either one keeps working. Assigning a string or a number to a field of
-another scalar type, such as `"x"` to a `datetime.date` field, does not raise.
-The value is sent as it is.
+`create()` or a query, raises `FieldConversionError`. Its message names the
+model and field, as in
+`Booking.day: Date has a year, month, or day out of range`, but not the value,
+the same on every Python version, and the conversion's own error is its
+`__cause__`. It is both a `TypeError` and a `ValueError`, so code that catches
+either one keeps working. Assigning a string or a number to a field of another
+scalar type, such as `"x"` to a `datetime.date` field, does not raise. The
+value is sent as it is.
 
 A JSON value that an enum lacks, such as a status that the server added after
 the client was written, raises `FieldConversionError`. Python calls an enum's
@@ -600,6 +601,9 @@ before they can be interpreted item by item. The same holds for values assigned
 to collection fields or passed to `create()`, which raise `TypeError` unless
 they are collections. A single model object is refused for a collection of
 related objects even if it defines `__iter__`, so pass `[user]` and not `user`.
+In `filter()` and `get()`, a single value for a collection field, such as
+`Team.filter(members=user)`, is sent as one item, unless it is an iterable
+other than a string, and matches the objects whose collection holds it.
 
 A `TypedDict` field reads a JSON object whose declared keys convert by their
 annotations, as fields do, and writes each declared key in its JSON form. A key
@@ -1044,6 +1048,13 @@ print(f"{admins.count} admins")
 The default `collection_items_from_response()`, which reads pages through
 `collection_page()`, returns one with the first page's `count` member, and a
 hook of your own can return any iterable with an integer `count` attribute.
+
+`filter()` and `get()` encode a keyword argument named after a JSON-backed
+field with the same conversion as `create()`, under the field's JSON key, not
+its `write_map` key. For example, `Todo.filter(user=user)` sends the user's
+primary key under the field's JSON key, a `datetime.datetime` value is sent as
+an ISO 8601 string, and a boolean is sent as `true` or `false`, as JSON writes
+it.
 
 Creation encodes declared fields with the same conversion used by assignment.
 Pass them by their Python names. The POST uses their write keys. For example,
@@ -1851,6 +1862,21 @@ dict's keys given for a sequence annotation such as `list[str]` raises
 `TypeError` saying that a set has no order to write, as an assignment does.
 Under `set[str]` it returns the items sorted.
 
+Every keyword argument to `filter()`, `get()`, or the lookup of
+`get_or_create()` must have a value that requests sends intact. It must not be
+`None`, an empty collection, or a mapping, and a collection must not hold
+`None` or another collection. requests omits `None` and empty collections,
+sends only a mapping's keys, and flattens nested collections, so the query
+would ignore or change the constraint, and `get()` could return an object that
+does not match. These methods raise `ValueError` instead of sending such a
+query. Any iterable other than a string, bytes, or a mapping, such as a
+generator, a `deque`, a `range`, or a set, counts as a collection, and is read
+once, whether or not the name is a field's. A field's conversion encodes each
+item. A collection must be finite, because eazyrest reads all of it before it
+sends the request, so an endless generator never returns. Use the API's own
+null filter, such as `parent__isnull=True` in django-filter, to match objects
+whose field is null.
+
 ### Limits
 
 A server can send more than a client should accept, by mistake or on purpose.
@@ -1937,9 +1963,9 @@ constructor, `create()`, or `get_or_create()`, prefetching it, and
 `save(full=True)` all raise, but a full save does not check a read-only
 relation, which it does not send. `get_or_create()` sends its lookup first, so
 it raises only when it would create the object. A query that names the field as
-a parameter is not checked. Read the key and call the other model's `get()`
-instead. A model with no registered API agrees with any, so `api=` serves a
-graph whose models are not registered.
+a parameter is not checked, since it sends the related object's key. Read the
+key and call the other model's `get()` instead. A model with no registered API
+agrees with any, so `api=` serves a graph whose models are not registered.
 
 A graph that mixes APIs in any other way is unsupported, and its outcome is
 unspecified. That covers objects built with an `api=` that is not the graph's,
@@ -1997,6 +2023,11 @@ too:
   JSON in a hook such as `object_json()`, so test it before use.
 - `LimitExceeded`, for a response or traversal that exceeds one of the API's
   [limits](#limits).
+
+A misuse of an argument, such as a query parameter that is not allowed, an
+assignment to a read-only field, or an unsupported request option, raises a
+`TypeError`, `ValueError`, or `AttributeError` instead, as the section on that
+operation says.
 
 An HTTP error status raises whatever `API.raise_for_response()` raises,
 `APIError` or `NotFound` by default. Invalid JSON gives these errors

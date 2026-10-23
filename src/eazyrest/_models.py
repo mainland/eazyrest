@@ -9553,6 +9553,21 @@ class JSONObject:
         The request is sent when ``filter()`` is called. Objects are created as
         the returned iterator advances.
 
+        Query parameters are encoded the same way as a ``create()`` payload.
+        Parameters named after JSON-backed fields are renamed by ``field_map``
+        and converted to JSON values, so ``user=User(id=2)`` is sent as
+        ``userId=2`` when ``field_map={"user": "userId"}``. Other parameters
+        are sent unchanged, except that a model instance, also as an item of a
+        collection, is sent as its primary key.
+
+        Every parameter must have a value that requests sends intact. It must
+        not be ``None``, an empty collection, or a mapping, and a collection
+        must not hold ``None`` or another collection. requests omits ``None``
+        and empty collections, sends only a mapping's keys, and flattens nested
+        collections, so the query would ignore or change that constraint. Any
+        iterable other than a string, bytes, or a mapping, such as a generator
+        or a ``deque``, is a collection.
+
         The keyword arguments ``api``, ``prefetch``, ``defaults``,
         ``request_options``, ``params``, and ``url`` of the query methods are
         not query parameters. ``get_page()`` takes ``url``, and the other
@@ -9744,6 +9759,8 @@ class JSONObject:
     ) -> Self:
         """Fetch exactly one object matching query parameters.
 
+        Query parameters are encoded as in ``filter()``.
+
         The server must apply every query parameter. If it ignores one, as
         django-filter does for a parameter that names no filter, this method
         can return an object that does not match it. The returned object is not
@@ -9802,6 +9819,11 @@ class JSONObject:
         with ``created`` false. The lookup and the creation are separate
         requests, so two clients can both create the object. A uniqueness
         constraint on the server must prevent that.
+
+        As in ``filter()``, a lookup parameter must have a value that requests
+        sends intact, because the query would otherwise ignore or change it
+        while the creation payload sends it as given. Such a value in
+        ``defaults`` is sent only on creation and is allowed.
 
         Args:
             defaults: Optional fields applied only when creating a new object.
