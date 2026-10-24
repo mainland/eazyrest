@@ -36,6 +36,10 @@ Repeated reads of a converted field return the same Python object. Assigning a
 different value invalidates that field after the write succeeds. A refresh
 clears cached fields, as does a successful PATCH.
 
+For fields that contain ordinary JSON dictionaries or lists, assignment copies
+the value. To write an edit to a nested item, assign the edited container back
+to the field.
+
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary
