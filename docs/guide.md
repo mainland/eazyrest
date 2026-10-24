@@ -40,6 +40,10 @@ For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, assign the edited container back
 to the field.
 
+Reading a field resolves its own annotation. A type imported only for type
+checking can remain undefined until a field annotated with it is read or
+assigned.
+
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary

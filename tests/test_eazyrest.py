@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import typing
 from collections.abc import Sequence
 from http.cookiejar import CookieJar
 from typing import Any, Optional, cast
@@ -24,6 +25,11 @@ from eazyrest.dateparse import parse_datetime, parse_duration
 
 ROOT = "https://example.com/"
 URL = ROOT + "users/"
+
+
+if typing.TYPE_CHECKING:
+    # Imported only for type checkers, so the name is unbound at run time.
+    from fractions import Fraction
 
 
 @json_object
@@ -864,6 +870,27 @@ def test_assignment_and_refresh_replace_cached_relations(
     requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 5})
     task.refresh()
     assert task.owner.pk == 5
+
+
+def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
+    """Only a field's own annotation must resolve when the field is read."""
+
+    @json_object(exclude={"excluded_ratio"})
+    class Measurement(JSONObject):
+        """Model with annotations that name a type-checking-only import."""
+
+        class_url = "/measurements/"
+        id: int
+        name: str
+        excluded_ratio: Fraction
+        ratio: Fraction
+
+    measurement = Measurement(json={"id": 1, "name": "x", "ratio": "1/2"})
+
+    assert measurement.id == 1
+    assert measurement.name == "x"
+    with pytest.raises(NameError, match="Fraction"):
+        _ = measurement.ratio
 
 
 def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
