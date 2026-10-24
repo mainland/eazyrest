@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import inspect
 import typing
@@ -136,6 +137,11 @@ def lenient_issubclass(cls: Any, class_or_tuple: Any) -> bool:
         ``False``.
     """
     return isinstance(cls, type) and issubclass(cls, class_or_tuple)
+
+
+def _copy_json(value: Any) -> Any:
+    """Copy mutable JSON containers before sharing a field value."""
+    return copy.deepcopy(value) if isinstance(value, (dict, list)) else value
 
 
 def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
@@ -390,7 +396,7 @@ class JSONProperty:
                 obj.write_mode == "eager"
                 and self.json_field in obj._pending_updates
             ):
-                obj._update_json_field(self.json_field, new_value)
+                obj._update_json_field(self.json_field, _copy_json(new_value))
                 obj._field_cache.pop(self.field, None)
 
 
@@ -533,7 +539,7 @@ class JSONObject:
         ):
             return self.from_json(value, ty_args[0])
         else:
-            return value
+            return _copy_json(value)
 
     def to_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a typed Python value to a JSON-serializable value.

@@ -17,6 +17,7 @@ from eazyrest import (
     JSONObject,
     MultipleObjectsReturned,
     UsageError,
+    WriteMode,
     json_object,
 )
 from eazyrest.dateparse import parse_datetime, parse_duration
@@ -713,3 +714,55 @@ def test_failed_read_leaves_no_cached_value() -> None:
         with pytest.raises(TypeError):
             _ = event.starts_at
     assert "starts_at" not in event._field_cache
+
+
+@json_object
+class Profile(JSONObject):
+    """A profile containing an ordinary JSON list."""
+
+    class_url = "/profiles/"
+    id: int
+    contacts: list[dict[str, int]]
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_assigning_value_changed_in_place_sends_patch(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """Editing a nested item before reassignment sends its new value."""
+    profile = Profile(
+        json={"id": 1, "contacts": [{"n": 1}]},
+        api=API(ROOT),
+        write_mode=write_mode,
+    )
+    patch = requests_mock.patch(
+        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
+    )
+    contacts = profile.contacts
+    contacts[0]["n"] = 2
+    assert profile.json["contacts"] == [{"n": 1}]
+    profile.contacts = contacts
+    profile.save()
+    assert [request.json() for request in patch.request_history] == [
+        {"contacts": [{"n": 2}]}
+    ]
+
+
+def test_mutating_an_assigned_list_preserves_the_queued_patch(
+    requests_mock: Any,
+) -> None:
+    """A queued write owns its nested items."""
+    patch = requests_mock.patch(
+        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
+    )
+    profile = Profile(
+        json={"id": 1, "contacts": []}, api=API(ROOT), write_mode="lazy"
+    )
+    contacts = [{"n": 2}]
+    profile.contacts = contacts
+    contacts[0]["n"] = 3
+    profile.save()
+    assert patch.last_request.json() == {"contacts": [{"n": 2}]}
+    profile.contacts = contacts
+    profile.save()
+    assert patch.last_request.json() == {"contacts": [{"n": 3}]}
