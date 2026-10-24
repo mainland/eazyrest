@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import datetime
 import inspect
+import sys
 import typing
 from collections.abc import Callable, Iterable, Mapping, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
@@ -336,8 +337,24 @@ class JSONProperty:
         Returns:
             Resolved Python type for the owning class attribute.
         """
-        # Resolve type using typing.get_type_hints
-        return typing.get_type_hints(self.cls)[self.field]
+        # An unrelated field can name a type that exists only for type checks.
+        holder = type(
+            self.cls.__name__,
+            (),
+            {
+                "__module__": self.cls.__module__,
+                "__annotations__": {self.field: self._ty},
+            },
+        )
+        module = sys.modules.get(self.cls.__module__)
+        module_names = vars(module) if module is not None else {}
+        localns = {
+            name: value
+            for name, value in vars(self.cls).items()
+            if name not in module_names and not isinstance(value, JSONProperty)
+        }
+        localns[self.cls.__name__] = self.cls
+        return typing.get_type_hints(holder, localns=localns)[self.field]
 
     def __get__(
         self,
