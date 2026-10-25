@@ -88,6 +88,26 @@ CHANGES: list[tuple[str, Callable[[Any], None], Any]] = [
 
 
 @pytest.mark.parametrize(("field", "change", "sent"), CHANGES)
+def test_a_nested_change_in_place_is_saved(
+    requests_mock: Any, field: str, change: Callable[[Any], None], sent: Any
+) -> None:
+    """A change deep inside a value that passes through is saved.
+
+    Args:
+        field: Field whose value changes.
+        change: Change made in place.
+        sent: The field's JSON that ``save()`` sends.
+    """
+    patch = requests_mock.patch(THING_URL, status_code=204)
+    thing = _thing()
+
+    change(getattr(thing, field))
+    thing.save()
+
+    assert patch.last_request.json() == {field: sent}
+
+
+@pytest.mark.parametrize(("field", "change", "sent"), CHANGES)
 def test_json_does_not_show_an_unsaved_change(
     field: str, change: Callable[[Any], None], sent: Any
 ) -> None:
@@ -104,6 +124,30 @@ def test_json_does_not_show_an_unsaved_change(
     change(getattr(thing, field))
 
     assert thing.json[field] == before
+
+
+@pytest.mark.parametrize("field", ["data", "bare"])
+def test_a_value_changed_twice_is_saved_twice(
+    requests_mock: Any, field: str
+) -> None:
+    """A second change after a save is saved too.
+
+    Args:
+        field: Field whose value changes.
+    """
+    patch = requests_mock.patch(THING_URL, status_code=204)
+    thing = _thing()
+
+    value = getattr(thing, field)
+    value["x"] = 1
+    thing.save()
+    value["y"] = 2
+    thing.save()
+
+    assert [request.json() for request in patch.request_history] == [
+        {field: {"a": {"b": [1]}, "x": 1}},
+        {field: {"a": {"b": [1]}, "x": 1, "y": 2}},
+    ]
 
 
 @pytest.mark.parametrize("field", ["data", "bare"])

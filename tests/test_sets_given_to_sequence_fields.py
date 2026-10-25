@@ -122,6 +122,22 @@ def test_a_set_inside_a_nested_sequence_is_refused_before_a_request(
     refused(write, "grid", [make()])
 
 
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+def test_a_set_put_into_a_nested_sequence_in_place_is_refused_by_save(
+    mode: str,
+) -> None:
+    """A set that no assignment gave is refused where it would be sent."""
+    obj = loaded(mode)
+    obj.grid.append({"b", "a"})  # type: ignore[arg-type]
+    with requests_mock.Mocker() as mocker:
+        mocker.register_uri(requests_mock.ANY, requests_mock.ANY, json={})
+        with pytest.raises(
+            FieldConversionError, match=r"Labeled\.grid: .*no order"
+        ):
+            obj.save()
+        assert mocker.call_count == 0
+
+
 @pytest.mark.parametrize("field", ["labels", "codes", "queue", "grid"])
 def test_a_refused_set_leaves_nothing_for_save_to_send(field: str) -> None:
     """The refused assignment changes no field, so a save sends nothing."""

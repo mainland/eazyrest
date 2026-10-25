@@ -27,10 +27,13 @@ same exceptions as one, such as `requests.HTTPError` or
 `hasattr()` also loads the object, and it propagates request errors instead of
 returning `False`.
 
-The `json` property returns a new mapping with pending assignments over the
-server's JSON. Changing a key in that mapping has no effect on the object. Its
-values still belong to the object. To edit a nested value, change the field
-value and assign it back.
+`json` returns a new mapping on each call, with the object's pending changes
+laid over the server's payload. Changing the mapping does not change the
+object. Its values are the object's own, not copies, so do not change a value
+in it in place. That bypasses change tracking, and `save()` may then send
+nothing or the wrong fields. Assign fields to change an object, and copy the
+payload with `copy.deepcopy()` before changing a value in it for another
+purpose.
 
 A model object inside caller JSON raises `TypeError`. Supply its key or JSON
 instead.
@@ -271,8 +274,8 @@ A model that overrides `from_json()` or `create_related()` decodes fields again
 after a PATCH because its reader can also use other fields.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
-the value. To write an edit to a nested item, assign the edited container back
-to the field.
+the value. To write an edit to a nested item, call `save()`. Refreshing the
+object discards the edits.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.

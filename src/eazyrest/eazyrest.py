@@ -6,6 +6,7 @@ import collections
 import contextlib
 import copy
 import datetime
+import decimal
 import enum
 import functools
 import gc
@@ -17,6 +18,7 @@ import struct
 import sys
 import types
 import typing
+import uuid
 import weakref
 from collections.abc import (
     Callable,
@@ -1207,6 +1209,26 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
         raise FieldConversionError(model, field, err) from err
 
 
+_UNCHANGEABLE_VALUES = (
+    str,
+    bytes,
+    int,
+    float,
+    decimal.Decimal,
+    type(None),
+    enum.Enum,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    uuid.UUID,
+)
+"""Types of field values that cannot be changed in place.
+
+``bool`` is a subclass of ``int`` and ``datetime.datetime`` of
+``datetime.date``. A ``frozenset`` or a ``tuple`` cannot change, but its
+items can, as a dataclass can, so neither is listed.
+"""
+
 _MISSING = object()
 """Stands for a key that a JSON object lacks."""
 
@@ -1323,9 +1345,25 @@ class JSONProperty:
                 _field_read.current = (obj, self.field)
                 try:
                     with _converting(type(obj), self.field):
-                        obj._field_cache[self.field] = obj.from_json(
-                            raw, self.ty
-                        )
+                        value = obj.from_json(raw, self.ty)
+                        if not isinstance(
+                            value, (*_UNCHANGEABLE_VALUES, JSONObject)
+                        ):
+                            # The caller can change this value in place. Record
+                            # its encoding, so that save() can detect the
+                            # change. Encoding the value rather than copying
+                            # the JSON keeps a different spelling of the same
+                            # value, such as "Z" for "+00:00", from counting as
+                            # a change.
+                            encoded = obj.to_json(value, self.ty)
+                            obj._field_snapshots[self.field] = _copy_json(
+                                encoded
+                            )
+                        # Cache the value only once its encoding is known, so
+                        # that a field whose value cannot be encoded fails on
+                        # every read, rather than returning a value whose
+                        # changes save() would miss.
+                        obj._field_cache[self.field] = value
                 finally:
                     _field_read.current = previous
             return obj._field_cache[self.field]
@@ -1360,8 +1398,11 @@ class JSONProperty:
                 and self.json_field in obj._pending_updates
             ):
                 obj._update_json_field(self.json_field, _copy_json(new_value))
-                obj._field_cache.pop(self.field, None)
-                obj._prefetched_related.pop(self.field, None)
+                obj._forget_fields([self.field])
+            elif self.field in obj._field_snapshots:
+                # An explicit assignment replaces any outstanding edit to the
+                # decoded value, even if its encoding equals the stored JSON.
+                obj._forget_fields([self.field])
 
             # An encoder override can write a different key, and a decoder
             # override can construct a different child from the same key.
@@ -1437,6 +1478,13 @@ class JSONObject:
     _field_cache: dict[str, Any]
     """Converted field values cached by Python attribute name."""
 
+    _field_snapshots: dict[str, Any]
+    """Encodings of cached mutable values when they were read.
+
+    A cached value whose encoding differs from its snapshot was changed in
+    place, and ``save()`` sends the change.
+    """
+
     _prefetched_related: PrefetchMap
     """Prefetched related objects keyed by field name and primary key."""
 
@@ -1484,6 +1532,7 @@ class JSONObject:
         self._write_mode = validate_write_mode(write_mode)
         self._prefetched_related = {}
         self._field_cache = {}
+        self._field_snapshots = {}
         self._pending_updates: dict[str, Any] = {}
         if isinstance(json, _OwnedJSON):
             # The library owns this JSON, such as an item of a collection
@@ -1519,6 +1568,24 @@ class JSONObject:
         # Copy the outer mapping so each parent can drop an entire prefetched
         # field cache independently while still sharing the related objects.
         self._prefetched_related = dict(prefetched_related)
+
+    def _forget_fields(self, fields: Iterable[str] | None = None) -> None:
+        """Drop the cached state of fields, so the next read decodes anew.
+
+        Args:
+            fields: Python attribute names of the fields to drop, or ``None``
+                for every field.
+        """
+        if fields is None:
+            self._field_cache.clear()
+            self._field_snapshots.clear()
+            self._prefetched_related.clear()
+            return
+
+        for field in fields:
+            self._field_cache.pop(field, None)
+            self._field_snapshots.pop(field, None)
+            self._prefetched_related.pop(field, None)
 
     def create_related(self, arg: Any, ty: type[T]) -> T:
         """Create a related object from embedded JSON or a foreign key.
@@ -1734,12 +1801,31 @@ class JSONObject:
         self._json = result
         if clear_pending:
             self._pending_updates.clear()
-        for field in stale:
-            self._field_cache.pop(field, None)
-            self._prefetched_related.pop(field, None)
+        self._forget_fields(stale)
+
+    def _queue_in_place_changes(self) -> None:
+        """Queue changed encodings only after every value can be prepared.
+
+        A cached value comes from a read or an assignment, and both load the
+        object first, so the updates are made to the object that the server
+        has.
+        """
+        changes = {}
+        snapshots = {}
+        for field, snapshot in self._field_snapshots.items():
+            descriptor = getattr(type(self), field)
+            name = descriptor.json_field
+            with _converting(type(self), field):
+                encoded = self.to_json(self._field_cache[field], descriptor.ty)
+                if not _json_equal(snapshot, encoded):
+                    changes[name] = _copy_json(encoded)
+                    snapshots[field] = _copy_json(encoded)
+        self._pending_updates.update(changes)
+        self._field_snapshots.update(snapshots)
 
     def save(self) -> None:
-        """Send pending fields in one PATCH if the object has changes."""
+        """Send assignments and in-place edits together in one PATCH."""
+        self._queue_in_place_changes()
         if self._pending_updates:
             self._patch_fields(dict(self._pending_updates))
 
@@ -1814,9 +1900,7 @@ class JSONObject:
         self._json = backing | payload
         if old is None:
             self._json_is_partial = True
-        for field in stale:
-            self._field_cache.pop(field, None)
-            self._prefetched_related.pop(field, None)
+        self._forget_fields(stale)
         for name in payload:
             self._pending_updates.pop(name, None)
 
@@ -1825,8 +1909,7 @@ class JSONObject:
         # Store value of primary key
         self._pk_value = self.pk
         self._pending_updates.clear()
-        self._field_cache.clear()
-        self._prefetched_related.clear()
+        self._forget_fields()
         # Clear JSON
         self._json = None
         self._json_is_partial = False
