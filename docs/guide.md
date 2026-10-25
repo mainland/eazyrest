@@ -275,8 +275,9 @@ after a PATCH because its reader can also use other fields.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, call `save()`. An eager write
-includes edits to other fields in the same PATCH. Refreshing the object
-discards the edits.
+includes edits to other fields in the same PATCH. Reading a missing field from
+a partial object keeps those edits for the next save. Refreshing the object
+discards them.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.

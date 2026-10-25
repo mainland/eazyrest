@@ -2089,6 +2089,7 @@ class JSONObject:
 
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
+        self._queue_in_place_changes()
         data = self._request_api().get(self.url).json()
         result = self._object_from_response(data)
         prop = getattr(type(self), "_pk", None)
