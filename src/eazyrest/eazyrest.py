@@ -1494,7 +1494,7 @@ class JSONObject:
     def _patch_fields(self, changes: dict[str, Any]) -> None:
         """Replace the local state after a successful update."""
         resp = self._request_api().patch(self.url, json=changes)
-        result = self._object_from_response(resp.json())
+        result = self._write_response_json(resp, self.json, changes)
         self._replace_json(result)
         self._pending_updates.clear()
 
@@ -1513,7 +1513,6 @@ class JSONObject:
             ):
                 stale.append(field)
         self._json = result
-        self._json_is_partial = False
         for field in stale:
             self._field_cache.pop(field, None)
             self._prefetched.pop(field, None)
@@ -1711,6 +1710,7 @@ class JSONObject:
             elif hasattr(self, "_pk_value"):
                 result[prop.json_field] = self.to_json(self._pk_value, prop.ty)
         self._replace_json(result | self._pending_updates)
+        self._json_is_partial = False
         if hasattr(self, "_pk_value"):
             del self._pk_value
 
@@ -1753,6 +1753,19 @@ class JSONObject:
         return dict(value)
 
     @classmethod
+    def _write_response_json(
+        cls,
+        resp: requests.Response,
+        current: Mapping[str, Any],
+        sent: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Apply sent fields and then any fields returned by the server."""
+        result = {**current, **sent}
+        if resp.content:
+            result.update(cls._object_from_response(resp.json()))
+        return result
+
+    @classmethod
     def create(cls: type[Self], **kwargs: Any) -> Self:
         """Create and return a new remote object.
 
@@ -1764,7 +1777,12 @@ class JSONObject:
         """
         _check_api_attribute(cls, UsageError)
         resp = cls.api.post(cls.class_url, json=kwargs)
-        return cls(json=cls._object_from_response(resp.json()))
+        names = {getattr(cls, field).json_field for field in cls._json_fields}
+        sent = {name: value for name, value in kwargs.items() if name in names}
+        result = cls._write_response_json(resp, {}, sent)
+        obj = cls(json=result)
+        obj._json_is_partial = not names.issubset(result)
+        return obj
 
     @classmethod
     def collection_items(cls, payload: Any) -> Iterable[Any]:

@@ -116,6 +116,16 @@ changes in one PATCH. `obj.refresh()` discards them. Set
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.
 
+A successful PATCH keeps the fields it sent and applies the members of the
+response over them. A response with no body, including `204 No Content`,
+confirms the sent values. Other fields keep their values until the server
+returns replacements or the object is refreshed.
+
+Creation also keeps sent JSON fields that the response omits. Extra request
+parameters are sent but only declared fields from the request become part of
+the returned object. A creation response with only the key can therefore leave
+the object partial. Reading a missing field loads the detail record.
+
 Use `obj.update_from_json(payload)` to apply a full or partial server record,
 for example one received over a websocket. The object copies the payload. Its
 members replace pending writes to the same fields. Other pending writes
