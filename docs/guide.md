@@ -118,8 +118,8 @@ that reads them.
 
 The `json` property returns a new mapping with pending assignments over the
 server's JSON. Changing a key in that mapping has no effect on the object. Its
-values still belong to the object. To edit a nested value, change the field
-value and assign it back.
+values still belong to the object. To edit a nested value, change it through
+the field and call `save()`.
 
 A successful PATCH keeps the fields it sent and applies the members of the
 response over them. A response with no body, including `204 No Content`,
@@ -171,8 +171,10 @@ related field keeps that object and its unsaved changes. If the server returns
 a different key or an embedded record, the field reads the returned value.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
-the value. To write an edit to a nested item, assign the edited container back
-to the field.
+the value. To write an edit to a nested item, call `save()`. An eager write
+includes edits to other fields in the same PATCH. Reading a missing field from
+a partial object keeps those edits for the next save. Refreshing the object
+discards them.
 
 An attribute annotated with `ClassVar` belongs to the model class. The
 decorator leaves it available under its declared name.

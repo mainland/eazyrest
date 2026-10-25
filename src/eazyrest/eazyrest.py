@@ -6,6 +6,7 @@ import collections
 import contextlib
 import copy
 import datetime
+import decimal
 import enum
 import functools
 import gc
@@ -17,6 +18,7 @@ import struct
 import sys
 import types
 import typing
+import uuid
 import weakref
 from collections import deque
 from collections.abc import (
@@ -1132,6 +1134,19 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
         raise FieldConversionError(model, field, err) from err
 
 
+_UNCHANGEABLE_VALUES = (
+    str,
+    bytes,
+    int,
+    float,
+    decimal.Decimal,
+    type(None),
+    enum.Enum,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    uuid.UUID,
+)
 _MISSING = object()
 
 
@@ -1247,9 +1262,17 @@ class JSONProperty:
                 _field_read.current = (obj, self.field)
                 try:
                     with _converting(type(obj), self.field):
-                        obj._field_cache[self.field] = obj.from_json(
-                            raw, self.ty
-                        )
+                        value = obj.from_json(raw, self.ty)
+                        if not isinstance(
+                            value, (*_UNCHANGEABLE_VALUES, JSONObject)
+                        ):
+                            # Compare encodings so that alternate spellings
+                            # of unchanged values do not cause writes.
+                            encoded = obj.to_json(value, self.ty)
+                            obj._field_snapshots[self.field] = _copy_json(
+                                encoded
+                            )
+                        obj._field_cache[self.field] = value
                 finally:
                     _field_read.current = previous
             return obj._field_cache[self.field]
@@ -1274,19 +1297,21 @@ class JSONProperty:
                 new_value = obj.to_json(value, self.ty)
 
             field_type = _classify_type(self.ty)
-            if field_type.container in (set, frozenset):
-                if isinstance(stored, list):
-                    stored = _distinct_sorted(stored)
-                changed = not _json_equal(stored, new_value)
-            else:
-                changed = stored != new_value
+            if field_type.container in (set, frozenset) and isinstance(
+                stored, list
+            ):
+                stored = _distinct_sorted(stored)
+            changed = not _json_equal(stored, new_value)
             if changed or (
                 obj.write_mode == "eager"
                 and self.json_field in obj._pending_updates
             ):
                 obj._update_json_field(self.json_field, _copy_json(new_value))
-                obj._field_cache.pop(self.field, None)
-                obj._prefetched.pop(self.field, None)
+                obj._forget_field(self.field)
+            elif self.field in obj._field_snapshots:
+                # An explicit assignment replaces any outstanding edit to the
+                # decoded value, even if its encoding equals the stored JSON.
+                obj._forget_field(self.field)
 
             # An encoder override can write a different key, and a decoder
             # override can construct a different child from the same key.
@@ -1383,6 +1408,7 @@ class JSONObject:
         self._write_mode = validate_write_mode(write_mode)
         self._prefetched: dict[str, dict[Any, JSONObject]] = {}
         self._field_cache: dict[str, Any] = {}
+        self._field_snapshots: dict[str, Any] = {}
         self._pending_updates: dict[str, Any] = {}
         self._json_is_partial = False
         if isinstance(json, _OwnedJSON):
@@ -1545,6 +1571,7 @@ class JSONObject:
     def _update_json_field(self, name: str, value: Any) -> None:
         """Queue one field or send it with any pending changes."""
         if self.write_mode == "eager":
+            self._queue_in_place_changes(replacing=name)
             self._patch_fields({**self._pending_updates, name: value})
         else:
             self._pending_updates[name] = value
@@ -1592,11 +1619,34 @@ class JSONObject:
         if clear_pending:
             self._pending_updates.clear()
         for field in stale:
-            self._field_cache.pop(field, None)
-            self._prefetched.pop(field, None)
+            self._forget_field(field)
+
+    def _forget_field(self, field: str) -> None:
+        """Drop a field's cached value, snapshot, and prefetched objects."""
+        self._field_cache.pop(field, None)
+        self._field_snapshots.pop(field, None)
+        self._prefetched.pop(field, None)
+
+    def _queue_in_place_changes(self, *, replacing: str | None = None) -> None:
+        """Queue changed encodings only after every value can be prepared."""
+        changes = {}
+        snapshots = {}
+        for field, snapshot in list(self._field_snapshots.items()):
+            descriptor = getattr(type(self), field)
+            name = descriptor.json_field
+            if name == replacing:
+                continue
+            with _converting(type(self), field):
+                encoded = self.to_json(self._field_cache[field], descriptor.ty)
+                if not _json_equal(snapshot, encoded):
+                    changes[name] = _copy_json(encoded)
+                    snapshots[field] = _copy_json(encoded)
+        self._pending_updates.update(changes)
+        self._field_snapshots.update(snapshots)
 
     def save(self) -> None:
-        """Send pending fields in one PATCH if the object has changes."""
+        """Send assignments and in-place edits together in one PATCH."""
+        self._queue_in_place_changes()
         if self._pending_updates:
             self._patch_fields(dict(self._pending_updates))
 
@@ -1667,8 +1717,7 @@ class JSONObject:
         if old is None:
             self._json_is_partial = True
         for field in stale:
-            self._field_cache.pop(field, None)
-            self._prefetched.pop(field, None)
+            self._forget_field(field)
         for name in payload:
             self._pending_updates.pop(name, None)
 
@@ -1678,6 +1727,7 @@ class JSONObject:
         self._pk_value = self.pk
         self._pending_updates.clear()
         self._field_cache.clear()
+        self._field_snapshots.clear()
         self._prefetched.clear()
         # Clear JSON
         self._json = None
@@ -1793,6 +1843,7 @@ class JSONObject:
 
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
+        self._queue_in_place_changes()
         data = self._request_api().get(self.url).json()
         result = self._object_from_response(data)
         prop = getattr(type(self), "_pk", None)

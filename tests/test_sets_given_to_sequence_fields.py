@@ -149,3 +149,19 @@ def test_a_list_and_a_tuple_for_a_sequence_keep_their_order() -> None:
     assert obj.json["codes"] == [3, 1, 2]
     obj.grid = [["b", "a"], ["c"]]
     assert obj.json["grid"] == [["b", "a"], ["c"]]
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+def test_a_set_put_into_a_nested_sequence_in_place_is_refused_by_save(
+    mode: str,
+) -> None:
+    """A set that no assignment gave is refused where it would be sent."""
+    obj = loaded(mode)
+    obj.grid.append({"b", "a"})  # type: ignore[arg-type]
+    with requests_mock.Mocker() as mocker:
+        mocker.register_uri(requests_mock.ANY, requests_mock.ANY, json={})
+        with pytest.raises(
+            FieldConversionError, match=r"Labeled\.grid: .*no order"
+        ):
+            obj.save()
+        assert mocker.call_count == 0
