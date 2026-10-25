@@ -1350,12 +1350,11 @@ class JSONProperty:
                 new_value = obj.to_json(value, self.ty)
 
             field_type = _classify_type(self.ty)
-            if field_type.container in (set, frozenset):
-                if isinstance(stored, list):
-                    stored = _distinct_sorted(stored)
-                changed = not _json_equal(stored, new_value)
-            else:
-                changed = stored != new_value
+            if field_type.container in (set, frozenset) and isinstance(
+                stored, list
+            ):
+                stored = _distinct_sorted(stored)
+            changed = not _json_equal(stored, new_value)
             if changed or (
                 obj.write_mode == "eager"
                 and self.json_field in obj._pending_updates
