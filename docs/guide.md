@@ -46,3 +46,22 @@ warnings.filterwarnings(
 Either `verify=` setting takes precedence over the `REQUESTS_CA_BUNDLE` and
 `CURL_CA_BUNDLE` environment variables. With the default, `verify=True`,
 requests uses the bundle that those variables name, if any.
+
+Requests time out after 10 seconds by default. Set the `timeout` attribute to
+change the default, or pass `timeout=` to a single request. Extra keyword
+arguments to `API()` configure a `requests.adapters.HTTPAdapter` for the base
+URL's scheme, such as `max_retries=` for retries:
+
+```python
+from urllib3.util import Retry
+
+api = API("https://api.example.com/v1/", max_retries=Retry(total=3))
+api.timeout = 30
+```
+
+By default, urllib3 retries a failure to connect for every method. It resends a
+request that may have reached the server only if its method is idempotent, so
+it does not resend a `POST` then. `reset_session()` keeps the session's
+configuration but not its adapters, so pass the adapter arguments again when
+you call it. If the base URL or adapter arguments prevent the reset, the
+existing session keeps its mounted adapters.
