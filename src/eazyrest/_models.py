@@ -8527,6 +8527,41 @@ class JSONObject:
         return payload
 
     @classmethod
+    def _creation_payload(
+        cls, values: Mapping[str, Any], query: _Query
+    ) -> tuple[Self, dict[str, Any]]:
+        """Encode the values of a creation under their JSON keys.
+
+        Args:
+            values: Field names and values, with any additional JSON members.
+            query: The client choice that the creation uses.
+
+        Returns:
+            An object that reads the response of the creation, and the payload.
+
+        Raises:
+            TypeError: If two members are written under one JSON key.
+            FieldConversionError: If a field's conversion refuses a value.
+        """
+        # Conversion and response merging use the model's instance hooks before
+        # the server supplies an identity for the returned object.
+        reader = object.__new__(cls)
+        JSONObject.__init__(reader, json={}, api=query.api)
+        payload: dict[str, Any] = {}
+        for given, value in values.items():
+            name = cls._created_field(given)
+            if name in cls._json_fields:
+                descriptor: JSONProperty = getattr(cls, name)
+                key = descriptor.json_field
+                value = descriptor._encode_value(reader, value)
+            else:
+                key = name
+            if key in payload:
+                raise TypeError(f"Multiple fields use the JSON key {key}")
+            payload[key] = value
+        return reader, payload
+
+    @classmethod
     def create(
         cls: type[Self],
         *,
@@ -8562,22 +8597,7 @@ class JSONObject:
         values = _query_params(
             fields, kwargs, "Field", "fields", reserved=frozenset()
         )
-        # Conversion and response merging use the model's instance hooks
-        # before the server supplies an identity for the returned object.
-        reader = object.__new__(cls)
-        JSONObject.__init__(reader, json={}, api=query.api)
-        payload: dict[str, Any] = {}
-        for given, value in values.items():
-            name = cls._created_field(given)
-            if name in cls._json_fields:
-                descriptor: JSONProperty = getattr(cls, name)
-                key = descriptor.json_field
-                value = descriptor._encode_value(reader, value)
-            else:
-                key = name
-            if key in payload:
-                raise TypeError(f"Multiple fields use the JSON key {key}")
-            payload[key] = value
+        reader, payload = cls._creation_payload(values, query)
         if not files:
             # The body is JSON, as _write_body() decides. An extra has no
             # annotation, so eazyrest cannot say how a tuple, or a mapping with
@@ -9278,17 +9298,41 @@ class JSONObject:
     ) -> tuple[Self, bool]:
         """Get one object by fields or create it if absent.
 
+        The lookup query and the creation payload encode ``kwargs`` the same
+        way as ``create()``. JSON-backed fields are renamed by ``field_map``
+        and converted to JSON values, so ``user=User(id=2)`` is sent as
+        ``userId=2`` when ``field_map={"user": "userId"}``. Other keys are sent
+        unchanged, except that the lookup sends a model instance as its primary
+        key, as ``filter()`` does. Every key in ``kwargs`` is sent in the
+        lookup's query string, which servers and proxies may log, so pass a
+        value that only the creation needs, such as a password, in
+        ``defaults``.
+
+        As in Django, a key that contains ``__`` and does not name a field,
+        such as ``name__iexact`` or ``created__gte``, is a lookup rather than a
+        field value. It is sent in the query but not in the creation payload.
+
         As in ``filter()``, a lookup parameter must have a value that requests
         sends intact, because the query would otherwise ignore or change it
         while the creation payload sends it as given. Such a value in
         ``defaults`` is sent only on creation and is allowed.
+
+        A value that can be iterated only once, such as a generator, is read
+        once, before the lookup, and its items are used for both requests. A
+        value that the field's conversion takes as a whole is not read.
+
+        Before it sends the lookup, this method refuses an argument that
+        ``create()`` could not send, after the checks that ``filter()`` makes
+        of the lookup. A model that can be iterated as a collection, for
+        example, is sent as its key in a lookup but cannot be a body. The error
+        therefore does not depend on whether the lookup finds an object.
 
         Args:
             defaults: Values applied only to the creation payload.
             api: Optional client for the lookup, creation, and returned object.
             request_options: Transport options for the lookup and any creation.
             params: Lookup parameters supplied as a mapping of wire names.
-            **kwargs: Fields used both for lookup and creation.
+            **kwargs: Fields used for lookup and included in creation.
 
         Returns:
             Tuple ``(obj, created)`` where ``created`` indicates whether a new
@@ -9300,6 +9344,8 @@ class JSONObject:
                 creation would send is a relation to a model that is registered
                 on another API than this model, which the creation refuses.
             MultipleObjectsReturned: If lookup matches multiple objects.
+            FieldConversionError: If the creation could not send a value, such
+                as a model for a field of another type. No request is sent.
             ValueError: If a lookup parameter has a value that requests would
                 not send intact.
             TypeError: If a parameter is given both as a keyword argument and
@@ -9313,6 +9359,39 @@ class JSONObject:
         if defaults is not None:
             _check_names_mapping(defaults, "defaults")
         query = _query_params(params, kwargs)
+        # The lookup and the creation each iterate a collection value, so read
+        # a single-pass iterable, such as a generator, only once.
+
+        def read_once(values: Mapping[str, Any]) -> dict[str, Any]:
+            """Return ``values`` with each single-pass iterable read.
+
+            A value that the field's conversion takes whole is no collection of
+            values, and the query reads it itself.
+            """
+            return {
+                name: list(value)
+                if _is_collection_value(value)
+                and not isinstance(value, Collection)
+                and not cls._takes_whole_value(name, value)
+                else value
+                for name, value in values.items()
+            }
+
+        query = read_once(query)
+        if defaults is not None:
+            defaults = read_once(defaults)
+        # A name that holds ``__`` is a lookup, which constrains the query and
+        # is not a field of the creation.
+        creation = {
+            name: value for name, value in query.items() if "__" not in name
+        }
+        if defaults is not None:
+            creation.update(defaults)
+        # Refuse a value that the creation could not send before the lookup,
+        # so that the outcome does not depend on what the server holds.
+        chosen = _Query.choose(cls, api)
+        cls._encode_query(query, chosen.client)
+        _checked_payload(cls, cls._creation_payload(creation, chosen)[1])
         options = _checked_request_options(request_options, "query")
         lookup: dict[str, Any] = {"api": api, "params": query}
         if request_options is not None:
@@ -9332,9 +9411,6 @@ class JSONObject:
                 )
             return obj, False
 
-        creation = dict(query)
-        if defaults is not None:
-            creation.update(defaults)
         if request_options is not None:
             return cls.create(
                 api=api, fields=creation, request_options=request_options

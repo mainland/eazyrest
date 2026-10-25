@@ -699,6 +699,22 @@ def test_a_lookup_that_compares_no_value_of_its_field_takes_an_iterable(
     }
 
 
+def test_get_or_create_joins_a_lookup_and_does_not_create_with_it(
+    requests_mock: Any,
+) -> None:
+    """The lookup is sent joined, and the creation payload omits it."""
+    requests_mock.get("https://lookups.example/tasks/", json=[])
+    created = requests_mock.post(
+        "https://lookups.example/tasks/", json={"id": 1, "type": "x"}
+    )
+
+    Task.get_or_create(type_="x", id__in=iter([1, 2]))
+
+    query = urlparse(requests_mock.request_history[0].url).query
+    assert parse_qs(query) == {"type": ["x"], "id__in": ["1,2"]}
+    assert created.last_request.json() == {"type": "x"}
+
+
 @pytest.mark.parametrize("suffix", ["in", "range"])
 def test_get_or_create_refuses_a_value_that_a_list_lookup_cannot_take(
     suffix: str, requests_mock: Any
@@ -825,6 +841,21 @@ def test_create_refuses_a_model_that_can_be_iterated_as_a_collection(
         FieldConversionError, match="must be collections, got Crowd"
     ):
         Roster.create(crowds=Crowd(id=5))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("matches", [False, True], ids=["none", "match"])
+def test_get_or_create_refuses_a_model_that_can_be_iterated_as_a_collection(
+    matches: bool, requests_mock: Any
+) -> None:
+    """The refusal comes before any request, whatever the server holds."""
+    found = [{"id": 1, "crowd": 5, "crowds": [5]}] if matches else []
+    requests_mock.get("https://lookups.example/rosters/", json=found)
+    requests_mock.post("https://lookups.example/rosters/", json={"id": 1})
+
+    with pytest.raises(FieldConversionError):
+        Roster.get_or_create(crowds=Crowd(id=5))
 
     assert requests_mock.call_count == 0
 

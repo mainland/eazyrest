@@ -192,6 +192,15 @@ the hook. `cls.api` continues to return the registered API.
   URL.
 - `all()` and `filter()` return iterables of model instances.
 - `get_or_create()` applies `defaults` only when creating an object.
+- In `get_or_create()`, a key that contains `__` and is not a field, such as
+  `name__iexact`, is sent only in the lookup, not in the creation payload.
+  Every keyword argument is sent in the lookup's query string, so pass a value
+  that only the creation needs, such as a password, in `defaults`. A
+  single-pass iterable, such as a generator, is read once for both requests.
+- `get_or_create()` raises the error that `create()` would raise for a value it
+  could not send, such as a model that iterates as a collection for a key,
+  before it sends the lookup, so the error does not depend on whether the
+  server has a match.
 - `object_json()` extracts a single object from detail and write responses. The
   default accepts a JSON object or a list containing one object.
 - Collection queries can read an envelope or a response header through a model

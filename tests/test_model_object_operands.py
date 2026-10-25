@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlsplit
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, FieldConversionError, JSONObject, json_object
 
 api = API("https://operands.example/")
 
@@ -78,6 +78,15 @@ def test_an_iterable_model_for_its_own_key_is_sent_as_its_key(
         mocker.get(requests_mock.ANY, json=[{"id": 5}])
         CALLS[call](Crowd, id=Crowd(id=5))
     assert sent(mocker) == ["id=5"]
+
+
+def test_an_iterable_model_for_a_key_is_refused_before_a_creation() -> None:
+    """get_or_create() cannot post the model, so it raises before a request."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(requests_mock.ANY, json=[])
+        with pytest.raises(FieldConversionError, match=r"Crowd\.id"):
+            Crowd.get_or_create(id=Crowd(id=5))
+        assert mocker.call_count == 0
 
 
 @pytest.mark.parametrize("call", list(CALLS))
