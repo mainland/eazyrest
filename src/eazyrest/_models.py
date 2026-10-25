@@ -10280,6 +10280,20 @@ class JSONObject:
     ) -> tuple[Self, bool]:
         """Get one object by fields or create it if absent.
 
+        The lookup query and the creation payload encode ``kwargs`` the same
+        way as ``create()``. JSON-backed fields are renamed by ``field_map``
+        and converted to JSON values, so ``user=User(id=2)`` is sent as
+        ``userId=2`` when ``field_map={"user": "userId"}``. Other keys are sent
+        unchanged, except that the lookup sends a model instance as its
+        primary key, as ``filter()`` does. Every key in ``kwargs`` is sent in
+        the lookup's query string, which servers and proxies may log, so pass
+        a value that only the creation needs, such as a password, in
+        ``defaults``.
+
+        As in Django, a key that contains ``__`` and does not name a field,
+        such as ``name__iexact`` or ``created__gte``, is a lookup rather than a
+        field value. It is sent in the query but not in the creation payload.
+
         As in ``get()``, the server must apply every lookup parameter. If it
         ignores one, this method can return an object that does not match it,
         with ``created`` false. The lookup and the creation are separate
@@ -10303,7 +10317,7 @@ class JSONObject:
                 keyword arguments are. A name in it may be anything, including
                 one that the query methods take for themselves, such as
                 ``api``.
-            **kwargs: Fields used both for lookup and creation.
+            **kwargs: Fields used for lookup and included in creation.
 
         Returns:
             Tuple ``(obj, created)`` where ``created`` indicates whether a new
@@ -10339,6 +10353,13 @@ class JSONObject:
         if defaults is not None:
             _check_names_mapping(defaults, "defaults")
         query = _query_params(params, kwargs)
+        # A name that holds ``__`` is a lookup, which constrains the query and
+        # is not a field of the creation.
+        creation = {
+            name: value for name, value in query.items() if "__" not in name
+        }
+        if defaults is not None:
+            creation.update(defaults)
         if request_options is not None:
             request_options = _reusable_response_hooks(
                 request_options, defer=True
@@ -10350,9 +10371,6 @@ class JSONObject:
         if first is not None:
             return first, False
 
-        creation = dict(query)
-        if defaults is not None:
-            creation.update(defaults)
         if request_options is not None:
             return cls.create(
                 api=api, fields=creation, request_options=request_options

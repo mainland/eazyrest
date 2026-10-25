@@ -1484,6 +1484,16 @@ def related_objects_are_posted_as_keys(world: World) -> None:
 
 
 @row(CREATE)
+def get_or_create_posts_the_key_when_nothing_is_found(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"id": 7})
+    sent = world.bodies(lambda: User.get_or_create(id=7))
+    assert sent == [("GET", None), ("POST", {"id": 7})]
+    assert [r.path for r in world.requests] == ["/users/", "/users/"]
+    assert unquote(urlsplit(world.requests[-2].url).query) == "id=7"
+
+
+@row(CREATE)
 def a_model_without_a_key_cannot_be_created(world: World) -> None:
     raises(world, UsageError, lambda: Entry.create(name="x"))
 

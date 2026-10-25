@@ -425,6 +425,22 @@ def test_get_sends_a_lookup_of_several_values_joined(
     assert parse_qs(query) == {"id__in": ["1,2"]}
 
 
+def test_get_or_create_joins_a_lookup_and_does_not_create_with_it(
+    requests_mock: Any,
+) -> None:
+    """The lookup is sent joined, and the creation payload omits it."""
+    requests_mock.get("https://lookups.example/tasks/", json=[])
+    created = requests_mock.post(
+        "https://lookups.example/tasks/", json={"id": 1, "type": "x"}
+    )
+
+    Task.get_or_create(type_="x", id__in=iter([1, 2]))
+
+    query = urlparse(requests_mock.request_history[0].url).query
+    assert parse_qs(query) == {"type": ["x"], "id__in": ["1,2"]}
+    assert created.last_request.json() == {"type": "x"}
+
+
 class Point(NamedTuple):
     """A named tuple, which a field writes as a list."""
 

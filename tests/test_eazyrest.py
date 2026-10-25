@@ -3290,6 +3290,35 @@ def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
     assert todo.owner.name == "Ada"
 
 
+def test_get_or_create_encodes_lookup_like_create(
+    requests_mock: Any,
+) -> None:
+    """Lookup parameters use the same JSON names and values as creation."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+    post = requests_mock.post(
+        "https://example.com/v1/todos/",
+        json={"id": 9, "userId": 2, "title": "t", "completed": False},
+    )
+
+    obj, created = Todo.get_or_create(
+        user=User(id=2),
+        title="t",
+        defaults={"completed": False},
+    )
+
+    assert created
+    assert obj.pk == 9
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "userId": ["2"],
+        "title": ["t"],
+    }
+    assert post.last_request.json() == {
+        "userId": 2,
+        "title": "t",
+        "completed": False,
+    }
+
+
 @pytest.mark.parametrize(
     ("query", "url", "expected"),
     [
@@ -4119,6 +4148,24 @@ def test_get_or_create_sends_none_defaults(requests_mock: Any) -> None:
     assert created
     assert todo.user is None
     assert post.last_request.json() == {"id": 5, "user": None}
+
+
+def test_get_or_create_sends_lookups_only_in_query(requests_mock: Any) -> None:
+    """A ``__`` lookup constrains the query but is not a field value."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+    post = requests_mock.post(
+        "https://example.com/v1/todos/",
+        json={"id": 5, "userId": 2, "title": "Docs", "completed": False},
+    )
+
+    Todo.get_or_create(title__iexact="docs", title="Docs", user=User(id=2))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "title__iexact": ["docs"],
+        "title": ["Docs"],
+        "userId": ["2"],
+    }
+    assert post.last_request.json() == {"title": "Docs", "userId": 2}
 
 
 def test_get_raises_does_not_exist(requests_mock: Any) -> None:
