@@ -691,7 +691,6 @@ SETSEQ = "a-set-given-to-a-plain-sequence-field"
 def a_set_given_to_a_plain_sequence_is_refused(world: World) -> None:
     words = {"a", "b"}
     numbers = {1, 2}
-    obj = Labeled(json={"id": 1, "labels": [], "codes": [], "grid": []})
     for field, value in (
         ("labels", words),
         ("labels", frozenset(words)),
@@ -704,12 +703,26 @@ def a_set_given_to_a_plain_sequence_is_refused(world: World) -> None:
         ("queue", {"b": 1, "a": 2}.keys()),
         ("grid", [words]),
     ):
-        with pytest.raises(
-            FieldConversionError, match=rf"Labeled\.{field}: .*order"
-        ):
-            setattr(obj, field, value)
-    obj.save()
-    assert world.count == 0
+        refuses_assignment(
+            world, labeled(), field, value, f"Labeled.{field}", "order"
+        )
+        given: dict[str, Any] = {field: value}
+        calls = [
+            lambda: Labeled.create(**given),
+            lambda: Labeled.get_or_create(defaults=given),
+        ]
+        if field != "grid":
+            # A nested collection is no query value, so a lookup of it fails as
+            # a query does.
+            calls.append(lambda: Labeled.get_or_create(**given))
+        for call in calls:
+            raises(
+                world,
+                FieldConversionError,
+                call,
+                f"Labeled.{field}",
+                "order",
+            )
 
 
 @row(SETSEQ)
@@ -995,6 +1008,14 @@ def an_iterable_model_is_refused_for_a_collection_and_kept_in_a_lookup(
             lambda: Post.create(**given),
             f"Post.{field}",
             "collections",
+        )
+        sends_query_but_refuses_creation(
+            world,
+            Post,
+            f"{field}=a",
+            FieldConversionError,
+            f"Post.{field}",
+            **given,
         )
 
 
@@ -1318,6 +1339,13 @@ def a_model_is_refused_by_a_lookup_of_several_values(world: World) -> None:
     refuses_query(world, Post, ValueError, "title__in", title__in=Crowd(id=5))
 
 
+@row(OWN)
+def a_subclass_object_is_sent_as_its_key(world: World) -> None:
+    sends_query_but_refuses_creation(
+        world, User, "id=7", FieldConversionError, "User.id", id=Admin(id=7)
+    )
+
+
 REL = "queries-on-a-relation"
 
 
@@ -1364,6 +1392,28 @@ def a_set_field_is_queried_by_its_distinct_keys_sorted(world: World) -> None:
 
 
 @row(REL)
+def a_set_for_a_sequence_relation_is_sent_sorted(world: World) -> None:
+    # The creation of get_or_create() could not write a set to a sequence, so
+    # it refuses before any request, as create() does.
+    sends_query_but_refuses_creation(
+        world,
+        Post,
+        "tags=a&tags=b",
+        FieldConversionError,
+        "Post.tags",
+        tags={Tag(slug="b"), Tag(slug="a")},
+    )
+    sends_query_but_refuses_creation(
+        world,
+        Post,
+        "readers=3&readers=7",
+        FieldConversionError,
+        "Post.readers",
+        readers=frozenset({User(id=7), User(id=3)}),
+    )
+
+
+@row(REL)
 def any_set_is_sent_sorted(world: World) -> None:
     keys = {"b": 1, "a": 2}.keys()
     assert world.query(lambda: list(Post.filter(tags=keys))) == (
@@ -1373,6 +1423,21 @@ def any_set_is_sent_sorted(world: World) -> None:
         "tags__in=a,b"
     )
     assert world.query(lambda: list(Post.filter(x=keys))) == "x=a&x=b"
+
+
+@row(REL)
+def a_collection_relation_takes_a_key_or_an_object(world: World) -> None:
+    sends_query_but_refuses_creation(
+        world,
+        Post,
+        "tags=a",
+        FieldConversionError,
+        "Post.tags",
+        tags=Tag(slug="a"),
+    )
+    sends_query_but_refuses_creation(
+        world, Post, "tags=a", FieldConversionError, "Post.tags", tags="a"
+    )
 
 
 THROUGH = "queries-through-a-relation"
@@ -1454,6 +1519,14 @@ def a_string_operand_is_refused_as_the_field_encodes_it(
     )
 
 
+@row(STRUCT)
+def a_name_that_names_no_field_is_sent_as_given(world: World) -> None:
+    sends_query(world, Post, "title__iexact=x", title__iexact="x")
+    sends_query_but_refuses_creation(
+        world, Post, "x=8", TypeError, "User", x=User(id=8)
+    )
+
+
 @json_object
 class Crowd(Base):
     """A model that can be iterated."""
@@ -1464,6 +1537,18 @@ class Crowd(Base):
     def __iter__(self) -> Iterator[int]:
         """Return members that are not the model's key."""
         return iter([1, 2, 3])
+
+
+@row(STRUCT)
+def a_model_that_can_be_iterated_is_sent_as_its_key_under_any_name(
+    world: World,
+) -> None:
+    sends_query_but_refuses_creation(
+        world, Post, "x=5", TypeError, "Crowd", x=Crowd(id=5)
+    )
+    sends_query_but_refuses_creation(
+        world, Post, "x=5", TypeError, "Crowd", x=[Crowd(id=5)]
+    )
 
 
 CREATE = "creating"
@@ -1491,6 +1576,16 @@ def get_or_create_posts_the_key_when_nothing_is_found(world: World) -> None:
     assert sent == [("GET", None), ("POST", {"id": 7})]
     assert [r.path for r in world.requests] == ["/users/", "/users/"]
     assert unquote(urlsplit(world.requests[-2].url).query) == "id=7"
+
+
+@row(CREATE)
+def an_extra_given_as_a_lookup_is_refused_as_a_query_value(
+    world: World,
+) -> None:
+    raises(world, TypeError, lambda: User.get_or_create(id=7, x=(1, 2)))
+    raises(
+        world, ValueError, lambda: User.get_or_create(id=7, x={1: "a"}), "x"
+    )
 
 
 @row(CREATE)

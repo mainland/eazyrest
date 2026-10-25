@@ -863,6 +863,21 @@ def test_assigning_a_model_that_can_be_iterated_to_a_collection_is_refused(
     assert requests_mock.call_count == 0
 
 
+@pytest.mark.parametrize("matches", [False, True], ids=["none", "match"])
+def test_get_or_create_refuses_a_model_that_can_be_iterated_as_a_collection(
+    matches: bool, requests_mock: Any
+) -> None:
+    """The refusal comes before any request, whatever the server holds."""
+    found = [{"id": 1, "crowd": 5, "crowds": [5]}] if matches else []
+    requests_mock.get("https://lookups.example/rosters/", json=found)
+    requests_mock.post("https://lookups.example/rosters/", json={"id": 1})
+
+    with pytest.raises(FieldConversionError):
+        Roster.get_or_create(crowds=Crowd(id=5))
+
+    assert requests_mock.call_count == 0
+
+
 def test_a_list_of_a_model_that_can_be_iterated_is_sent_as_its_key(
     requests_mock: Any,
 ) -> None:
