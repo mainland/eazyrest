@@ -35,8 +35,12 @@ class API:
     session: requests.Session
     """Session object for API requests."""
 
-    timeout: float | None = 10.0
-    """Default request timeout."""
+    timeout: float | tuple[float, float] | None = 10.0
+    """Default request timeout in seconds, as requests accepts it.
+
+    A pair gives the connect and read timeouts separately, and ``None`` waits
+    forever. A request's own ``timeout`` argument takes precedence.
+    """
 
     def __init__(
         self,
@@ -61,7 +65,9 @@ class API:
             kwargs: If present, these are forwarded to a new
                 ``requests.adapters.HTTPAdapter`` and mounted on the session.
                 This allows for configuring connection pooling parameters,
-                e.g., ``pool_connections`` and ``pool_maxsize``.
+                e.g., ``pool_connections`` and ``pool_maxsize``, and retries,
+                with ``max_retries``. To change the request timeout, set the
+                ``timeout`` attribute instead.
         """
         self.base_url = url
 
