@@ -115,7 +115,7 @@ def test_an_assigned_value_changed_later_is_sent_again(
     Args:
         field: Field that is assigned.
     """
-    patch = requests_mock.patch(THING_URL, json=_thing().json)
+    patch = requests_mock.patch(THING_URL, status_code=204)
     thing = _thing()
 
     mine: dict[str, list[int]] = {"n": [1]}

@@ -71,6 +71,11 @@ Merging a payload into an unloaded object makes the supplied fields available
 without a request. Reading a missing field fetches the full record once. A
 detail response that omits the key keeps the key used for the request.
 
+Creation also keeps sent JSON fields that the response omits. Extra request
+parameters are sent but only declared fields from the request become part of
+the returned object. A creation response with only the key can therefore leave
+the object partial. Reading a missing field loads the detail record.
+
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary
@@ -399,6 +404,15 @@ todo.completed = True
 the mode of one object. Related objects inherit the mode of the object that
 reads them, except prefetched ones, which keep the mode that they were loaded
 with.
+
+### Write responses
+
+After a successful write, the object's JSON holds the fields that were sent,
+with the object that the response body holds, if any, merged over them. A
+response with no body, such as `204 No Content`, and a body that holds only
+some fields, such as only the changed ones, therefore leave the other fields as
+they were. A field that the server computes, such as a modification time, keeps
+its old value unless the body holds it. Call `refresh()` to reload it.
 
 ## API client
 

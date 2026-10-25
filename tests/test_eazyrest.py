@@ -113,7 +113,7 @@ def test_detail_response_without_primary_key_keeps_identity(
     User.register_api(API("https://example.com/v1/"))
     requests_mock.get("https://example.com/v1/users/3/", json={"name": "Ada"})
     patch = requests_mock.patch(
-        "https://example.com/v1/users/3/", json={"id": 3, "name": "Grace"}
+        "https://example.com/v1/users/3/", status_code=204
     )
     user = User(id=3)
 
@@ -964,9 +964,7 @@ def test_decimal_field_writes_strings_with_their_digits(
     requests_mock: Any,
 ) -> None:
     """A decimal is written as DRF writes one: a string in positional form."""
-    patch = requests_mock.patch(
-        SHOP_URL, json={"id": 1, "price": "2.50", "prices": ["100", "-0.001"]}
-    )
+    patch = requests_mock.patch(SHOP_URL, status_code=204)
     shop = Shop(json={"id": 1, "price": "1.10", "prices": ["1"]})
 
     shop.price = decimal.Decimal("2.50")
@@ -1061,9 +1059,7 @@ def test_time_field_rejects_numbers() -> None:
 
 def test_time_field_writes_iso_8601(requests_mock: Any) -> None:
     """A time is written in ISO 8601, and an offset with seconds is refused."""
-    patch = requests_mock.patch(
-        SHOP_URL, json={"id": 1, "opens": "08:15:00.000500"}
-    )
+    patch = requests_mock.patch(SHOP_URL, status_code=204)
     shop = Shop(json={"id": 1, "opens": "09:30:00"})
     odd = datetime.timezone(datetime.timedelta(minutes=19, seconds=32))
 
@@ -1079,10 +1075,7 @@ def test_sequence_field_reads_as_tuple_of_converted_items(
     requests_mock: Any,
 ) -> None:
     """A ``Sequence`` field converts its items and reads as a tuple."""
-    patch = requests_mock.patch(
-        "https://example.com/v1/sequence-teams/1/",
-        json={"id": 1, "members": [4]},
-    )
+    patch = requests_mock.patch("https://example.com/v1/sequence-teams/1/")
     team = SequenceTeam(json={"id": 1, "members": [{"id": 2}, 3]})
 
     assert isinstance(team.members, tuple)
@@ -1109,14 +1102,7 @@ def test_date_and_uuid_fields_decode() -> None:
 
 def test_date_and_uuid_fields_encode(requests_mock: Any) -> None:
     """Assigned ``date`` and ``UUID`` values are sent as strings."""
-    patch = requests_mock.patch(
-        "https://example.com/v1/bookings/1/",
-        json={
-            "id": 1,
-            "day": "2026-01-03",
-            "token": "6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40",
-        },
-    )
+    patch = requests_mock.patch("https://example.com/v1/bookings/1/")
     booking = Booking(
         json={"id": 1, "day": "2026-01-02", "token": str(uuid.UUID(int=0))}
     )
@@ -1465,7 +1451,7 @@ def test_reading_shared_prefetched_relation_keeps_its_write_mode(
         "https://example.com/v1/users/", json=[{"id": 2, "name": "Ada"}]
     )
     patch = requests_mock.patch(
-        "https://example.com/v1/users/2/", json={"id": 2, "name": "Hopper"}
+        "https://example.com/v1/users/2/", status_code=204
     )
 
     first, second = list(Todo.filter(prefetch="user"))
@@ -1511,8 +1497,7 @@ def test_prefetch_preserves_related_write_mode(
         "https://parents.example.com/users/2/", json={"id": 2, "name": "Ada"}
     )
     patch = requests_mock.patch(
-        "https://parents.example.com/users/2/",
-        json={"id": 2, "name": "Grace"},
+        "https://parents.example.com/users/2/", status_code=204
     )
 
     todo = next(iter(Todo.filter(prefetch="user" if prefetch else None)))
@@ -1655,7 +1640,7 @@ def test_constructor_field_arguments_are_assignments(
         "https://example.com/v1/users/1/", json={"id": 1, "name": "Ada"}
     )
     patch = requests_mock.patch(
-        "https://example.com/v1/users/1/", json={"id": 1, "name": "Grace"}
+        "https://example.com/v1/users/1/", status_code=204
     )
 
     user = User(id=1, name="Grace", write_mode=write_mode)
@@ -1913,6 +1898,9 @@ class Profile(JSONObject):
     contacts: list[dict[str, Any]]
 
 
+Profile.register_api(API("https://example.com/v1/"))
+
+
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
 def test_assigning_value_changed_in_place_sends_patch(
     requests_mock: Any, write_mode: WriteMode
@@ -1971,6 +1959,35 @@ def test_assignment_and_refresh_replace_cached_relations(
     requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 5})
     task.refresh()
     assert task.owner.pk == 5
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_reassigning_value_changed_after_save_sends_patch(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """Saving an assigned value does not keep a reference to it.
+
+    Args:
+        write_mode: Write mode of the profile.
+    """
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    profile = Profile(
+        json={"id": 1, "settings": {}, "contacts": []}, write_mode=write_mode
+    )
+
+    settings = {"theme": "dark"}
+    profile.settings = settings
+    profile.save()
+    settings["font"] = "mono"
+    profile.settings = settings
+    profile.save()
+
+    assert [request.json() for request in patch.request_history] == [
+        {"settings": {"theme": "dark"}},
+        {"settings": {"theme": "dark", "font": "mono"}},
+    ]
 
 
 def test_update_from_json_copies_nested_payload_values() -> None:
@@ -2460,7 +2477,60 @@ def test_keyword_arguments_set_primary_key_first(
     assert patch.last_request.json() == {"name": "Grace"}
 
 
+def test_save_accepts_empty_patch_response(requests_mock: Any) -> None:
+    """A ``204 No Content`` response keeps the saved local values."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/", status_code=204
+    )
+
+    todo = Todo(id=1)
+    todo.title = "new"
+    todo.save()
+    todo.save()
+
+    assert patch.call_count == 1
+    assert todo.title == "new"
+
+
 TODO_JSON = {"id": 1, "userId": 2, "title": "old", "completed": False}
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"title": "New"},
+        {"id": 1, "title": "New"},
+        {"status": "ok", "title": "New"},
+    ],
+)
+def test_write_merges_partial_response_body(
+    requests_mock: Any, write_mode: WriteMode, body: dict[str, Any]
+) -> None:
+    """A body without some fields leaves them as they were.
+
+    Args:
+        write_mode: Write mode of the todo.
+        body: JSON body of the ``PATCH`` response, which lacks some of the
+            todo's fields.
+    """
+    patch = requests_mock.patch("https://example.com/v1/todos/1/", json=body)
+    todo = Todo(json=TODO_JSON, write_mode=write_mode)
+    completed = todo.completed
+
+    todo.title = "new"
+    todo.save()
+
+    assert patch.last_request.json() == {"title": "new"}
+    assert todo.title == "New"
+    assert todo.completed is completed
+    assert todo.pk == 1
+    assert todo.url == "/todos/1/"
+    assert todo.json == {**TODO_JSON, **body}
 
 
 def test_write_response_updates_fields_it_holds(requests_mock: Any) -> None:
@@ -2494,6 +2564,65 @@ def test_save_keeps_assigned_related_object(requests_mock: Any) -> None:
     todo.save()
 
     assert todo.user is grace
+
+
+def test_create_merges_sent_fields_and_loads_missing_ones(
+    requests_mock: Any,
+) -> None:
+    """A creation body with only the key keeps what was sent."""
+    post = requests_mock.post(
+        "https://example.com/v1/todos/", status_code=201, json={"id": 9}
+    )
+    get = requests_mock.get(
+        "https://example.com/v1/todos/9/",
+        json={"id": 9, "userId": 2, "title": "t", "completed": False},
+    )
+
+    todo = Todo.create(title="t", password="secret")
+
+    assert post.last_request.json() == {
+        "title": "t",
+        "password": "secret",
+    }
+    assert todo.json == {"id": 9, "title": "t"}
+    assert get.call_count == 0
+    assert todo.completed is False
+    assert get.call_count == 1
+    assert "password" not in todo.json
+
+
+def test_create_with_full_body_is_not_partial(requests_mock: Any) -> None:
+    """A creation body with every field needs no further request."""
+    requests_mock.post(
+        "https://example.com/v1/todos/", status_code=201, json=TODO_JSON
+    )
+
+    todo = Todo.create(title="old")
+
+    assert todo.completed is False
+    assert requests_mock.call_count == 1
+
+
+@pytest.mark.parametrize("body", ["null", '"ok"', "3", "[3]"])
+def test_save_rejects_patch_response_without_object(
+    requests_mock: Any, body: str
+) -> None:
+    """A body that holds no object leaves the object's state unchanged.
+
+    Args:
+        body: Text of the ``PATCH`` response, JSON that is not an object.
+    """
+    User.register_api(Todo.api)
+    requests_mock.patch("https://example.com/v1/users/1/", text=body)
+    user = User(json={"id": 1, "name": "Ada"})
+
+    user.name = "Grace"
+    with pytest.raises(TypeError, match="is not a JSON object"):
+        user.save()
+
+    assert user.json == {"id": 1, "name": "Grace"}
+    assert user._pending_updates == {"name": "Grace"}
+    assert user.url == "/users/1/"
 
 
 @pytest.mark.parametrize("body", [None, 3, "x", [3]])
@@ -2581,6 +2710,38 @@ def test_collection_hook_requires_items(
         list(User.filter())
 
 
+def test_eager_write_accepts_empty_patch_response(
+    requests_mock: Any,
+) -> None:
+    """Eager writes also accept ``204 No Content`` responses."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    requests_mock.patch("https://example.com/v1/todos/1/", status_code=204)
+
+    todo = Todo(id=1, write_mode="eager")
+    todo.title = "new"
+
+    assert todo.title == "new"
+    assert todo.json["title"] == "new"
+
+
+def test_failed_eager_write_keeps_previous_value(requests_mock: Any) -> None:
+    """A rejected eager write leaves the local value unchanged."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    requests_mock.patch("https://example.com/v1/todos/1/", status_code=400)
+
+    todo = Todo(id=1, write_mode="eager")
+    with pytest.raises(requests.HTTPError):
+        todo.title = "new"
+
+    assert todo.title == "old"
+
+
 def test_reassigning_an_unsent_value_in_eager_mode_retries_the_write(
     requests_mock: Any,
 ) -> None:
@@ -2600,6 +2761,37 @@ def test_reassigning_an_unsent_value_in_eager_mode_retries_the_write(
     user.save()
     assert patch.call_count == 2
     assert patch.last_request.json() == {"name": "Grace"}
+
+
+@pytest.mark.parametrize(
+    "response", [{"id": 1}, {}, {"id": 1, "settings": {"nested": {"x": 1}}}]
+)
+def test_create_does_not_keep_caller_containers(
+    requests_mock: Any, response: dict[str, Any]
+) -> None:
+    """Changing a value passed to ``create()`` does not change saved state.
+
+    When the response omits a field, the new object holds the value that was
+    sent. It must be a copy, or a later change to the caller's value would
+    change what the object believes the server holds, and assigning that
+    value back would send nothing.
+
+    Args:
+        response: Body of the creation response.
+    """
+    requests_mock.post("https://example.com/v1/profiles/", json=response)
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    settings: dict[str, Any] = {"nested": {"x": 1}}
+
+    profile = Profile.create(id=1, settings=settings)
+    settings["nested"]["x"] = 2
+
+    assert profile.settings == {"nested": {"x": 1}}
+    profile.settings = settings
+    profile.save()
+    assert patch.last_request.json() == {"settings": {"nested": {"x": 2}}}
 
 
 def test_prefetch_of_field_that_is_not_related_raises() -> None:
@@ -2653,6 +2845,35 @@ def test_prefetch_skips_missing_null_and_malformed_relations(
     assert todos[2].user.name == "Eve"
     assert users.call_count == 1
     assert len(teams) == 2
+
+
+ROWS_ROOT = "https://writes.example/"
+ROW_URL = ROWS_ROOT + "rows/1/"
+
+
+@json_object
+class Row(JSONObject):
+    """A resource with fields supplied by both caller and server."""
+
+    class_url = "rows/"
+    id: int
+    name: str
+    items: list[int]
+
+
+def test_patch_of_a_partial_object_keeps_missing_fields_loadable(
+    requests_mock: Any,
+) -> None:
+    """An empty confirmation cannot make a partial record complete."""
+    row = Row(id=1, api=API(ROWS_ROOT), write_mode="lazy")
+    row.update_from_json({"name": "before"})
+    requests_mock.patch(ROW_URL, status_code=204)
+    row.name = "after"
+    row.save()
+    get = requests_mock.get(ROW_URL, json={"name": "after", "items": [2]})
+    assert row.items == [2]
+    assert get.call_count == 1
+    assert row.pk == 1
 
 
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(
