@@ -1741,6 +1741,46 @@ def test_eager_write_mode_patches_immediately(requests_mock: Any) -> None:
     assert patch.last_request.json() == {"title": "new"}
 
 
+def test_eager_assignment_sends_value_pending_from_in_place_change(
+    requests_mock: Any,
+) -> None:
+    """An eager assignment equal to an unsent in-place change is sent."""
+    api = API("https://example.com/v3/")
+
+    @json_object
+    class Doc(JSONObject):
+        """Model whose second field a partial object lacks."""
+
+        class_url = "/docs/"
+
+        id: int
+        meta: dict[str, int]
+        counts: dict[str, int]
+
+    Doc.register_api(api)
+    requests_mock.get(
+        "https://example.com/v3/docs/1/",
+        json={"id": 1, "meta": {}, "counts": {}},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v3/docs/1/",
+        json={"id": 1, "meta": {"": 0}, "counts": {}},
+    )
+
+    doc = Doc(id=1)
+    doc.update_from_json({"id": 1, "meta": {}})
+    doc.meta[""] = 0
+    doc.set_write_mode("eager")
+    # Reading a field the object lacks loads it and queues the change.
+    assert doc.counts == {}
+    assert not patch.called
+
+    doc.meta = {"": 0}
+
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"meta": {"": 0}}
+
+
 def test_eager_assignment_sends_value_queued_in_lazy_mode(
     requests_mock: Any,
 ) -> None:
@@ -2082,6 +2122,26 @@ def test_in_place_change_compares_encodings(requests_mock: Any) -> None:
 
     assert patch.last_request.json() == {
         "starts_at": ["2026-01-02T03:04:05+00:00", later.isoformat()]
+    }
+
+
+def test_eager_assignment_sends_in_place_changes(
+    requests_mock: Any,
+) -> None:
+    """An eager PATCH includes values changed in place."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    profile = Profile(
+        json={"id": 1, "settings": {}, "contacts": []}, write_mode="eager"
+    )
+
+    profile.contacts.append({"n": 1})
+    profile.settings = {"theme": "dark"}
+
+    assert patch.last_request.json() == {
+        "contacts": [{"n": 1}],
+        "settings": {"theme": "dark"},
     }
 
 

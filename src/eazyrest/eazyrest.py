@@ -1741,6 +1741,7 @@ class JSONObject:
     def _update_json_field(self, name: str, value: Any) -> None:
         """Queue one field or send it with any pending changes."""
         if self.write_mode == "eager":
+            self._queue_in_place_changes(replacing=name)
             self._patch_fields({**self._pending_updates, name: value})
         else:
             self._queue_update(name, value)
@@ -1803,7 +1804,7 @@ class JSONObject:
             self._pending_updates.clear()
         self._forget_fields(stale)
 
-    def _queue_in_place_changes(self) -> None:
+    def _queue_in_place_changes(self, *, replacing: str | None = None) -> None:
         """Queue changed encodings only after every value can be prepared.
 
         A cached value comes from a read or an assignment, and both load the
@@ -1815,6 +1816,8 @@ class JSONObject:
         for field, snapshot in self._field_snapshots.items():
             descriptor = getattr(type(self), field)
             name = descriptor.json_field
+            if name == replacing:
+                continue
             with _converting(type(self), field):
                 encoded = self.to_json(self._field_cache[field], descriptor.ty)
                 if not _json_equal(snapshot, encoded):
