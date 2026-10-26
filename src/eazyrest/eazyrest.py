@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import inspect
 import itertools
@@ -9,7 +10,14 @@ import re
 import sys
 import types
 import typing
-from collections.abc import Callable, Iterable, Mapping, MutableSet, Sequence
+from collections.abc import (
+    Callable,
+    Generator,
+    Iterable,
+    Mapping,
+    MutableSet,
+    Sequence,
+)
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cached_property
@@ -30,6 +38,7 @@ import requests
 from ._conversion import _conversion_of
 from ._errors import (
     DoesNotExist,
+    EazyrestError,
     MultipleObjectsReturned,
     PrefetchNotSupported,
     UsageError,
@@ -415,6 +424,58 @@ def json_object(
     return wrap(cls)
 
 
+class FieldConversionError(EazyrestError, TypeError, ValueError):
+    """Raised when a field's value cannot be converted to or from JSON.
+
+    The message names the model and field, and the conversion's own error is
+    the ``__cause__``. It is both a ``TypeError`` and a ``ValueError``, the
+    errors that conversion raises, so code that catches either one still
+    catches it.
+    """
+
+    model: type
+    """Model whose field failed to convert."""
+
+    field: str
+    """Python attribute name of the field."""
+
+    def __init__(self, model: type, field: str, error: Exception) -> None:
+        """Describe a conversion error of a field.
+
+        Args:
+            model: Model whose field failed to convert.
+            field: Python attribute name of the field.
+            error: Error that the conversion raised.
+        """
+        super().__init__(f"{model.__name__}.{field}: {error}")
+        self.model = model
+        self.field = field
+
+
+@contextlib.contextmanager
+def _converting(model: type, field: str) -> Generator[None, None, None]:
+    """Report a conversion error of ``field`` as a FieldConversionError.
+
+    Args:
+        model: Model class that owns the field.
+        field: Name of the field being converted.
+
+    Yields:
+        ``None``, while the conversion runs.
+
+    Raises:
+        FieldConversionError: If the conversion raises a ``TypeError`` or a
+            ``ValueError``. A ``FieldConversionError`` that the conversion
+            raises propagates unchanged.
+    """
+    try:
+        yield
+    except FieldConversionError:
+        raise
+    except (TypeError, ValueError) as err:
+        raise FieldConversionError(model, field, err) from err
+
+
 class JSONProperty:
     """Descriptor that maps a typed class attribute to a JSON field."""
 
@@ -525,7 +586,10 @@ class JSONProperty:
                 previous = _field_read.current
                 _field_read.current = (obj, self.field)
                 try:
-                    obj._field_cache[self.field] = obj.from_json(raw, self.ty)
+                    with _converting(type(obj), self.field):
+                        obj._field_cache[self.field] = obj.from_json(
+                            raw, self.ty
+                        )
                 finally:
                     _field_read.current = previous
             return obj._field_cache[self.field]
@@ -546,7 +610,8 @@ class JSONProperty:
             raise AttributeError
         else:
             assert self.ty is not None
-            new_value = obj.to_json(value, self.ty)
+            with _converting(type(obj), self.field):
+                new_value = obj.to_json(value, self.ty)
 
             if obj.json[self.json_field] != new_value or (
                 obj.write_mode == "eager"

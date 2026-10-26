@@ -15,6 +15,8 @@ import requests
 from eazyrest import (
     API,
     DoesNotExist,
+    EazyrestError,
+    FieldConversionError,
     JSONObject,
     MultipleObjectsReturned,
     UsageError,
@@ -862,3 +864,45 @@ def test_temporal_fields_preserve_values_already_in_wire_form(
     setattr(run, "elapsed", 5)  # noqa: B010
     run.save()
     assert patch.last_request.json() == wire
+
+
+def test_field_conversion_error_names_the_field_and_keeps_the_cause(
+    requests_mock: Any,
+) -> None:
+    """A failed timestamp read identifies its field and keeps the cause."""
+    event = Event(json={"id": 1, "starts_at": {}}, api=API(ROOT))
+    with pytest.raises(
+        FieldConversionError, match=r"^Event\.starts_at: "
+    ) as info:
+        _ = event.starts_at
+    error = info.value
+    assert (error.model, error.field) == (Event, "starts_at")
+    assert isinstance(error, EazyrestError)
+    assert isinstance(error, TypeError)
+    assert isinstance(error, ValueError)
+    assert isinstance(error.__cause__, TypeError)
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("mode", ["eager", "lazy"])
+def test_refused_field_write_preserves_the_value(
+    requests_mock: Any, mode: WriteMode
+) -> None:
+    """A failed timestamp write preserves the value and sends no request."""
+    reason = ValueError("timestamp unavailable")
+
+    class BrokenTimestamp(datetime.datetime):
+        def timestamp(self) -> float:
+            raise reason
+
+    event = Event(
+        json={"id": 1, "starts_at": 5}, api=API(ROOT), write_mode=mode
+    )
+    with pytest.raises(
+        FieldConversionError, match=r"^Event\.starts_at: "
+    ) as info:
+        event.starts_at = BrokenTimestamp(2026, 1, 1)
+    assert info.value.__cause__ is reason
+    assert event.json["starts_at"] == 5
+    event.save()
+    assert requests_mock.call_count == 0

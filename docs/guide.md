@@ -173,3 +173,8 @@ a collection whose annotation does not mention `None`.
 The built-in timestamp and duration encoders run when the assigned value is an
 instance of the declared Python type. An already encoded value passes through
 to the request.
+
+When reading or assigning a field fails during conversion, eazyrest raises
+`FieldConversionError`. Its `model` and `field` attributes identify the field,
+and its `__cause__` is the converter's exception. Handlers for `TypeError` and
+`ValueError` can both catch it.
