@@ -18,6 +18,15 @@ print(user.absolute_url)
 
 If `class_url` is already absolute, `absolute_url` leaves it absolute.
 
+`url` ends with a slash, as Django REST Framework's routers expect. For an API
+whose object URLs have no trailing slash, set the API's `trailing_slash`
+attribute to `False`, and `url` becomes `/users/1`:
+
+```python
+api = API("https://api.example.com/")
+api.trailing_slash = False
+```
+
 The `url` property appends the percent-encoded primary key as one path segment.
 
 ## API client

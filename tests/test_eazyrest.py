@@ -180,6 +180,56 @@ def test_url_percent_encodes_primary_key(key: str | None) -> None:
             _ = org.url
 
 
+def test_url_omits_trailing_slash_when_api_does(requests_mock: Any) -> None:
+    """An API without trailing slashes gets object URLs without one."""
+    api = API("https://example.com/v1/")
+    api.trailing_slash = False
+    get = requests_mock.get(
+        "https://example.com/v1/users/1", json={"id": 1, "name": "Ada"}
+    )
+    user = User(id=1, api=api)
+
+    assert user.url == "/users/1"
+    assert user.name == "Ada"
+    assert get.call_count == 1
+
+
+def test_url_without_api_keeps_trailing_slash() -> None:
+    """A model with no registered API still has a URL."""
+
+    @json_object
+    class Unbound(JSONObject):
+        """Model with no registered API."""
+
+        class_url = "/unbound/"
+
+        id: int
+
+    assert Unbound(id=1).url == "/unbound/1/"
+
+
+def test_url_raises_error_reading_api_trailing_slash() -> None:
+    """An error from an API's ``trailing_slash`` is not taken as no API."""
+
+    class UnreadableSlashAPI(API):
+        """API whose ``trailing_slash`` raises when read."""
+
+        @property
+        def trailing_slash(self) -> bool:
+            """Raise, as a broken property of a subclass would."""
+            raise NotImplementedError("trailing_slash")
+
+        @trailing_slash.setter
+        def trailing_slash(self, value: bool) -> None:
+            """Ignore an assignment, which the attribute would accept."""
+
+    api = UnreadableSlashAPI("https://example.com/v1/")
+    user = User(id=1, api=api)
+
+    with pytest.raises(NotImplementedError, match="trailing_slash"):
+        _ = user.url
+
+
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(
     requests_mock: Any,
 ) -> None:
