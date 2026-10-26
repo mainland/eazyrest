@@ -3168,6 +3168,67 @@ def test_refused_field_write_preserves_the_value(
     assert requests_mock.call_count == 0
 
 
+@json_object
+class Secretive(JSONObject):
+    """Model whose fields decode with eazyrest's own codecs."""
+
+    class_url = "/secretive/"
+
+    id: int
+    when: datetime.datetime
+    day: datetime.date
+    length: datetime.timedelta
+    status: IssueStatus
+    key: uuid.UUID
+    at: datetime.time
+
+
+SECRET = "TOP-SECRET-1234"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("when", SECRET, "not in ISO 8601 format"),
+        ("when", 1e300, "out of range"),
+        ("day", SECRET, "not in ISO 8601 format"),
+        ("day", "2024-13-01", "Date has a year, month, or day out of range"),
+        ("length", SECRET, "not in a supported format"),
+        ("length", f"P{SECRET}", "not in ISO 8601 format"),
+        ("status", SECRET, "not a valid IssueStatus"),
+        ("key", "secretsecretsecretsecretsecretab", "UUID is not valid"),
+        ("when", 253402300800, "Timestamp is out of range$"),
+        ("day", "1987-02-30", "Date has a year, month, or day out of range$"),
+        (
+            "at",
+            "07:61:00",
+            "Time has an hour, minute, or second out of range$",
+        ),
+    ],
+)
+def test_field_conversion_error_does_not_quote_the_value(
+    field: str, value: Any, reason: str
+) -> None:
+    """A message names the field and the reason but not the value.
+
+    The value can be a secret that the server sent. The error that eazyrest
+    replaced is still the cause.
+
+    Args:
+        field: Field whose JSON value is invalid.
+        value: Invalid JSON value.
+        reason: Text that the message gives as the reason.
+    """
+    obj = Secretive(json={"id": 1, field: value})
+
+    with pytest.raises(FieldConversionError, match=reason) as info:
+        getattr(obj, field)
+
+    assert str(info.value).startswith(f"Secretive.{field}: ")
+    assert SECRET not in str(info.value)
+    assert repr(value) not in str(info.value)
+
+
 def test_get_raises_does_not_exist(requests_mock: Any) -> None:
     """``get()`` should raise when no object matches."""
     requests_mock.get("https://example.com/v1/todos/", json=[])

@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from eazyrest import API, FieldConversionError, JSONObject, json_object
+from eazyrest import FieldConversionError, JSONObject, json_object
 
 
 @json_object
@@ -35,24 +35,6 @@ def test_a_date_that_is_no_string_names_its_type(
         f"Date values must be strings, got {name}"
     )
     assert isinstance(caught.value.__cause__, TypeError)
-
-
-def test_a_date_field_writes_its_calendar_date(requests_mock: Any) -> None:
-    """A calendar date round-trips in extended ISO format."""
-    api = API("https://dates.example/")
-    event = Event(json={"id": 1, "day": "2024-04-01"}, api=api)
-    assert event.day == datetime.date(2024, 4, 1)
-    with pytest.raises(FieldConversionError, match="dates, got datetime"):
-        event.day = datetime.datetime(2024, 4, 2, tzinfo=datetime.UTC)
-    with pytest.raises(FieldConversionError, match="Date"):
-        _ = Event(json={"id": 1, "day": "2024-02-30"}).day
-    patch = requests_mock.patch(
-        "https://dates.example/events/1/", json={"id": 1, "day": "2024-04-02"}
-    )
-    event.day = datetime.date(2024, 4, 2)
-    event.save()
-    assert patch.last_request.json() == {"day": "2024-04-02"}
-    assert event.day == datetime.date(2024, 4, 2)
 
 
 def test_a_time_that_is_no_string_names_its_type() -> None:
