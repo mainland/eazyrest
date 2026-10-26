@@ -5,7 +5,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-from eazyrest import json_object
+import pytest
+
+from eazyrest import APIError, DoesNotExist, json_object
 
 GUIDE = Path(__file__).resolve().parents[1] / "docs/guide.md"
 _PYTHON_BLOCK_RE = re.compile(
@@ -60,3 +62,45 @@ def test_timestamp_example_encodes_datetimes_as_timestamps() -> None:
     event.when = when
     assert event.json["when"] == when.timestamp()
     assert event.note == "a"
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "kind"),
+    [
+        (400, {"email": ["This field must be unique."]}, "DRFAPIError"),
+        (404, {"detail": "Not found."}, "DRFNotFound"),
+    ],
+)
+def test_drf_error_example_keeps_eazyrest_exceptions(
+    requests_mock: Any, status: int, body: dict[str, Any], kind: str
+) -> None:
+    """The DRF error example raises its exceptions as eazyrest's subclasses.
+
+    Args:
+        status: Status of the error response.
+        body: DRF error response body.
+        kind: Name of the example's exception that the response raises.
+    """
+    example = run_guide_example("class DRFAPIError")
+    api = example["DRFAPI"]("https://api.example.com/")
+    requests_mock.get(
+        "https://api.example.com/users/9/", status_code=status, json=body
+    )
+
+    with pytest.raises(example[kind]) as info:
+        api.get("/users/9/")
+
+    error: Any = info.value
+    assert isinstance(error, APIError)
+    assert isinstance(error, DoesNotExist) is (status == 404)
+    assert error.data == body
+    assert error.response.status_code == status
+    # The message is eazyrest's, which does not quote the body.
+    assert "unique" not in str(error)
+    assert "Not found." not in str(error)
+    if status == 404:
+        assert info.value.detail == "Not found."
+        assert info.value.field_errors == {}
+    else:
+        assert info.value.detail is None
+        assert info.value.field_errors == body

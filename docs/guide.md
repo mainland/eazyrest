@@ -560,3 +560,58 @@ An assignment checks its field's type before loading or changing the object. If
 the type cannot be resolved, earlier pending writes remain available to
 `save()`. Saving a change to another field does not require resolving an
 untouched field in the stored JSON or in the response.
+
+## HTTP errors
+
+The API raises `NotFound` for a 404 and `APIError` for other 4xx or 5xx
+responses. Both derive from `requests.HTTPError`. A lazy load that receives a
+404 can also be caught with `DoesNotExist`. Read the original response from
+`error.response` and its parsed JSON body from `error.data`. A non-JSON error
+body leaves `data` as `None`.
+
+The message gives the request method, status and reason phrase. For a JSON
+object it lists up to ten sorted member names, excluding `detail`. Each name
+and the reason phrase are limited to forty characters before escaping. A model
+read or write that receives malformed JSON raises `ResponseShapeError`.
+
+For exception types of your own, override `API.raise_for_response()`, and raise
+subclasses of `APIError`, and of `NotFound` for a 404, so that
+`except APIError` and `except DoesNotExist` still catch them. Calling
+`super().raise_for_response()` first keeps eazyrest's message, which does not
+quote the body, and its parsed `data`:
+
+```python
+from eazyrest import API, APIError, NotFound
+
+
+class DRFAPIError(APIError):
+    @property
+    def detail(self):
+        if isinstance(self.data, dict):
+            return self.data.get("detail")
+        return None
+
+    @property
+    def field_errors(self):
+        if isinstance(self.data, dict):
+            return {
+                name: messages
+                for name, messages in self.data.items()
+                if name != "detail"
+            }
+        return {}
+
+
+class DRFNotFound(DRFAPIError, NotFound):
+    pass
+
+
+class DRFAPI(API):
+    def raise_for_response(self, resp, **kwargs):
+        try:
+            super().raise_for_response(resp, **kwargs)
+        except NotFound as err:
+            raise DRFNotFound(str(err), response=resp, data=err.data) from None
+        except APIError as err:
+            raise DRFAPIError(str(err), response=resp, data=err.data) from None
+```

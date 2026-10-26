@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 import requests
 from requests.structures import CaseInsensitiveDict
 
-from ._errors import RedirectError
+from ._errors import RedirectError, _api_error, _is_failure
 from ._urls import _check_uri_type, _uri_text
 from .write_mode import WriteMode, validate_write_mode
 
@@ -56,6 +56,28 @@ _REQUEST_OPTION_NAMES = frozenset(
         "verify",
     }
 )
+
+
+def _drop_response_hooks(resp: Any, request: Any = None) -> None:
+    """Remove the response hooks from the requests of a response.
+
+    A sent request's response hooks have run. They can hold objects that
+    cannot be pickled, such as a local function or the
+    thread-local state of ``requests.auth.HTTPDigestAuth``,
+    so a response that keeps them, or an error that holds such a response or
+    request, could not reach another process.
+
+    Args:
+        resp: Response, with its history, or ``None``.
+        request: A request that an error holds, or ``None``.
+    """
+    requests_sent = [request]
+    if isinstance(resp, requests.Response):
+        requests_sent += [hop.request for hop in (*resp.history, resp)]
+    for sent in requests_sent:
+        hooks = getattr(sent, "hooks", None)
+        if isinstance(hooks, dict) and hooks.get("response"):
+            hooks["response"] = []
 
 
 def _response_hooks(hooks: Any) -> list[Callable[..., Any]]:
@@ -463,8 +485,26 @@ class API:
         Raises:
             requests.HTTPError: If the response status indicates failure.
         """
-        resp.raise_for_status()
+        if _is_failure(resp.status_code):
+            self.raise_for_response(resp)
         return resp
+
+    def raise_for_response(
+        self, resp: requests.Response, **kwargs: Any
+    ) -> None:
+        """Raise an API error for a client or server failure.
+
+        Args:
+            resp: Response whose status and body describe the failure.
+            **kwargs: Context a later release may pass.
+
+        Raises:
+            NotFound: If the response status is 404.
+            APIError: For another 4xx or 5xx status. The exception keeps the
+                response and its parsed JSON body.
+        """
+        if _is_failure(resp.status_code):
+            raise _api_error(resp)
 
     def resolve_url(self, uri: str) -> str:
         """Resolve a text or UTF-8 byte URI against the API base path.
@@ -537,7 +577,12 @@ class API:
         write = method != "GET"
         if write:
             options["allow_redirects"] = False
-        resp = send(url, *args, **options)
+        try:
+            resp = send(url, *args, **options)
+        except requests.RequestException as err:
+            _drop_response_hooks(err.response, err.request)
+            raise
+        _drop_response_hooks(resp)
         if write and 300 <= resp.status_code < 400:
             resp.close()
             raise RedirectError(
