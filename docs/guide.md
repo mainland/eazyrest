@@ -78,6 +78,13 @@ its type, so `T | None` does not change conversion. A server that sends `null`
 for a field typed `list[int]` therefore reads as `None`, and assigning `None`
 to that field writes `null`.
 
+When reading or assigning a field fails during conversion, eazyrest raises
+`FieldConversionError`. Its `model` and `field` attributes identify the field,
+and its `__cause__` is the converter's exception. Handlers for `TypeError` and
+`ValueError` can both catch it. Reading a Unix timestamp too large for the
+platform raises `OverflowError` or `OSError` instead, and reading an ISO 8601
+duration of too many days raises `OverflowError`.
+
 Repeated reads of a converted field return the same Python object. Assigning a
 different value invalidates that field after the write succeeds. A refresh
 clears cached fields, as does a successful PATCH.
@@ -302,8 +309,12 @@ Supported methods:
 ## Errors
 
 eazyrest raises a subclass of `EazyrestError` for each condition in the list
-below, so `except EazyrestError` catches them all:
+below, so `except EazyrestError` catches them all. An error that names a second
+type also derives from it, so code that catches that type catches the error
+too:
 
+- `FieldConversionError`, a `TypeError` and a `ValueError`, for a value that a
+  field cannot convert.
 - `PrefetchNotSupported`, for a prefetch of a model without
   `bulk_get_by_pks()`.
 
