@@ -1,6 +1,8 @@
 # eazyrest
 
-`eazyrest` is a small library for consuming REST APIs with less boilerplate. It combines a session-based API client with a lightweight, type-directed JSON object mapping layer that models REST resources as typed Python classes.
+`eazyrest` is a small library for consuming REST APIs with less boilerplate. It
+combines a session-based API client with a lightweight, type-directed JSON
+object mapping layer that models REST resources as typed Python classes.
 
 ## Installation
 
@@ -8,11 +10,31 @@
 pip install eazyrest
 ```
 
-Requires Python 3.10+.
+To send requests through a SOCKS proxy, install the `socks` extra:
+
+```bash
+pip install "eazyrest[socks]"
+```
+
+Requires Python 3.11+.
+
+## Documentation
+
+Sphinx documentation is configured under `docs/` using MyST Markdown and the
+`furo` theme.
+
+Build the docs locally with:
+
+```bash
+.venv/bin/python -m tox -e docs
+```
+
+Read the Docs configuration is provided in `.readthedocs.yaml`.
 
 ## Example
 
-The example uses the public REST demo API available at [https://jsonplaceholder.typicode.com/](https://jsonplaceholder.typicode.com/).
+The example uses the public REST demo API available at
+[https://jsonplaceholder.typicode.com/](https://jsonplaceholder.typicode.com/).
 
 ```python
 from eazyrest import API, JSONObject, json_object
@@ -75,13 +97,88 @@ MIT. See `LICENSE`.
 
 ## Development
 
+Create the development environment in `.venv` with
+[uv](https://docs.astral.sh/uv/). It installs the project in editable mode with
+the `dev` dependency group, at the versions that `uv.lock` pins. The package
+supports Python 3.11, but the `dev` group needs Python 3.12 or later, since the
+Sphinx that it includes does:
+
+```bash
+uv sync
+```
+
+Without uv, create the environment with pip 25.1 or later, which does not read
+the lock:
+
 ```bash
 python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -U build twine
-python -m build
-python -m twine check dist/*
+.venv/bin/python -m pip install -U pip
+.venv/bin/python -m pip install -e . --group dev
 ```
+
+Install the Git pre-commit hooks, which run ruff, mypy, and the other checks on
+every commit:
+
+```bash
+.venv/bin/python -m pre_commit install
+```
+
+You can run the hooks manually across the whole tree with:
+
+```bash
+.venv/bin/python -m pre_commit run --all-files
+```
+
+Run the test suite with:
+
+```bash
+.venv/bin/python -m pytest
+```
+
+Run it on several cores with pytest-xdist, as the tox environments do, with:
+
+```bash
+.venv/bin/python -m pytest -n auto --maxprocesses=8
+```
+
+Run the multi-environment test matrix locally with:
+
+```bash
+.venv/bin/python -m tox
+```
+
+Run the pre-commit hooks across the whole tree, as CI does, with:
+
+```bash
+.venv/bin/python -m tox -e lint
+```
+
+Build the documentation with warnings treated as errors:
+
+```bash
+.venv/bin/python -m tox -e docs
+```
+
+On every push and pull request, GitHub Actions runs the test suite on Python
+3.11 through 3.15, at the minimum declared dependency versions, and without
+Pydantic, which only the tests use. It also runs the lint and documentation
+environments, checks that `uv.lock` is current, audits the locked dependencies
+for known vulnerabilities, and checks that the built wheel imports with and
+without each extra. The test environments install only the runtime dependencies
+and a test dependency group, so a runtime dependency missing from
+`pyproject.toml` fails the tests, and they report branch coverage. The lint
+environment includes `zizmor`, which audits the workflows.
+
+To build and validate a distribution:
+
+```bash
+uv build
+uvx twine check dist/eazyrest-*.tar.gz dist/eazyrest-*.whl
+```
+
+Start with no `build/` or `dist/` directory left from an earlier build. In
+particular, a wheel-only build can copy removed modules from a stale `build/`
+directory. Keep distributions you want to retain outside the checkout.
 
 ### Publishing
 

@@ -1,10 +1,9 @@
 """HTTP API client primitives for eazyrest."""
 
 from http.cookiejar import CookieJar
-from typing import Optional
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
-import certifi
 import requests
 import urllib3
 
@@ -17,15 +16,20 @@ class API:
     """
 
     base_url: str
-    """Base API URL"""
+    """Base API URL."""
 
     session: requests.Session
-    """Session object for API requests"""
+    """Session object for API requests."""
 
-    timeout: Optional[float] = 10.0
-    """Default request timeout"""
+    timeout: float | None = 10.0
+    """Default request timeout."""
 
-    def __init__(self, url: str, pool_connections: Optional[int] = None, proxy: Optional[str] = None):
+    def __init__(
+        self,
+        url: str,
+        pool_connections: int | None = None,
+        proxy: str | None = None,
+    ):
         """Initialize an API client.
 
         Args:
@@ -60,11 +64,13 @@ class API:
         Args:
             proxy: Proxy URL to apply to both ``http`` and ``https`` schemes.
         """
-        proxies = {'http': proxy, 'https': proxy}
+        proxies = {"http": proxy, "https": proxy}
 
         self.session.proxies.update(proxies)
 
-    def reset_session(self, verify: bool = True, pool_connections: Optional[int] = None) -> None:
+    def reset_session(
+        self, verify: bool = True, pool_connections: int | None = None
+    ) -> None:
         """Create and configure a fresh underlying ``requests.Session``.
 
         Args:
@@ -74,7 +80,7 @@ class API:
         self.session = requests.Session()
 
         if verify:
-            self.session.verify = certifi.where()
+            self.session.verify = True
         else:
             self.session.verify = False
             urllib3.disable_warnings()
@@ -83,9 +89,11 @@ class API:
         if pool_connections is not None:
             url = urlparse(self.base_url)
 
-            adapter = requests.adapters.HTTPAdapter(pool_connections=pool_connections,
-                                                    pool_maxsize=pool_connections)
-            self.session.mount(url.scheme + '://', adapter)
+            adapter = requests.adapters.HTTPAdapter(
+                pool_connections=pool_connections,
+                pool_maxsize=pool_connections,
+            )
+            self.session.mount(url.scheme + "://", adapter)
 
     def close(self) -> None:
         """Close the underlying HTTP session."""
@@ -106,7 +114,7 @@ class API:
         resp.raise_for_status()
         return resp
 
-    def get(self, uri: str, *args, **kwargs) -> requests.Response:
+    def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``GET`` request.
 
         Args:
@@ -117,11 +125,11 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault('timeout', self.timeout)
+        kwargs.setdefault("timeout", self.timeout)
         req = self.session.get(urljoin(self.base_url, uri), *args, **kwargs)
         return self._check_response(req)
 
-    def post(self, uri: str, *args, **kwargs) -> requests.Response:
+    def post(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``POST`` request.
 
         Args:
@@ -132,36 +140,40 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault('timeout', self.timeout)
+        kwargs.setdefault("timeout", self.timeout)
         req = self.session.post(urljoin(self.base_url, uri), *args, **kwargs)
         return self._check_response(req)
 
-    def patch(self, uri: str, *args, **kwargs) -> requests.Response:
+    def patch(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``PATCH`` request.
 
         Args:
             uri: Relative or absolute request URI.
-            *args: Positional arguments forwarded to ``requests.Session.patch``.
-            **kwargs: Keyword arguments forwarded to ``requests.Session.patch``.
+            *args: Positional arguments forwarded to
+                ``requests.Session.patch``.
+            **kwargs: Keyword arguments forwarded to
+                ``requests.Session.patch``.
 
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault('timeout', self.timeout)
+        kwargs.setdefault("timeout", self.timeout)
         req = self.session.patch(urljoin(self.base_url, uri), *args, **kwargs)
         return self._check_response(req)
 
-    def delete(self, uri: str, *args, **kwargs) -> requests.Response:
+    def delete(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``DELETE`` request.
 
         Args:
             uri: Relative or absolute request URI.
-            *args: Positional arguments forwarded to ``requests.Session.delete``.
-            **kwargs: Keyword arguments forwarded to ``requests.Session.delete``.
+            *args: Positional arguments forwarded to
+                ``requests.Session.delete``.
+            **kwargs: Keyword arguments forwarded to
+                ``requests.Session.delete``.
 
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault('timeout', self.timeout)
+        kwargs.setdefault("timeout", self.timeout)
         req = self.session.delete(urljoin(self.base_url, uri), *args, **kwargs)
         return self._check_response(req)
