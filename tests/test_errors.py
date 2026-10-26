@@ -18,6 +18,7 @@ from eazyrest import (
     EazyrestError,
     JSONObject,
     NotFound,
+    ResponseShapeError,
     UsageError,
     json_object,
 )
@@ -38,6 +39,23 @@ class Note(ErrorBase):
 
     id: int
     text: str
+
+
+def test_non_json_write_response_keeps_pending_updates(
+    requests_mock: Any,
+) -> None:
+    """A write response that is not JSON raises without quoting the body."""
+    requests_mock.patch(
+        "https://example.com/v1/notes/1/", text="<html>secret page</html>"
+    )
+    note = Note(json={"id": 1, "text": "a"})
+    note.text = "b"
+
+    with pytest.raises(ResponseShapeError, match="does not hold JSON") as info:
+        note.save()
+
+    assert "secret" not in str(info.value)
+    assert note._pending_updates == {"text": "b"}
 
 
 def test_model_without_api_is_a_usage_error() -> None:
@@ -412,3 +430,23 @@ def test_the_statuses_beside_the_error_range_do_not_raise(
     api = API("https://example.com/")
 
     api.raise_for_response(_response_with_status(status_code))
+
+
+@pytest.mark.parametrize("method", ["GET", "PATCH"])
+def test_a_scalar_response_keeps_the_http_response(
+    requests_mock: Any, method: str
+) -> None:
+    """A load or save keeps the response when its JSON is a scalar."""
+    requests_mock.register_uri(
+        method, "https://example.com/v1/notes/1/", json=7
+    )
+    if method == "GET":
+        with pytest.raises(ResponseShapeError) as caught:
+            _ = Note(id=1).text
+    else:
+        note = Note(json={"id": 1, "text": "a"})
+        note.text = "b"
+        with pytest.raises(ResponseShapeError) as caught:
+            note.save()
+    assert caught.value.response is not None
+    assert caught.value.response.json() == 7

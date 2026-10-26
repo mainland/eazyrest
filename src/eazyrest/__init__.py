@@ -10,6 +10,7 @@ from ._errors import (
     NotFound,
     PrefetchNotSupported,
     RedirectError,
+    ResponseShapeError,
     UsageError,
 )
 from ._models import (
@@ -38,6 +39,7 @@ __all__ = [
     "NotFound",
     "PrefetchNotSupported",
     "RedirectError",
+    "ResponseShapeError",
     "UsageError",
     "WriteMode",
     "json_object",

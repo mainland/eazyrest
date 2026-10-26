@@ -10,9 +10,11 @@ import requests
 
 from eazyrest import (
     API,
+    APIError,
     FieldConversionError,
     JSONObject,
     RedirectError,
+    ResponseShapeError,
     UsageError,
     json_object,
 )
@@ -349,6 +351,25 @@ def test_write_only_values_never_enter_json(
 
     assert "password" not in doc.json
     assert "password" in payload
+
+
+@pytest.mark.parametrize("body", ["9" * 5000])
+def test_unrepresentable_json_keeps_the_error_boundary(
+    requests_mock: Any, body: str
+) -> None:
+    """Invalid numeric responses use the public response/status errors.
+
+    Args:
+        body: Number that cannot be decoded as supported JSON.
+    """
+    requests_mock.get(DOC_URL, text='{"id":1,"tags":[' + body + "]}")
+    with pytest.raises(ResponseShapeError):
+        _ = MockedDoc(id=1).tags
+
+    requests_mock.get(DOC_URL, status_code=400, text='{"error":' + body + "}")
+    with pytest.raises(APIError) as info:
+        MockedDoc.api.get(DOC_URL)
+    assert info.value.data is None
 
 
 def test_prefetch_refuses_an_unhashable_key_naming_the_field(

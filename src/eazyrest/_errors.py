@@ -115,8 +115,46 @@ class RedirectError(EazyrestError, requests.HTTPError):
     """A write returned a 3xx response, available as ``response``."""
 
 
+class ResponseShapeError(EazyrestError, TypeError, ValueError):
+    """Raised when a response's JSON does not have the expected shape.
+
+    For example, an object's response holds a list, or a collection page has
+    no list of results.
+    """
+
+    response: requests.Response | None
+    """The response whose JSON is refused. It may be ``None``, as when the
+    error is raised from decoded JSON in a hook such as ``object_json()``, so
+    test it before use."""
+
+    def __init__(
+        self, *args: object, response: requests.Response | None = None
+    ) -> None:
+        """Describe a response that is refused.
+
+        Args:
+            *args: The message, as ``Exception`` takes it.
+            response: The response whose JSON is refused, if one is in scope.
+        """
+        super().__init__(*args)
+        self.response = response
+
+
 class UsageError(EazyrestError, RuntimeError):
     """Raised when eazyrest is used in a way it does not support."""
+
+
+def _response_json(resp: requests.Response) -> object:
+    """Return the JSON that a response's body holds."""
+    try:
+        return resp.json()
+    except ValueError:
+        pass
+    raise ResponseShapeError(
+        f"The response to {_response_method(resp)}, with status "
+        f"{resp.status_code}, does not hold JSON",
+        response=resp,
+    )
 
 
 def _is_failure(status_code: int) -> bool:
@@ -173,8 +211,8 @@ def _api_error(resp: requests.Response) -> APIError:
     data: object = None
     if resp.content:
         try:
-            data = resp.json()
-        except ValueError:
+            data = _response_json(resp)
+        except ResponseShapeError:
             data = None
 
     kind = "Client" if 400 <= resp.status_code < 500 else "Server"

@@ -67,7 +67,9 @@ from ._errors import (
     EazyrestError,
     MultipleObjectsReturned,
     PrefetchNotSupported,
+    ResponseShapeError,
     UsageError,
+    _response_json,
 )
 from .api import (
     _REQUEST_OPTION_NAMES,
@@ -3177,6 +3179,11 @@ class JSONObject:
         Args:
             resp: Response to the request.
             payload: JSON fields sent in the request.
+
+        Raises:
+            ResponseShapeError: If the response body does not hold a JSON
+                object. The object's state, including its pending updates, is
+                unchanged.
         """
         # The object never keeps a write-only field's value.
         write_only = self._write_only_keys()
@@ -3298,7 +3305,7 @@ class JSONObject:
         """
         json = {**current, **sent}
         if resp.content:
-            json.update(self._object_from_response(resp.json()))
+            json.update(self._object_from_response(resp))
 
         return json
 
@@ -3646,8 +3653,8 @@ class JSONObject:
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
         self._queue_in_place_changes()
-        data = self._request_api().get(self.url).json()
-        result = self._object_from_response(data)
+        resp = self._request_api().get(self.url)
+        result = self._object_from_response(resp)
         prop = getattr(type(self), "_pk", None)
         if prop is not None and prop.json_field not in result:
             if self._json is not None and prop.json_field in self._json:
@@ -3826,7 +3833,7 @@ class JSONObject:
         Returns:
             The items from the model's decoded-payload hook.
         """
-        return cls.collection_items(resp.json(), api=api, **kwargs)
+        return cls.collection_items(_response_json(resp), api=api, **kwargs)
 
     @classmethod
     def _collection_object(
@@ -3836,7 +3843,7 @@ class JSONObject:
         if not isinstance(item, Mapping) or not all(
             isinstance(name, str) for name in item
         ):
-            raise TypeError(
+            raise ResponseShapeError(
                 f"Item [{index}] of {cls.__name__} must be an object "
                 "whose names are all strings"
             )
@@ -3864,7 +3871,7 @@ class JSONObject:
         if isinstance(payload, list):
             return payload
 
-        raise TypeError(
+        raise ResponseShapeError(
             f"{cls.__name__}.collection_items() expected a list response, "
             f"got {type(payload).__name__}"
         )
@@ -3908,13 +3915,14 @@ class JSONObject:
         return payload
 
     @classmethod
-    def _object_from_response(cls, payload: Any) -> dict[str, Any]:
+    def _object_from_response(cls, resp: requests.Response) -> dict[str, Any]:
         """Return the mapping extracted by the model's single-object hook."""
-        value = cls.object_json(payload)
+        value = cls.object_json(_response_json(resp))
         if not isinstance(value, Mapping):
-            raise TypeError(
+            raise ResponseShapeError(
                 f"{cls.__name__} response is not a JSON object, "
-                f"but a {type(value).__name__}"
+                f"but a {type(value).__name__}",
+                response=resp,
             )
         if cls._overrides_hook("object_json"):
             # An override may keep what it returns and change it for a later
