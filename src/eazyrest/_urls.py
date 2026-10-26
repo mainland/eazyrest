@@ -314,6 +314,24 @@ def _is_absolute(uri: str | bytes) -> bool:
     return bool(parts.scheme or parts.netloc)
 
 
+def _join(base: str, link: str) -> str:
+    """Resolve a link against the URL of the page that holds it.
+
+    Args:
+        base: URL of the page.
+        link: Link, absolute or relative.
+
+    Returns:
+        The absolute URL.
+
+    Raises:
+        ValueError: If ``urljoin()`` cannot parse either. Its message can quote
+            the text, so a caller raises its own error after the handler ends
+            and attaches none.
+    """
+    return urljoin(base, link)
+
+
 def _query_names(text: str) -> set[bytes]:
     """Return the names in the query of a URL, as requests sends it.
 

@@ -205,11 +205,12 @@ the hook. `cls.api` continues to return the registered API.
 - `filter()` follows the next links of a Django REST Framework page, a
   `results` list with a `next` link, by default, where `v1.0.0a5` raised
   `ResponseShapeError`. It requests the next page only when iteration reaches
-  it. A next link must be an absolute URL, and must have the origin of the
-  API's base URL, as must every redirect of a page request, so that the
-  session's headers and credentials do not reach another server. A link to a
-  page that was already read raises `PaginationError`. An override of
-  `collection_items()` that only read such pages can go.
+  it. A relative next link is resolved against the page that holds it, as a
+  browser resolves a link. A next link must have the origin of the API's base
+  URL, as must every redirect of a page request, so that the session's headers
+  and credentials do not reach another server. A link to a page that was
+  already read raises `PaginationError`. An override of `collection_items()`
+  that only read such pages can go.
 - A request for a next page does not go through `API.get()`, so an override of
   `get()` sees none of them. `v1.0.0a5` sent a next-page request through
   `get()`, so a subclass could count it, rewrite its URL, or add a credential

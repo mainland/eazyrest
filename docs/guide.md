@@ -154,15 +154,17 @@ no `results` list, a `next` member that is not a string, and a payload that is
 neither a list nor a page raise `ResponseShapeError`. `follow_next_links()`
 takes other member names as `results_key=` and `next_key=`.
 
-A next link must be an absolute URL, with a scheme, as Django REST Framework
-sends it. A path such as `/v1/items/?page=2`, a query such as `?page=2`, and a
-network-path reference such as `//host/items/` raise `PaginationError`, which
-does not quote the link. A next link to a page that was already read raises
-`PaginationError`, rather than reading the same pages forever. The default
-`collection_items_from_response()` passes the URL of the response, so a link
-back to the first page is a repeat. A call of `follow_next_links()` without
-`url=` does not know the first page's URL, and the base URL is not a page, so
-pass the URL of the first page, as the default does.
+A next-page URL is resolved against the URL of the page that holds it, as a
+browser resolves a link. An absolute URL, which is what Django REST Framework
+sends, is used as is. A path such as `/v1/items/?page=2` is resolved against
+the server's origin, and a query such as `?page=2` against the page's path. A
+call of `follow_next_links()` without `url=` resolves links in the first page
+against `base_url`, so pass the URL of the first page, as the default does. A
+next link to a page that was already read raises `PaginationError`, rather than
+reading the same pages forever. The default `collection_items_from_response()`
+passes the URL of the response, so a link back to the first page is a repeat.
+Without `url=`, the first page's URL is unknown, and the base URL is not a
+page.
 
 `follow_next_links()` raises `PaginationError` for a next-page URL whose
 scheme, host, or port differs from `base_url`, because the session would send

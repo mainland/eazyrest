@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Iterator, Mapping
 from typing import Any
-from urllib.parse import urlparse
 
 import requests
 
 from ._errors import PaginationError, ResponseShapeError
 from ._protocols import Client
 from ._results import Results, _valid_count
+from ._urls import _join
 from .api import (
+    _UNPARSABLE_PAGE_URL,
     _as_api,
     _check_final_response,
     _page_url_subject,
@@ -57,23 +57,21 @@ def _page_results(page: Any, results_key: str) -> list[Any] | None:
     return results
 
 
-def _page_link(page: Mapping[str, Any], key: str) -> str | None:
+def _page_link(page: Mapping[str, Any], key: str, base: str) -> str | None:
     """Return the absolute URL of a page's link to another page.
 
     Args:
         page: Decoded JSON page.
         key: Member of the page that holds the link.
+        base: URL of the page, against which a relative link is resolved.
 
     Returns:
-        The link, or ``None`` if the member is absent, null, or empty. Some
-        APIs mark the last page with an empty link.
+        The link resolved against ``base``, or ``None`` if the member is
+        absent, null, or empty. Some APIs mark the last page with an empty
+        link, which resolving would turn into the current page.
 
     Raises:
         ResponseShapeError: If the member holds something other than a string.
-        PaginationError: If the link has no scheme, as a path, a query, and a
-            network-path reference such as ``//host/path`` have none. The
-            message names the member and quotes none of the link, which the
-            server chose.
     """
     link = page.get(key)
     if link is None or link == "":
@@ -83,16 +81,30 @@ def _page_link(page: Mapping[str, Any], key: str) -> str | None:
             f"The {key!r} member of a collection page must be a URL, got "
             f"{type(link).__name__}"
         )
-    scheme = ""
-    # The raise comes after the handler, so that no error is attached.
-    with contextlib.suppress(ValueError):
-        scheme = urlparse(link).scheme
-    if not scheme:
-        raise PaginationError(
-            f"The {key!r} member of a collection page is not an absolute "
-            "URL, so its next page was not requested"
-        )
-    return link
+    return _resolve(base, link)
+
+
+def _resolve(base: str, link: str) -> str:
+    """Resolve a page link against the URL of the page that holds it.
+
+    Args:
+        base: URL of the page.
+        link: Link, absolute or relative.
+
+    Returns:
+        The absolute URL.
+
+    Raises:
+        PaginationError: If the link cannot be parsed. The message quotes none
+            of it, since the server chose it and no rule says which of its text
+            is a host and which a password, and no error is attached, since the
+            one that rejected the link can quote it.
+    """
+    try:
+        return _join(base, link)
+    except ValueError:
+        pass
+    raise PaginationError(_UNPARSABLE_PAGE_URL) from None
 
 
 def _request_page(api: Client, url: str, page: str) -> requests.Response:
@@ -234,9 +246,10 @@ def follow_next_links(
     have been consumed. A next-page URL that names a page already read raises
     ``PaginationError``, because following it would never end.
 
-    A next-page URL must be absolute, with a scheme. A path such as
-    ``/v1/items/?page=2``, a query such as ``?page=2``, and a network-path
-    reference such as ``//host/items/`` raise ``PaginationError``.
+    A next-page URL is resolved against the URL of the page that holds it, as
+    RFC 3986 resolves a relative reference. An absolute URL is used as is, a
+    path such as ``/v1/items/?page=2`` keeps only the page's origin, and a
+    query such as ``?page=2`` keeps the page's path.
 
     A next-page URL and every redirect destination must have the same scheme,
     host, and port as the API's base URL, and no other origin is allowed, not
@@ -259,9 +272,10 @@ def follow_next_links(
     Args:
         api: Client used to request the next pages.
         payload: Decoded JSON payload of the first response.
-        url: URL of the first response, resolved against the API's base URL. A
-            next-page URL that names it is a page already read. If omitted, the
-            first page's URL is unknown, and the base URL is not a page.
+        url: URL of the first response, resolved against the API's base URL. If
+            omitted, links in the first page are resolved against the base URL
+            itself. Later pages are resolved against the URLs they were fetched
+            from.
         results_key: Member of a page that holds the page's items.
         next_key: Member of a page that holds the next page's URL.
 
@@ -272,10 +286,10 @@ def follow_next_links(
         ResponseShapeError: If a page is not JSON, if a payload is neither a
             list nor a mapping, if a page's ``results_key`` member is missing
             or is not a list, or if its ``next_key`` member is not a string.
-        PaginationError: If a next-page URL has no scheme or cannot be parsed,
-            if it names a page already read, or if it or a redirect that the
-            request follows has an origin other than the API's base URL's. The
-            message quotes none of a link that the server chose.
+        PaginationError: If a next-page URL cannot be parsed, if it names a
+            page already read, or if it or a redirect that the request follows
+            has an origin other than the API's base URL's. The message quotes
+            none of a link that the server chose.
         RedirectError: If a redirect from a page request is refused, as for any
             request, or if the request does not follow redirects and a page
             request is redirected.
@@ -289,11 +303,12 @@ def follow_next_links(
             JSON items from every page, in order.
         """
         page = payload
+        page_url = api.resolve_url(url) if url is not None else api.base_url
         # Without url=, the first page's URL is unknown, and the base URL is
         # not a page.
         reader = _PageReader(
             api,
-            frozenset() if url is None else frozenset({api.resolve_url(url)}),
+            frozenset() if url is None else frozenset({page_url}),
         )
 
         while True:
@@ -303,11 +318,13 @@ def follow_next_links(
                 return
             yield from results
 
-            next_url = _page_link(page, next_key)
+            next_url = _page_link(page, next_key, page_url)
             if next_url is None:
                 return
 
             resp = reader.read(next_url)
+            # After a redirect, a page's links are relative to its final URL.
+            page_url = resp.url
             page = api.json(resp)
 
     return Results(items(), count)
