@@ -45,6 +45,10 @@ admins = list(User.filter(role="admin"))
 a `POST`, so two clients can both create the object. Rely on a uniqueness
 constraint on the server, and handle the error it returns.
 
+Override `collection_items(payload)` to return the items of a collection
+envelope. Override `collection_items_from_response(resp)` when the items depend
+on headers. Each item must be a mapping with string keys.
+
 ## API client
 
 The `API` class wraps a `requests.Session`, resolves request URLs relative to
