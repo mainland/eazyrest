@@ -33,11 +33,10 @@ class APIError(EazyrestError, requests.HTTPError):
     place of requests' ``HTTPError``, which it also is. The ``response``
     attribute holds the response.
 
-    The message names the method and status, and the members of a JSON
-    object body other than ``detail``, such as the fields that a Django REST
-    Framework validation error names. It does not quote the body, whose
-    messages can quote the values that were sent. The parsed body is in
-    ``data``.
+    The message names the method and status. For a JSON object body, it lists
+    the first ten member names in sorted order, excluding ``detail``, and
+    reports the number of any remaining names. Each name is cut to 40
+    characters. The complete parsed body is in ``data``.
     """
 
     response: requests.Response
@@ -98,6 +97,26 @@ def _response_method(resp: requests.Response) -> str:
     return method if isinstance(method, str) else "HTTP request"
 
 
+def _printable(text: object) -> str:
+    """Return text that a server chose, with its control characters escaped.
+
+    Args:
+        text: Text, such as a reason phrase.
+
+    Returns:
+        The text, with each character that is not printable escaped as
+        ``repr()`` escapes it.
+    """
+    return "".join(
+        char if char.isprintable() else repr(char)[1:-1] for char in str(text)
+    )
+
+
+_SHOWN_LENGTH = 40
+"""The most characters of a reason phrase or a body's name that a message
+shows, for text that a server chose."""
+
+
 def _api_error(resp: requests.Response) -> APIError:
     """Return the exception for a response whose status reports a failure.
 
@@ -107,7 +126,7 @@ def _api_error(resp: requests.Response) -> APIError:
     Returns:
         ``NotFound`` for a 404 and ``APIError`` otherwise, with the body's
         JSON, if any, as ``data``. The message holds the status, the reason
-        phrase, and the request.
+        phrase cut to 40 characters, and the request.
     """
     data: object = None
     if resp.content:
@@ -117,14 +136,29 @@ def _api_error(resp: requests.Response) -> APIError:
             data = None
 
     kind = "Client" if 400 <= resp.status_code < 500 else "Server"
+    # The reason phrase is chosen by the server, as the body's names are, and a
+    # status line can be 65,536 bytes long, so it is bounded too.
     reason = str(resp.reason)
+    if len(reason) > _SHOWN_LENGTH:
+        reason = reason[:_SHOWN_LENGTH] + "..."
     message = (
-        f"{resp.status_code} {kind} Error: {reason} for "
+        f"{resp.status_code} {kind} Error: {_printable(reason)} for "
         f"{_response_method(resp)}"
     )
     if isinstance(data, dict):
+        # A server chooses the names, so bound them, and quote them, so that
+        # a newline or an escape sequence reaches a log as text.
         names = sorted(str(name) for name in data if name != "detail")
-        shown = [repr(name) for name in names]
+        shown = [
+            repr(
+                name
+                if len(name) <= _SHOWN_LENGTH
+                else name[:_SHOWN_LENGTH] + "..."
+            )
+            for name in names[:10]
+        ]
+        if len(names) > 10:
+            shown.append(f"and {len(names) - 10} more")
         if shown:
             message += f" (body names {', '.join(shown)})"
     error_type = NotFound if resp.status_code == 404 else APIError

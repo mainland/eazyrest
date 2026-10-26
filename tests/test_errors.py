@@ -149,6 +149,75 @@ def test_usage_error_keeps_runtime_error() -> None:
     assert issubclass(UsageError, RuntimeError)
 
 
+def test_error_body_names_are_bounded_and_quoted(requests_mock: Any) -> None:
+    """A server's names reach the message bounded and escaped.
+
+    A newline or an escape sequence in a name, or in the reason phrase,
+    would otherwise reach a log as written.
+    """
+    api = API("https://example.com/v1/")
+    body = {"a\nb": 1, "b" * 1000: 2, **{f"n{i:02}": i for i in range(20)}}
+    requests_mock.get(
+        "https://example.com/v1/x",
+        status_code=400,
+        reason="Bad\x1b[31m",
+        json=body,
+    )
+
+    with pytest.raises(APIError) as raised:
+        api.get("/x")
+
+    message = str(raised.value)
+    assert "\n" not in message
+    assert "\x1b" not in message
+    assert "'a\\nb'" in message
+    # Ten sorted names are shown, each of at most 40 characters.
+    assert "'" + "b" * 40 + "...'" in message
+    assert "b" * 41 not in message
+    assert "'n07'" in message
+    assert "'n08'" not in message
+    assert "and 12 more" in message
+    assert len(message) < 600
+
+
+@pytest.mark.parametrize(
+    ("names", "shown", "tail"),
+    [
+        (["x" * 40], "'" + "x" * 40 + "'", None),
+        (["x" * 41], "'" + "x" * 40 + "...'", None),
+        ([f"n{i}" for i in range(10)], "'n9'", None),
+        ([f"n{i}" for i in range(11)], "'n8'", "and 1 more"),
+    ],
+    ids=["40_characters", "41_characters", "ten_names", "eleven_names"],
+)
+def test_error_body_names_at_the_bounds(
+    requests_mock: Any, names: list[str], shown: str, tail: str | None
+) -> None:
+    """A name of 40 characters is whole, and ten names leave nothing out.
+
+    Args:
+        names: Names of the error body.
+        shown: What the message must show of the last name that it names.
+        tail: What it says of the names left out, or ``None`` for nothing.
+    """
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/x",
+        status_code=400,
+        json=dict.fromkeys(names, 1),
+    )
+
+    with pytest.raises(APIError) as raised:
+        api.get("/x")
+
+    message = str(raised.value)
+    assert shown in message
+    if tail is None:
+        assert "more" not in message
+    else:
+        assert tail in message
+
+
 def _response_with_status(status_code: int) -> requests.Response:
     """Return a response of the given status for a mocked request."""
     response = requests.Response()

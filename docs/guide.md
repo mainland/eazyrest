@@ -926,7 +926,8 @@ responses. Both derive from `requests.HTTPError`. A lazy load that receives a
 body leaves `data` as `None`.
 
 The message gives the request method, status and reason phrase. For a JSON
-object it lists its member names, excluding `detail`.
+object it lists up to ten sorted member names, excluding `detail`. Each name
+and the reason phrase are limited to forty characters before escaping.
 
 For exception types of your own, override `API.raise_for_response()`, and raise
 subclasses of `APIError`, and of `NotFound` for a 404, so that
