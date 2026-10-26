@@ -1076,6 +1076,10 @@ but a query's first, and cannot rewrite its URL, count it, or add a credential
 to it. Do that in the session's configuration, in its authentication handler,
 or in a session hook, which see a page request as they see any other.
 
+A class that overrides `collection_items_from_response()` for a `Link` header
+API can return `follow_link_headers()` from it. It resolves links and checks
+origins as `follow_next_links()` does.
+
 Supply response callbacks in `hooks={"response": callbacks}`. A request that
 supplies callbacks runs them in place of the session's response hooks. An empty
 iterable leaves the session hooks in effect. A query reads a response hook
