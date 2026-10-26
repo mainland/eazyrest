@@ -182,14 +182,26 @@ directory. Keep distributions you want to retain outside the checkout.
 
 ### Publishing
 
-To publish to PyPI:
+Releases are published by `.github/workflows/release.yml`, not from a
+workstation. Pushing a tag such as `v1.0.0` builds the distributions from the
+tag, checks that their version matches it, tests the wheel on the oldest and
+newest Python, and publishes them to TestPyPI and then, once a maintainer
+approves the `pypi` environment, to PyPI. In a fresh workflow run, both
+publications use the same build artifact. Rerunning the whole workflow rebuilds
+the distributions. TestPyPI skips files that already exist, and the PyPI job
+uses the rebuilt files. Publishing uses PyPI's trusted publishing, so no API
+token is stored, and it uploads attestations of the files' origin. Before the
+first release, register the workflow as a trusted publisher on TestPyPI and
+PyPI, with the environments `testpypi` and `pypi`, and require approval for
+`pypi` in the repository's environment settings.
 
-```bash
-python -m twine upload dist/*
-```
+A file uploaded to PyPI can never be replaced, so tag only a clean, tested
+commit, and consider publishing a release candidate, such as `v1.0.0rc1`,
+first.
 
-To publish to Test PyPI:
-
-```bash
-python -m twine upload --repository testpypi dist/*
-```
+Use annotated release tags, for example
+`git tag -a v1.0.0rc1 -m "Release 1.0.0rc1"`. Tags have three numeric
+components, optionally followed by `aN`, `bN`, `rcN`, or `.postN`, with no
+leading zeros. The workflow rejects local and development versions before
+building. It uses the triggering tag's validated version even if another tag
+names the same commit.
