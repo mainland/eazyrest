@@ -26,3 +26,7 @@ newer.
   raises `TypeError`. If the attribute is assigned after class creation,
   constructing an object, reading its URL, or sending a request raises
   `UsageError`.
+- A relative request URI keeps the base path. Remove a repeated base path from
+  model collection URLs. Byte URIs are decoded as UTF-8.
+- An object URL percent-encodes the primary key. An empty key or a dot segment
+  has no URL. Read `absolute_url` for the fully resolved URL.

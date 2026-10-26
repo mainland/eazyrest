@@ -33,6 +33,27 @@ class User(JSONObject):
     name: str
 
 
+def test_absolute_url_resolves_against_api_base_url() -> None:
+    """The model path follows the API base path."""
+    user = User(id=1, api=API("https://example.com/v1/"))
+
+    assert user.url == "/users/1/"
+    assert user.absolute_url == "https://example.com/v1/users/1/"
+
+
+def test_absolute_url_keeps_absolute_class_url() -> None:
+    """An absolute collection URL keeps its host and collection path."""
+
+    @json_object
+    class Elsewhere(JSONObject):
+        class_url = "https://other.example.com/items"
+        id: int
+
+    item = Elsewhere(id=2, api=API(ROOT))
+    assert item.url == "https://other.example.com/items/2/"
+    assert item.absolute_url == item.url
+
+
 @json_object(field_map={"owner": "userId"}, exclude={"other"})
 class Task(JSONObject):
     """Task with a related user."""
@@ -140,6 +161,73 @@ def test_date_helpers() -> None:
     assert parse_datetime("2024-01-01T00:00:00Z", False).year == 2024
     with pytest.raises(ValueError, match="Could not parse"):
         parse_datetime("not a date")
+
+
+@pytest.mark.parametrize("key", ["a/b?c", "", ".", "..", None])
+def test_url_percent_encodes_primary_key(key: str | None) -> None:
+    """A key names one segment. An empty or dot segment cannot name an item."""
+
+    @json_object
+    class Org(JSONObject):
+        class_url = "/orgs/"
+        id: str
+
+    org = Org(id=key)
+    if key == "a/b?c":
+        assert org.url == "/orgs/a%2Fb%3Fc/"
+    else:
+        with pytest.raises(ValueError, match="no URL"):
+            _ = org.url
+
+
+def test_url_omits_trailing_slash_when_api_does(requests_mock: Any) -> None:
+    """An API without trailing slashes gets object URLs without one."""
+    api = API("https://example.com/v1/")
+    api.trailing_slash = False
+    get = requests_mock.get(
+        "https://example.com/v1/users/1", json={"id": 1, "name": "Ada"}
+    )
+    user = User(id=1, api=api)
+
+    assert user.url == "/users/1"
+    assert user.name == "Ada"
+    assert get.call_count == 1
+
+
+def test_url_without_api_keeps_trailing_slash() -> None:
+    """A model with no registered API still has a URL."""
+
+    @json_object
+    class Unbound(JSONObject):
+        """Model with no registered API."""
+
+        class_url = "/unbound/"
+
+        id: int
+
+    assert Unbound(id=1).url == "/unbound/1/"
+
+
+def test_url_raises_error_reading_api_trailing_slash() -> None:
+    """An error from an API's ``trailing_slash`` is not taken as no API."""
+
+    class UnreadableSlashAPI(API):
+        """API whose ``trailing_slash`` raises when read."""
+
+        @property
+        def trailing_slash(self) -> bool:
+            """Raise, as a broken property of a subclass would."""
+            raise NotImplementedError("trailing_slash")
+
+        @trailing_slash.setter
+        def trailing_slash(self, value: bool) -> None:
+            """Ignore an assignment, which the attribute would accept."""
+
+    api = UnreadableSlashAPI("https://example.com/v1/")
+    user = User(id=1, api=api)
+
+    with pytest.raises(NotImplementedError, match="trailing_slash"):
+        _ = user.url
 
 
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(

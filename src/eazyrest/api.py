@@ -3,11 +3,13 @@
 from collections.abc import Callable
 from http.cookiejar import CookieJar
 from typing import Any, Self
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import requests
 import requests.adapters
 import requests.cookies
+
+from ._urls import _check_uri_type, _uri_text
 
 # The configuration that reset_session() copies to a new session. These are the
 # attributes of requests.Session.__attrs__ other than adapters, which hold the
@@ -45,6 +47,14 @@ class API:
 
     A pair gives the connect and read timeouts separately, and ``None`` waits
     forever. A request's own ``timeout`` argument takes precedence.
+    """
+
+    trailing_slash: bool = True
+    """Whether object URLs end with a slash, as in ``/users/1/``.
+
+    Django REST Framework's routers use a trailing slash. Set this to
+    ``False``, on an instance or in a subclass, for an API whose object URLs
+    have none, as in ``/users/1``.
     """
 
     def __init__(
@@ -208,6 +218,27 @@ class API:
         resp.raise_for_status()
         return resp
 
+    def resolve_url(self, uri: str) -> str:
+        """Resolve a text or UTF-8 byte URI against the API base path.
+
+        Args:
+            uri: Relative or absolute request URI.
+
+        Returns:
+            The resolved URL as text. An absolute URI keeps its own host.
+
+        Raises:
+            TypeError: If the URI is neither text nor bytes.
+            requests.exceptions.InvalidURL: If a byte URI is not UTF-8.
+        """
+        _check_uri_type(uri, "uri")
+        text = _uri_text(uri)
+        parts = urlparse(text)
+        if parts.scheme or parts.netloc:
+            return text
+
+        return f"{self.base_url.rstrip('/')}/{text.lstrip('/')}"
+
     def _send(
         self,
         send: Callable[..., requests.Response],
@@ -239,7 +270,7 @@ class API:
             # environment proxies to the dict it receives, so pass a copy.
             kwargs.setdefault("proxies", dict(self.session.proxies))
 
-        resp = send(urljoin(self.base_url, uri), *args, **kwargs)
+        resp = send(self.resolve_url(uri), *args, **kwargs)
         return self._check_response(resp)
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
