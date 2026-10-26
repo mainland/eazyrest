@@ -991,6 +991,8 @@ too:
 
 - `FieldConversionError`, a `TypeError` and a `ValueError`, for a value that a
   field cannot convert.
+- `DoesNotExist` and `MultipleObjectsReturned`, for a lookup that expects one
+  object. `NotFound` is also a `DoesNotExist`.
 - `PrefetchNotSupported`, for a prefetch of a model without
   `bulk_get_by_pks()`.
 

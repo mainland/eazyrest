@@ -16,12 +16,46 @@ from eazyrest import (
     APIError,
     DoesNotExist,
     EazyrestError,
+    FieldConversionError,
     JSONObject,
+    MultipleObjectsReturned,
     NotFound,
+    PaginationError,
+    PrefetchNotSupported,
+    RedirectError,
     ResponseShapeError,
     UsageError,
     json_object,
 )
+
+
+@pytest.mark.parametrize(
+    ("error", "bases"),
+    [
+        (RedirectError, (requests.HTTPError,)),
+        (PaginationError, (ValueError,)),
+        (ResponseShapeError, (TypeError, ValueError)),
+        (UsageError, (RuntimeError,)),
+        (APIError, (requests.HTTPError,)),
+        (NotFound, (requests.HTTPError, DoesNotExist)),
+        (PrefetchNotSupported, ()),
+        (DoesNotExist, ()),
+        (MultipleObjectsReturned, ()),
+        (FieldConversionError, (TypeError, ValueError)),
+    ],
+)
+def test_policy_errors_keep_the_types_they_replace(
+    error: type[Exception], bases: tuple[type[Exception], ...]
+) -> None:
+    """Code that caught the replaced types still catches each error.
+
+    Args:
+        error: eazyrest exception class.
+        bases: Exception types that ``error`` replaces.
+    """
+    assert issubclass(error, EazyrestError)
+    for base in bases:
+        assert issubclass(error, base)
 
 
 class ErrorBase(JSONObject):
@@ -39,6 +73,23 @@ class Note(ErrorBase):
 
     id: int
     text: str
+
+
+def test_refused_redirect_is_a_redirect_error(requests_mock: Any) -> None:
+    """A refused redirect raises ``RedirectError`` with the redirect."""
+    requests_mock.patch(
+        "https://example.com/v1/notes/1/",
+        status_code=301,
+        headers={"Location": "https://example.com/v1/notes/1/x/"},
+    )
+    note = Note(json={"id": 1, "text": "a"})
+    note.text = "b"
+
+    with pytest.raises(RedirectError) as info:
+        note.save()
+
+    assert info.value.response is not None
+    assert info.value.response.status_code == 301
 
 
 def test_non_json_write_response_keeps_pending_updates(
@@ -151,6 +202,8 @@ def test_server_error_is_an_api_error(requests_mock: Any) -> None:
 @pytest.mark.parametrize(
     "error",
     [
+        FieldConversionError(int, "count", ValueError("bad")),
+        PaginationError("bad page"),
         DoesNotExist("gone"),
     ],
 )
@@ -158,16 +211,9 @@ def test_errors_pickle(error: EazyrestError) -> None:
     """An exception reaches another process with its type and message."""
     copy = pickle.loads(pickle.dumps(error))
 
-    assert isinstance(error, EazyrestError)
     assert type(copy) is type(error)
     assert str(copy) == str(error)
     assert vars(copy) == vars(error)
-
-
-def test_usage_error_keeps_runtime_error() -> None:
-    """A handler may catch a usage error through either base."""
-    assert issubclass(UsageError, EazyrestError)
-    assert issubclass(UsageError, RuntimeError)
 
 
 def test_http_errors_pickle_without_their_guards() -> None:

@@ -65,7 +65,7 @@ class MultipleObjectsReturned(EazyrestError):
 
 
 class PrefetchNotSupported(EazyrestError):
-    """Raised when a related model does not support bulk lookup."""
+    """Raised when explicit prefetch is requested for an unsupported model."""
 
 
 class APIError(EazyrestError, requests.HTTPError):
@@ -112,7 +112,20 @@ class NotFound(APIError, DoesNotExist):
 
 
 class RedirectError(EazyrestError, requests.HTTPError):
-    """A write returned a 3xx response, available as ``response``."""
+    """Raised for an unsafe redirect or an unconfirmed model write.
+
+    A redirect is refused if it leads to an origin that the API does not
+    allow, or if requests would follow it without the request's body or with
+    another method. The ``response`` attribute holds the redirect.
+    """
+
+
+class PaginationError(EazyrestError, ValueError):
+    """Raised when following a collection's pages is refused.
+
+    A next-page link or a redirect from a page request may lead to another
+    origin, or name a page already read, which would never end.
+    """
 
 
 class ResponseShapeError(EazyrestError, TypeError, ValueError):
@@ -141,7 +154,11 @@ class ResponseShapeError(EazyrestError, TypeError, ValueError):
 
 
 class UsageError(EazyrestError, RuntimeError):
-    """Raised when eazyrest is used in a way it does not support."""
+    """Raised when eazyrest is used in a way it does not support.
+
+    For example, a model has no registered API, or a lazy related collection
+    is iterated a second time.
+    """
 
 
 def _response_json(resp: requests.Response) -> object:
