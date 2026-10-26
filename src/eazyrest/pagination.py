@@ -8,7 +8,7 @@ from typing import Any, TypeVar
 import requests
 
 from ._errors import LimitExceeded, PaginationError, ResponseShapeError
-from ._protocols import Client
+from ._protocols import Client, Response
 from ._results import Results, _valid_count
 from ._urls import _base_origins, _join
 from .api import (
@@ -19,9 +19,133 @@ from .api import (
     _page_url_subject,
 )
 
-__all__ = ["follow_next_links"]
+__all__ = ["follow_link_headers", "follow_next_links"]
 
 T = TypeVar("T")
+
+
+def _link(resp: Response, rels: frozenset[str]) -> str | None:
+    """Return the URL of a link with one of ``rels`` in a Link header.
+
+    The header is read as RFC 8288 section 3 defines it. A link may have
+    several relation types, as in ``rel="next last"``, and registered relation
+    types and parameter names compare case-insensitively.
+
+    Args:
+        resp: Response whose Link header is read.
+        rels: Relation types to look for, in lowercase.
+
+    Returns:
+        The URL of the first link whose relation types include one of
+        ``rels``, or ``None`` if there is none.
+    """
+    header = resp.headers.get("Link")
+    if not header:
+        return None
+    # RFC 8288 allows two links of one relation type, so the links are not
+    # keyed by their rel value: the first one in the header's order wins.
+    for url, rel in _parse_links(header):
+        if rels.intersection(rel.lower().split()):
+            return url
+
+    return None
+
+
+def _parse_links(header: str) -> list[tuple[str, str]]:
+    """Read the links of a Link header.
+
+    A link is a target in angle brackets, which may hold ``;`` and ``,``,
+    followed by parameters. A parameter is a name, written in any case, and
+    perhaps ``=`` and a token or a quoted string, which may hold ``;``, ``,``,
+    and ``=``. A parameter without a value is allowed. Only the first ``rel``
+    of a link counts, as RFC 8288 section 3.4.1 says.
+
+    Args:
+        header: The value of a Link header.
+
+    Returns:
+        Each link's target and the value of its first ``rel`` parameter, which
+        is empty if it has none. Text that is no link is skipped.
+    """
+    links: list[tuple[str, str]] = []
+    position = 0
+    size = len(header)
+    while position < size:
+        start = header.find("<", position)
+        if start < 0:
+            break
+        end = header.find(">", start)
+        if end < 0:
+            break
+        url = header[start + 1 : end].strip()
+        position = end + 1
+        rel: str | None = None
+        while position < size:
+            position = _skip_blanks(header, position)
+            if position >= size or header[position] == ",":
+                position += 1
+                break
+            if header[position] != ";":
+                # Text that is no parameter, as a second target without a
+                # comma, ends the link.
+                break
+            position = _skip_blanks(header, position + 1)
+            name_end = position
+            while name_end < size and header[name_end] not in "=;, \t":
+                name_end += 1
+            name = header[position:name_end].lower()
+            position = _skip_blanks(header, name_end)
+            value = ""
+            if position < size and header[position] == "=":
+                value, position = _parameter_value(
+                    header, _skip_blanks(header, position + 1)
+                )
+            if name == "rel" and rel is None:
+                rel = value
+        links.append((url, rel or ""))
+    return links
+
+
+def _skip_blanks(text: str, position: int) -> int:
+    """Return the position of the first character that is no space or tab.
+
+    Args:
+        text: The text.
+        position: Where to start.
+
+    Returns:
+        The position, which is the text's length if only blanks remain.
+    """
+    while position < len(text) and text[position] in " \t":
+        position += 1
+    return position
+
+
+def _parameter_value(text: str, position: int) -> tuple[str, int]:
+    """Read a parameter's value, a quoted string or a token.
+
+    Args:
+        text: The header.
+        position: The value's first character.
+
+    Returns:
+        The value, with the quotes and the escapes of a quoted string removed,
+        and the position after it.
+    """
+    size = len(text)
+    if position < size and text[position] == '"':
+        value: list[str] = []
+        position += 1
+        while position < size and text[position] != '"':
+            if text[position] == "\\" and position + 1 < size:
+                position += 1
+            value.append(text[position])
+            position += 1
+        return "".join(value), position + 1
+    end = position
+    while end < size and text[end] not in ";, \t":
+        end += 1
+    return text[position:end], end
 
 
 def _page_results(page: Any, results_key: str) -> list[Any] | None:
@@ -464,3 +588,80 @@ def follow_next_links(
             page = api.json(resp)
 
     return Results(items(), count)
+
+
+def follow_link_headers(
+    api: Client,
+    resp: Response,
+    *,
+    allow_other_origins: bool = False,
+) -> Results[Any]:
+    """Iterate the items of a collection response, following Link headers.
+
+    Each page's body is a JSON list of items, and its ``Link`` header names the
+    next page with a ``next`` relation, as in ``rel="next"`` or ``rel="next
+    last"``, as RFC 8288 defines and as APIs such as GitHub's send. A page
+    without such a link is the last page. The next page is requested only after
+    the items of the current page have been consumed. A link to a page already
+    read raises ``PaginationError``, because following it would never end.
+
+    A link is resolved against the URL of the page that holds it. As in
+    ``follow_next_links()``, a next-page URL and every redirect destination
+    must have the same scheme, host, and port as the API's base URL, because
+    the session sends its headers and credentials with every request.
+
+    Return the iterator from ``collection_items_from_response()`` to read every
+    page of a collection.
+
+    Args:
+        api: Client used to request the next pages.
+        resp: Response to the first page.
+        allow_other_origins: Whether to follow next-page URLs, and redirects
+            from page requests, whose origin differs from the API's base URL. A
+            redirect must still lead to an origin that the API allows.
+
+    Returns:
+        Iterator over the JSON items of every page, in order. Its ``count`` is
+        ``None``, because a Link header does not report the collection's size.
+
+    Raises:
+        ResponseShapeError: If a page's body is not a JSON list.
+        PaginationError: If a next-page URL names a page already read, or if a
+            next-page URL or a redirect that the request follows has another
+            origin and ``allow_other_origins`` is ``False``.
+        RedirectError: If a redirect from a page request is refused, as for any
+            request, or if the request does not follow redirects and a page
+            request is redirected.
+        LimitExceeded: If the collection has more pages than the API's
+            ``max_pages`` or more items than its ``max_items``, or a page
+            exceeds another of its limits.
+    """
+
+    def items() -> Iterator[Any]:
+        """Yield the items of every page.
+
+        Yields:
+            JSON items from every page, in order.
+        """
+        page = resp
+        reader = _PageReader(api, frozenset({page.url}))
+
+        while True:
+            payload = api.json(page)
+            if not isinstance(payload, list):
+                raise ResponseShapeError(
+                    "Pages linked by Link headers must be JSON lists, "
+                    f"got {type(payload).__name__}"
+                )
+
+            yield from reader.bound.admit(payload)
+
+            next_url = _link(page, frozenset({"next"}))
+            if not next_url:
+                return
+
+            page = reader.read(
+                _resolve(page.url, next_url), allow_other_origins
+            )
+
+    return Results(items())

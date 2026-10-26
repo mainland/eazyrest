@@ -190,6 +190,10 @@ but a query's first, and cannot rewrite its URL, count it, or add a credential
 to it. Do that in the session's configuration, in its authentication handler,
 or in a session hook, which see a page request as they see any other.
 
+A class that overrides `collection_items_from_response()` for a `Link` header
+API can return `follow_link_headers()` from it. It resolves links and checks
+origins as `follow_next_links()` does.
+
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
 on headers. Each item must be a mapping with string keys. Both hooks receive
