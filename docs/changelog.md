@@ -21,3 +21,4 @@ newer.
   into them. Call `api.cookies.update(jar)` to add cookies.
 - `API.put()` sends a PUT request. Using `API` as a context manager closes the
   session on exit.
+- `DoesNotExist` and `MultipleObjectsReturned` derive from `EazyrestError`.
