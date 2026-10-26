@@ -76,7 +76,7 @@ class User(JSONObject):
         Returns:
             The loaded users, keyed by primary key.
         """
-        users = list(cls.filter(id__in=sorted(pks)))
+        users = list(cls.filter(id__in=sorted(pks), api=api))
         return {user.pk: user for user in users}
 
 
@@ -2990,6 +2990,43 @@ def test_related_object_inherits_instance_api_override(
     assert todo.user.api is override
 
 
+def test_queries_use_the_api_passed_to_them(requests_mock: Any) -> None:
+    """A query sends its requests and the returned objects' requests there."""
+    service = API("https://selected.example/")
+    requests_mock.get(
+        service.resolve_url("/tasks/"), json=[{"id": 1, "userId": 2}]
+    )
+    detail = requests_mock.get(
+        service.resolve_url("/users/2/"), json={"id": 2, "name": "Ada"}
+    )
+    tasks = [
+        *Task.filter(api=service),
+        *Task.all(api=service),
+        Task.get(api=service),
+    ]
+    assert all(task.api is service for task in tasks)
+    assert tasks[0].owner.name == "Ada"
+    assert detail.call_count == 1
+
+
+def test_creation_uses_the_api_passed_to_it(requests_mock: Any) -> None:
+    """The lookup and conditional POST use the same explicit client."""
+    service = API("https://selected.example/")
+    collection = service.resolve_url("/users/")
+    requests_mock.get(
+        collection, [{"json": []}, {"json": [{"id": 1, "name": "Ada"}]}]
+    )
+    made = requests_mock.post(collection, json={"id": 1})
+    direct = User.create(api=service, name="Ada")
+    created, is_new = User.get_or_create(api=service, name="Ada")
+    found, is_new_again = User.get_or_create(api=service, name="Ada")
+    assert is_new
+    assert not is_new_again
+    assert direct.api is created.api is found.api is service
+    assert made.call_count == 2
+    assert made.last_request.json() == {"name": "Ada"}
+
+
 @pytest.mark.parametrize(
     "hook",
     [
@@ -3035,6 +3072,68 @@ def test_hook_overrides_whose_signature_is_hidden_are_accepted() -> None:
         object_json = cast(Any, staticmethod(dict))
 
     assert Wrapped.object_json({"a": 1}) == {"a": 1}
+
+
+def test_prefetch_passes_the_query_api_to_bulk_lookup(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bulk lookup receives the query's API, or the related model's own."""
+    User.register_api(Todo.api)
+    tenant = API("https://tenant.example.com/v2/")
+    seen: list[API | None] = []
+
+    def bulk_get_by_pks(
+        cls: type[User],
+        /,
+        pks: set[Any],
+        *,
+        api: API | None = None,
+        **kwargs: Any,
+    ) -> dict[Any, User]:
+        seen.append(api)
+        return {pk: cls(json={"id": pk, "name": "Ada"}, api=api) for pk in pks}
+
+    monkeypatch.setattr(User, "bulk_get_by_pks", classmethod(bulk_get_by_pks))
+    requests_mock.get(
+        "https://tenant.example.com/v2/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+
+    (todo,) = Todo.filter(api=tenant, prefetch="user")
+    (plain,) = Todo.filter(prefetch="user")
+
+    assert seen == [tenant, User.api]
+    assert todo.user.api is tenant
+    # The hook created the user with the client it received, but prefetched
+    # objects keep the query's own api=, here none.
+    assert plain.user._api_override is None
+
+
+def test_prefetch_loads_related_objects_from_the_query_api(
+    requests_mock: Any,
+) -> None:
+    """A bulk lookup that passes its ``api`` on loads from the query's API."""
+    tenant = API("https://tenant.example.com/v2/")
+    requests_mock.get(
+        "https://tenant.example.com/v2/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+    users = requests_mock.get(
+        "https://tenant.example.com/v2/users/", json=[{"id": 2, "name": "Ada"}]
+    )
+
+    (todo,) = Todo.filter(api=tenant, prefetch="user")
+
+    assert users.last_request.qs == {"id__in": ["2"]}
+    assert todo.user.api is tenant
+    assert todo.user.name == "Ada"
+    assert {r.hostname for r in requests_mock.request_history} == {
+        "tenant.example.com"
+    }
 
 
 def test_tuple_ellipsis_annotation_converts_items() -> None:

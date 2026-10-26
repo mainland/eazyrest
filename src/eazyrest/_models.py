@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import copy
+import dataclasses
 import datetime
 import decimal
 import enum
@@ -223,6 +224,33 @@ class _FieldRead(local):
 
 
 _field_read = _FieldRead()
+
+
+@dataclass(frozen=True)
+class _Query:
+    """The client of a query and the API override its objects keep."""
+
+    api: API | None
+    client: API
+    prefetch_batch_size: int | None = None
+    """The checked number of parents to prefetch in one batch.
+
+    The query keeps the size that it checked before its request, so that a
+    change to the model's setting does not alter a query in flight.
+    """
+
+    @classmethod
+    def choose(cls, model: type[JSONObject], api: API | None) -> _Query:
+        """Select an explicit client or the model's registered API."""
+        # A class's api can be assigned after the class is defined, and the
+        # request must not be sent with it.
+        _check_api_attribute(model, UsageError)
+        if api is not None and not isinstance(api, API):
+            raise TypeError(
+                "eazyrest sends requests only through an API, not "
+                f"{type(api).__name__}"
+            )
+        return cls(api, model.api if api is None else api)
 
 
 class APIDescriptor:
@@ -629,7 +657,9 @@ def _query_params(
     kwargs: Mapping[str, Any],
     kind: str = "Query parameter",
     argument: str = "params",
-    reserved: AbstractSet[str] = frozenset({"prefetch", "defaults", "params"}),
+    reserved: AbstractSet[str] = frozenset(
+        {"api", "prefetch", "defaults", "params"}
+    ),
 ) -> dict[str, Any]:
     """Combine two sources of wire arguments, preserving their names."""
     if params is not None:
@@ -1882,7 +1912,16 @@ class JSONObject:
     """Relative URL for this class."""
 
     api: ClassVar[API] = cast(Any, APIDescriptor())
-    """The API associated with this object."""
+    """The API of this object or class, read only.
+
+    An object's own API, from ``api=``, comes first, then the API that
+    ``register_api()`` bound to the nearest class in the MRO. Assigning it
+    would replace what resolves an object's own API. In a class body, that
+    raises ``TypeError``. After the class is defined, the class's next
+    construction, query, or ``create()`` raises ``UsageError`` before sending
+    anything, and so does the next request of an existing object, such as
+    ``save()``, ``delete()``, or a lazy load.
+    """
 
     _pk: ClassVar[JSONProperty]
     """The JSONProperty that is the primary key."""
@@ -2714,12 +2753,14 @@ class JSONObject:
     def create(
         cls: type[Self],
         *,
+        api: API | None = None,
         fields: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Self:
         """Create and return a new remote object.
 
         Args:
+            api: Optional client for the request and the returned object.
             fields: Fields supplied as a mapping of wire names to values.
             **kwargs: Fields submitted as JSON in the ``POST`` request.
 
@@ -2727,7 +2768,7 @@ class JSONObject:
             Newly created object instance.
         """
         _check_inherited_fields(cls)
-        _check_api_attribute(cls, UsageError)
+        query = _Query.choose(cls, api)
         payload = _query_params(fields, kwargs, "Field", "fields", frozenset())
         names = {getattr(cls, field).json_field for field in cls._json_fields}
         sent = {
@@ -2735,13 +2776,17 @@ class JSONObject:
             for name, value in payload.items()
             if name in names
         }
-        resp = cls.api.post(cls.class_url, json=payload)
+        resp = query.client.post(cls.class_url, json=payload)
         # The response identifies the new object. Run the hook before calling
         # its constructor with the returned identity.
         reader = object.__new__(cls)
-        JSONObject.__init__(reader, json={})
+        JSONObject.__init__(reader, json={}, api=query.api)
         result = reader._merged_response(resp, {}, sent)
-        obj = cls(json=result)
+        obj = (
+            cls(json=result)
+            if query.api is None
+            else cls(json=result, api=query.api)
+        )
         obj._json_is_partial = not names.issubset(result)
         return obj
 
@@ -2770,7 +2815,9 @@ class JSONObject:
         return cls.collection_items(resp.json(), **kwargs)
 
     @classmethod
-    def _collection_object(cls, index: int, item: object) -> Self:
+    def _collection_object(
+        cls, index: int, item: object, api: API | None
+    ) -> Self:
         """Construct the model at a position in the collection."""
         if not isinstance(item, Mapping) or not all(
             isinstance(name, str) for name in item
@@ -2779,7 +2826,8 @@ class JSONObject:
                 f"Item [{index}] of {cls.__name__} must be an object "
                 "whose names are all strings"
             )
-        return cls(json=_OwnedJSON(item))
+        payload = _OwnedJSON(item)
+        return cls(json=payload) if api is None else cls(json=payload, api=api)
 
     @classmethod
     def collection_items(cls, payload: Any, **kwargs: Any) -> Iterable[Any]:
@@ -2908,14 +2956,14 @@ class JSONObject:
         cls: type[Self],
         items: Iterable[Any],
         fields: Sequence[str],
-        api: API,
+        query: _Query,
     ) -> PrefetchMap:
         """Bulk-load related objects for a batch of parent JSON items.
 
         Args:
             items: Parent JSON objects to scan for related-object primary keys.
             fields: Model attribute names to prefetch.
-            api: The API that the bulk request goes through.
+            query: The query that prefetches.
         """
         prefetched_related: PrefetchMap = {}
 
@@ -2962,11 +3010,16 @@ class JSONObject:
             keys: set[Any] = set()
             for value in raw_keys.values():
                 keys.add(_related_key(model_type, value))
-            related_objects = model_type.bulk_get_by_pks(keys, api=api)
+            related_objects = model_type.bulk_get_by_pks(
+                keys, api=query.client
+            )
             for obj in related_objects.values():
                 _check_prefetched_class(
                     obj, model_type, "bulk_get_by_pks", cls, field
                 )
+            for obj in related_objects.values():
+                if obj._api_override is query.client:
+                    obj._api_override = query.api
             prefetched_related[field] = {
                 _related_key(model_type, obj.pk): obj
                 for obj in related_objects.values()
@@ -3008,26 +3061,36 @@ class JSONObject:
         cls: type[Self],
         items: Iterable[Any],
         fields: Sequence[str],
-        api: API,
-        batch_size: int | None,
+        query: _Query,
     ) -> Iterator[Self]:
         """Yield prefetched objects lazily in batches.
 
-        The query passes the size it checked before its request, so a change to
-        the model's setting does not alter a query in flight.
+        Args:
+            items: Parent JSON objects returned by a collection query.
+            fields: Model attribute names to prefetch for each batch.
+            query: The query that prefetches.
+
+        Yields:
+            Model instances populated from ``items`` with prefetched related
+            objects attached for the requested fields.
+
+        Raises:
+            ValueError: If any field is not a JSON-backed related-object field.
         """
         iterator = iter(items)
         start = 0
         while True:
-            raw_items = list(itertools.islice(iterator, batch_size))
+            raw_items = list(
+                itertools.islice(iterator, query.prefetch_batch_size)
+            )
             if len(raw_items) == 0:
                 return
 
             parents = [
-                cls._collection_object(index, item)
+                cls._collection_object(index, item, query.api)
                 for index, item in enumerate(raw_items, start)
             ]
-            prefetched_related = cls._apply_prefetch(raw_items, fields, api)
+            prefetched_related = cls._apply_prefetch(raw_items, fields, query)
             start += len(raw_items)
 
             # Related objects inherit their parent's write mode and API. A
@@ -3049,6 +3112,7 @@ class JSONObject:
         url: str | None = None,
         *,
         prefetch: PrefetchFields = None,
+        api: API | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Iterable[Self]:
@@ -3062,6 +3126,9 @@ class JSONObject:
             prefetch: Optional related field name or field names to bulk-load
                 explicitly. Prefetched related objects may be shared by
                 identity across parent objects within the same batch.
+            api: Optional API to send the request with, instead of the API
+                registered for the class. Returned objects keep it as their
+                API, so their later requests use it too.
             params: Query parameters supplied as a mapping of wire names.
             **kwargs: Query string parameters.
 
@@ -3069,19 +3136,20 @@ class JSONObject:
             Iterable of objects built from the response payload.
         """
         _check_inherited_fields(cls)
-        query = _query_params(params, kwargs)
+        parameters = _query_params(params, kwargs)
         if url is None:
             url = cls.class_url
 
-        _check_api_attribute(cls, UsageError)
+        query = _Query.choose(cls, api)
         prefetch_fields = _normalize_prefetch(prefetch)
         for field in prefetch_fields:
             cls._prefetch_info(field)
         batch_size = (
             cls._checked_prefetch_batch_size() if prefetch_fields else None
         )
-        api = cls.api
-        resp = api.get(url, params=query)
+        if prefetch_fields:
+            query = dataclasses.replace(query, prefetch_batch_size=batch_size)
+        resp = query.client.get(url, params=parameters)
         items: object = cls.collection_items_from_response(resp)
         if not _is_collection_value(items):
             raise TypeError(
@@ -3090,15 +3158,18 @@ class JSONObject:
         # Treat an empty prefetch list the same as no prefetch at all.
         if len(prefetch_fields) == 0:
             return (
-                cls._collection_object(index, item)
+                cls._collection_object(index, item, query.api)
                 for index, item in enumerate(items)
             )
 
-        return cls._prefetched_filter(items, prefetch_fields, api, batch_size)
+        return cls._prefetched_filter(items, prefetch_fields, query)
 
     @classmethod
     def all(
-        cls: type[Self], *, prefetch: PrefetchFields = None
+        cls: type[Self],
+        *,
+        prefetch: PrefetchFields = None,
+        api: API | None = None,
     ) -> Iterable[Self]:
         """Return all objects for this resource type.
 
@@ -3106,17 +3177,21 @@ class JSONObject:
             prefetch: Optional related field name or field names to bulk-load
                 explicitly. Prefetched related objects may be shared by
                 identity across parent objects within the same batch.
+            api: Optional API to send the request with, instead of the API
+                registered for the class. Returned objects keep it as their
+                API, so their later requests use it too.
 
         Returns:
             Iterable of all objects.
         """
-        return cls.filter(prefetch=prefetch)
+        return cls.filter(prefetch=prefetch, api=api)
 
     @classmethod
     def get(
         cls: type[Self],
         *,
         prefetch: PrefetchFields = None,
+        api: API | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Self:
@@ -3126,6 +3201,9 @@ class JSONObject:
             prefetch: Optional related field name or field names to bulk-load
                 explicitly. Prefetched related objects may be shared by
                 identity across parent objects within the same batch.
+            api: Optional API to send the request with, instead of the API
+                registered for the class. The returned object keeps it as their
+                API, so their later requests use it too.
             params: Optional query parameters as a mapping, as for
                 ``filter()``.
             **kwargs: Query string parameters.
@@ -3141,6 +3219,8 @@ class JSONObject:
             kwargs["params"] = params
         if prefetch is not None:
             kwargs["prefetch"] = prefetch
+        if api is not None:
+            kwargs["api"] = api
         results = iter(cls.filter(**kwargs))
         first = next(results, None)
         if first is None:
@@ -3154,6 +3234,7 @@ class JSONObject:
         cls: type[Self],
         defaults: Mapping[str, Any] | None = None,
         *,
+        api: API | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> tuple[Self, bool]:
@@ -3167,6 +3248,7 @@ class JSONObject:
 
         Args:
             defaults: Values applied only to the creation payload.
+            api: Optional client for the lookup, creation, and returned object.
             params: Lookup parameters supplied as a mapping of wire names.
             **kwargs: Fields used both for lookup and creation.
 
@@ -3178,7 +3260,7 @@ class JSONObject:
             MultipleObjectsReturned: If lookup matches multiple objects.
         """
         query = _query_params(params, kwargs)
-        results = iter(cls.filter(params=query))
+        results = iter(cls.filter(api=api, params=query))
         obj = next(results, None)
         if obj is not None:
             if next(results, None) is not None:
@@ -3188,5 +3270,5 @@ class JSONObject:
         creation = dict(query)
         if defaults is not None:
             creation.update(defaults)
-        obj = cls.create(fields=creation)
+        obj = cls.create(api=api, fields=creation)
         return obj, True

@@ -686,10 +686,6 @@ with API("https://api.example.com/v1/") as api:
     response = api.get("/users/1")
 ```
 
-Register a client with `Model.register_api(api)`. Subclasses inherit the
-nearest registration. To use a different client for one object, pass `api=` to
-its constructor.
-
 Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
@@ -709,6 +705,25 @@ Supported methods:
 - `patch()`
 - `put()`
 - `delete()`
+
+### API registration
+
+An `API` instance can be bound to a model hierarchy with `register_api()`:
+
+```python
+BaseModel.register_api(api)
+```
+
+Registering the API on a shared base class is the cleanest pattern. The API can
+be overridden per instance by passing `api=` when creating an object, and per
+query by passing `api=` to `filter()`, `all()`, `get()`, `create()`, or
+`get_or_create()`. Objects that a query returns keep its API, so their later
+requests, such as loading or saving, use it too. This suits an application that
+sends requests with different credentials, for example one `API` per user:
+
+```python
+todos = Todo.filter(api=user_api, completed=False)
+```
 
 ## Errors
 
@@ -735,3 +750,10 @@ example by calling `filter()` or `get()` in that thread.
 
 `register_api()` updates a registry shared by the whole process. Register APIs
 during startup, before other threads use the models.
+
+Each `API` wraps one `requests.Session`, and requests does not promise that a
+`Session` is safe to share between threads. Class-level queries such as
+`filter()`, `get()`, and `create()` use the API registered for the class, so
+threads that call them share its session, unless they pass `api=`. An instance
+created with `api=`, or returned by a query that passed it, uses that API
+instead.
