@@ -74,3 +74,24 @@ The `absolute_url` property resolves it against the object's API.
 
 Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
 service that expects an object path such as `/users/1`.
+
+Reading a declared field on the model class returns its descriptor. Reading the
+field on an instance returns the value of that field.
+
+You may give constructor fields in any order. eazyrest sets the primary key
+before assigning a field that may need to load the object.
+
+Collection queries construct model instances as the results are iterated. Use
+`list(Model.filter(...))` to retain the results for indexing or reuse.
+
+`Model.get_or_create(defaults=..., **lookup)` returns a matching object
+unchanged. On a miss, the creation payload combines the lookup fields with the
+values in `defaults`, which take precedence.
+
+Override `object_json(payload)` to extract a single object from an envelope.
+For example, return `payload["item"]` for a response of the form
+`{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
+
+Override `collection_items(payload)` to return the items of a collection
+envelope. Override `collection_items_from_response(resp)` when the items depend
+on headers. Each item must be a mapping with string keys.

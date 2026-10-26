@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import inspect
 import typing
-from collections.abc import Callable, Mapping, MutableSet, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableSet
 from collections.abc import Set as AbstractSet
 from functools import cached_property
 from typing import (
@@ -18,6 +18,8 @@ from typing import (
     overload,
 )
 from urllib.parse import quote
+
+import requests
 
 from ._errors import DoesNotExist, MultipleObjectsReturned, UsageError
 from .api import API
@@ -318,19 +320,29 @@ class JSONProperty:
         # Resolve type using typing.get_type_hints
         return typing.get_type_hints(self.cls)[self.field]
 
-    def __get__(self, obj: JSONObject, objtype: type[JSONObject]) -> Any:
-        """Read a value from the backing JSON and convert it to Python.
+    def __get__(
+        self,
+        obj: JSONObject | None,
+        objtype: type[JSONObject] | None = None,
+    ) -> Any:
+        """Read a value from the backing JSON or return the descriptor.
 
         Args:
-            obj: ``JSONObject`` instance being accessed.
+            obj: ``JSONObject`` instance being accessed, or ``None`` for class
+                access.
             objtype: Owner class.
 
         Returns:
-            Converted Python value for the field.
+            Converted Python value for the field, or the descriptor itself when
+            accessed on the class.
 
         Raises:
-            AttributeError: If the backing JSON does not contain this field.
+            AttributeError: If instance access targets a field missing from the
+                backing JSON.
         """
+        if obj is None:
+            return self
+
         if self.is_primary_key and obj._json is None:
             return getattr(obj, "_pk_value", None)
         elif self.json_field not in obj.json:
@@ -362,7 +374,7 @@ class JSONProperty:
                 resp = obj._request_api().patch(
                     obj.url, json={self.json_field: new_value}
                 )
-                obj._json = resp.json()
+                obj._json = obj._object_from_response(resp.json())
 
 
 class JSONObject:
@@ -378,7 +390,7 @@ class JSONObject:
     api: ClassVar[API] = cast(Any, APIDescriptor())
     """The API associated with this object."""
 
-    _pk: JSONProperty
+    _pk: ClassVar[JSONProperty]
     """The JSONProperty that is the primary key."""
 
     _pk_value: Any | None
@@ -387,12 +399,12 @@ class JSONObject:
     If None, look in JSON
     """
 
-    _pk_json_field: str
+    _pk_json_field: ClassVar[str]
     """The field of the object's JSON representation that holds the primary
     key.
     """
 
-    _json_fields: AbstractSet[str]
+    _json_fields: ClassVar[AbstractSet[str]]
     """All JSON fields."""
 
     _api_override: API | None
@@ -424,9 +436,12 @@ class JSONObject:
         self._api_override = api
         self._json = json
 
-        # Set all attributes passed in as keyword arguments
-        for k, v in kwargs.items():
-            setattr(self, k, v)
+        # Assigning another field may load the object, which needs its key.
+        names = {"pk"}
+        if (primary_key := getattr(type(self), "_pk", None)) is not None:
+            names.add(primary_key.field)
+        for name in sorted(kwargs, key=lambda name: name not in names):
+            setattr(self, name, kwargs[name])
 
     def create_related(self, arg: Any, ty: type[T]) -> T:
         """Create a related object from embedded JSON or a foreign key.
@@ -447,7 +462,7 @@ class JSONObject:
             kwargs = {ty._pk_json_field: arg}  # pylint: disable=protected-access
             return ty(**kwargs)
 
-    def from_json(self, value: Any, ty: type) -> Any:
+    def from_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a raw JSON value to a typed Python value.
 
         Args:
@@ -486,7 +501,7 @@ class JSONObject:
         else:
             return value
 
-    def to_json(self, value: Any, ty: type) -> Any:
+    def to_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
 
         Args:
@@ -583,7 +598,7 @@ class JSONObject:
         Args:
             value: Primary-key value or nested ``JSONObject`` used as key.
         """
-        self._pk = value
+        type(self)._pk.__set__(self, value)
 
     @property
     def url(self) -> str:
@@ -621,23 +636,57 @@ class JSONObject:
             JSON payload representing this object.
 
         Raises:
-            IndexError: If the API returns an empty list for this object.
+            DoesNotExist: If the response is an empty list.
+            MultipleObjectsReturned: If it has more than one object.
+            TypeError: If the extracted value is not a JSON object.
         """
         if self._json is None:
             data = self._request_api().get(self.url).json()
-            # If results are returned as a list, get first result
-            if isinstance(data, list):
-                self._json = data[0]
-            else:
-                self._json = data
-
-            # Have have JSON now, so delete _pk_value
+            self._json = self._object_from_response(data)
             del self._pk_value
 
         return self._json
 
     @classmethod
-    def create(cls, **kwargs: Any) -> Self:
+    def object_json(cls, payload: Any) -> Any:
+        """Extract one object from a decoded response.
+
+        Override this hook to unwrap an envelope. The default also accepts a
+        list containing one item.
+
+        Args:
+            payload: Decoded JSON response.
+
+        Returns:
+            The extracted object.
+
+        Raises:
+            DoesNotExist: If a list contains no items.
+            MultipleObjectsReturned: If a list contains several items.
+        """
+        if isinstance(payload, list):
+            if not payload:
+                raise DoesNotExist(f"{cls.__name__} response is an empty list")
+            if len(payload) > 1:
+                raise MultipleObjectsReturned(
+                    f"{cls.__name__} response has {len(payload)} items"
+                )
+            return payload[0]
+        return payload
+
+    @classmethod
+    def _object_from_response(cls, payload: Any) -> dict[str, Any]:
+        """Return the mapping extracted by the model's single-object hook."""
+        value = cls.object_json(payload)
+        if not isinstance(value, Mapping):
+            raise TypeError(
+                f"{cls.__name__} response is not a JSON object, "
+                f"but a {type(value).__name__}"
+            )
+        return dict(value)
+
+    @classmethod
+    def create(cls: type[Self], **kwargs: Any) -> Self:
         """Create and return a new remote object.
 
         Args:
@@ -648,10 +697,71 @@ class JSONObject:
         """
         _check_api_attribute(cls, UsageError)
         resp = cls.api.post(cls.class_url, json=kwargs)
-        return cls(json=resp.json())
+        return cls(json=cls._object_from_response(resp.json()))
 
     @classmethod
-    def filter(cls, url: str | None = None, **kwargs: Any) -> Sequence[Self]:
+    def collection_items(cls, payload: Any) -> Iterable[Any]:
+        """Return the items of a decoded collection response.
+
+        Args:
+            payload: Decoded JSON response.
+
+        Returns:
+            Items to read as model objects.
+
+        Raises:
+            TypeError: If the payload is not a list.
+        """
+        if not isinstance(payload, list):
+            raise TypeError(
+                f"{cls.__name__}.collection_items() expected a list"
+            )
+        return payload
+
+    @classmethod
+    def collection_items_from_response(
+        cls, resp: requests.Response
+    ) -> Iterable[Any]:
+        """Extract items from the response, including its headers when needed.
+
+        Args:
+            resp: Response to the collection request.
+
+        Returns:
+            The items from the model's decoded-payload hook.
+        """
+        return cls.collection_items(resp.json())
+
+    @classmethod
+    def _collection_objects(cls, items: object) -> Iterable[Self]:
+        """Construct each result after validating it as a JSON object."""
+        if not isinstance(items, Iterable) or isinstance(
+            items, (str, bytes, bytearray, memoryview, Mapping)
+        ):
+            raise TypeError(
+                f"{cls.__name__} hook must return an iterable of items"
+            )
+        return (
+            cls._collection_object(index, item)
+            for index, item in enumerate(items)
+        )
+
+    @classmethod
+    def _collection_object(cls, index: int, item: object) -> Self:
+        """Construct the model at a position in the collection."""
+        if not isinstance(item, Mapping) or not all(
+            isinstance(name, str) for name in item
+        ):
+            raise TypeError(
+                f"Item [{index}] of {cls.__name__} must be an object "
+                "whose names are all strings"
+            )
+        return cls(json=item)
+
+    @classmethod
+    def filter(
+        cls: type[Self], url: str | None = None, **kwargs: Any
+    ) -> Iterable[Self]:
         """Query objects matching request parameters.
 
         Args:
@@ -659,26 +769,27 @@ class JSONObject:
             **kwargs: Query string parameters.
 
         Returns:
-            Sequence of objects built from the response payload.
+            Iterable of objects built from the response payload.
         """
         if url is None:
             url = cls.class_url
 
         _check_api_attribute(cls, UsageError)
         resp = cls.api.get(url, params=kwargs)
-        return [cls(json=json) for json in resp.json()]
+        items = cls.collection_items_from_response(resp)
+        return cls._collection_objects(items)
 
     @classmethod
-    def all(cls) -> Sequence[Self]:
+    def all(cls: type[Self]) -> Iterable[Self]:
         """Return all objects for this resource type.
 
         Returns:
-            Sequence of all objects.
+            Iterable of all objects.
         """
         return cls.filter()
 
     @classmethod
-    def get(cls, **kwargs: Any) -> Self:
+    def get(cls: type[Self], **kwargs: Any) -> Self:
         """Fetch exactly one object matching query parameters.
 
         Args:
@@ -691,19 +802,24 @@ class JSONObject:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
         """
-        results = cls.filter(**kwargs)
-        if len(results) == 0:
+        results = iter(cls.filter(**kwargs))
+        first = next(results, None)
+        if first is None:
             raise DoesNotExist
-        elif len(results) != 1:
+        if next(results, None) is not None:
             raise MultipleObjectsReturned
-        else:
-            return results[0]
+        return first
 
     @classmethod
-    def get_or_create(cls, **kwargs: Any) -> tuple[Self, bool]:
+    def get_or_create(
+        cls: type[Self],
+        defaults: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> tuple[Self, bool]:
         """Get one object by fields or create it if absent.
 
         Args:
+            defaults: Values applied only to the creation payload.
             **kwargs: Fields used both for lookup and creation.
 
         Returns:
@@ -713,17 +829,15 @@ class JSONObject:
         Raises:
             MultipleObjectsReturned: If lookup matches multiple objects.
         """
-        results = cls.filter(**kwargs)
-        if len(results) == 1:
-            obj = results[0]
-
-            # Update fields
-            for key, val in kwargs.items():
-                setattr(obj, key, val)
-
+        results = iter(cls.filter(**kwargs))
+        obj = next(results, None)
+        if obj is not None:
+            if next(results, None) is not None:
+                raise MultipleObjectsReturned
             return obj, False
-        elif len(results) > 1:
-            raise MultipleObjectsReturned
 
-        obj = cls.create(**kwargs)
+        creation = dict(kwargs)
+        if defaults is not None:
+            creation.update(defaults)
+        obj = cls.create(**creation)
         return obj, True

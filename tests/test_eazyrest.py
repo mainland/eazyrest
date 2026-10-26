@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 from http.cookiejar import CookieJar
 from typing import Any, Optional
 
@@ -69,7 +70,7 @@ def test_queries_and_creation(requests_mock: Any) -> None:
     User.register_api(API(ROOT))
     data = {"id": 1, "name": "Ada"}
     requests_mock.get(URL, json=[])
-    assert not User.all()
+    assert list(User.all()) == []
     with pytest.raises(DoesNotExist):
         User.get(id=1)
     requests_mock.post(URL, json=data)
@@ -81,7 +82,7 @@ def test_queries_and_creation(requests_mock: Any) -> None:
     user, created = User.get_or_create(name="Ada")
     assert not created
     assert user.pk == 1
-    assert User.filter(URL)[0].pk == 1
+    assert next(iter(User.filter(URL))).pk == 1
     requests_mock.get(URL, json=[data, data])
     with pytest.raises(MultipleObjectsReturned):
         User.get()
@@ -305,3 +306,190 @@ def test_url_without_api_keeps_trailing_slash() -> None:
         id: int
 
     assert Unbound(id=1).url == "/unbound/1/"
+
+
+def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
+    """Class access finds the descriptor, including on an undecorated child."""
+
+    class Child(User):
+        pass
+
+    assert User.name is vars(User)["name"]
+    assert Child.name is User.name
+    assert User.id is vars(User)["id"]
+    assert Child.id is User.id
+    user = Child(id=1)
+    user.pk = 2
+    assert user.id == 2
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("key", ["id", "pk"])
+def test_keyword_arguments_set_primary_key_first(
+    requests_mock: Any, key: str
+) -> None:
+    """An assignment may precede the field name or the generic key alias."""
+    user_url = ROOT + "users/1/"
+    get = requests_mock.get(user_url, json={"id": 1, "name": "Ada"})
+    patch = requests_mock.patch(user_url, json={"id": 1, "name": "Grace"})
+
+    obj = User(api=API(ROOT), **{"name": "Grace", key: 1})
+
+    assert obj.pk == 1
+    assert get.call_count == patch.call_count == 1
+    assert patch.last_request.json() == {"name": "Grace"}
+
+
+def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
+    """A lazy object's primary key and URL are known without a ``GET``."""
+    user = User(id=1)
+
+    assert user.id == 1
+    assert user.pk == 1
+    assert user.url == "/users/1/"
+    assert requests_mock.call_count == 0
+
+
+def test_filter_returns_iterable_and_preserves_base_path_prefix(
+    requests_mock: Any,
+) -> None:
+    """A query constructs each model only as the caller asks for it."""
+    built: list[int] = []
+
+    class Counted(User):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            built.append(self.pk)
+
+    Counted.register_api(API("https://example.com/v1/"))
+    requests_mock.get(
+        "https://example.com/v1/users/", json=[{"id": 1}, {"id": 2}]
+    )
+    users = iter(Counted.filter())
+    assert built == []
+    assert next(users).id == 1
+    assert built == [1]
+    assert [user.id for user in users] == [2]
+    assert built == [1, 2]
+
+
+def test_get_or_create_returns_existing_object_without_patch(
+    requests_mock: Any,
+) -> None:
+    """A lookup hit keeps the server values even when they differ."""
+    User.register_api(API(ROOT))
+    lookup = requests_mock.get(URL, json=[{"id": 1, "name": "kept"}])
+    obj, created = User.get_or_create(name="lookup", defaults={"name": "new"})
+    assert not created
+    assert obj.name == "kept"
+    assert lookup.call_count == requests_mock.call_count == 1
+
+    requests_mock.get(URL, json=[])
+    post = requests_mock.post(URL, json={"id": 2, "name": "new"})
+    _, created = User.get_or_create(name="lookup", defaults={"name": "new"})
+    assert created
+    assert post.last_request.json() == {"name": "new"}
+
+
+def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
+    """Detail loads, creation and updates read the model's envelope."""
+
+    class Wrapped(User):
+        @classmethod
+        def object_json(cls, payload: Any) -> Any:
+            return super().object_json(payload["item"])
+
+    Wrapped.register_api(API(ROOT))
+    requests_mock.post(URL, json={"item": [{"id": 1, "name": "Ada"}]})
+    requests_mock.get(URL + "1/", json={"item": {"id": 1, "name": "Ada"}})
+    requests_mock.patch(URL + "1/", json={"item": {"id": 1, "name": "Grace"}})
+    assert Wrapped.create(name="Ada").name == "Ada"
+    obj = Wrapped(id=1)
+    assert obj.name == "Ada"
+    obj.name = "Grace"
+    assert obj.name == "Grace"
+
+
+@pytest.mark.parametrize("body", [None, 3, "x", [3]])
+def test_create_and_load_reject_response_without_object(
+    requests_mock: Any, body: Any
+) -> None:
+    """Invalid response bodies do not become the object's state."""
+    User.register_api(API(ROOT))
+    requests_mock.post(URL, text=json.dumps(body))
+    requests_mock.get(URL + "1/", text=json.dumps(body))
+    requests_mock.patch(URL + "1/", text=json.dumps(body))
+    with pytest.raises(TypeError, match="is not a JSON object"):
+        User.create(name="Ada")
+    with pytest.raises(TypeError, match="is not a JSON object"):
+        _ = User(id=1).name
+    obj = User(json={"id": 1, "name": "Ada"})
+    with pytest.raises(TypeError, match="is not a JSON object"):
+        obj.name = "Grace"
+    assert obj.name == "Ada"
+
+
+def test_single_object_list_requires_one_item() -> None:
+    """The default hook treats a singleton list as one result."""
+    assert User.object_json([{"id": 1}]) == {"id": 1}
+    with pytest.raises(DoesNotExist):
+        User.object_json([])
+    with pytest.raises(MultipleObjectsReturned):
+        User.object_json([{}, {}])
+
+
+def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
+    """An envelope can be selected using a response header."""
+
+    class Wrapped(User):
+        @classmethod
+        def collection_items_from_response(
+            cls, resp: requests.Response
+        ) -> list[Any]:
+            return list(resp.json()[resp.headers["Items"]])
+
+    Wrapped.register_api(API(ROOT))
+    requests_mock.get(
+        URL, headers={"Items": "rows"}, json={"rows": [{"id": 2}]}
+    )
+    assert [u.pk for u in Wrapped.all()] == [2]
+
+
+def test_an_item_after_a_good_one_is_refused_at_its_own_position(
+    requests_mock: Any,
+) -> None:
+    """A later malformed item leaves the earlier result available."""
+
+    class Wrapped(User):
+        @classmethod
+        def collection_items(cls, payload: Any) -> Any:
+            return iter([payload["first"], {1: "invalid"}])
+
+    Wrapped.register_api(API(ROOT))
+    requests_mock.get(URL, json={"first": {"id": 1}})
+    results = iter(Wrapped.filter())
+    assert next(results).id == 1
+    with pytest.raises(TypeError, match=r"Item \[1\].*names are all strings"):
+        next(results)
+
+
+@pytest.mark.parametrize(
+    "value", ["", b"", bytearray(), memoryview(b""), {}, 3]
+)
+def test_collection_hook_requires_items(
+    requests_mock: Any, value: Any
+) -> None:
+    """Empty byte-like values, mappings and scalars are refused too."""
+
+    class Wrapped(User):
+        @classmethod
+        def collection_items(cls, payload: Any) -> Any:
+            return value
+
+    Wrapped.register_api(API(ROOT))
+    requests_mock.get(URL, json={})
+    with pytest.raises(TypeError, match="iterable of items"):
+        list(Wrapped.filter())
+    User.register_api(API(ROOT))
+    with pytest.raises(TypeError, match="expected a list"):
+        list(User.filter())
