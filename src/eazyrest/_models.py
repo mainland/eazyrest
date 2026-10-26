@@ -3065,7 +3065,16 @@ class JSONObject:
     @classmethod
     def _object_from_response(cls, resp: requests.Response) -> dict[str, Any]:
         """Return the mapping extracted by the model's single-object hook."""
-        value = cls.object_json(_response_json(resp))
+        payload = _response_json(resp)
+        try:
+            value = cls.object_json(payload)
+        except (DoesNotExist, MultipleObjectsReturned) as err:
+            if not isinstance(payload, list):
+                raise
+            raise ResponseShapeError(
+                f"The response for {cls.__name__} is not one object: {err}",
+                response=resp,
+            ) from err
         if not isinstance(value, Mapping):
             raise ResponseShapeError(
                 f"{cls.__name__} response is not a JSON object, "
@@ -3233,12 +3242,17 @@ class JSONObject:
         resp = query.client.post(
             cls.class_url, **cls._write_body(payload, files), **options
         )
-        result = reader._merged_response(resp, {}, sent)
-        obj = (
-            cls(json=result)
-            if query.api is None
-            else cls(json=result, api=query.api)
-        )
+        try:
+            result = reader._merged_response(resp, {}, sent)
+            obj = (
+                cls(json=result)
+                if query.api is None
+                else cls(json=result, api=query.api)
+            )
+        except ResponseShapeError as err:
+            if err.response is None:
+                err.response = resp
+            raise
         obj._json_is_partial = not names.issubset(result)
         return obj
 
