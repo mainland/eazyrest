@@ -133,3 +133,21 @@ def test_a_404_in_an_override_is_not_found(
     finally:
         ACTION[0] = lambda: None
     assert isinstance(caught.value, APIError)
+
+
+@pytest.mark.parametrize("write", WRITES.values(), ids=WRITES.keys())
+def test_a_list_response_still_raises_response_shape_error(
+    write: Callable[[], Any],
+) -> None:
+    """The default hook turns a list of two into an error about the write."""
+    with requests_mock.Mocker() as mocker:
+        mock(mocker)
+        body = [{"id": 1}, {"id": 1}]
+        mocker.patch("https://merge.example/probing/1/", json=body)
+        mocker.put("https://merge.example/probing/1/", json=body)
+        mocker.post("https://merge.example/probing/", json=body)
+        with pytest.raises(ResponseShapeError) as caught:
+            write()
+    assert caught.value.response is not None
+    assert caught.value.response.json() == body
+    assert "not one object" in str(caught.value)

@@ -13,7 +13,9 @@ the hook. `cls.api` continues to return the registered API.
 - Catch `APIError` for a failed request and read its JSON body from `data`. A
   404 raises `NotFound`, which also derives from `DoesNotExist`. Override
   `API.raise_for_response()` to translate failures. Model responses that hold
-  malformed JSON raise `ResponseShapeError`.
+  malformed JSON raise `ResponseShapeError`. A detail load or write also raises
+  it for an empty list or a list of several objects. Inspect the refused
+  response through the exception's `response` attribute.
 - Pass `files=` to `save()` for a multipart PATCH or PUT. A pending file upload
   sends a request even when no field has changed.
 - Pass `files=` to `create()` for a multipart POST. To send an ordinary field

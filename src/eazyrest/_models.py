@@ -3922,13 +3922,17 @@ class JSONObject:
 
     @classmethod
     def object_json(cls, payload: Any, **kwargs: Any) -> Any:
-        """Extract one object from a decoded response.
+        """Return the JSON object contained in a single-object response.
 
-        Override this hook to unwrap an envelope. The default also accepts a
-        list containing one item. The object keeps a copy of an override's
-        result, as of ``merge_response()``'s, so the hook may keep what it
-        returns and change it for a later response. A model object in an
-        override's result raises ``TypeError`` before the object changes.
+        Subclasses can override this hook when an API wraps single-object
+        responses in an envelope. The default reads a list of one object as
+        that object. A write or a load whose response is an empty list or a
+        list of several objects, which this hook does not unwrap, raises
+        ``ResponseShapeError``, with the response, rather than the errors
+        below. The object keeps a copy of an override's result, as of
+        ``merge_response()``'s, so the hook may keep what it returns and change
+        it for a later response. A model object in an override's result raises
+        ``TypeError`` before the object changes.
 
         Args:
             payload: Decoded JSON payload returned by the object endpoint.
@@ -3961,7 +3965,16 @@ class JSONObject:
     @classmethod
     def _object_from_response(cls, resp: requests.Response) -> dict[str, Any]:
         """Return the mapping extracted by the model's single-object hook."""
-        value = cls.object_json(_response_json(resp))
+        payload = _response_json(resp)
+        try:
+            value = cls.object_json(payload)
+        except (DoesNotExist, MultipleObjectsReturned) as err:
+            if not isinstance(payload, list):
+                raise
+            raise ResponseShapeError(
+                f"The response for {cls.__name__} is not one object: {err}",
+                response=resp,
+            ) from err
         if not isinstance(value, Mapping):
             raise ResponseShapeError(
                 f"{cls.__name__} response is not a JSON object, "

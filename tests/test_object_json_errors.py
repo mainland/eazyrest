@@ -1,4 +1,11 @@
-"""An error of an ``object_json()`` override reaches the caller as it is."""
+"""An error of an ``object_json()`` override reaches the caller as it is.
+
+The default hook raises ``DoesNotExist`` and ``MultipleObjectsReturned`` for a
+list, which is no object, and a write or a load reads that as a response of the
+wrong shape. An override that sends a request or looks an object up raises its
+own errors for a payload that is no list, and those are not the response's
+shape.
+"""
 
 from __future__ import annotations
 

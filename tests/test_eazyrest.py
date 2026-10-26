@@ -38,6 +38,7 @@ from eazyrest import (
     JSONObject,
     MultipleObjectsReturned,
     PrefetchNotSupported,
+    ResponseShapeError,
     UsageError,
     WriteMode,
     json_object,
@@ -604,6 +605,37 @@ class NoBulkTodo(JSONObject):
 
 
 NoBulkTodo.register_api(Todo.api)
+
+
+def test_a_load_answered_with_an_empty_list_raises_a_shape_error(
+    requests_mock: Any,
+) -> None:
+    """An empty list is not the object that a load reads."""
+    User.register_api(API(ROOT))
+    requests_mock.get(URL + "1/", json=[])
+
+    user = User(id=1)
+
+    with pytest.raises(ResponseShapeError) as caught:
+        _ = user.json
+    assert caught.value.response is not None
+    assert caught.value.response.json() == []
+
+
+def test_a_load_answered_with_a_list_of_several_objects_raises(
+    requests_mock: Any,
+) -> None:
+    """Only a singleton list holds one object."""
+    User.register_api(API(ROOT))
+    requests_mock.get(
+        URL + "1/",
+        json=[{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}],
+    )
+
+    with pytest.raises(ResponseShapeError) as caught:
+        _ = User(id=1).name
+    assert caught.value.response is not None
+    assert len(caught.value.response.json()) == 2
 
 
 def test_filter_returns_iterable_and_preserves_base_path_prefix(
@@ -3879,15 +3911,6 @@ def test_create_and_load_reject_response_without_object(
     with pytest.raises(TypeError, match="is not a JSON object"):
         obj.name = "Grace"
     assert obj.name == "Ada"
-
-
-def test_single_object_list_requires_one_item() -> None:
-    """The default hook treats a singleton list as one result."""
-    assert User.object_json([{"id": 1}]) == {"id": 1}
-    with pytest.raises(DoesNotExist):
-        User.object_json([])
-    with pytest.raises(MultipleObjectsReturned):
-        User.object_json([{}, {}])
 
 
 def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
