@@ -60,6 +60,15 @@ class APIError(EazyrestError, requests.HTTPError):
         self.data = data
 
 
+class NotFound(APIError, DoesNotExist):
+    """Raised for a response with status 404.
+
+    It is also ``DoesNotExist``, so ``except DoesNotExist`` catches an object
+    that a lazy load finds deleted, as it catches a lookup that matches
+    nothing.
+    """
+
+
 class RedirectError(EazyrestError, requests.HTTPError):
     """A write returned a 3xx response, available as ``response``."""
 
@@ -95,8 +104,9 @@ def _api_error(resp: requests.Response) -> APIError:
         resp: Failed response.
 
     Returns:
-        ``APIError``, with the body's JSON, if any, as ``data``. The message
-        holds the status, the reason phrase, and the request.
+        ``NotFound`` for a 404 and ``APIError`` otherwise, with the body's
+        JSON, if any, as ``data``. The message holds the status, the reason
+        phrase, and the request.
     """
     data: object = None
     if resp.content:
@@ -116,4 +126,5 @@ def _api_error(resp: requests.Response) -> APIError:
         shown = [repr(name) for name in names]
         if shown:
             message += f" (body names {', '.join(shown)})"
-    return APIError(message, response=resp, data=data)
+    error_type = NotFound if resp.status_code == 404 else APIError
+    return error_type(message, response=resp, data=data)

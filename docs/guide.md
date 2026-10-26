@@ -919,10 +919,11 @@ todos = Todo.filter(api=user_api, completed=False)
 
 ## HTTP errors
 
-The API raises `APIError` for a 4xx or 5xx response, which derives from
-`requests.HTTPError`. Read the original response from `error.response` and its
-parsed JSON body from `error.data`. A non-JSON error body leaves `data` as
-`None`.
+The API raises `NotFound` for a 404 and `APIError` for other 4xx or 5xx
+responses. Both derive from `requests.HTTPError`. A lazy load that receives a
+404 can also be caught with `DoesNotExist`. Read the original response from
+`error.response` and its parsed JSON body from `error.data`. A non-JSON error
+body leaves `data` as `None`.
 
 The message gives the request method, status and reason phrase. For a JSON
 object it lists its member names, excluding `detail`.

@@ -14,9 +14,27 @@ from eazyrest import (
     DoesNotExist,
     EazyrestError,
     JSONObject,
+    NotFound,
     UsageError,
     json_object,
 )
+
+
+class ErrorBase(JSONObject):
+    """Base class for the models of these tests."""
+
+
+ErrorBase.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class Note(ErrorBase):
+    """Model whose responses these tests break."""
+
+    class_url = "/notes/"
+
+    id: int
+    text: str
 
 
 def test_model_without_api_is_a_usage_error() -> None:
@@ -79,6 +97,34 @@ def test_failed_request_raises_api_error_with_its_body(
         assert "body names" not in message
     else:
         assert message.endswith(f"(body names {names})")
+
+
+def test_deleted_object_raises_not_found(requests_mock: Any) -> None:
+    """A 404 on a lazy load is ``NotFound``, a ``DoesNotExist``."""
+    requests_mock.get(
+        "https://example.com/v1/notes/7/",
+        status_code=404,
+        json={"detail": "Not found."},
+    )
+
+    with pytest.raises(DoesNotExist) as info:
+        _ = Note(id=7).text
+
+    assert isinstance(info.value, NotFound)
+    assert isinstance(info.value, requests.HTTPError)
+    assert info.value.data == {"detail": "Not found."}
+
+
+def test_server_error_is_an_api_error(requests_mock: Any) -> None:
+    """A 5xx status raises ``APIError`` but not ``NotFound``."""
+    api = API("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/x", status_code=503)
+
+    with pytest.raises(APIError, match=r"^503 Server Error") as info:
+        api.get("/x")
+
+    assert not isinstance(info.value, NotFound)
+    assert info.value.data is None
 
 
 @pytest.mark.parametrize(
