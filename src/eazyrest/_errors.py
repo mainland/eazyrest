@@ -29,8 +29,9 @@ class PrefetchNotSupported(EazyrestError):
 class APIError(EazyrestError, requests.HTTPError):
     """Raised for a response whose status reports a failed request.
 
-    A failed request raises it in place of requests' ``HTTPError``, which it
-    also is. The ``response`` attribute holds the response.
+    ``API.raise_for_response()`` raises it, or ``NotFound`` for a 404, in
+    place of requests' ``HTTPError``, which it also is. The ``response``
+    attribute holds the response.
 
     The message names the method and status, and the members of a JSON
     object body other than ``detail``, such as the fields that a Django REST

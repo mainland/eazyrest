@@ -928,6 +928,48 @@ body leaves `data` as `None`.
 The message gives the request method, status and reason phrase. For a JSON
 object it lists its member names, excluding `detail`.
 
+For exception types of your own, override `API.raise_for_response()`, and raise
+subclasses of `APIError`, and of `NotFound` for a 404, so that
+`except APIError` and `except DoesNotExist` still catch them. Calling
+`super().raise_for_response()` first keeps eazyrest's message, which does not
+quote the body, and its parsed `data`:
+
+```python
+from eazyrest import API, APIError, NotFound
+
+
+class DRFAPIError(APIError):
+    @property
+    def detail(self):
+        if isinstance(self.data, dict):
+            return self.data.get("detail")
+        return None
+
+    @property
+    def field_errors(self):
+        if isinstance(self.data, dict):
+            return {
+                name: messages
+                for name, messages in self.data.items()
+                if name != "detail"
+            }
+        return {}
+
+
+class DRFNotFound(DRFAPIError, NotFound):
+    pass
+
+
+class DRFAPI(API):
+    def raise_for_response(self, resp, **kwargs):
+        try:
+            super().raise_for_response(resp, **kwargs)
+        except NotFound as err:
+            raise DRFNotFound(str(err), response=resp, data=err.data) from None
+        except APIError as err:
+            raise DRFAPIError(str(err), response=resp, data=err.data) from None
+```
+
 ## Errors
 
 eazyrest raises a subclass of `EazyrestError` for each condition in the list

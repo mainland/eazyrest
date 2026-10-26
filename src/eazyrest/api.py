@@ -487,9 +487,37 @@ class API:
         Raises:
             requests.HTTPError: If the response status indicates failure.
         """
-        if _is_failure(resp.status_code):
-            raise _api_error(resp)
+        if not _is_failure(resp.status_code):
+            return resp
+
+        self.raise_for_response(resp)
         return resp
+
+    def raise_for_response(
+        self, resp: requests.Response, **kwargs: Any
+    ) -> None:
+        """Raise an exception if ``resp`` represents a failed request.
+
+        The default raises ``NotFound`` for a 404 and ``APIError`` for any
+        other failure. Both are ``requests.HTTPError``, and they hold the
+        response's JSON body as ``data``. Subclasses can override this hook to
+        translate API-specific error payloads into exception types of their
+        own. An override should raise a subclass of ``APIError``, and of
+        ``NotFound`` for a 404, because eazyrest relies on ``NotFound`` being
+        ``DoesNotExist`` when it loads an object that the server deleted, and
+        callers catch ``APIError``.
+
+        Args:
+            resp: Response object to validate.
+            **kwargs: Context a later release may pass.
+
+        Raises:
+            NotFound: If the response status is 404.
+            APIError: If the response status indicates another failure.
+        """
+        if not _is_failure(resp.status_code):
+            return
+        raise _api_error(resp)
 
     def resolve_url(self, uri: str) -> str:
         """Resolve a text or UTF-8 byte URI against the API base path.
@@ -552,6 +580,8 @@ class API:
             Validated HTTP response.
 
         Raises:
+            requests.HTTPError: If ``raise_for_response()`` raises it for the
+                response.
             TypeError: If ``headers`` or ``hooks`` in ``kwargs`` is no mapping.
                 The request is not sent.
         """
@@ -600,6 +630,8 @@ class API:
             Validated HTTP response.
 
         Raises:
+            APIError: If the status reports a failure, or ``NotFound`` for a
+                404, as ``raise_for_response()`` raises them.
             requests.RequestException: If the request fails to send, as
                 ``requests.ConnectionError`` does.
         """
@@ -617,6 +649,7 @@ class API:
             Validated HTTP response.
 
         Raises:
+            APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
         """
         return self._send("POST", self.session.post, uri, *args, **kwargs)
@@ -635,6 +668,7 @@ class API:
             Validated HTTP response.
 
         Raises:
+            APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
         """
         return self._send("PATCH", self.session.patch, uri, *args, **kwargs)
@@ -651,6 +685,7 @@ class API:
             Validated HTTP response.
 
         Raises:
+            APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
         """
         return self._send("PUT", self.session.put, uri, *args, **kwargs)
@@ -669,6 +704,7 @@ class API:
             Validated HTTP response.
 
         Raises:
+            APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
         """
         return self._send("DELETE", self.session.delete, uri, *args, **kwargs)

@@ -11,7 +11,8 @@ Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
 - Catch `APIError` for a failed request and read its JSON body from `data`. A
-  404 raises `NotFound`, which also derives from `DoesNotExist`.
+  404 raises `NotFound`, which also derives from `DoesNotExist`. Override
+  `API.raise_for_response()` to translate failures.
 - Pass `files=` to `save()` for a multipart PATCH or PUT. A pending file upload
   sends a request even when no field has changed.
 - Pass `files=` to `create()` for a multipart POST. To send an ordinary field
