@@ -941,7 +941,9 @@ and the reason phrase are limited to forty characters before escaping. A model
 read or write that receives malformed JSON raises `ResponseShapeError`. A
 detail response can hold an object or a list containing one object. An empty
 list or a list containing several objects raises `ResponseShapeError` with the
-response attached. A failed save keeps its pending updates.
+response attached. A failed save keeps its pending updates. If a creation hook
+raises `ResponseShapeError` without a response, `create()` attaches the POST
+response so the caller can inspect what the server created.
 
 For exception types of your own, override `API.raise_for_response()`, and raise
 subclasses of `APIError`, and of `NotFound` for a 404, so that

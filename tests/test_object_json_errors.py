@@ -99,3 +99,24 @@ def test_a_list_that_the_default_hook_refuses_is_a_shape_error(
         with pytest.raises(ResponseShapeError) as info:
             ENTRY_POINTS[entry]()
     assert info.value.response is not None
+
+
+def test_a_hooks_own_shape_error_during_create_holds_the_response() -> None:
+    """The response identifies a resource that the server may have created."""
+
+    @json_object
+    class Wrapped(JSONObject):
+        class_url = "/wrapped/"
+        id: int
+
+        @classmethod
+        def object_json(cls, payload: Any, **kwargs: Any) -> Any:
+            raise ResponseShapeError("The envelope holds no result")
+
+    Wrapped.register_api(api)
+    with requests_mock.Mocker() as mocker:
+        mocker.post(BASE + "wrapped/", json={"status": "ok"})
+        with pytest.raises(ResponseShapeError) as caught:
+            Wrapped.create()
+    assert caught.value.response is not None
+    assert caught.value.response.json() == {"status": "ok"}

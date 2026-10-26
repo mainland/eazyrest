@@ -3845,12 +3845,17 @@ class JSONObject:
         resp = query.client.post(
             cls.class_url, **cls._write_body(payload, files), **options
         )
-        result = reader._merged_response(resp, {}, sent)
-        obj = (
-            cls(json=result)
-            if query.api is None
-            else cls(json=result, api=query.api)
-        )
+        try:
+            result = reader._merged_response(resp, {}, sent)
+            obj = (
+                cls(json=result)
+                if query.api is None
+                else cls(json=result, api=query.api)
+            )
+        except ResponseShapeError as err:
+            if err.response is None:
+                err.response = resp
+            raise
         obj._json_is_partial = not json_keys.issubset(result)
         return obj
 
