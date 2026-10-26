@@ -63,3 +63,14 @@ with API("https://api.example.com/v1/") as api:
 Register a client with `Model.register_api(api)`. Subclasses inherit the
 nearest registration. To use a different client for one object, pass `api=` to
 its constructor.
+
+Request paths are relative to the base URL's path, including paths that start
+with a slash. For example, a client based at `https://example.com/v1/` requests
+`/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
+different host. `api.resolve_url(uri)` returns the resolved URL as text.
+
+The `url` property appends the percent-encoded primary key as one path segment.
+The `absolute_url` property resolves it against the object's API.
+
+Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
+service that expects an object path such as `/users/1`.
