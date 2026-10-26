@@ -384,6 +384,56 @@ def test_query_next_link_resolves_against_page_url(
     assert items == [{"id": 1}, {"id": 2}, {"id": 3}]
 
 
+def test_next_link_after_redirect_resolves_against_final_url(
+    requests_mock: Any,
+) -> None:
+    """A redirected page's links are relative to the URL it moved to."""
+    api = API("https://example.com/v1/")
+    responses: list[str] = []
+
+    def record_response(resp: requests.Response, **kwargs: Any) -> None:
+        """Record the responses seen by the existing session hook.
+
+        Args:
+            resp: Response that the session received.
+            kwargs: Other arguments that Requests passes to response hooks,
+                which are ignored.
+        """
+        responses.append(resp.url)
+
+    api.session.hooks["response"].append(record_response)
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        status_code=301,
+        headers={"Location": "https://example.com/v2/items/?page=2"},
+    )
+    requests_mock.get(
+        "https://example.com/v2/items/?page=2",
+        json={"next": "?page=3", "results": [{"id": 2}]},
+    )
+    requests_mock.get(
+        "https://example.com/v2/items/?page=3",
+        json={"next": None, "results": [{"id": 3}]},
+    )
+
+    items = list(
+        follow_next_links(
+            api,
+            {
+                "next": "https://example.com/v1/items/?page=2",
+                "results": [{"id": 1}],
+            },
+        )
+    )
+
+    assert items == [{"id": 1}, {"id": 2}, {"id": 3}]
+    assert responses == [
+        "https://example.com/v1/items/?page=2",
+        "https://example.com/v2/items/?page=2",
+        "https://example.com/v2/items/?page=3",
+    ]
+
+
 def test_first_page_links_resolve_against_base_url_by_default(
     requests_mock: Any,
 ) -> None:

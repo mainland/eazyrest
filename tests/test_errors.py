@@ -167,6 +167,22 @@ def test_a_response_shape_error_pickles_with_its_response(
     assert copy.response.text == "not json"
 
 
+def test_page_cycle_is_a_pagination_error(requests_mock: Any) -> None:
+    """A next link to a page already read raises ``PaginationError``."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/notes/?page=2",
+        json={"next": "/v1/notes/?page=2", "results": []},
+    )
+
+    with pytest.raises(PaginationError, match="already read"):
+        list(
+            follow_next_links(
+                api, {"next": "/v1/notes/?page=2", "results": []}
+            )
+        )
+
+
 def test_model_without_api_is_a_usage_error() -> None:
     """Using a model whose class has no registered API raises."""
 

@@ -202,7 +202,7 @@ the hook. `cls.api` continues to return the registered API.
 - `filter()` follows the next links of a Django REST Framework page, a
   `results` list with a `next` link, by default, where `v1.0.0a5` raised
   `ResponseShapeError`. It requests the next page only when iteration reaches
-  it. A relative next link is resolved against the URL of the first page, as a
+  it. A relative next link is resolved against the page that holds it, as a
   browser resolves a link. A next link must have the origin of the API's base
   URL, as must every redirect of a page request, so that the session's headers
   and credentials do not reach another server. A link to a page that was

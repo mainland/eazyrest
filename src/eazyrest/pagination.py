@@ -246,10 +246,10 @@ def follow_next_links(
     have been consumed. A next-page URL that names a page already read raises
     ``PaginationError``, because following it would never end.
 
-    A next-page URL is resolved against the URL of the first page, as RFC 3986
-    resolves a relative reference. An absolute URL is used as is, a path such
-    as ``/v1/items/?page=2`` keeps only the page's origin, and a query such as
-    ``?page=2`` keeps the page's path.
+    A next-page URL is resolved against the URL of the page that holds it, as
+    RFC 3986 resolves a relative reference. An absolute URL is used as is, a
+    path such as ``/v1/items/?page=2`` keeps only the page's origin, and a
+    query such as ``?page=2`` keeps the page's path.
 
     A next-page URL and every redirect destination must have the same scheme,
     host, and port as the API's base URL, and no other origin is allowed, not
@@ -273,7 +273,9 @@ def follow_next_links(
         api: Client used to request the next pages.
         payload: Decoded JSON payload of the first response.
         url: URL of the first response, resolved against the API's base URL. If
-            omitted, links are resolved against the base URL itself.
+            omitted, links in the first page are resolved against the base URL
+            itself. Later pages are resolved against the URLs they were fetched
+            from.
         results_key: Member of a page that holds the page's items.
         next_key: Member of a page that holds the next page's URL.
 
@@ -321,6 +323,8 @@ def follow_next_links(
                 return
 
             resp = reader.read(next_url)
+            # After a redirect, a page's links are relative to its final URL.
+            page_url = resp.url
             page = api.json(resp)
 
     return Results(items(), count)
