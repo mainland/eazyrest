@@ -18,16 +18,9 @@ from typing import (
     overload,
 )
 
+from ._errors import DoesNotExist, MultipleObjectsReturned
 from .api import API
 from .dateparse import parse_duration
-
-
-class DoesNotExist(Exception):
-    """Raised when no object matches a query that expects one result."""
-
-
-class MultipleObjectsReturned(Exception):
-    """Raised when a query expected one object but got multiple results."""
 
 
 #
