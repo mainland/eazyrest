@@ -797,6 +797,7 @@ the hook. `cls.api` continues to return the registered API.
   `TypeError`, when the class is defined or, for a class defined later, when
   the field is first used. Declare nested JSON without a key as a `TypedDict`
   or a dataclass.
+- A `repr()` that shows the class and primary key without loading the object.
 - Named type aliases, including `typing_extensions.TypeAliasType` and the
   `type` statement.
 - `json_schema()`, the JSON schema of what a model reads or writes.

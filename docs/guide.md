@@ -178,6 +178,10 @@ there.
 Reading a declared field on the model class returns its descriptor. Reading the
 field on an instance returns the value of that field.
 
+`repr()` shows an object's class and primary key, as in `<User id=1>`, without
+loading it. The key is shown as it is sent, so a `UUID` key shows its lowercase
+hyphenated text.
+
 An object constructed with `json=` copies the mapping's entries. Later edits to
 a nested dict or list stay with the caller. The copy preserves shared
 references within the entries. Other Python values use their own

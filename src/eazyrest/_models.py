@@ -7056,6 +7056,28 @@ class JSONObject:
         """
         self._refuse_copy()
 
+    def __repr__(self) -> str:
+        """Return the class and primary key without sending a request.
+
+        The key is shown as its JSON value, whether or not the object has
+        loaded, as in ``<User id=1>``: the ``int`` or the text that is sent for
+        it, so a ``UUID`` key shows its lowercase hyphenated text. The object
+        that ``merge_response()`` reads during ``create()`` has no key yet and
+        shows ``...``.
+
+        Returns:
+            The class name and primary key in angle brackets, or the class name
+            alone, as in ``<User>``, if the class has no primary key.
+        """
+        name = type(self).__name__
+        pk_property: JSONProperty | None = getattr(type(self), "_pk", None)
+        if pk_property is None:
+            return f"<{name}>"
+        key = self._wire_key
+        if key is _BEFORE_CREATION:
+            return f"<{name} {pk_property.field}=...>"
+        return f"<{name} {pk_property.field}={key!r}>"
+
     @property
     def _key(self) -> Any:
         """Return the wire scalar of the object's primary key.
