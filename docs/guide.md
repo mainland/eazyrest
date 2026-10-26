@@ -71,3 +71,6 @@ different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
 The `url` property appends the percent-encoded primary key as one path segment.
 The `absolute_url` property resolves it against the object's API.
+
+Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
+service that expects an object path such as `/users/1`.

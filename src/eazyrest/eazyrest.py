@@ -590,7 +590,7 @@ class JSONObject:
         """Return the resource URL for this object.
 
         Returns:
-            Relative URL for this object, always ending with ``/``.
+            Resource URL, ending in ``/`` unless the API omits it.
         """
         _check_api_attribute(type(self), UsageError)
         pk = self.pk
@@ -602,7 +602,11 @@ class JSONObject:
             )
         url = f"{self.class_url.rstrip('/')}/{quote(text, safe='')}"
 
-        return url + "/"
+        try:
+            trailing_slash = self.api.trailing_slash
+        except UsageError:
+            trailing_slash = True
+        return url + "/" if trailing_slash else url
 
     @property
     def absolute_url(self) -> str:

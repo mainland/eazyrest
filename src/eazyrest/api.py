@@ -31,6 +31,9 @@ class API:
     paths against ``base_url`` while applying a default timeout.
     """
 
+    trailing_slash: bool = True
+    """Whether object URLs end with a slash, as in ``/users/1/``."""
+
     base_url: str
     """Base API URL."""
 
