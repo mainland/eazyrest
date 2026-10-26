@@ -219,6 +219,26 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
         raise FieldConversionError(model, field, err) from err
 
 
+def _describe_lookup(model: type, params: Mapping[str, Any]) -> str:
+    """Describe a lookup for an error message, as in ``Todo matching title``.
+
+    The description names the parameters but not their values, which may be
+    secrets such as a password or a token.
+
+    Args:
+        model: Model class the lookup is for.
+        params: Lookup parameters, by name.
+
+    Returns:
+        The model's name, followed by the parameter names, or the model's name
+        alone if there are no parameters.
+    """
+    if not params:
+        return model.__name__
+
+    return f"{model.__name__} matching {', '.join(params)}"
+
+
 PrefetchMap = dict[str, Mapping[Any, "JSONObject"]]
 """Prefetched related objects, by field name and then by canonical key.
 
@@ -1301,6 +1321,30 @@ class _FieldType:
 
 
 T = TypeVar("T", bound="JSONObject")
+
+
+def _sole_lookup_match(
+    results: Iterator[T], model: type, params: Mapping[str, Any]
+) -> T | None:
+    """Return a lookup's match, if any, and refuse multiple matches.
+
+    Args:
+        results: Results to read.
+        model: Model being looked up.
+        params: Parameters of the lookup, by name.
+
+    Returns:
+        The single match or ``None`` if the lookup found none.
+
+    Raises:
+        MultipleObjectsReturned: If there is a second match.
+    """
+    first = next(results, None)
+    if first is not None and next(results, None) is not None:
+        raise MultipleObjectsReturned(
+            f"More than one {_describe_lookup(model, params)} exists"
+        )
+    return first
 
 
 def _declared_fields(
@@ -4262,20 +4306,16 @@ class JSONObject:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
         """
-        if params is not None:
-            kwargs["params"] = params
-        if prefetch is not None:
-            kwargs["prefetch"] = prefetch
-        if api is not None:
-            kwargs["api"] = api
-        if request_options is not None:
-            kwargs["request_options"] = request_options
-        results = iter(cls.filter(**kwargs))
-        first = next(results, None)
+        query = _query_params(params, kwargs)
+        results = cls.filter(
+            prefetch=prefetch,
+            api=api,
+            request_options=request_options,
+            params=query,
+        )
+        first = _sole_lookup_match(iter(results), cls, query)
         if first is None:
-            raise DoesNotExist
-        if next(results, None) is not None:
-            raise MultipleObjectsReturned
+            raise DoesNotExist(f"No {_describe_lookup(cls, query)} exists")
         return first
 
     @classmethod
@@ -4329,11 +4369,9 @@ class JSONObject:
         results = iter(
             cls.filter(api=api, request_options=request_options, params=query)
         )
-        obj = next(results, None)
-        if obj is not None:
-            if next(results, None) is not None:
-                raise MultipleObjectsReturned
-            return obj, False
+        first = _sole_lookup_match(results, cls, query)
+        if first is not None:
+            return first, False
 
         creation = dict(query)
         if defaults is not None:

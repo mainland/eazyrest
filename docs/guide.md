@@ -537,6 +537,16 @@ creating a task with `owner=user` sends the related user's key. An extra key
 and its JSON value pass through to the POST. Two names that map to the same
 JSON key raise `TypeError` before the request.
 
+`get()` queries the collection, as `filter()` does, and expects exactly one
+object, so `get()` without parameters requires a collection of one object. To
+load an object by its primary key, construct it, as in `User(id=1)`. `get()`
+raises `DoesNotExist` when nothing matches and `MultipleObjectsReturned` when
+more than one object does, and `get_or_create()` raises the latter too. Their
+messages name the model and the lookup parameters, but not their values, as in
+`No Todo matching title exists`. These exceptions and `PrefetchNotSupported`
+derive from `EazyrestError`, so one `except` clause catches every error that
+eazyrest itself defines.
+
 `get_or_create()` is not atomic. It sends a `GET` and then, if nothing matched,
 a `POST`, so two clients can both create the object. Rely on a uniqueness
 constraint on the server, and handle the error it returns.

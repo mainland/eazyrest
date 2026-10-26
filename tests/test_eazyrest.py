@@ -1949,6 +1949,38 @@ def test_prefetch_requires_explicit_bulk_support(
     assert requests_mock.call_count == 0
 
 
+@pytest.mark.parametrize("matches", [0, 1, 2])
+def test_lookup_cardinality(requests_mock: Any, matches: int) -> None:
+    """Both lookups accept one match and refuse two, and only one creates."""
+    url = "https://example.com/v1/todos/"
+    first = {"id": 1, "userId": 2, "title": "a", "completed": False}
+    second = {**first, "id": 2}
+    requests_mock.get(url, json=[first, second][:matches])
+    post = requests_mock.post(url, json=first)
+
+    if matches == 0:
+        with pytest.raises(
+            DoesNotExist, match=r"^No Todo matching userId exists$"
+        ):
+            Todo.get(userId=2)
+        obj, created = Todo.get_or_create(userId=2)
+        assert created
+        assert obj.id == 1
+    elif matches == 1:
+        assert Todo.get(userId=2).id == 1
+        obj, created = Todo.get_or_create(userId=2)
+        assert not created
+        assert obj.id == 1
+    else:
+        match = r"^More than one Todo matching userId exists$"
+        with pytest.raises(MultipleObjectsReturned, match=match):
+            Todo.get(userId=2)
+        with pytest.raises(MultipleObjectsReturned, match=match):
+            Todo.get_or_create(userId=2)
+
+    assert post.call_count == (1 if matches == 0 else 0)
+
+
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
     """A lazy object's primary key and URL are known without a ``GET``."""
     user = User(id=1)
@@ -3134,6 +3166,16 @@ def test_refused_field_write_preserves_the_value(
     assert event.json["starts_at"] == 5
     event.save()
     assert requests_mock.call_count == 0
+
+
+def test_get_raises_does_not_exist(requests_mock: Any) -> None:
+    """``get()`` should raise when no object matches."""
+    requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(DoesNotExist, match=r"^No Todo matching title exists$"):
+        Todo.get(title="missing")
+    with pytest.raises(EazyrestError, match=r"^No Todo exists$"):
+        Todo.get()
 
 
 def test_delete_sends_delete_request(requests_mock: Any) -> None:
