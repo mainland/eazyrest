@@ -29,6 +29,26 @@ api.trailing_slash = False
 
 The `url` property appends the percent-encoded primary key as one path segment.
 
+## Collections
+
+`filter()` and `all()` return iterators over model instances. The request is
+sent when `filter()` or `all()` is called, and model instances are created as
+the iterator advances. An iterator can be consumed only once, so convert it to
+a list to iterate more than once:
+
+```python
+users = list(User.all())
+admins = list(User.filter(role="admin"))
+```
+
+`get_or_create()` is not atomic. It sends a `GET` and then, if nothing matched,
+a `POST`, so two clients can both create the object. Rely on a uniqueness
+constraint on the server, and handle the error it returns.
+
+Override `collection_items(payload)` to return the items of a collection
+envelope. Override `collection_items_from_response(resp)` when the items depend
+on headers. Each item must be a mapping with string keys.
+
 ## API client
 
 The `API` class wraps a `requests.Session`, resolves request URLs relative to
@@ -112,6 +132,13 @@ Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
+
+You may give constructor fields in any order. eazyrest sets the primary key
+before assigning a field that may need to load the object.
+
+Override `object_json(payload)` to extract a single object from an envelope.
+For example, return `payload["item"]` for a response of the form
+`{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
 
 Supported methods:
 

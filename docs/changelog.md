@@ -30,3 +30,9 @@ newer.
   model collection URLs. Byte URIs are decoded as UTF-8.
 - An object URL percent-encodes the primary key. An empty key or a dot segment
   has no URL. Read `absolute_url` for the fully resolved URL.
+- `all()` and `filter()` return iterables of model instances.
+- `get_or_create()` applies `defaults` only when creating an object.
+- `object_json()` extracts a single object from detail and write responses. The
+  default accepts a JSON object or a list containing one object.
+- Collection queries can read an envelope or a response header through a model
+  hook. Each item is checked when the query reaches it.
