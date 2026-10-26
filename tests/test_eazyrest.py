@@ -2290,6 +2290,20 @@ def test_lookup_cardinality(requests_mock: Any, matches: int) -> None:
     assert post.call_count == (1 if matches == 0 else 0)
 
 
+def test_repr_shows_primary_key_without_a_request(
+    requests_mock: Any,
+) -> None:
+    """``repr()`` names the class and key and never loads the object."""
+    key = uuid.UUID(int=1)
+
+    assert repr(User(id=1)) == "<User id=1>"
+    assert repr(User(json={"id": 2, "name": "Ada"})) == "<User id=2>"
+    assert repr(UUIDUser(key=key)) == f"<UUIDUser key={str(key)!r}>"
+    assert repr(UUIDUser(json={"ID": str(key)})) == repr(UUIDUser(key=key))
+    assert repr(ModelBase()) == "<ModelBase>"
+    assert requests_mock.call_count == 0
+
+
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
     """A lazy object's primary key and URL are known without a ``GET``."""
     user = User(id=1)
@@ -7526,6 +7540,20 @@ def test_write_only_write_to_an_unloaded_object_leaves_nothing_pending(
     assert operator._pending_updates == {}
     operator.save()
     assert patch.call_count == 1
+
+
+def test_a_load_that_omits_the_key_keeps_the_key_the_object_was_saved_under(
+    requests_mock: Any,
+) -> None:
+    """The object keeps its identity when its detail response lacks the key."""
+    requests_mock.get(OPERATOR_URL, json={"name": "Ada"})
+    operator = Operator(id=4)
+
+    assert operator.name == "Ada"
+
+    assert operator.pk == 4
+    assert operator.url == "/operators/4/"
+    assert repr(operator) == "<Operator id=4>"
 
 
 @pytest.mark.parametrize("status", [300, 304])

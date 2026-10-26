@@ -422,6 +422,10 @@ name, alone or in a lookup of several values, in a value inside `Any`, `list`,
 `encode_json()`. The caller's value is not changed. A name that is no field is
 sent as given in a query.
 
+`repr()` shows an object's class and primary key, as in `<User id=1>`, without
+loading it. The key is shown as it is sent, so a `UUID` key shows its lowercase
+hyphenated text.
+
 Call `refresh()` to discard cached JSON, converted field values, prefetched
 related objects, and pending lazy updates. The next field read reloads the
 object from the API. An object that has no URL cannot reload, so `refresh()`
