@@ -62,7 +62,10 @@ with API("https://api.example.com/v1/") as api:
 
 Register a client with `Model.register_api(api)`. Subclasses inherit the
 nearest registration. To use a different client for one object, pass `api=` to
-its constructor.
+its constructor. The query methods `filter()`, `all()`, `get()`, `create()`,
+and `get_or_create()` also take an explicit `api=`. The collection request,
+creation request, and bulk prefetch use that client. The returned objects keep
+it for their own requests and pass it to related objects they construct.
 
 Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests

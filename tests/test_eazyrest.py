@@ -2279,6 +2279,43 @@ def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
     assert broken.id == 1
 
 
+def test_queries_use_the_api_passed_to_them(requests_mock: Any) -> None:
+    """A query sends its requests and the returned objects' requests there."""
+    service = API("https://selected.example/")
+    requests_mock.get(
+        service.resolve_url("/tasks/"), json=[{"id": 1, "userId": 2}]
+    )
+    detail = requests_mock.get(
+        service.resolve_url("/users/2/"), json={"id": 2, "name": "Ada"}
+    )
+    tasks = [
+        *Task.filter(api=service),
+        *Task.all(api=service),
+        Task.get(api=service),
+    ]
+    assert all(task.api is service for task in tasks)
+    assert tasks[0].owner.name == "Ada"
+    assert detail.call_count == 1
+
+
+def test_creation_uses_the_api_passed_to_it(requests_mock: Any) -> None:
+    """The lookup and conditional POST use the same explicit client."""
+    service = API("https://selected.example/")
+    collection = service.resolve_url("/users/")
+    requests_mock.get(
+        collection, [{"json": []}, {"json": [{"id": 1, "name": "Ada"}]}]
+    )
+    made = requests_mock.post(collection, json={"id": 1})
+    direct = User.create(api=service, name="Ada")
+    created, is_new = User.get_or_create(api=service, name="Ada")
+    found, is_new_again = User.get_or_create(api=service, name="Ada")
+    assert is_new
+    assert not is_new_again
+    assert direct.api is created.api is found.api is service
+    assert made.call_count == 2
+    assert made.last_request.json() == {"name": "Ada"}
+
+
 def test_params_sends_reserved_names(requests_mock: Any) -> None:
     """A wire parameter can have the same name as a query argument."""
     User.register_api(API(ROOT))

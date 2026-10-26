@@ -5,6 +5,9 @@ newer.
 
 ## Migrating from 0.9.0
 
+Queries and creation accept an explicit `api=`. Returned objects use that
+client for subsequent requests.
+
 - Query methods accept parameters in `params=`, and `create()` accepts fields
   in `fields=`. A name supplied in a mapping goes to the server even when the
   method uses that name for an option.
