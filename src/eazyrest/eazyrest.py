@@ -19,6 +19,8 @@ from typing import (
 )
 from urllib.parse import quote
 
+import requests
+
 from ._errors import DoesNotExist, MultipleObjectsReturned, UsageError
 from .api import API
 from .dateparse import parse_duration
@@ -698,6 +700,65 @@ class JSONObject:
         return cls(json=cls._object_from_response(resp.json()))
 
     @classmethod
+    def collection_items(cls, payload: Any) -> Iterable[Any]:
+        """Return the items of a decoded collection response.
+
+        Args:
+            payload: Decoded JSON response.
+
+        Returns:
+            Items to read as model objects.
+
+        Raises:
+            TypeError: If the payload is not a list.
+        """
+        if not isinstance(payload, list):
+            raise TypeError(
+                f"{cls.__name__}.collection_items() expected a list"
+            )
+        return payload
+
+    @classmethod
+    def collection_items_from_response(
+        cls, resp: requests.Response
+    ) -> Iterable[Any]:
+        """Extract items from the response, including its headers when needed.
+
+        Args:
+            resp: Response to the collection request.
+
+        Returns:
+            The items from the model's decoded-payload hook.
+        """
+        return cls.collection_items(resp.json())
+
+    @classmethod
+    def _collection_objects(cls, items: object) -> Iterable[Self]:
+        """Construct each result after validating it as a JSON object."""
+        if not isinstance(items, Iterable) or isinstance(
+            items, (str, bytes, bytearray, memoryview, Mapping)
+        ):
+            raise TypeError(
+                f"{cls.__name__} hook must return an iterable of items"
+            )
+        return (
+            cls._collection_object(index, item)
+            for index, item in enumerate(items)
+        )
+
+    @classmethod
+    def _collection_object(cls, index: int, item: object) -> Self:
+        """Construct the model at a position in the collection."""
+        if not isinstance(item, Mapping) or not all(
+            isinstance(name, str) for name in item
+        ):
+            raise TypeError(
+                f"Item [{index}] of {cls.__name__} must be an object "
+                "whose names are all strings"
+            )
+        return cls(json=item)
+
+    @classmethod
     def filter(
         cls: type[Self], url: str | None = None, **kwargs: Any
     ) -> Iterable[Self]:
@@ -715,7 +776,8 @@ class JSONObject:
 
         _check_api_attribute(cls, UsageError)
         resp = cls.api.get(url, params=kwargs)
-        return (cls(json=item) for item in resp.json())
+        items = cls.collection_items_from_response(resp)
+        return cls._collection_objects(items)
 
     @classmethod
     def all(cls: type[Self]) -> Iterable[Self]:

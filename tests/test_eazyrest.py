@@ -436,3 +436,60 @@ def test_single_object_list_requires_one_item() -> None:
         User.object_json([])
     with pytest.raises(MultipleObjectsReturned):
         User.object_json([{}, {}])
+
+
+def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
+    """An envelope can be selected using a response header."""
+
+    class Wrapped(User):
+        @classmethod
+        def collection_items_from_response(
+            cls, resp: requests.Response
+        ) -> list[Any]:
+            return list(resp.json()[resp.headers["Items"]])
+
+    Wrapped.register_api(API(ROOT))
+    requests_mock.get(
+        URL, headers={"Items": "rows"}, json={"rows": [{"id": 2}]}
+    )
+    assert [u.pk for u in Wrapped.all()] == [2]
+
+
+def test_an_item_after_a_good_one_is_refused_at_its_own_position(
+    requests_mock: Any,
+) -> None:
+    """A later malformed item leaves the earlier result available."""
+
+    class Wrapped(User):
+        @classmethod
+        def collection_items(cls, payload: Any) -> Any:
+            return iter([payload["first"], {1: "invalid"}])
+
+    Wrapped.register_api(API(ROOT))
+    requests_mock.get(URL, json={"first": {"id": 1}})
+    results = iter(Wrapped.filter())
+    assert next(results).id == 1
+    with pytest.raises(TypeError, match=r"Item \[1\].*names are all strings"):
+        next(results)
+
+
+@pytest.mark.parametrize(
+    "value", ["", b"", bytearray(), memoryview(b""), {}, 3]
+)
+def test_collection_hook_requires_items(
+    requests_mock: Any, value: Any
+) -> None:
+    """Empty byte-like values, mappings and scalars are refused too."""
+
+    class Wrapped(User):
+        @classmethod
+        def collection_items(cls, payload: Any) -> Any:
+            return value
+
+    Wrapped.register_api(API(ROOT))
+    requests_mock.get(URL, json={})
+    with pytest.raises(TypeError, match="iterable of items"):
+        list(Wrapped.filter())
+    User.register_api(API(ROOT))
+    with pytest.raises(TypeError, match="expected a list"):
+        list(User.filter())

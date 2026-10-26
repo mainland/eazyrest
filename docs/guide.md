@@ -91,3 +91,7 @@ values in `defaults`, which take precedence.
 Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
+
+Override `collection_items(payload)` to return the items of a collection
+envelope. Override `collection_items_from_response(resp)` when the items depend
+on headers. Each item must be a mapping with string keys.

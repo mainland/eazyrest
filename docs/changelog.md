@@ -34,3 +34,5 @@ newer.
 - `get_or_create()` applies `defaults` only when creating an object.
 - `object_json()` extracts a single object from detail and write responses. The
   default accepts a JSON object or a list containing one object.
+- Collection queries can read an envelope or a response header through a model
+  hook. Each item is checked when the query reaches it.
