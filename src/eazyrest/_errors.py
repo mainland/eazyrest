@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import requests
 
 
@@ -11,7 +13,47 @@ class EazyrestError(Exception):
     Each subclass that replaces an exception of another type, such as
     ``requests.HTTPError`` or ``ValueError``, also derives from that type, so
     code that catches the other type still catches it.
+
+    Every subclass pickles, with its attributes, so that an error raised in
+    another process, as by a ``concurrent.futures.ProcessPoolExecutor``,
+    reaches the caller with its type. There are two exceptions. An error that
+    holds the request of a raw ``API`` request whose body is a stream, such as
+    an open file, does not pickle, because the request keeps the stream and a
+    stream does not pickle. Model writes encode their bodies to bytes, so their
+    errors pickle. A ``FieldConversionError`` whose model pickle cannot find by
+    its module and name, as a model that a function defines, does not pickle
+    either.
     """
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Return how to rebuild this exception without its constructor.
+
+        A subclass's constructor may take other arguments than ``args``.
+
+        Returns:
+            A function that rebuilds the exception from its type, ``args``, and
+            attributes, and those three.
+        """
+        return (_rebuild, (type(self), self.args, dict(vars(self))))
+
+
+def _rebuild(
+    cls: type[EazyrestError], args: tuple[Any, ...], state: dict[str, Any]
+) -> EazyrestError:
+    """Rebuild a pickled eazyrest exception.
+
+    Args:
+        cls: The exception's type.
+        args: Its ``args``.
+        state: Its attributes.
+
+    Returns:
+        The exception.
+    """
+    error = cls.__new__(cls)
+    Exception.__init__(error, *args)
+    vars(error).update(state)
+    return error
 
 
 class DoesNotExist(EazyrestError):

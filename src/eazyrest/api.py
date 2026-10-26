@@ -63,6 +63,28 @@ _REQUEST_OPTION_NAMES = frozenset(
 )
 
 
+def _drop_response_hooks(resp: Any, request: Any = None) -> None:
+    """Remove the response hooks from the requests of a response.
+
+    A sent request's response hooks have run. They can hold objects that
+    cannot be pickled, such as a local function or the
+    thread-local state of ``requests.auth.HTTPDigestAuth``,
+    so a response that keeps them, or an error that holds such a response or
+    request, could not reach another process.
+
+    Args:
+        resp: Response, with its history, or ``None``.
+        request: A request that an error holds, or ``None``.
+    """
+    requests_sent = [request]
+    if isinstance(resp, requests.Response):
+        requests_sent += [hop.request for hop in (*resp.history, resp)]
+    for sent in requests_sent:
+        hooks = getattr(sent, "hooks", None)
+        if isinstance(hooks, dict) and hooks.get("response"):
+            hooks["response"] = []
+
+
 def _response_hooks(hooks: Any) -> list[Callable[..., Any]]:
     """Return response hooks as a list, as requests accepts them.
 
@@ -608,7 +630,12 @@ class API:
         write = method.upper() not in _FOLLOWING_METHODS
         if write:
             kwargs["allow_redirects"] = False
-        resp = send(url, *args, **kwargs)
+        try:
+            resp = send(url, *args, **kwargs)
+        except requests.RequestException as err:
+            _drop_response_hooks(err.response, err.request)
+            raise
+        _drop_response_hooks(resp)
         if write and 300 <= resp.status_code < 400:
             resp.close()
             raise RedirectError(

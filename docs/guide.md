@@ -219,8 +219,8 @@ that `create()` returned for a response that lacked fields. Reading a field
 that its JSON lacks raises `AttributeError` and does not load it. To keep that
 loading, build the object from its key, `User(pk=user.pk, api=api)`, and give
 it the JSON with `update_from_json(user.json)`. Read the object from the server
-again instead to start from the server's state. An `API` and the view that a
-query's hooks receive still pickle.
+again instead to start from the server's state. An error, an `API`, and the
+view that a query's hooks receive still pickle.
 
 A model object is no JSON value. `json=` and `update_from_json()` check the
 mapping's entries before copying and check the completed copy before using it.

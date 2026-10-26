@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import http.server
 import pickle
+import threading
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -147,6 +150,158 @@ def test_usage_error_keeps_runtime_error() -> None:
     """A handler may catch a usage error through either base."""
     assert issubclass(UsageError, EazyrestError)
     assert issubclass(UsageError, RuntimeError)
+
+
+def test_http_errors_pickle_without_their_guards() -> None:
+    """An error that holds a response pickles, without eazyrest's guards.
+
+    The guards that check redirects are local functions, which the
+    response's request would otherwise keep.
+    """
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "15")
+            self.end_headers()
+            self.wfile.write(b'{"detail": "x"}')
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    ).start()
+    try:
+        with (
+            API(f"http://127.0.0.1:{server.server_port}/") as api,
+            pytest.raises(APIError) as raised,
+        ):
+            api.get("/x", hooks={"response": lambda resp, **kwargs: resp})
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    copy = pickle.loads(pickle.dumps(raised.value))
+
+    assert type(copy) is APIError
+    assert copy.data == {"detail": "x"}
+    assert copy.response.status_code == 500
+
+
+def test_error_of_a_request_with_a_stream_body_does_not_pickle(
+    requests_mock: Any, tmp_path: Path
+) -> None:
+    """An error pickles unless its request's body is a stream.
+
+    The request keeps an open file that was sent as the body, and a file does
+    not pickle. The same request with a body of bytes does.
+
+    Args:
+        tmp_path: Directory for the file that the request sends.
+    """
+    api = API("https://example.com/v1/")
+    requests_mock.post("https://example.com/v1/upload/", status_code=400)
+    path = tmp_path / "upload.bin"
+    path.write_bytes(b"dummy")
+
+    with pytest.raises(APIError) as sent_bytes:
+        api.post("/upload/", data=b"dummy")
+    with path.open("rb") as stream, pytest.raises(APIError) as sent_stream:
+        api.post("/upload/", data=stream)
+
+    assert type(pickle.loads(pickle.dumps(sent_bytes.value))) is APIError
+    with pytest.raises(TypeError, match="pickle"):
+        pickle.dumps(sent_stream.value)
+
+
+def test_errors_of_digest_authentication_pickle() -> None:
+    """An error of a request sent with digest authentication pickles.
+
+    requests keeps the handler's response hooks, which hold the thread-local
+    state of ``HTTPDigestAuth``, on the request.
+    """
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if "Authorization" not in self.headers:
+                self.send_response(401)
+                self.send_header(
+                    "WWW-Authenticate",
+                    'Digest realm="r", nonce="abc", qop="auth", '
+                    'algorithm="MD5"',
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "15")
+            self.end_headers()
+            self.wfile.write(b'{"detail": "x"}')
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    ).start()
+    try:
+        with API(f"http://127.0.0.1:{server.server_port}/") as api:
+            api.session.auth = requests.auth.HTTPDigestAuth("user", "dummy")
+            with pytest.raises(APIError) as raised:
+                api.get("/x")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    copy = pickle.loads(pickle.dumps(raised.value))
+
+    assert copy.response.status_code == 500
+    assert copy.response.history[0].status_code == 401
+
+
+def test_errors_after_redirects_pickle_without_their_guards(
+    requests_mock: Any,
+) -> None:
+    """The requests of every hop, and an error's own request, lose the guards.
+
+    An error that a followed redirect leads to holds the redirect in its
+    response's history, and requests raises ``TooManyRedirects`` from
+    ``send()``, with the request that it would have sent next.
+    """
+    api = API("https://example.com/v1/")
+    api.session.max_redirects = 2
+    requests_mock.get(
+        "https://example.com/v1/a",
+        status_code=307,
+        headers={"Location": "https://example.com/v1/b"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/b", status_code=500, json={"detail": "x"}
+    )
+    requests_mock.get(
+        "https://example.com/v1/loop",
+        status_code=307,
+        headers={"Location": "https://example.com/v1/loop"},
+    )
+
+    with pytest.raises(APIError) as failed:
+        api.get("/a")
+    with pytest.raises(requests.TooManyRedirects) as looped:
+        api.get("/loop")
+
+    copy = pickle.loads(pickle.dumps(failed.value))
+    assert copy.response.history[0].status_code == 307
+    loop = pickle.loads(pickle.dumps(looped.value))
+    assert type(loop) is requests.TooManyRedirects
 
 
 def test_error_body_names_are_bounded_and_quoted(requests_mock: Any) -> None:
