@@ -917,6 +917,16 @@ sends requests with different credentials, for example one `API` per user:
 todos = Todo.filter(api=user_api, completed=False)
 ```
 
+## HTTP errors
+
+The API raises `APIError` for a 4xx or 5xx response, which derives from
+`requests.HTTPError`. Read the original response from `error.response` and its
+parsed JSON body from `error.data`. A non-JSON error body leaves `data` as
+`None`.
+
+The message gives the request method, status and reason phrase. For a JSON
+object it lists its member names, excluding `detail`.
+
 ## Errors
 
 eazyrest raises a subclass of `EazyrestError` for each condition in the list

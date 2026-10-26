@@ -19,7 +19,7 @@ import requests.adapters
 import requests.cookies
 from requests.structures import CaseInsensitiveDict
 
-from ._errors import RedirectError
+from ._errors import RedirectError, _api_error, _is_failure
 from ._urls import _check_uri_type, _uri_text
 from .write_mode import WriteMode, validate_write_mode
 
@@ -487,7 +487,8 @@ class API:
         Raises:
             requests.HTTPError: If the response status indicates failure.
         """
-        resp.raise_for_status()
+        if _is_failure(resp.status_code):
+            raise _api_error(resp)
         return resp
 
     def resolve_url(self, uri: str) -> str:

@@ -3,6 +3,7 @@
 from importlib.metadata import PackageNotFoundError, version
 
 from ._errors import (
+    APIError,
     DoesNotExist,
     EazyrestError,
     MultipleObjectsReturned,
@@ -27,6 +28,7 @@ except PackageNotFoundError:  # pragma: no cover - only without metadata
 
 __all__ = [
     "API",
+    "APIError",
     "DoesNotExist",
     "EazyrestError",
     "FieldConversionError",
