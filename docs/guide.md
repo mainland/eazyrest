@@ -29,17 +29,6 @@ Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
 
-A related collection in a JSON response must be an array. Reading a string,
-object, or number as the collection raises `TypeError`.
-
-Repeated reads of a converted field return the same Python object. Assigning a
-different value invalidates that field after the write succeeds. A refresh
-clears cached fields, as does a successful PATCH.
-
-For fields that contain ordinary JSON dictionaries or lists, assignment copies
-the value. To write an edit to a nested item, assign the edited container back
-to the field.
-
 Reading a field resolves its own annotation. A type imported only for type
 checking can remain undefined until a field annotated with it is read or
 assigned.
@@ -75,6 +64,24 @@ api.trailing_slash = False
 ```
 
 The `url` property appends the percent-encoded primary key as one path segment.
+
+## Field conversion
+
+Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
+its type, so `T | None` does not change conversion. A server that sends `null`
+for a field typed `list[int]` therefore reads as `None`, and assigning `None`
+to that field writes `null`.
+
+Repeated reads of a converted field return the same Python object. Assigning a
+different value invalidates that field after the write succeeds. A refresh
+clears cached fields, as does a successful PATCH.
+
+For fields that contain ordinary JSON dictionaries or lists, assignment copies
+the value. To write an edit to a nested item, assign the edited container back
+to the field.
+
+A related collection in a JSON response must be an array. Reading a string,
+object, or number as the collection raises `TypeError`.
 
 ## Collections
 

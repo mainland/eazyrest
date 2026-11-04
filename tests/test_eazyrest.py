@@ -1296,6 +1296,24 @@ def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
     assert todo.owner.name == "Ada"
 
 
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_collection_field_reads_and_writes_none(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """A nonoptional collection can receive and send JSON null."""
+    api = API(ROOT)
+    patch = requests_mock.patch(
+        ROOT + "teams/1/", json={"id": 1, "members": None}
+    )
+    team = Team(json={"id": 1, "members": []}, write_mode=write_mode, api=api)
+    setattr(team, "members", None)  # noqa: B010
+    assert patch.call_count == (1 if write_mode == "eager" else 0)
+    team.save()
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"members": None}
+    assert team.members is None
+
+
 def test_related_object_inherits_instance_api_override(
     requests_mock: Any,
 ) -> None:
