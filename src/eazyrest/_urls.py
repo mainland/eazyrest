@@ -11,7 +11,13 @@ from __future__ import annotations
 import enum
 from collections.abc import Collection
 from typing import NamedTuple
-from urllib.parse import SplitResult, unquote_to_bytes, urlparse, urlsplit
+from urllib.parse import (
+    SplitResult,
+    unquote_to_bytes,
+    urljoin,
+    urlparse,
+    urlsplit,
+)
 
 import requests
 
@@ -396,6 +402,28 @@ def _query_names(text: str) -> set[bytes]:
         for param in urlsplit(reading.url).query.split("&")
         if param
     }
+
+
+def _prepare_redirect(
+    session: requests.Session, resp: requests.Response, target: str
+) -> tuple[_ServerURL] | None:
+    """Read the target of a redirect joined onto the request's URL.
+
+    Args:
+        session: Session that follows the redirect.
+        resp: Redirect response.
+        target: Redirect target, from ``Session.get_redirect_target()``.
+
+    Returns:
+        The joined reading, or ``None`` if requests cannot prepare it.
+
+    Raises:
+        ValueError: If the target cannot be joined onto the request's URL.
+    """
+    joined = _read_url(urljoin(resp.url, target), session)
+    if joined is None:
+        return None
+    return (joined,)
 
 
 def _refusal(entry: str) -> str | None:

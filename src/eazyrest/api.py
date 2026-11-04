@@ -25,6 +25,8 @@ from ._urls import (
     _check_uri_type,
     _is_absolute,
     _Origin,
+    _origin_matches,
+    _prepare_redirect,
     _read_url,
     _redirect_origin,
     _shown,
@@ -127,8 +129,8 @@ def _drop_response_hooks(resp: Any, request: Any = None) -> None:
     """Remove the response hooks from the requests of a response.
 
     A sent request's response hooks have run. They can hold objects that
-    cannot be pickled, such as a local function or the
-    thread-local state of ``requests.auth.HTTPDigestAuth``,
+    cannot be pickled, such as eazyrest's redirect guards, which are local
+    functions, and the thread-local state of ``requests.auth.HTTPDigestAuth``,
     so a response that keeps them, or an error that holds such a response or
     request, could not reach another process.
 
@@ -420,7 +422,22 @@ class API:
     """
 
     redirect_origins: tuple[str, ...] | list[str] | frozenset[str] = ()
-    """Additional HTTP or HTTPS origins, read at the start of each request."""
+    """Other origins to which a redirect may lead, as URLs.
+
+    By default, a redirect must lead to the scheme, host, and port of the
+    request it answers, so a redirect from ``http`` to ``https`` is refused
+    too. Add an origin here, such as ``"https://cdn.example.com"``, on an
+    instance or in a subclass, to follow redirects to it. Only the scheme,
+    host, and port of each URL count. Every header and any body of the
+    redirected request is sent to these origins. Give a tuple, a list, or a
+    frozenset of absolute ``http`` or ``https`` URLs, each with a host. Any
+    other value, such as a single string, bytes, a set, or a list that holds
+    anything but strings, raises ``TypeError`` before a request is sent. A
+    string that is no such URL, as ``"files.example.com"``, ``"https://"``, or
+    ``"ftp://files.example.com"``, raises ``ValueError`` naming the attribute
+    and the entry's position, if it is in a tuple or a list, and saying which
+    check failed. The message does not quote the entry.
+    """
 
     default_write_mode: WriteMode
     """Default write mode inherited by newly created model instances."""
@@ -725,15 +742,16 @@ class API:
         reading = _read_url(url, self.session)
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
-        _permitted_origins(url, self.redirect_origins)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
-        hooks = kwargs.get("hooks")
-        if hooks is not None:
-            callbacks = _response_hooks(hooks.get("response"))
-            kwargs["hooks"] = {**hooks, "response": callbacks}
         write = method.upper() not in _FOLLOWING_METHODS
         if write:
             kwargs["allow_redirects"] = False
+        kwargs["hooks"] = self._guard_redirects(
+            url,
+            kwargs.get("hooks"),
+            bool(kwargs.get("allow_redirects", True)),
+            name,
+        )
         try:
             resp = send(url, *args, **kwargs)
         except requests.RequestException as err:
@@ -749,6 +767,69 @@ class API:
                 response=resp,
             )
         return self._check_response(resp)
+
+    def _guard_redirects(
+        self, url: str, hooks: dict[str, Any] | None, follow: bool, name: str
+    ) -> dict[str, Any]:
+        """Add a final hook that checks each redirect before following it.
+
+        Args:
+            url: Absolute URL of the request.
+            hooks: Hooks passed with the request, if any.
+            follow: Whether the request follows redirects.
+            name: Method and displayed URL of the initiating request.
+
+        Returns:
+            The effective hooks, with the guard after the response callbacks.
+        """
+        allowed = _permitted_origins(url, self.redirect_origins)
+
+        def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
+            """Refuse a redirect that is not safe to follow."""
+            if not follow:
+                return
+            try:
+                target = self.session.get_redirect_target(resp)
+                if not target:
+                    return
+                prepared = _prepare_redirect(self.session, resp, target)
+            except ValueError:
+                problem = "to a location that cannot be parsed"
+            else:
+                if prepared is None:
+                    problem = "to a location that requests cannot prepare"
+                elif all(
+                    _origin_matches(item.origin, allowed) for item in prepared
+                ):
+                    return
+                else:
+                    resp.close()
+                    raise RedirectError(
+                        f"{name} was redirected with status "
+                        f"{resp.status_code} to another origin, so it was not "
+                        "followed. The response of this error holds the "
+                        "Location header. Add its origin to "
+                        "API.redirect_origins to follow it.",
+                        response=resp,
+                    )
+            resp.close()
+            raise RedirectError(
+                f"{name} was redirected with status {resp.status_code} "
+                f"{problem}, so it was not followed. The response of this "
+                "error holds the Location header.",
+                response=resp,
+            )
+
+        # requests uses a request's response hooks instead of the session's, so
+        # keep the session's when the request has none. Run the guard last,
+        # after any hook that might change the response.
+        merged = {} if hooks is None else dict(hooks)
+        response = _response_hooks(merged.get("response"))
+        if not response:
+            response = _response_hooks(self.session.hooks.get("response"))
+        response.append(check_redirect)
+        merged["response"] = response
+        return merged
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``GET`` request.

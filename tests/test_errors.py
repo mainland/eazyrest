@@ -297,7 +297,7 @@ def test_http_errors_pickle_without_their_guards() -> None:
             API(f"http://127.0.0.1:{server.server_port}/") as api,
             pytest.raises(APIError) as raised,
         ):
-            api.get("/x", hooks={"response": lambda resp, **kwargs: resp})
+            api.get("/x")
     finally:
         server.shutdown()
         server.server_close()

@@ -83,6 +83,44 @@ def test_api_refuses_a_redirect_of_a_write_to_another_origin(
     assert not other.called
 
 
+@pytest.mark.parametrize(
+    ("method", "status", "target"),
+    [
+        ("get", 302, "https://other.example.net/users/1"),
+        ("get", 308, "https://example.com:8443/v1/users/1"),
+        ("get", 301, "http://example.com/v1/users/1"),
+    ],
+)
+def test_api_refuses_redirect_to_other_origin(
+    requests_mock: Any, method: str, status: int, target: str
+) -> None:
+    """A redirect to another origin raises before anything is sent there.
+
+    requests would send custom credentials along.
+
+    Args:
+        method: Name of the ``API`` method that sends the request.
+        status: Redirect status code that the server returns.
+        target: Redirect destination, with a different scheme, host, or port.
+    """
+    api = API("https://example.com/v1/")
+    api.session.headers["X-API-Key"] = "secret"
+    requests_mock.request(
+        method.upper(),
+        "https://example.com/v1/users/1",
+        status_code=status,
+        headers={"Location": target},
+    )
+    other = requests_mock.request(method.upper(), target, json={})
+
+    with pytest.raises(requests.HTTPError, match="redirect_origins") as info:
+        getattr(api, method)("/users/1")
+
+    assert info.value.response is not None
+    assert info.value.response.status_code == status
+    assert not other.called
+
+
 def test_api_follows_redirect_to_listed_origin(requests_mock: Any) -> None:
     """``redirect_origins`` admits an origin, whatever the URL's path."""
     api = API("https://example.com/v1/")
@@ -110,6 +148,39 @@ def test_api_follows_redirect_within_absolute_request_origin(
     requests_mock.get("https://other.example.com/users/1/", json={"id": 1})
 
     assert api.get("https://other.example.com/users/1").json() == {"id": 1}
+
+
+@pytest.mark.parametrize("on_request", [False, True])
+def test_api_redirect_guard_keeps_response_hooks(
+    requests_mock: Any, on_request: bool
+) -> None:
+    """Session or request response hooks still run beside the guard.
+
+    Args:
+        on_request: Whether the hook is passed with the request rather than
+            installed on the session.
+    """
+    api = API("https://example.com/v1/")
+    seen: list[int] = []
+
+    def record(resp: requests.Response, **kwargs: Any) -> None:
+        seen.append(resp.status_code)
+
+    kwargs: dict[str, Any] = {}
+    if on_request:
+        kwargs["hooks"] = {"response": record}
+    else:
+        api.session.hooks["response"].append(record)
+    requests_mock.get(
+        "https://example.com/v1/users/1",
+        status_code=302,
+        headers={"Location": "https://other.example.net/users/1"},
+    )
+
+    with pytest.raises(requests.HTTPError, match="redirect_origins"):
+        api.get("/users/1", **kwargs)
+
+    assert seen == [302]
 
 
 def test_api_closes_session_as_context_manager() -> None:
@@ -486,6 +557,21 @@ def test_raise_for_response_override_may_accept_a_failure(
     requests_mock.get("https://example.com/missing", status_code=404)
 
     assert api.get("/missing").status_code == 404
+
+
+def test_redirect_with_unreadable_port_is_refused(requests_mock: Any) -> None:
+    """A redirect whose authority cannot be read is not followed."""
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/a",
+        status_code=302,
+        headers={"Location": "https://example.com:99999/b"},
+    )
+
+    with pytest.raises(RedirectError, match="cannot prepare") as raised:
+        api.get("/a")
+
+    assert "99999" not in str(raised.value)
 
 
 def test_scoped_client_sends_its_options_with_every_request(
