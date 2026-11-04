@@ -12,7 +12,9 @@ from urllib.parse import urlsplit
 import pytest
 import requests
 import urllib3
-from requests_mock import Adapter
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from requests_mock import Adapter, Mocker, create_response
 
 from eazyrest import (
     API,
@@ -181,6 +183,143 @@ def test_api_redirect_guard_keeps_response_hooks(
         api.get("/users/1", **kwargs)
 
     assert seen == [302]
+
+
+# Origins of the generated redirect chains: the API's own, one that the API
+# allows with redirect_origins, and one that it does not.
+_CHAIN_LOCATIONS = {
+    "same": "https://example.com/v1/hop{}",
+    "relative": "/v1/hop{}",
+    "listed": "https://files.example.com/hop{}",
+    "other": "https://evil.example.net/hop{}",
+}
+_ALLOWED_ORIGINS = {
+    ("https", "example.com", 443),
+    ("https", "files.example.com", 443),
+}
+
+_REDIRECT_CHAINS = st.lists(
+    st.tuples(
+        st.sampled_from([301, 302, 303, 307, 308]),
+        st.sampled_from(sorted(_CHAIN_LOCATIONS)),
+    ),
+    min_size=1,
+    max_size=4,
+)
+
+
+def _chain_origin(url: str) -> tuple[str, str | None, int | None]:
+    """Return a URL's scheme, host, and port, with the default port filled in.
+
+    Args:
+        url: Absolute URL.
+
+    Returns:
+        The URL's origin.
+    """
+    parts = urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or 443
+
+
+def _send_through_chain(
+    send: Any, method: str, body: dict[str, str] | None, chain: list[Any]
+) -> tuple[list[tuple[str, str, bytes | None]], bool]:
+    """Send a request through a mocked redirect chain and record each hop.
+
+    Args:
+        send: Callable that takes a method and keyword arguments and sends
+            the request to ``https://example.com/v1/hop0``.
+        method: HTTP method of the request.
+        body: JSON body of the request, if any.
+        chain: Status and location kind of each redirect, in order.
+
+    Returns:
+        The method, URL, and body of each request sent, and whether the
+        sending raised ``RedirectError``.
+    """
+
+    def respond(request: Any) -> Any:
+        """Answer hop ``i`` with its redirect, or the last hop with 200.
+
+        Args:
+            request: Request that requests_mock received.
+
+        Returns:
+            The mocked response.
+        """
+        hop = int(urlsplit(request.url).path.rsplit("hop", 1)[1])
+        if hop == len(chain):
+            return create_response(request, json={})
+        status, kind = chain[hop]
+        location = _CHAIN_LOCATIONS[kind].format(hop + 1)
+        return create_response(
+            request, status_code=status, headers={"Location": location}
+        )
+
+    with Mocker() as mock:
+        mock.add_matcher(respond)
+        refused = False
+        try:
+            send(method, **({} if body is None else {"json": body}))
+        except RedirectError:
+            refused = True
+        sent = [
+            (
+                request.method,
+                request.url,
+                request.body
+                if request.body is None or isinstance(request.body, bytes)
+                else request.body.encode(),
+            )
+            for request in mock.request_history
+        ]
+    return sent, refused
+
+
+@settings(max_examples=100, deadline=None)
+@given(method=st.just("GET"), chain=_REDIRECT_CHAINS)
+def test_redirect_chains_of_a_read_stop_before_another_origin(
+    method: str, chain: list[Any]
+) -> None:
+    """A read follows what requests follows, up to an origin not allowed.
+
+    Plain requests follows every hop of a generated chain. The client must
+    send exactly the requests that plain requests sends until the first one
+    that would go to an origin that the API does not allow. There it raises
+    ``RedirectError`` without sending that request. A chain without such a
+    request is followed to the end.
+
+    Args:
+        method: HTTP method of the original request.
+        chain: Status and location kind of each redirect, in order.
+    """
+    url = "https://example.com/v1/hop0"
+    session = requests.Session()
+    plain, _ = _send_through_chain(
+        lambda m, **kw: session.request(m, url, **kw), method, None, chain
+    )
+    api = API("https://example.com/v1/")
+    api.redirect_origins = ["https://files.example.com"]
+    guarded, refused = _send_through_chain(
+        lambda m, **kw: api._send(
+            m,
+            lambda url, **opts: api.session.request(m, url, **opts),
+            "hop0",
+            **kw,
+        ),
+        method,
+        None,
+        chain,
+    )
+
+    safe = 0
+    while (
+        safe < len(plain) and _chain_origin(plain[safe][1]) in _ALLOWED_ORIGINS
+    ):
+        safe += 1
+
+    assert guarded == plain[:safe]
+    assert refused == (safe < len(plain))
 
 
 def test_api_closes_session_as_context_manager() -> None:

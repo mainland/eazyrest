@@ -930,6 +930,43 @@ sends requests with different credentials, for example one `API` per user:
 todos = Todo.filter(api=user_api, completed=False)
 ```
 
+## Redirects
+
+A GET can follow a redirect to the origin of its initial request. To allow
+another origin, list it in `redirect_origins`. The scheme, host, and port must
+match. The client checks each redirect after the response hooks have run and
+raises `RedirectError` before sending to an origin outside that set.
+
+```python
+api = API("https://api.example.com/")
+api.redirect_origins = ["https://files.example.com"]
+```
+
+Give a tuple, a list, or a frozenset of absolute URLs. Any other value raises
+`TypeError` naming the attribute and the type that it found, before the
+request. A single string would be read as a collection of its characters, and
+bytes and a `bytearray` as a collection of integers.
+
+An entry must be an absolute `http` or `https` URL with a host, the scheme
+compared without case, since requests follows redirects only to those. A string
+such as `"files.example.com"`, `"//files.example.com"`, `"https://"`,
+`"mailto:a@example.com"`, or `"ftp://files.example.com"` raises `ValueError`
+naming `API.redirect_origins` and the entry's position, before the request. A
+frozenset has no position, so its message says "an entry of
+`API.redirect_origins`". The message names the entry by position and says which
+check failed: that it has no scheme, that its scheme is not `http` or `https`,
+that it has no host, or that requests cannot parse it. It quotes none of the
+entry, whose text can read as a user and password. The error is not a
+`requests.RequestException`, which requests would raise for most of them, so
+code that caught that for a bad entry must catch `ValueError`. A port, a path,
+and an IPv6 host such as `"http://[::1]:8080"` are fine, and the path is
+ignored.
+
+`API` has `get()`, `post()`, `patch()`, `put()`, and `delete()`, and sends no
+`HEAD` request. A `HEAD` sent with `api.session.head()` skips these checks,
+and, if it is told to follow redirects, follows one to another origin with the
+session's headers.
+
 ## HTTP errors
 
 The client decodes JSON as UTF-8 unless the response declares UTF-16 or UTF-32,

@@ -619,6 +619,24 @@ def test_api_descriptor_resolves_without_an_owner_class() -> None:
         descriptor.__get__(None, None)
 
 
+def test_redirect_guard_runs_without_session_response_hooks(
+    requests_mock: Any,
+) -> None:
+    """A session whose hooks lack a response entry is still guarded."""
+    api = API("https://mocked.example/")
+    del api.session.hooks["response"]
+    requests_mock.get(
+        "https://mocked.example/a",
+        status_code=302,
+        headers={"Location": "https://evil.example/"},
+    )
+
+    with pytest.raises(RedirectError):
+        api.get("/a")
+
+    assert requests_mock.call_count == 1
+
+
 def test_write_only_save_with_empty_body_leaves_object_unloaded(
     requests_mock: Any,
 ) -> None:

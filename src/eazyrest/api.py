@@ -780,7 +780,9 @@ class API:
             name: Method and displayed URL of the initiating request.
 
         Returns:
-            The effective hooks, with the guard after the response callbacks.
+            ``hooks``, or the session's hooks if ``hooks`` has no response
+            hooks, with a final response hook that checks each redirect before
+            requests follows it.
         """
         allowed = _permitted_origins(url, self.redirect_origins)
 
