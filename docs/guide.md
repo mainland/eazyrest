@@ -561,6 +561,18 @@ the type cannot be resolved, earlier pending writes remain available to
 `save()`. Saving a change to another field does not require resolving an
 untouched field in the stored JSON or in the response.
 
+## Redirects
+
+A GET can follow a redirect to the origin of its initial request. To allow
+another origin, list it in `redirect_origins`. The scheme, host, and port must
+match. The client checks each redirect after the response hooks have run and
+raises `RedirectError` before sending to an origin outside that set.
+
+```python
+api = API("https://api.example.com/")
+api.redirect_origins = ["https://files.example.com"]
+```
+
 ## HTTP errors
 
 The API raises `NotFound` for a 404 and `APIError` for other 4xx or 5xx

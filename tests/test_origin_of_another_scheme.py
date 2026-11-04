@@ -1,9 +1,12 @@
 """Only HTTP and HTTPS URLs have an origin."""
 
+from typing import Any
+
 import pytest
 import requests
+import requests_mock
 
-from eazyrest import API
+from eazyrest import API, RedirectError
 from eazyrest._urls import (
     _base_origins,
     _origin,
@@ -81,3 +84,71 @@ def test_a_base_url_that_requests_cannot_prepare_is_refused(
         API(base)
 
     assert base not in str(raised.value)
+
+
+def _make(base: str) -> tuple[API, Any]:
+    """Return an API at base, with a mock adapter on every scheme used."""
+    api = API(base)
+    adapter = requests_mock.Adapter()
+    for prefix in ("https://", "http://", "mock:"):
+        api.session.mount(prefix, adapter)
+    api.session.headers["X-Api-Key"] = "KEY"
+    return api, adapter
+
+
+def _urls(adapter: Any) -> list[str]:
+    """Return the URLs that the adapter answered."""
+    return [request.url for request in adapter.request_history]
+
+
+BASES = {
+    "hostless base": ("mock:/", "mock:/items/"),
+    "hostless base with a path": ("mock:/v1/", "mock:/v1/items/"),
+    "base with a host": ("mock://api.test/", "mock://api.test/items/"),
+    "base with a host and a port": (
+        "mock://api.test:8000/",
+        "mock://api.test:8000/items/",
+    ),
+}
+
+
+@pytest.mark.parametrize(("base", "start"), BASES.values(), ids=BASES)
+@pytest.mark.parametrize(
+    "target",
+    ["mock://evil.test/b", "mock:/b", "mock://api.test/b"],
+    ids=["other host", "hostless", "same host"],
+)
+def test_a_base_of_another_scheme_refuses_a_redirect(
+    base: str, start: str, target: str
+) -> None:
+    """The redirect is not followed, so no header reaches its target."""
+    api, adapter = _make(base)
+    adapter.register_uri(
+        "GET", start, status_code=302, headers={"Location": target}
+    )
+    adapter.register_uri("GET", target, json=["there"])
+
+    with pytest.raises(RedirectError, match="another origin"):
+        api.get(start)
+
+    assert _urls(adapter) == [start]
+
+
+@pytest.mark.parametrize("start", ["mock:/a", "mock:///a"])
+def test_a_request_url_of_another_scheme_refuses_a_redirect(
+    start: str,
+) -> None:
+    """A caller's hostless URL under an https base names no origin."""
+    api, adapter = _make("https://api.test/")
+    adapter.register_uri(
+        "GET",
+        start,
+        status_code=302,
+        headers={"Location": "mock://evil.test/b"},
+    )
+    adapter.register_uri("GET", "mock://evil.test/b", json=["there"])
+
+    with pytest.raises(RedirectError, match="another origin"):
+        api.get(start)
+
+    assert not any("evil.test" in url for url in _urls(adapter))

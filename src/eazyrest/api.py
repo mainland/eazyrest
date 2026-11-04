@@ -23,6 +23,8 @@ from ._urls import (
     _check_uri_type,
     _is_absolute,
     _Origin,
+    _origin_matches,
+    _prepare_redirect,
     _read_url,
     _redirect_origin,
     _shown,
@@ -370,7 +372,11 @@ class API:
     """
 
     redirect_origins: tuple[str, ...] | list[str] | frozenset[str] = ()
-    """Additional HTTP or HTTPS origins, read at the start of each request."""
+    """Additional origins to which a redirect may lead, as HTTP or HTTPS URLs.
+
+    Each request allows its own scheme, host and port and those of the URLs
+    listed here. Every request reads this setting before it sends.
+    """
 
     trailing_slash: bool = True
     """Whether object URLs end with a slash, as in ``/users/1/``."""
@@ -644,15 +650,16 @@ class API:
         reading = _read_url(url, self.session)
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
-        _permitted_origins(url, self.redirect_origins)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
-        hooks = options.get("hooks")
-        if hooks is not None:
-            callbacks = _response_hooks(hooks.get("response"))
-            options["hooks"] = {**hooks, "response": callbacks}
         write = method != "GET"
         if write:
             options["allow_redirects"] = False
+        options["hooks"] = self._guard_redirects(
+            url,
+            options.get("hooks"),
+            bool(options.get("allow_redirects", True)),
+            name,
+        )
         try:
             resp = send(url, *args, **options)
         except requests.RequestException as err:
@@ -669,6 +676,69 @@ class API:
                 response=resp,
             )
         return self._check_response(resp)
+
+    def _guard_redirects(
+        self, url: str, hooks: dict[str, Any] | None, follow: bool, name: str
+    ) -> dict[str, Any]:
+        """Add a final hook that checks each redirect before following it.
+
+        Args:
+            url: Absolute URL of the request.
+            hooks: Hooks passed with the request, if any.
+            follow: Whether the request follows redirects.
+            name: Method and displayed URL of the initiating request.
+
+        Returns:
+            The effective hooks, with the guard after the response callbacks.
+        """
+        allowed = _permitted_origins(url, self.redirect_origins)
+
+        def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
+            """Close a response whose target cannot be followed safely."""
+            if not follow:
+                return
+            try:
+                target = self.session.get_redirect_target(resp)
+                if not target:
+                    return
+                prepared = _prepare_redirect(self.session, resp, target)
+            except ValueError:
+                problem = "to a location that cannot be parsed"
+            else:
+                if prepared is None:
+                    problem = "to a location that requests cannot prepare"
+                elif all(
+                    _origin_matches(item.origin, allowed) for item in prepared
+                ):
+                    return
+                else:
+                    resp.close()
+                    raise RedirectError(
+                        f"{name} was redirected with status "
+                        f"{resp.status_code} to another origin, so it was not "
+                        "followed. The response of this error holds the "
+                        "Location header. Add its origin to "
+                        "API.redirect_origins to follow it.",
+                        response=resp,
+                    )
+            resp.close()
+            raise RedirectError(
+                f"{name} was redirected with status {resp.status_code} "
+                f"{problem}, so it was not followed. The response of this "
+                "error holds the Location header.",
+                response=resp,
+            )
+
+        # requests uses a request's response hooks instead of the session's, so
+        # keep the session's when the request has none. Run the guard last,
+        # after any hook that might change the response.
+        merged = {} if hooks is None else dict(hooks)
+        response = _response_hooks(merged.get("response"))
+        if not response:
+            response = _response_hooks(self.session.hooks.get("response"))
+        response.append(check_redirect)
+        merged["response"] = response
+        return merged
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``GET`` request.

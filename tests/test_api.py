@@ -2,13 +2,17 @@
 
 from typing import Any, cast
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 import requests
 import urllib3
-from requests_mock import Adapter
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from requests_mock import Adapter, Mocker, create_response
 
 from eazyrest import API, RedirectError
+from eazyrest._urls import _redirect_destination
 
 
 def test_api_mounts_adapter_with_retries() -> None:
@@ -406,3 +410,324 @@ def test_raise_for_response_override_may_accept_a_failure(
     requests_mock.get("https://example.com/missing", status_code=404)
 
     assert api.get("/missing").status_code == 404
+
+
+@pytest.mark.parametrize("status", [301, 307])
+def test_api_refuses_a_redirect_of_a_write_to_another_origin(
+    requests_mock: Any, status: int
+) -> None:
+    """A write's redirect to another origin sends no header or body there.
+
+    Args:
+        status: Redirect status code that the server returns.
+    """
+    api = API("https://example.com/v1/")
+    api.session.headers["X-API-Key"] = "secret"
+    requests_mock.post(
+        "https://example.com/v1/users/",
+        status_code=status,
+        headers={"Location": "https://other.example.net/users/"},
+    )
+    other = requests_mock.post("https://other.example.net/users/", json={})
+
+    with pytest.raises(RedirectError) as info:
+        api.post("/users/", json={"password": "secret"})
+
+    assert "other.example.net" not in str(info.value)
+    assert not other.called
+
+
+@pytest.mark.parametrize(
+    ("method", "status", "target"),
+    [
+        ("get", 302, "https://other.example.net/users/1"),
+        ("get", 308, "https://example.com:8443/v1/users/1"),
+        ("get", 301, "http://example.com/v1/users/1"),
+    ],
+)
+def test_api_refuses_redirect_to_other_origin(
+    requests_mock: Any, method: str, status: int, target: str
+) -> None:
+    """A redirect to another origin raises before anything is sent there.
+
+    requests would send custom credentials along.
+
+    Args:
+        method: Name of the ``API`` method that sends the request.
+        status: Redirect status code that the server returns.
+        target: Redirect destination, with a different scheme, host, or port.
+    """
+    api = API("https://example.com/v1/")
+    api.session.headers["X-API-Key"] = "secret"
+    requests_mock.request(
+        method.upper(),
+        "https://example.com/v1/users/1",
+        status_code=status,
+        headers={"Location": target},
+    )
+    other = requests_mock.request(method.upper(), target, json={})
+
+    with pytest.raises(requests.HTTPError, match="redirect_origins") as info:
+        getattr(api, method)("/users/1")
+
+    assert info.value.response is not None
+    assert info.value.response.status_code == status
+    assert not other.called
+
+
+def test_api_follows_redirect_to_listed_origin(requests_mock: Any) -> None:
+    """``redirect_origins`` admits an origin, whatever the URL's path."""
+    api = API("https://example.com/v1/")
+    api.redirect_origins = ["https://FILES.example.com:443/ignored/path"]
+    requests_mock.get(
+        "https://example.com/v1/files/1",
+        status_code=302,
+        headers={"Location": "https://files.example.com/1"},
+    )
+    requests_mock.get("https://files.example.com/1", json={"id": 1})
+
+    assert api.get("/files/1").json() == {"id": 1}
+
+
+def test_api_follows_redirect_within_absolute_request_origin(
+    requests_mock: Any,
+) -> None:
+    """An absolute request may be redirected within its own origin."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://other.example.com/users/1",
+        status_code=301,
+        headers={"Location": "/users/1/"},
+    )
+    requests_mock.get("https://other.example.com/users/1/", json={"id": 1})
+
+    assert api.get("https://other.example.com/users/1").json() == {"id": 1}
+
+
+@pytest.mark.parametrize("on_request", [False, True])
+def test_api_redirect_guard_keeps_response_hooks(
+    requests_mock: Any, on_request: bool
+) -> None:
+    """Session or request response hooks still run beside the guard.
+
+    Args:
+        on_request: Whether the hook is passed with the request rather than
+            installed on the session.
+    """
+    api = API("https://example.com/v1/")
+    seen: list[int] = []
+
+    def record(resp: requests.Response, **kwargs: Any) -> None:
+        seen.append(resp.status_code)
+
+    kwargs: dict[str, Any] = {}
+    if on_request:
+        kwargs["hooks"] = {"response": record}
+    else:
+        api.session.hooks["response"].append(record)
+    requests_mock.get(
+        "https://example.com/v1/users/1",
+        status_code=302,
+        headers={"Location": "https://other.example.net/users/1"},
+    )
+
+    with pytest.raises(requests.HTTPError, match="redirect_origins"):
+        api.get("/users/1", **kwargs)
+
+    assert seen == [302]
+
+
+# Origins of the generated redirect chains: the API's own, one that the API
+# allows with redirect_origins, and one that it does not.
+_CHAIN_LOCATIONS = {
+    "same": "https://example.com/v1/hop{}",
+    "relative": "/v1/hop{}",
+    "listed": "https://files.example.com/hop{}",
+    "other": "https://evil.example.net/hop{}",
+}
+_ALLOWED_ORIGINS = {
+    ("https", "example.com", 443),
+    ("https", "files.example.com", 443),
+}
+
+_REDIRECT_CHAINS = st.lists(
+    st.tuples(
+        st.sampled_from([301, 302, 303, 307, 308]),
+        st.sampled_from(sorted(_CHAIN_LOCATIONS)),
+    ),
+    min_size=1,
+    max_size=4,
+)
+
+
+def _chain_origin(url: str) -> tuple[str, str | None, int | None]:
+    """Return a URL's scheme, host, and port, with the default port filled in.
+
+    Args:
+        url: Absolute URL.
+
+    Returns:
+        The URL's origin.
+    """
+    parts = urlsplit(url)
+    return parts.scheme, parts.hostname, parts.port or 443
+
+
+def _send_through_chain(
+    send: Any, method: str, body: dict[str, str] | None, chain: list[Any]
+) -> tuple[list[tuple[str, str, bytes | None]], bool]:
+    """Send a request through a mocked redirect chain and record each hop.
+
+    Args:
+        send: Callable that takes a method and keyword arguments and sends
+            the request to ``https://example.com/v1/hop0``.
+        method: HTTP method of the request.
+        body: JSON body of the request, if any.
+        chain: Status and location kind of each redirect, in order.
+
+    Returns:
+        The method, URL, and body of each request sent, and whether the
+        sending raised ``RedirectError``.
+    """
+
+    def respond(request: Any) -> Any:
+        """Answer hop ``i`` with its redirect, or the last hop with 200.
+
+        Args:
+            request: Request that requests_mock received.
+
+        Returns:
+            The mocked response.
+        """
+        hop = int(urlsplit(request.url).path.rsplit("hop", 1)[1])
+        if hop == len(chain):
+            return create_response(request, json={})
+        status, kind = chain[hop]
+        location = _CHAIN_LOCATIONS[kind].format(hop + 1)
+        return create_response(
+            request, status_code=status, headers={"Location": location}
+        )
+
+    with Mocker() as mock:
+        mock.add_matcher(respond)
+        refused = False
+        try:
+            send(method, **({} if body is None else {"json": body}))
+        except RedirectError:
+            refused = True
+        sent = [
+            (
+                request.method,
+                request.url,
+                request.body
+                if request.body is None or isinstance(request.body, bytes)
+                else request.body.encode(),
+            )
+            for request in mock.request_history
+        ]
+    return sent, refused
+
+
+@settings(max_examples=100, deadline=None)
+@given(method=st.just("GET"), chain=_REDIRECT_CHAINS)
+def test_redirect_chains_of_a_read_stop_before_another_origin(
+    method: str, chain: list[Any]
+) -> None:
+    """A read follows what requests follows, up to an origin not allowed.
+
+    Plain requests follows every hop of a generated chain. The client must
+    send exactly the requests that plain requests sends until the first one
+    that would go to an origin that the API does not allow. There it raises
+    ``RedirectError`` without sending that request. A chain without such a
+    request is followed to the end.
+
+    Args:
+        method: HTTP method of the original request.
+        chain: Status and location kind of each redirect, in order.
+    """
+    url = "https://example.com/v1/hop0"
+    session = requests.Session()
+    plain, _ = _send_through_chain(
+        lambda m, **kw: session.request(m, url, **kw), method, None, chain
+    )
+    api = API("https://example.com/v1/")
+    api.redirect_origins = ["https://files.example.com"]
+    guarded, refused = _send_through_chain(
+        lambda m, **kw: api._send(
+            m,
+            lambda url, **opts: api.session.request(m, url, **opts),
+            "hop0",
+            **kw,
+        ),
+        method,
+        None,
+        chain,
+    )
+
+    safe = 0
+    while (
+        safe < len(plain) and _chain_origin(plain[safe][1]) in _ALLOWED_ORIGINS
+    ):
+        safe += 1
+
+    assert guarded == plain[:safe]
+    assert refused == (safe < len(plain))
+
+
+def test_redirect_with_unreadable_port_is_refused(requests_mock: Any) -> None:
+    """A redirect whose authority cannot be read is not followed."""
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/a",
+        status_code=302,
+        headers={"Location": "https://example.com:99999/b"},
+    )
+
+    with pytest.raises(RedirectError, match="cannot prepare") as raised:
+        api.get("/a")
+
+    assert "99999" not in str(raised.value)
+
+
+_LOCATION_TEXT = st.lists(
+    st.sampled_from(
+        [
+            *"abc.:/\\@%?#[]-_ 019\t\u00e9",
+            *["example.com", "evil.net", "//", "https:", "http:", ":443"],
+        ]
+    ),
+    max_size=12,
+).map("".join)
+
+
+@given(location=_LOCATION_TEXT)
+def test_redirect_destination_matches_requests(location: str) -> None:
+    """The guard computes the same redirect URL that requests follows.
+
+    Args:
+        location: Generated ``Location`` header value.
+    """
+    session = requests.Session()
+    resp = requests.Response()
+    resp.status_code = 307
+    resp.url = "https://example.com/v1/users/?page=1"
+    resp.headers["Location"] = location
+    resp.request = requests.Request("GET", resp.url).prepare()
+    resp._content = b""
+    resp._content_consumed = True  # type: ignore[attr-defined]
+    try:
+        target = session.get_redirect_target(resp)
+    except UnicodeDecodeError:
+        # requests cannot read the header either, so it follows nothing.
+        return
+    if not target:
+        return
+
+    try:
+        followed = next(
+            session.resolve_redirects(resp, resp.request, yield_requests=True)
+        )
+    except (ValueError, requests.RequestException):
+        return
+
+    assert _redirect_destination(resp, target) == followed.url
