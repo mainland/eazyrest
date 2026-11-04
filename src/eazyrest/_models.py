@@ -3089,6 +3089,8 @@ class JSONProperty:
             resolved = _expand_aliases(declared)
             if resolved is not declared:
                 resolved = _without_metadata(resolved)
+        except _UnresolvedAliasError:
+            return
         except TypeError as error:
             raise TypeError(_in_field(model, self.field, error)) from error
         except Exception:  # noqa: BLE001

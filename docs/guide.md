@@ -369,6 +369,14 @@ its type, so `T | None` does not change conversion. A server that sends `null`
 for a field typed `list[int]` therefore reads as `None`, and assigning `None`
 to that field writes `null`.
 
+A named type alias, such as `type Dates = list[datetime.datetime]` or a
+`typing_extensions.TypeAliasType`, converts as the type it stands for, also
+with type arguments, as in `ListOf[datetime.datetime]`. A string inside an
+alias, as in `list["datetime.datetime"]`, names a type in the module that
+defines the alias. A string that names no type there raises
+`FieldConversionError`. An alias that refers to itself raises `TypeError` when
+a field's own type holds it, at decoration.
+
 A value that a field cannot convert, when it is read, assigned, or passed to
 `create()`, raises `FieldConversionError`. Its message names the model and
 field, as in `Booking.day: Date has a year, month, or day out of range`, but
@@ -503,13 +511,6 @@ the value. To write an edit to a nested item, call `save()`. An eager write
 includes edits to other fields in the same PATCH. Reading a missing field from
 a partial object keeps those edits for the next save. Refreshing the object
 discards them.
-
-A named type alias, such as `type Dates = list[datetime.datetime]` or a
-`typing_extensions.TypeAliasType`, converts as the type it stands for, also
-with type arguments, as in `ListOf[datetime.datetime]`. A string inside an
-alias, as in `list["datetime.datetime"]`, names a type in the module that
-defines the alias. A string that names no type there raises `TypeError` when
-the class is decorated.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
