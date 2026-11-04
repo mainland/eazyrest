@@ -325,6 +325,17 @@ T = TypeVar("T")
 Dates = TypeAliasType("Dates", list[datetime.datetime])
 ListOf = TypeAliasType("ListOf", list[T], type_params=(T,))
 MaybeDates = TypeAliasType("MaybeDates", Dates | None)
+QuotedDates = TypeAliasType("QuotedDates", list["datetime.datetime"])
+NotedQuotedDates = TypeAliasType(
+    "NotedQuotedDates",
+    Annotated[list["datetime.datetime"], "a note, not a name"],
+)
+# Build list["..."] at run time, since mypy rejects what this alias tests: a
+# quoted self-reference.
+QuotedRecursive = TypeAliasType(
+    "QuotedRecursive",
+    types.GenericAlias(list, ("QuotedRecursive",)),  # type: ignore[valid-type]
+)
 
 
 @json_object
@@ -3386,6 +3397,62 @@ def test_unsupported_type_aliases_raise(statement: str, match: str) -> None:
 
     assert not isinstance(refused.value, FieldConversionError)
     assert str(refused.value).startswith("Aliased.value: ")
+
+
+def test_quoted_reference_in_alias_resolves_in_its_module() -> None:
+    """A string inside an alias's value names a type, not a string.
+
+    Without resolution, ``list["datetime.datetime"]`` would read its items
+    as unconverted strings.
+    """
+
+    @json_object
+    class Quoted(JSONObject):
+        class_url = "/quoted/"
+
+        id: int
+        dates: QuotedDates
+
+    quoted = Quoted(json={"id": 1, "dates": ["2024-01-01T00:00:00Z"]})
+
+    assert quoted.dates == [datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)]
+
+
+def test_recursive_quoted_alias_is_refused_when_decorated() -> None:
+    """A quoted self-reference in an alias raises when the class is decorated.
+
+    The message names the field, and the reason says that the alias refers to
+    itself.
+    """
+    with pytest.raises(TypeError, match="refers to itself") as refused:
+        json_object(
+            type(
+                "Aliased",
+                (JSONObject,),
+                {
+                    "__annotations__": {"id": int, "value": QuotedRecursive},
+                    "class_url": "/aliased/",
+                },
+            )
+        )
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert str(refused.value).startswith("Aliased.value: ")
+
+
+def test_string_metadata_of_a_quoted_alias_is_not_a_reference() -> None:
+    """A string in ``Annotated`` metadata is kept, not resolved as a name."""
+
+    @json_object
+    class Noted(JSONObject):
+        class_url = "/noted/"
+
+        id: int
+        dates: NotedQuotedDates
+
+    noted = Noted(json={"id": 1, "dates": ["2024-01-01T00:00:00Z"]})
+
+    assert noted.dates == [datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)]
 
 
 def test_get_raises_does_not_exist(requests_mock: Any) -> None:

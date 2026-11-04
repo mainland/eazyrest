@@ -2688,7 +2688,7 @@ def _expand_alias(
         )
 
     return _expand_aliases(
-        alias.__value__,
+        _resolve_alias_value(alias),
         dict(zip(params, args, strict=True)),
         (*expanding, alias),
     )
@@ -2743,6 +2743,103 @@ def _expand_aliases(
     return origin[new_args]
 
 
+def _names_by_string(ty: Any) -> bool:
+    """Return whether a type names a type by a string, at any depth.
+
+    The values of a ``Literal`` and the metadata of an ``Annotated`` are
+    strings that name nothing, so they do not count.
+
+    Args:
+        ty: Type to examine.
+
+    Returns:
+        Whether ``ty``, or a type argument within it, is a string or a
+        ``ForwardRef``.
+    """
+    if isinstance(ty, (str, typing.ForwardRef)):
+        return True
+    origin = typing.get_origin(ty)
+    if origin is Literal:
+        return False
+    args = typing.get_args(ty)
+    if origin is Annotated:
+        args = args[:1]
+    return any(_names_by_string(arg) for arg in args)
+
+
+def _resolve_alias_value(alias: Any) -> Any:
+    """Return the value of a named alias with its string references resolved.
+
+    A string inside an alias's value, as in ``list["datetime.datetime"]``,
+    names a type in the module that defines the alias. It is resolved there, as
+    ``typing.get_type_hints()`` resolves an annotation, so that the alias
+    converts as the type it names rather than as an unconverted value.
+
+    Args:
+        alias: Named type alias.
+
+    Returns:
+        The alias's value, with each string reference replaced by the type it
+        names.
+
+    Raises:
+        _UnresolvedAliasError: If a string reference names nothing in the
+            alias's module, which a ``TypeError`` reports.
+        Exception: If evaluating the alias's value raises, as for a name that
+            is not defined yet, whatever that raises.
+    """
+    value = alias.__value__
+    if not _names_by_string(value):
+        return value
+
+    try:
+        return _resolve_in_module(value, alias.__module__, alias.__name__)
+    except Exception as error:
+        raise _UnresolvedAliasError(
+            f"Type alias {alias.__name__} names a type by a string that "
+            f"cannot be resolved in module {alias.__module__}"
+        ) from error
+
+
+def _resolve_in_module(
+    value: Any,
+    module: str,
+    holder_name: str,
+    localns: Mapping[str, Any] | None = None,
+) -> Any:
+    """Resolve a value as the annotation of a class in a module.
+
+    A string in ``value``, at any depth, names a type as it does in an
+    annotation: first in ``localns`` if given, then in the module's names. This
+    is the one place that builds the class for ``get_type_hints()``, so every
+    resolution reads names alike.
+
+    Args:
+        value: Annotation, or any value that holds strings that name types.
+        module: Name of the module whose names the strings use.
+        holder_name: Name of the class that holds the annotation, which an
+            error from resolving may quote.
+        localns: Names that take precedence over the module's, or ``None`` for
+            none.
+
+    Returns:
+        ``value``, with its ``Annotated`` metadata and each string replaced by
+        the type that it names.
+
+    Raises:
+        Exception: If a string names something undefined, whatever resolving it
+            raises.
+    """
+    holder = type(
+        holder_name,
+        (),
+        {"__module__": module, "__annotations__": {"value": value}},
+    )
+    return typing.get_type_hints(holder, localns=localns, include_extras=True)[
+        "value"
+    ]
+
+
 def _without_metadata(ty: Any) -> Any:
     """Return a type without the ``Annotated`` metadata inside it.
 
@@ -2757,6 +2854,10 @@ def _without_metadata(ty: Any) -> Any:
     """
     holder = type("Holder", (), {"__annotations__": {"value": ty}})
     return typing.get_type_hints(holder, include_extras=False)["value"]
+
+
+class _UnresolvedAliasError(TypeError):
+    """A type alias names a type by a string that does not resolve yet."""
 
 
 def _classify_type(ty: Any) -> _FieldType:

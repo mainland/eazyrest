@@ -1,4 +1,9 @@
-"""A type alias reads the type that it names, also by a string."""
+"""One rule says whether a type names a type by a string.
+
+A string or a ``ForwardRef`` at any depth of a type names a type, except in a
+``Literal``, which holds values, and in the metadata of an ``Annotated``. A
+type alias and a ``NewType`` read the types that they name by strings alike.
+"""
 
 import datetime
 from typing import Annotated, Any, ForwardRef, Literal
@@ -7,6 +12,7 @@ import pytest
 from typing_extensions import TypeAliasType
 
 from eazyrest import API, JSONObject, json_object
+from eazyrest._models import _names_by_string
 
 api = API("https://string-names.example/")
 
@@ -71,6 +77,15 @@ def _id(case: tuple[str, Any, bool, Any, Any]) -> str:
 TYPES_OF_A_FIELD = [
     case for case in TYPES if not isinstance(case[1], str | ForwardRef)
 ]
+
+
+@pytest.mark.parametrize("case", TYPES, ids=_id)
+def test_a_type_names_a_type_by_a_string_as_the_rule_says(
+    case: tuple[str, Any, bool, Any, Any],
+) -> None:
+    """A string names a type outside a ``Literal`` and a note."""
+    _, ty, names, _, _ = case
+    assert _names_by_string(ty) is names
 
 
 def holder_of(ty: Any) -> type[JSONObject]:
