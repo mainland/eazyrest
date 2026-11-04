@@ -20,6 +20,7 @@ from urllib.parse import (
 )
 
 import requests
+from requests.utils import requote_uri
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
@@ -404,10 +405,47 @@ def _query_names(text: str) -> set[bytes]:
     }
 
 
+def _redirect_destination(resp: requests.Response, target: str) -> str:
+    """Return the URL to which requests follows a redirect.
+
+    This repeats the steps of ``requests.Session.resolve_redirects()``.
+    requests sends the resulting string without preparing it again, so an
+    origin check must examine exactly this string, as ``_prepare_redirect()``
+    does. In particular, requests percent-encodes a backslash in an absolute
+    target, which moves the end of its userinfo, so ``urljoin()`` of the raw
+    target can name a different host.
+
+    Args:
+        resp: Redirect response.
+        target: Redirect target, from ``Session.get_redirect_target()``.
+
+    Returns:
+        Absolute URL of the redirected request.
+
+    Raises:
+        ValueError: If the redirect target cannot be parsed or joined.
+    """
+    url = target
+    if url.startswith("//"):
+        url = f"{urlparse(resp.url).scheme}:{url}"
+    parsed = urlparse(url)
+    url = parsed.geturl()
+    if not parsed.netloc:
+        return urljoin(resp.url, requote_uri(url))
+    return requote_uri(url)
+
+
 def _prepare_redirect(
     session: requests.Session, resp: requests.Response, target: str
-) -> tuple[_ServerURL] | None:
-    """Read the target of a redirect joined onto the request's URL.
+) -> tuple[_ServerURL, _ServerURL] | None:
+    r"""Read the destination of a redirect as requests sends the request.
+
+    A redirect is safe only if every reading of its target names an allowed
+    origin. The destination is read as requests reads it. The target joined
+    onto the request's URL without percent-encoding is read too, since a proxy,
+    or a client that treats a backslash as a slash, as browsers do, may read it
+    differently: ``https://a.test\@b.test/`` names ``a.test`` to a browser but
+    ``b.test`` to ``urlsplit()``.
 
     Args:
         session: Session that follows the redirect.
@@ -415,15 +453,17 @@ def _prepare_redirect(
         target: Redirect target, from ``Session.get_redirect_target()``.
 
     Returns:
-        The joined reading, or ``None`` if requests cannot prepare it.
+        The destination and the joined reading, or ``None`` if requests cannot
+        prepare either.
 
     Raises:
         ValueError: If the target cannot be joined onto the request's URL.
     """
+    destination = _read_url(_redirect_destination(resp, target), session)
     joined = _read_url(urljoin(resp.url, target), session)
-    if joined is None:
+    if destination is None or joined is None:
         return None
-    return (joined,)
+    return destination, joined
 
 
 def _refusal(entry: str) -> str | None:
