@@ -15,7 +15,6 @@ import pytest
 import requests_mock
 
 from eazyrest import API
-from eazyrest._urls import _origin, _redirect_origin
 
 BASE = "https://api.example.com/"
 
@@ -212,8 +211,16 @@ def test_an_entry_of_a_frozenset_is_named_by_no_position() -> None:
 
 
 @pytest.mark.parametrize(("entry", "target"), ACCEPTED.items())
-def test_an_absolute_url_names_its_normalized_origin(
+def test_an_absolute_url_is_followed_to_its_origin(
     entry: str, target: str
 ) -> None:
-    """The allowed origin keeps the scheme, host and port of the target."""
-    assert _redirect_origin(0, entry) == _origin(target)
+    """A port, a path that is ignored, and an IPv6 host are accepted."""
+    api = API(BASE)
+    api.redirect_origins = [entry]
+    with requests_mock.Mocker() as mocker:
+        mocker.get(
+            f"{BASE}items/", status_code=302, headers={"Location": target}
+        )
+        mocker.get(target, json={"ok": True})
+        assert api.get("/items/").json() == {"ok": True}
+        assert mocker.call_count == 2

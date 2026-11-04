@@ -58,6 +58,60 @@ def test_api_put_uses_resolved_url(requests_mock: Any) -> None:
     assert response.json() == {"id": 1}
 
 
+@pytest.mark.parametrize("status", [301, 307])
+def test_api_refuses_a_redirect_of_a_write_to_another_origin(
+    requests_mock: Any, status: int
+) -> None:
+    """A write's redirect to another origin sends no header or body there.
+
+    Args:
+        status: Redirect status code that the server returns.
+    """
+    api = API("https://example.com/v1/")
+    api.session.headers["X-API-Key"] = "secret"
+    requests_mock.post(
+        "https://example.com/v1/users/",
+        status_code=status,
+        headers={"Location": "https://other.example.net/users/"},
+    )
+    other = requests_mock.post("https://other.example.net/users/", json={})
+
+    with pytest.raises(RedirectError) as info:
+        api.post("/users/", json={"password": "secret"})
+
+    assert "other.example.net" not in str(info.value)
+    assert not other.called
+
+
+def test_api_follows_redirect_to_listed_origin(requests_mock: Any) -> None:
+    """``redirect_origins`` admits an origin, whatever the URL's path."""
+    api = API("https://example.com/v1/")
+    api.redirect_origins = ["https://FILES.example.com:443/ignored/path"]
+    requests_mock.get(
+        "https://example.com/v1/files/1",
+        status_code=302,
+        headers={"Location": "https://files.example.com/1"},
+    )
+    requests_mock.get("https://files.example.com/1", json={"id": 1})
+
+    assert api.get("/files/1").json() == {"id": 1}
+
+
+def test_api_follows_redirect_within_absolute_request_origin(
+    requests_mock: Any,
+) -> None:
+    """An absolute request may be redirected within its own origin."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://other.example.com/users/1",
+        status_code=301,
+        headers={"Location": "/users/1/"},
+    )
+    requests_mock.get("https://other.example.com/users/1/", json={"id": 1})
+
+    assert api.get("https://other.example.com/users/1").json() == {"id": 1}
+
+
 def test_api_closes_session_as_context_manager() -> None:
     """The API client should close its session on context exit."""
     api = API("https://example.com/")
