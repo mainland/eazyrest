@@ -504,6 +504,10 @@ includes edits to other fields in the same PATCH. Reading a missing field from
 a partial object keeps those edits for the next save. Refreshing the object
 discards them.
 
+A named type alias, such as `type Dates = list[datetime.datetime]` or a
+`typing_extensions.TypeAliasType`, converts as the type it stands for, also
+with type arguments, as in `ListOf[datetime.datetime]`.
+
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
 

@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
 from typing import (
+    Annotated,
     Any,
     ClassVar,
     Literal,
@@ -2632,6 +2633,132 @@ def _ordered_items(
     return result
 
 
+def _is_type_alias(ty: Any) -> bool:
+    """Return whether a type is a named type alias.
+
+    A named alias is a ``typing.TypeAliasType``, which the ``type`` statement
+    creates, or its ``typing_extensions`` backport. An ordinary assignment, as
+    in ``Points = list[Point]``, binds the type itself and is not one.
+
+    The test reads the object's class and nothing of its value. Reading the
+    value evaluates it, which raises the error of a name that is not defined
+    yet, whatever that error is, and a test must not hide or change it. The
+    caller that needs the value reads it, and gets that error.
+
+    Args:
+        ty: Type to test.
+
+    Returns:
+        Whether ``ty`` is a named type alias.
+    """
+    return type(ty).__name__ == "TypeAliasType"
+
+
+def _expand_alias(
+    alias: Any, args: tuple[Any, ...], expanding: tuple[Any, ...]
+) -> Any:
+    """Return the type that a named alias, with type arguments, stands for.
+
+    Args:
+        alias: Named type alias.
+        args: Type arguments for the alias's type parameters, already expanded.
+        expanding: Aliases whose expansion is in progress.
+
+    Returns:
+        The alias's value, with ``args`` in place of its type parameters and
+        every named alias inside it expanded.
+
+    Raises:
+        TypeError: If the alias refers to itself, or its type parameters are
+            not type variables matching ``args``.
+    """
+    if alias in expanding:
+        raise TypeError(
+            f"Type alias {alias.__name__} refers to itself, which eazyrest "
+            "cannot convert"
+        )
+
+    params = alias.__type_params__
+    if len(params) != len(args) or not all(
+        isinstance(param, TypeVar) for param in params
+    ):
+        raise TypeError(
+            f"Type alias {alias.__name__} needs one type argument for each of "
+            "its type parameters, which must be type variables"
+        )
+
+    return _expand_aliases(
+        alias.__value__,
+        dict(zip(params, args, strict=True)),
+        (*expanding, alias),
+    )
+
+
+def _expand_aliases(
+    ty: Any,
+    substitutions: Mapping[Any, Any] | None = None,
+    expanding: tuple[Any, ...] = (),
+) -> Any:
+    """Return a type with every named type alias in it expanded.
+
+    Args:
+        ty: Type to expand.
+        substitutions: Types to put in place of type variables, while the value
+            of a parameterized alias expands.
+        expanding: Aliases whose expansion is in progress.
+
+    Returns:
+        ``ty`` with each named alias, also as a type argument, replaced by the
+        type it stands for, or ``ty`` itself if it has none.
+
+    Raises:
+        TypeError: If an alias cannot be expanded.
+    """
+    if substitutions and isinstance(ty, TypeVar) and ty in substitutions:
+        return substitutions[ty]
+    if _is_type_alias(ty):
+        return _expand_alias(ty, (), expanding)
+
+    origin = typing.get_origin(ty)
+    args = typing.get_args(ty)
+    if _is_type_alias(origin):
+        args = tuple(
+            _expand_aliases(arg, substitutions, expanding) for arg in args
+        )
+        return _expand_alias(origin, args, expanding)
+    if not args or origin is Literal:
+        return ty
+
+    new_args = tuple(
+        _expand_aliases(arg, substitutions, expanding) for arg in args
+    )
+    if all(new is old for new, old in zip(new_args, args, strict=True)):
+        return ty
+    if origin is Annotated:
+        params = new_args
+        return Annotated[params]
+    if origin is types.UnionType:
+        origin = Union
+
+    return origin[new_args]
+
+
+def _without_metadata(ty: Any) -> Any:
+    """Return a type without the ``Annotated`` metadata inside it.
+
+    Expanding an alias can bring in an ``Annotated`` that the hints of the
+    field, which were read without extras, did not have.
+
+    Args:
+        ty: Type to strip.
+
+    Returns:
+        ``ty``, with each ``Annotated[T, ...]`` replaced by ``T``.
+    """
+    holder = type("Holder", (), {"__annotations__": {"value": ty}})
+    return typing.get_type_hints(holder, include_extras=False)["value"]
+
+
 def _classify_type(ty: Any) -> _FieldType:
     """Recognize optional fields, related objects and related collections."""
     origin = typing.get_origin(ty)
@@ -2799,6 +2926,18 @@ class JSONProperty:
         return getattr(type(obj), "_pk", None) is self
 
     def _resolve_type(self, *, include_extras: bool = True) -> Any:
+        """Resolve this field, with each named type alias expanded.
+
+        Raises:
+            TypeError: If an alias refers to itself or cannot be expanded.
+        """
+        declared = self._declared_type(include_extras)
+        expanded = _expand_aliases(declared)
+        if include_extras or expanded is declared:
+            return expanded
+        return _without_metadata(expanded)
+
+    def _declared_type(self, include_extras: bool) -> Any:
         """Resolve this field in its declaring class and module.
 
         The model's own name denotes the model even inside a function. Other
@@ -2842,7 +2981,15 @@ class JSONProperty:
         """
         model = self.cls if model is None else model
         try:
-            resolved = self._resolve_type(include_extras=False)
+            declared = self._declared_type(False)
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            resolved = _expand_aliases(declared)
+            if resolved is not declared:
+                resolved = _without_metadata(resolved)
+        except TypeError as error:
+            raise TypeError(_in_field(model, self.field, error)) from error
         except Exception:  # noqa: BLE001
             return
         try:

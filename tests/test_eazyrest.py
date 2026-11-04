@@ -25,12 +25,20 @@ from collections.abc import (
 )
 from copy import deepcopy
 from http.cookiejar import CookieJar
-from typing import Annotated, Any, ClassVar, Optional, cast
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Optional,
+    TypeVar,
+    cast,
+)
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
 from requests_mock import ANY as requests_mock_ANY
+from typing_extensions import TypeAliasType
 
 from eazyrest import (
     API,
@@ -311,6 +319,24 @@ class Timeline(JSONObject):
 
 
 Timeline.register_api(API("https://example.com/v1/"))
+
+
+T = TypeVar("T")
+Dates = TypeAliasType("Dates", list[datetime.datetime])
+ListOf = TypeAliasType("ListOf", list[T], type_params=(T,))
+MaybeDates = TypeAliasType("MaybeDates", Dates | None)
+
+
+@json_object
+class AliasedTimeline(JSONObject):
+    """Model whose field types are named type aliases."""
+
+    class_url = "/aliased-timelines/"
+
+    id: int
+    starts_at: Dates
+    ends_at: ListOf[datetime.datetime]
+    paused_at: MaybeDates
 
 
 @json_object
@@ -3297,6 +3323,69 @@ def test_field_conversion_error_does_not_quote_the_value(
     assert str(info.value).startswith(f"Secretive.{field}: ")
     assert SECRET not in str(info.value)
     assert repr(value) not in str(info.value)
+
+
+def test_named_type_aliases_convert_as_their_types() -> None:
+    """A field typed by a named alias converts as the type it names.
+
+    This holds for an alias with type parameters, and for one inside another.
+    """
+    when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+    timeline = AliasedTimeline(
+        json={
+            "id": 1,
+            "starts_at": ["2024-01-01T00:00:00Z"],
+            "ends_at": [1704067200],
+            "paused_at": None,
+        }
+    )
+
+    assert timeline.starts_at == [when]
+    assert timeline.ends_at == [when]
+    assert timeline.paused_at is None
+    timeline.paused_at = [when]
+    assert timeline.json["paused_at"] == ["2024-01-01T00:00:00+00:00"]
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="The type statement needs Python 3.12"
+)
+@pytest.mark.parametrize(
+    ("statement", "match"),
+    [
+        ("type Alias = list[Alias] | int", "refers to itself"),
+        ("type Alias[T] = list[T]", "needs one type argument"),
+    ],
+)
+def test_unsupported_type_aliases_raise(statement: str, match: str) -> None:
+    """A self-referring alias, or a generic one without arguments, raises.
+
+    The class is refused when it is decorated.
+
+    Args:
+        statement: ``type`` statement that defines ``Alias``.
+        match: Pattern that the error message should match.
+    """
+    namespace: dict[str, Any] = {}
+    exec(statement, namespace)  # noqa: S102
+
+    with pytest.raises(TypeError, match=match) as refused:
+        json_object(
+            type(
+                "Aliased",
+                (JSONObject,),
+                {
+                    "__annotations__": {
+                        "id": int,
+                        "value": namespace["Alias"],
+                    },
+                    "class_url": "/aliased/",
+                },
+            )
+        )
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert str(refused.value).startswith("Aliased.value: ")
 
 
 def test_get_raises_does_not_exist(requests_mock: Any) -> None:
