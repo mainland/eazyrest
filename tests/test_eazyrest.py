@@ -823,3 +823,21 @@ def test_optional_pep604_related_object_is_converted(
     assert linked.owner is not None
     assert linked.owner.name == "Ada"
     assert MaybeTask(id=3, api=api).owner is None
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_collection_field_reads_and_writes_none(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """A nonoptional collection can receive and send JSON null."""
+    api = API(ROOT)
+    patch = requests_mock.patch(
+        ROOT + "teams/1/", json={"id": 1, "members": None}
+    )
+    team = Team(json={"id": 1, "members": []}, write_mode=write_mode, api=api)
+    setattr(team, "members", None)  # noqa: B010
+    assert patch.call_count == (1 if write_mode == "eager" else 0)
+    team.save()
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"members": None}
+    assert team.members is None

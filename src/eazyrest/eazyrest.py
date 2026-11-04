@@ -712,10 +712,10 @@ class JSONObject:
         Returns:
             JSON-serializable representation of ``value``.
         """
+        if value is None:
+            return None
         field_type = _classify_type(ty)
         if field_type.value_type is not ty:
-            if value is None:
-                return None
             return self.to_json(value, field_type.value_type)
         if field_type.model is not None:
             if field_type.container is None:
