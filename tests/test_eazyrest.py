@@ -9,15 +9,25 @@ import inspect
 import json
 import math
 import re
+import sys
+import types
 import typing
 import uuid
 from collections import deque
 from collections.abc import Collection, Iterable, MutableSequence, Sequence
 from http.cookiejar import CookieJar
-from typing import TYPE_CHECKING, Any, ClassVar, Optional
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Optional,
+    TypeVar,
+)
 
 import pytest
 import requests
+from typing_extensions import TypeAliasType
 
 from eazyrest import (
     API,
@@ -2340,6 +2350,39 @@ def test_an_api_assigned_none_is_refused(requests_mock: Any) -> None:
     assert requests_mock.call_count == 0
 
 
+T = TypeVar("T")
+Dates = TypeAliasType("Dates", list[datetime.datetime])
+ListOf = TypeAliasType("ListOf", list[T], type_params=(T,))
+MaybeDates = TypeAliasType("MaybeDates", Dates | None)
+QuotedDates = TypeAliasType("QuotedDates", list["datetime.datetime"])
+NotedQuotedDates = TypeAliasType(
+    "NotedQuotedDates",
+    Annotated[list["datetime.datetime"], "a note, not a name"],
+)
+# Build list["..."] at run time, since mypy rejects what these aliases test: a
+# quoted self-reference and an unknown name.
+QuotedRecursive = TypeAliasType(
+    "QuotedRecursive",
+    types.GenericAlias(list, ("QuotedRecursive",)),  # type: ignore[valid-type]
+)
+QuotedMissing = TypeAliasType(
+    "QuotedMissing",
+    types.GenericAlias(list, ("NoSuchType",)),  # type: ignore[valid-type]
+)
+
+
+@json_object
+class AliasedTimeline(JSONObject):
+    """Model whose field types are named type aliases."""
+
+    class_url = "/aliased-timelines/"
+
+    id: int
+    starts_at: Dates
+    ends_at: ListOf[datetime.datetime]
+    paused_at: MaybeDates
+
+
 @json_object
 class AnnotatedTimeline(JSONObject):
     """Model whose field types carry metadata that eazyrest does not use."""
@@ -2381,6 +2424,164 @@ def test_annotated_field_types_convert_like_their_types(
         "owner": None,
         "starts_at": ["2024-04-01T12:00:00+00:00"],
     }
+
+
+def test_named_type_aliases_convert_as_their_types() -> None:
+    """A field typed by a named alias converts as the type it names.
+
+    This holds for an alias with type parameters, and for one inside another.
+    """
+    when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+    timeline = AliasedTimeline(
+        json={
+            "id": 1,
+            "starts_at": ["2024-01-01T00:00:00Z"],
+            "ends_at": [1704067200],
+            "paused_at": None,
+        }
+    )
+
+    assert timeline.starts_at == [when]
+    assert timeline.ends_at == [when]
+    assert timeline.paused_at is None
+    timeline.paused_at = [when]
+    assert timeline.json["paused_at"] == ["2024-01-01T00:00:00+00:00"]
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="The type statement needs Python 3.12"
+)
+@pytest.mark.parametrize(
+    ("statement", "match"),
+    [
+        ("type Alias = list[Alias] | int", "refers to itself"),
+        ("type Alias[T] = list[T]", "needs one type argument"),
+    ],
+)
+def test_unsupported_type_aliases_raise(statement: str, match: str) -> None:
+    """A self-referring alias, or a generic one without arguments, raises.
+
+    The class is refused when it is decorated.
+
+    Args:
+        statement: ``type`` statement that defines ``Alias``.
+        match: Pattern that the error message should match.
+    """
+    namespace: dict[str, Any] = {}
+    exec(statement, namespace)  # noqa: S102
+
+    with pytest.raises(TypeError, match=match) as refused:
+        json_object(
+            type(
+                "Aliased",
+                (JSONObject,),
+                {
+                    "__annotations__": {
+                        "id": int,
+                        "value": namespace["Alias"],
+                    },
+                    "class_url": "/aliased/",
+                },
+            )
+        )
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert str(refused.value).startswith("Aliased.value: ")
+
+
+def test_quoted_reference_in_alias_resolves_in_its_module() -> None:
+    """A string inside an alias's value names a type, not a string.
+
+    Without resolution, ``list["datetime.datetime"]`` would read its items
+    as unconverted strings.
+    """
+
+    @json_object
+    class Quoted(JSONObject):
+        class_url = "/quoted/"
+
+        id: int
+        dates: QuotedDates
+
+    quoted = Quoted(json={"id": 1, "dates": ["2024-01-01T00:00:00Z"]})
+
+    assert quoted.dates == [datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)]
+
+
+def test_recursive_quoted_alias_is_refused_when_decorated() -> None:
+    """A quoted self-reference in an alias raises when the class is decorated.
+
+    The message names the field, and the reason says that the alias refers to
+    itself.
+    """
+    with pytest.raises(TypeError, match="refers to itself") as refused:
+        json_object(
+            type(
+                "Aliased",
+                (JSONObject,),
+                {
+                    "__annotations__": {"id": int, "value": QuotedRecursive},
+                    "class_url": "/aliased/",
+                },
+            )
+        )
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert str(refused.value).startswith("Aliased.value: ")
+
+
+def test_unknown_name_in_quoted_alias_raises_when_first_used() -> None:
+    """A quoted name that nothing defines raises when the field is used."""
+    model: Any = json_object(
+        type(
+            "Aliased",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": int, "value": QuotedMissing},
+                "class_url": "/aliased/",
+            },
+        )
+    )
+
+    with pytest.raises(FieldConversionError, match="cannot be resolved"):
+        _ = model(json={"id": 1, "value": ["bad"]}).value
+
+
+def test_string_metadata_of_a_quoted_alias_is_not_a_reference() -> None:
+    """A string in ``Annotated`` metadata is kept, not resolved as a name."""
+
+    @json_object
+    class Noted(JSONObject):
+        class_url = "/noted/"
+
+        id: int
+        dates: NotedQuotedDates
+
+    noted = Noted(json={"id": 1, "dates": ["2024-01-01T00:00:00Z"]})
+
+    assert noted.dates == [datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)]
+
+
+def test_unknown_name_in_quoted_alias_reports_the_alias_and_module() -> None:
+    """The error names the alias and the module where its string was read."""
+    model: Any = json_object(
+        type(
+            "Aliased",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": int, "value": QuotedMissing},
+                "class_url": "/aliased/",
+            },
+        )
+    )
+
+    with pytest.raises(FieldConversionError) as refused:
+        _ = model(json={"id": 1, "value": ["bad"]}).value
+
+    assert (
+        "Type alias QuotedMissing names a type by a string that cannot be "
+        f"resolved in module {__name__}"
+    ) in str(refused.value)
 
 
 def test_postponed_annotations_resolve_local_self_and_nested_types() -> None:
@@ -2852,3 +3053,84 @@ def test_alpha_conversion_overrides_are_refused() -> None:
 
         class Mixed(ConversionMixin, JSONObject):
             pass
+
+
+@pytest.mark.parametrize("annotation", ["name", "alias"])
+def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch, annotation: str
+) -> None:
+    """A prefetch cannot match objects by a key that cannot be read yet.
+
+    The related model's key names a class that is defined later, directly or by
+    a ``type`` alias. The prefetch raises the undefined name before it sends
+    the bulk request, since the request cannot be matched to its parents, and
+    keeps nothing. Once the class is defined, a new prefetch loads the related
+    objects with the one bulk request and the parents read them without more.
+
+    Args:
+        requests_mock: Serves the parents.
+        monkeypatch: Defines the class as a global, after the prefetch fails.
+        annotation: Whether the key names the class, or an alias of it.
+    """
+    key: Any = "LaterRelKey"
+    if annotation == "alias":
+        if sys.version_info < (3, 12):
+            pytest.skip("The type statement is new in 3.12.")
+        namespace: dict[str, Any] = {}
+        exec("type PendingRelKey = LaterRelKey", namespace)  # noqa: S102
+        key = namespace["PendingRelKey"]
+        later = namespace
+    else:
+        later = globals()
+    slot: Any = json_object(
+        type(
+            "PrefetchSlot",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": key, "name": str},
+                "class_url": "/slots/",
+            },
+        )
+    )
+    calls: list[set[Any]] = []
+
+    def bulk_get_by_pks(
+        cls: type[Any], /, pks: set[Any], *, api: Client, **kwargs: Any
+    ) -> dict[int, Any]:
+        calls.append(set(pks))
+        return {
+            pk: cls(json={"id": pk, "name": f"bulk{pk}"}, api=api)
+            for pk in pks
+        }
+
+    monkeypatch.setattr(slot, "bulk_get_by_pks", classmethod(bulk_get_by_pks))
+    parent: Any = json_object(
+        type(
+            "PrefetchParent",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": int, "m": slot},
+                "class_url": "/parents/",
+            },
+        )
+    )
+    shop = API(ROOT)
+    slot.register_api(shop)
+    parent.register_api(shop)
+    requests_mock.get(ROOT + "parents/", json=[{"id": 1, "m": 1}])
+
+    with pytest.raises(NameError, match="LaterRelKey"):
+        list(parent.filter(prefetch="m"))
+    assert calls == []
+    assert "ty" not in vars(slot._pk)
+
+    if annotation == "alias":
+        later["LaterRelKey"] = int
+    else:
+        monkeypatch.setitem(later, "LaterRelKey", int)
+
+    (found,) = parent.filter(prefetch="m")
+    requests = requests_mock.call_count
+    assert found.m.name == "bulk1"
+    assert calls == [{1}]
+    assert requests_mock.call_count == requests

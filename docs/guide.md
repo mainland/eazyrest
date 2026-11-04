@@ -444,6 +444,14 @@ reading, writing, and prefetching a relation.
 Every field reads JSON `null` as `None` and writes `None` as `null`, including
 a collection whose annotation does not mention `None`.
 
+A named type alias, such as `type Dates = list[datetime.datetime]` or a
+`typing_extensions.TypeAliasType`, converts as the type it stands for, also
+with type arguments, as in `ListOf[datetime.datetime]`. A string inside an
+alias, as in `list["datetime.datetime"]`, names a type in the module that
+defines the alias. An alias that names a type that cannot be found raises
+`FieldConversionError`. An alias that refers to itself raises `TypeError` when
+a field's own type holds it, at decoration.
+
 The built-in timestamp and duration encoders run when the assigned value is an
 instance of the declared Python type. An already encoded value passes through
 to the request.
