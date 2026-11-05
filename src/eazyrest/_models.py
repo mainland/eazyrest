@@ -14,6 +14,7 @@ import gc
 import inspect
 import itertools
 import json
+import math
 import re
 import struct
 import sys
@@ -845,12 +846,14 @@ def _checked_request_options(
     return dict(options)
 
 
-def _form_value(name: str, value: Any) -> Any:
+def _form_value(name: str, value: Any, place: str = "[key]") -> Any:
     """Return a JSON value as a multipart form field's value.
 
     Args:
         name: Name of the form field, for the error message.
         value: JSON value of the field.
+        place: Where ``value`` is, as a body names it: ``[key]`` for the field
+            and ``[key][2]`` for the third item of a list.
 
     Returns:
         A string, or a list of strings for a list of scalars, which requests
@@ -860,9 +863,23 @@ def _form_value(name: str, value: Any) -> Any:
         TypeError: If the value is ``None``, a mapping, an empty list, or a
             list that holds anything but scalars, which a form field cannot
             express.
+        ValueError: If a scalar is a float that is not finite or an integer
+            that Python cannot write as text, in a form field. The message
+            names the value by ``place``, since its name can be a secret.
     """
     if isinstance(value, (str, int, float)):
         plain = _plain_scalar(value)
+        if isinstance(plain, float) and not math.isfinite(plain):
+            raise ValueError(
+                f"The value at {place} is a float that is not finite, "
+                "which JSON cannot write"
+            )
+        if isinstance(plain, int) and not _is_writable_int(plain):
+            raise ValueError(
+                f"The value at {place} is an integer of more than "
+                f"{sys.get_int_max_str_digits()} digits, which Python cannot "
+                "write as JSON"
+            )
         if isinstance(plain, bool):
             return "true" if plain else "false"
         return str(plain)
@@ -871,7 +888,10 @@ def _form_value(name: str, value: Any) -> Any:
         and value
         and all(isinstance(item, (str, int, float)) for item in value)
     ):
-        return [_form_value(name, item) for item in value]
+        return [
+            _form_value(name, item, f"{place}[{index}]")
+            for index, item in enumerate(value)
+        ]
     raise TypeError(
         f"Field {name} cannot be sent in a multipart request with files, "
         f"because its value is {type(value).__name__}, which a form field "
@@ -1612,6 +1632,29 @@ def _check_api_attribute(
             f"{assigned} Remove it, and use {cls.__name__}."
             "register_api(api) instead."
         )
+
+
+def _is_writable_int(value: int) -> bool:
+    """Return whether Python can write an integer as decimal text.
+
+    Python refuses to convert an integer of more than
+    ``sys.get_int_max_str_digits()`` digits, so ``json.dumps()`` cannot write
+    it.
+
+    Args:
+        value: The integer.
+
+    Returns:
+        Whether ``str(value)`` succeeds.
+    """
+    # An integer has no more digits than bits, so a short one needs no test.
+    if value.bit_length() <= sys.get_int_max_str_digits():
+        return True
+    try:
+        str(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _plain_scalar(value: Any) -> Any:
