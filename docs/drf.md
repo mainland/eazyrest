@@ -4,6 +4,98 @@ This guide covers how to use `eazyrest` against a Django REST Framework API
 when you care about lazy iteration, DRF's built-in pagination classes, and
 explicit related-object prefetch.
 
+## Keep collection iteration page-shaped
+
+`eazyrest` can keep object creation lazy, but it does not invent pagination on
+top of a single large API response. DRF's built-in pagination classes are
+`PageNumberPagination`, `LimitOffsetPagination`, and `CursorPagination`. For
+DRF apps, the best setup is:
+
+- Paginate collection endpoints in DRF.
+- Let `filter()` and `all()` read the pages. Each request fetches one page.
+  `filter()` requests the first page when it is called, and each later page
+  only when iteration reaches it.
+- Call `get_page()` if you need to show one page at a time.
+
+In practice, all three built-in DRF pagination classes can work with `eazyrest`
+because they expose `next`, `previous`, and `results` in the response body.
+`CursorPagination` is usually the best choice for large, append-heavy tables
+because it gives stable traversal without large offsets.
+`LimitOffsetPagination` is useful when clients need explicit window sizes and
+offsets. `PageNumberPagination` is useful for smaller or more user-facing
+collections where page numbers are part of the API contract.
+
+## Read paginated DRF collections
+
+Many DRF list endpoints return an envelope such as:
+
+```json
+{
+  "next": "https://api.example.com/users/?cursor=abc",
+  "previous": null,
+  "results": [
+    {"id": 1, "name": "Ada"}
+  ]
+}
+```
+
+If DRF pagination is not configured, list endpoints usually return a plain JSON
+list. If pagination is configured, each response holds one page. `filter()` and
+`all()` read both by default: their default `collection_items_from_response()`
+hook reads each page with `collection_page()`, which handles unpaginated list
+responses as well as paginated responses from `PageNumberPagination`,
+`LimitOffsetPagination`, and `CursorPagination`. It requests the next page only
+when iteration reaches it. With `prefetch=`, iteration reads ahead by up to
+`prefetch_batch_size` objects, so a batch can span pages.
+
+To show one page at a time, call `get_page()`, whose default
+`collection_page()` hook reads the same page shapes. The page's `count`,
+`next_url`, and `previous_url` come from DRF's `count`, `next`, and `previous`
+members, and `next_page()` and `previous_page()` follow them.
+`CursorPagination` reports no `count`.
+
+With `PageNumberPagination`, a response usually looks like:
+
+```json
+{
+  "count": 1234,
+  "next": "https://api.example.com/users/?page=2",
+  "previous": null,
+  "results": [
+    {"id": 1, "name": "Ada"}
+  ]
+}
+```
+
+With `LimitOffsetPagination`, a response usually looks like:
+
+```json
+{
+  "count": 1234,
+  "next": "https://api.example.com/users/?limit=100&offset=100",
+  "previous": null,
+  "results": [
+    {"id": 1, "name": "Ada"}
+  ]
+}
+```
+
+With `CursorPagination`, a response usually looks like:
+
+```json
+{
+  "next": "https://api.example.com/users/?cursor=cD0yMDI2LTA0LTAxKzEyJTNBMDAlM0EwMC4wMDAwMDAlMkIwMCUzQTAw",
+  "previous": null,
+  "results": [
+    {"id": 1, "name": "Ada"}
+  ]
+}
+```
+
+The default `collection_page()` works the same way for all three pagination
+styles because DRF exposes the next page as a URL in each case. The only
+difference is how DRF encodes that URL.
+
 ## Pass through filtering, search, and ordering
 
 DRF filtering backends are query-parameter based, so `eazyrest` can pass them
@@ -127,3 +219,26 @@ widget reads under another name, in the view's `extra_query_params` attribute.
 The backend was tested with Django 5.2 and 6.1, DRF 3.15 and 3.18, and
 django-filter 24.3 and 26.2, with page-number, limit-offset, and cursor
 pagination.
+
+## Choose a DRF pagination class
+
+For large DRF APIs, `CursorPagination` is usually the cleanest built-in choice:
+
+- Parent collections stay naturally page-oriented.
+- Page traversal stays stable as rows are inserted.
+- `eazyrest` can prefetch related objects for each batch of parent objects.
+
+`LimitOffsetPagination` is a good fit when clients need explicit slices, such
+as `?limit=100&offset=300`, and the result set is not so large that high
+offsets become expensive. `PageNumberPagination` is a good fit when the API is
+intentionally page-oriented, such as `?page=4`, and clients benefit from stable
+page-number links.
+
+With `PageNumberPagination` and `LimitOffsetPagination`, the iterator that
+`filter()` returns has the collection's size as `count`, from the first page.
+`CursorPagination` does not report a size, so `count` is `None`.
+
+Follow `next` links in the collection hooks, as the default does by reading
+each page with `collection_page()`, rather than in related-field conversion.
+Related fields should describe one object's payload. Page traversal should
+describe how to walk a collection endpoint.
