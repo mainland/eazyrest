@@ -321,6 +321,24 @@ def test_api_descriptor_resolves_without_an_owner_class() -> None:
         descriptor.__get__(None, None)
 
 
+def test_write_only_save_with_empty_body_leaves_object_unloaded(
+    requests_mock: Any,
+) -> None:
+    """Saving only a secret needs no load, and a later read loads."""
+    patch = requests_mock.patch(DOC_URL, status_code=204)
+    detail = requests_mock.get(DOC_URL, json=DOC_JSON)
+    doc = MockedDoc(id=1)
+    doc.password = "dummy"
+
+    doc.save()
+
+    assert patch.last_request.json() == {"password": "dummy"}
+    assert not detail.called
+    assert doc.title == "old"
+    assert detail.call_count == 1
+    assert "password" not in doc.json
+
+
 @json_object
 class Team(MockedBase):
     """Resource with a to-one and a to-many prefetchable relation."""
@@ -424,3 +442,28 @@ def test_prefetch_refuses_a_field_named_twice(
         list(query(prefetch=make(), **kwargs))
 
     assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+@pytest.mark.parametrize("named", [False, True])
+def test_update_from_json_discards_only_named_write_only_changes(
+    requests_mock: Any, loaded: bool, named: bool
+) -> None:
+    """An authoritative field name clears its queued write and stays hidden."""
+    doc = MockedDoc(json=DOC_JSON) if loaded else MockedDoc(id=1)
+    doc.password = "dummy-local"
+    patch = requests_mock.patch(DOC_URL, status_code=204)
+    payload = {"title": "server"}
+    if named:
+        payload["password"] = "dummy-server"
+
+    doc.update_from_json(payload)
+    doc.save()
+
+    assert doc.title == "server"
+    assert "password" not in doc.json
+    if named:
+        assert requests_mock.call_count == 0
+    else:
+        assert requests_mock.call_count == 1
+        assert patch.last_request.json() == {"password": "dummy-local"}

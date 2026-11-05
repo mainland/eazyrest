@@ -4431,6 +4431,82 @@ def test_write_only_field_is_sent_by_create_but_not_kept(
         _ = login.password
 
 
+@pytest.mark.parametrize("loaded", [True, False])
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_write_only_field_is_assigned_and_sent(
+    requests_mock: Any, write_mode: WriteMode, loaded: bool
+) -> None:
+    """Assigning a write-only field sends it without keeping or loading it.
+
+    Args:
+        write_mode: Write mode of the login.
+        loaded: Whether the login was loaded before the assignment.
+    """
+    get = requests_mock.get(
+        "https://example.com/v1/logins/1/", json=LOGIN_JSON
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/logins/1/", json=LOGIN_JSON
+    )
+    if loaded:
+        login = Login(json=LOGIN_JSON, write_mode=write_mode)
+    else:
+        login = Login(id=1, write_mode=write_mode)
+
+    login.password = "hunter2"
+    login.save()
+
+    assert patch.last_request.json() == {"password": "hunter2"}
+    assert not get.called
+    assert "password" not in (login._json or {})
+    assert login._pending_updates == {}
+    assert login.name == "ada"
+    assert "password" not in login.json
+
+
+@pytest.mark.parametrize(
+    "body", [{"password": "hunter2"}, {"detail": "ok"}, {"name": "ada"}]
+)
+def test_write_only_save_keeps_the_key_of_an_unloaded_object(
+    requests_mock: Any, body: dict[str, Any]
+) -> None:
+    """A write-only save whose body lacks the key can still load the object.
+
+    The body becomes the object's partial JSON, which keeps the key that the
+    object was saved under, so a read of another field loads from its URL.
+
+    Args:
+        body: Response body of the write, without the primary key.
+    """
+    get = requests_mock.get(
+        "https://example.com/v1/logins/1/", json=LOGIN_JSON
+    )
+    requests_mock.patch("https://example.com/v1/logins/1/", json=body)
+    login = Login(id=1)
+
+    login.password = "hunter2"
+    login.save()
+
+    assert login.id == 1
+    assert login.name == "ada"
+    assert get.call_count == (0 if "name" in body else 1)
+    assert "password" not in login.json
+
+
+def test_pending_write_only_field_is_not_kept_by_a_load(
+    requests_mock: Any,
+) -> None:
+    """A load before ``save()`` does not put the pending value in the JSON."""
+    requests_mock.get("https://example.com/v1/logins/1/", json=LOGIN_JSON)
+    login = Login(id=1)
+
+    login.password = "hunter2"
+
+    assert login.name == "ada"
+    assert login.json == LOGIN_JSON
+    assert login._pending_updates == {"password": "hunter2"}
+
+
 def test_json_shows_a_pending_value_over_the_servers() -> None:
     """``json`` and a field read show a pending value over the server's."""
     todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
@@ -4442,6 +4518,19 @@ def test_json_shows_a_pending_value_over_the_servers() -> None:
     assert todo._json is not None
     assert todo._json["title"] == "a"
     assert todo._pending_updates == {"title": "b"}
+
+
+def test_json_holds_no_pending_write_only_field(requests_mock: Any) -> None:
+    """A write-only value that is pending is not in ``json``."""
+    requests_mock.get("https://example.com/v1/logins/1/", json=LOGIN_JSON)
+    login = Login(id=1)
+
+    login.password = "hunter2"
+    login.name = "grace"
+
+    assert "password" not in login.json
+    assert login.json == {**LOGIN_JSON, "name": "grace"}
+    assert login._pending_updates == {"password": "hunter2", "name": "grace"}
 
 
 def test_json_returns_a_new_mapping_on_each_call() -> None:

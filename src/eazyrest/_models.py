@@ -2083,6 +2083,9 @@ class JSONProperty:
         self, obj: JSONObject, value: Any, new_value: Any
     ) -> None:
         """Compare and write a value whose conversion has succeeded."""
+        if self.write_only:
+            obj._update_json_field(self.json_field, _copy_json(new_value))
+            return
         stored = obj._json_having(self.json_field)
         if stored is _MISSING:
             raise AttributeError(
@@ -2768,13 +2771,20 @@ class JSONObject:
     def _patch_fields(self, changes: dict[str, Any], **options: Any) -> None:
         """Replace the local state after a successful update."""
         resp = self._request_api().patch(self.url, json=changes, **options)
+        readable = self._readable_json(changes)
+        if self._json is None and not readable:
+            result = self._readable_json(self._merged_response(resp, {}, {}))
+            if result:
+                self.update_from_json(result)
+            self._pending_updates.clear()
+            return
         current = {
             name: _copy_json(value, collection_root=True)
             for name, value in self.json.items()
         }
         sent = {
             name: _copy_json(value, collection_root=True)
-            for name, value in changes.items()
+            for name, value in readable.items()
         }
         result = self._merged_response(resp, current, sent)
         self._replace_json(result, clear_pending=True)
@@ -3092,8 +3102,8 @@ class JSONObject:
         """Return the server's JSON with the pending updates laid over it.
 
         Returns:
-            A new mapping whose values are the object's own. It is empty for an
-            object that has not loaded.
+            A new mapping, without write-only fields, whose values are the
+            object's own. It is empty for an object that has not loaded.
         """
         if self._json is None:
             return {}
@@ -3111,7 +3121,8 @@ class JSONObject:
                 object's own.
 
         Returns:
-            A new mapping whose values are the object's own.
+            A new mapping, without write-only fields, whose values are the
+            object's own.
         """
         if pending is None:
             pending = self._pending_updates
@@ -3125,13 +3136,26 @@ class JSONObject:
             )
         return result
 
-    def _working_value(self, name: str) -> Any:
-        """Read one member with a pending value taking precedence."""
-        if name in self._pending_updates:
-            return self._pending_updates[name]
+    def _working_value(self, json_field: str) -> Any:
+        """Return a field's pending value, or else its value in server JSON.
+
+        Unlike ``json``, this does not hide a write-only field.
+
+        Args:
+            json_field: JSON key to look for.
+
+        Returns:
+            The pending value, if there is one, otherwise the server's value.
+            ``_MISSING`` if neither has the field, or the object has not
+            loaded.
+        """
         if self._json is None:
             return _MISSING
-        return self._json.get(name, _MISSING)
+
+        if json_field in self._pending_updates:
+            return self._pending_updates[json_field]
+
+        return self._json.get(json_field, _MISSING)
 
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
