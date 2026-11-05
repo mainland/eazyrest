@@ -2705,6 +2705,19 @@ class JSONObject:
         else:
             self._queue_update(name, value)
 
+    @classmethod
+    def _write_only_keys(cls) -> frozenset[str]:
+        """Return the JSON keys of this class's write-only fields.
+
+        Returns:
+            The JSON key of each write-only field.
+        """
+        return frozenset(
+            descriptor.json_field
+            for field in getattr(cls, "_json_fields", ())
+            if (descriptor := getattr(cls, field)).write_only
+        )
+
     def _queue_update(self, json_field: str, value: Any) -> None:
         """Queue a JSON field update for ``save()``.
 
@@ -3117,6 +3130,19 @@ class JSONObject:
         return value
 
     @classmethod
+    def _json_keys(cls) -> set[str]:
+        """Return the JSON keys of this class's JSON-backed fields.
+
+        Returns:
+            The JSON key of each JSON-backed field, or an empty set if the
+            class has none.
+        """
+        return {
+            getattr(cls, field).json_field
+            for field in getattr(cls, "_json_fields", ())
+        }
+
+    @classmethod
     def create(
         cls: type[Self],
         *,
@@ -3155,11 +3181,12 @@ class JSONObject:
             if key in payload:
                 raise TypeError(f"Multiple fields use the JSON key {key}")
             payload[key] = value
-        names = {getattr(cls, field).json_field for field in cls._json_fields}
+        # The object keeps neither a write-only field nor an extra key.
+        json_keys = cls._json_keys() - cls._write_only_keys()
         sent = {
-            name: _copy_json(value, collection_root=True)
-            for name, value in payload.items()
-            if name in names
+            key: _copy_json(value, collection_root=True)
+            for key, value in payload.items()
+            if key in json_keys
         }
         resp = query.client.post(cls.class_url, json=payload, **options)
         result = reader._merged_response(resp, {}, sent)
@@ -3168,7 +3195,7 @@ class JSONObject:
             if query.api is None
             else cls(json=result, api=query.api)
         )
-        obj._json_is_partial = not names.issubset(result)
+        obj._json_is_partial = not json_keys.issubset(result)
         return obj
 
     @classmethod

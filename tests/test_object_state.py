@@ -65,7 +65,7 @@ OWNER_NAMES = {1: "one", 2: "two", 3: "three"}
 """The name of each related object, which the server never changes."""
 
 
-@json_object
+@json_object(write_only={"secret"})
 class Doc(StateBase):
     """Model with scalar, list, and dict fields."""
 
@@ -81,6 +81,7 @@ class Doc(StateBase):
     # Converted, so a value can fail to encode.
     days: list[datetime.date]
     owner: Owner
+    secret: str
 
 
 FIELDS = ("title", "count", "tags", "meta", "extra", "days")
@@ -209,6 +210,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         # A related object whose name was changed but not saved, and the name.
         self.dirty_owner: Owner | None = None
         self.dirty_name = ""
+        self.fake_secret: str | None = None
         self.response_mode = "full"
         # Messages describing requests that the server should never receive.
         self.violations: list[str] = []
@@ -312,6 +314,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         """
         body = request.json()
         assert body.pop("id") == 1
+        self.fake_secret = body.pop("secret")
         if body != self.fake:
             self.violations.append(f"create() sent {request.json()}")
         context.status_code = 201
@@ -335,6 +338,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
                 ``"pushed"`` for an unloaded object whose JSON is a pushed
                 subset of the server's fields, so that it is partial.
         """
+        self.server_secret: str | None = None
         self.fake = {
             field: data.draw(self.VALUES[field]) for field in self.DECLARED
         }
@@ -365,6 +369,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
             return
 
         self.create_body = "full" if how == "create-full" else "key"
+        self.server_secret = "initial"
         # The caller passes the fields that need no conversion as the JSON
         # values themselves, so that changing them afterwards would change
         # the object's JSON if create() kept them.
@@ -377,7 +382,13 @@ class ObjectStateMachine(RuleBasedStateMachine):
             if field not in self.OWNED
         }
         extra: dict[str, Any] = {"owner": Owner(id=self.fake["owner"])}
-        self.obj = self.MODEL.create(id=1, **self.caller, **converted, **extra)
+        self.obj = self.MODEL.create(
+            id=1,
+            secret=self.server_secret,
+            **self.caller,
+            **converted,
+            **extra,
+        )
 
     def detect_in_place_changes(self) -> None:
         """Model the detection of in-place changes as pending updates.
@@ -757,6 +768,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         assert not self.violations
         if hasattr(self, "server"):
             assert self.fake == self.server
+            assert self.fake_secret == self.server_secret
 
     @invariant()
     def json_matches_model(self) -> None:

@@ -4398,6 +4398,39 @@ def test_delete_takes_request_options_by_keyword_only() -> None:
         todo.delete(headers={})  # type: ignore[call-arg]
 
 
+@json_object(write_only={"password"})
+class Login(JSONObject):
+    """Model with a field that the API accepts but never returns."""
+
+    class_url = "/logins/"
+
+    id: int
+    name: str
+    password: str
+
+
+Login.register_api(API("https://example.com/v1/"))
+
+
+LOGIN_JSON = {"id": 1, "name": "ada"}
+
+
+def test_write_only_field_is_sent_by_create_but_not_kept(
+    requests_mock: Any,
+) -> None:
+    """``create()`` sends a write-only field, and the object drops it."""
+    post = requests_mock.post(
+        "https://example.com/v1/logins/", json=LOGIN_JSON
+    )
+
+    login = Login.create(name="ada", password="hunter2")
+
+    assert post.last_request.json() == {"name": "ada", "password": "hunter2"}
+    assert login.json == LOGIN_JSON
+    with pytest.raises(AttributeError, match="write-only"):
+        _ = login.password
+
+
 def test_json_shows_a_pending_value_over_the_servers() -> None:
     """``json`` and a field read show a pending value over the server's."""
     todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
