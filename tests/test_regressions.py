@@ -448,6 +448,23 @@ def test_unrepresentable_json_keeps_the_error_boundary(
     assert info.value.data is None
 
 
+@pytest.mark.parametrize("prefetch", [None, "owner"])
+@pytest.mark.parametrize("item", [1, "ab", [["id", 1]]])
+def test_collection_items_must_be_objects(
+    requests_mock: Any, prefetch: str | None, item: Any
+) -> None:
+    """A collection cannot coerce a scalar or pairs into a resource.
+
+    Args:
+        prefetch: Whether to prefetch a related field.
+        item: Malformed collection member.
+    """
+    requests_mock.get("https://mocked.example/docs/", json=[item])
+
+    with pytest.raises(ResponseShapeError):
+        list(MockedDoc.filter(prefetch=prefetch))
+
+
 def test_prefetch_refuses_an_unhashable_key_naming_the_field(
     requests_mock: Any,
 ) -> None:

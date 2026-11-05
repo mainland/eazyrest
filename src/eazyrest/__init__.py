@@ -21,6 +21,7 @@ from ._models import (
     json_object,
 )
 from ._protocols import Client, Request, Response
+from ._results import Results
 from .api import API
 from .dateparse import parse_datetime, parse_duration
 from .write_mode import WriteMode
@@ -48,6 +49,7 @@ __all__ = [
     "Request",
     "Response",
     "ResponseShapeError",
+    "Results",
     "UsageError",
     "WriteMode",
     "json_object",

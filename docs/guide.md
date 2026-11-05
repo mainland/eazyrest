@@ -535,6 +535,15 @@ users = list(User.all())
 admins = list(User.filter(role="admin"))
 ```
 
+The iterator is a `Results`, whose `count` is the size of the whole collection
+when the collection hooks report it, and `None` otherwise. It is known as soon
+as `filter()` returns, before any item is read:
+
+```python
+admins = User.filter(role="admin")
+print(f"{admins.count} admins")
+```
+
 Creation encodes declared fields with the same conversion used by assignment.
 Pass them by their Python names. The POST uses their write keys. For example,
 creating a task with `owner=user` sends the related user's key. An extra key
@@ -964,6 +973,9 @@ Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
+
+`filter()` takes `count` from the iterable that the collection hooks return. A
+hook of your own can return any iterable with an integer `count` attribute.
 
 Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
 to set headers, a timeout, or other transport options for the query. The

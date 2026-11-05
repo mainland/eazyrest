@@ -71,6 +71,7 @@ from ._errors import (
     UsageError,
 )
 from ._protocols import Client, Response
+from ._results import Results, _count_of
 from .api import (
     _REQUEST_OPTION_NAMES,
     API,
@@ -4402,7 +4403,7 @@ class JSONObject:
         request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
-    ) -> Iterable[Self]:
+    ) -> Results[Self]:
         """Query objects matching request parameters.
 
         The request is sent when ``filter()`` is called. Objects are created as
@@ -4427,7 +4428,10 @@ class JSONObject:
             **kwargs: Query string parameters.
 
         Returns:
-            Iterable of objects built from the response payload.
+            Iterator over objects built from the response payload. Its
+            ``count`` is the size of the whole collection, if the iterable that
+            ``collection_items_from_response()`` returns has a ``count``
+            attribute that is an integer, and ``None`` otherwise.
         """
         _check_inherited_fields(cls)
         options = _checked_request_options(request_options, "query")
@@ -4455,14 +4459,21 @@ class JSONObject:
             "collection_items_from_response",
             cls.collection_items_from_response(resp, api=query.client),
         )
+
+        count = _count_of(items)
         # Treat an empty prefetch list the same as no prefetch at all.
         if len(prefetch_fields) == 0:
-            return (
-                cls._collection_object(index, item, query.api)
-                for index, item in enumerate(items)
+            return Results(
+                (
+                    cls._collection_object(index, item, query.api)
+                    for index, item in enumerate(items)
+                ),
+                count,
             )
 
-        return cls._prefetched_filter(items, prefetch_fields, query)
+        return Results(
+            cls._prefetched_filter(items, prefetch_fields, query), count
+        )
 
     @classmethod
     def all(
@@ -4471,7 +4482,7 @@ class JSONObject:
         prefetch: PrefetchFields = None,
         api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
-    ) -> Iterable[Self]:
+    ) -> Results[Self]:
         """Return all objects for this resource type.
 
         Args:
@@ -4485,7 +4496,7 @@ class JSONObject:
                 requests, as for ``filter()``.
 
         Returns:
-            Iterable of all objects.
+            Iterator over all objects, with ``count`` as for ``filter()``.
         """
         return cls.filter(
             prefetch=prefetch, api=api, request_options=request_options
