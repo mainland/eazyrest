@@ -1255,6 +1255,7 @@ def _check_options(
     pk: str | None,
     field_map: Mapping[str, str],
     exclude: AbstractSet[str],
+    write_only: AbstractSet[str] = frozenset(),
 ) -> None:
     """Check that ``json_object()`` options name fields of ``cls``.
 
@@ -1266,6 +1267,11 @@ def _check_options(
         pk: Explicit primary-key field name, or ``None``.
         field_map: Mapping from Python attribute name to JSON key.
         exclude: Annotated attribute names to ignore.
+        write_only: Names of fields that are written but never read.
+
+    Raises:
+        ValueError: If an option names no field of ``cls``, or the primary key
+            is write-only.
     """
     annotations = _annotations(cls)
     declared = _declared_fields(cls, exclude)
@@ -1284,7 +1290,20 @@ def _check_options(
             f"fields declared on {cls.__name__}"
         )
 
+    unknown_write_only = sorted(set(write_only).difference(declared))
+    if unknown_write_only:
+        raise ValueError(
+            f"json_object(write_only=...) names {unknown_write_only}, which "
+            f"are not fields declared on {cls.__name__}"
+        )
+
     inherited_pk: JSONProperty | None = getattr(cls, "_pk", None)
+    key = pk or (inherited_pk.field if inherited_pk is not None else "id")
+    if key in write_only:
+        raise ValueError(
+            f"json_object(write_only=...) names {key!r}, the primary key of "
+            f"{cls.__name__}, which must be readable"
+        )
     if (
         pk is not None
         and pk not in declared
@@ -1526,6 +1545,7 @@ def json_object(
     pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
+    write_only: AbstractSet[str] | None = None,
 ) -> type[T]: ...
 
 
@@ -1537,6 +1557,7 @@ def json_object(
     pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
+    write_only: AbstractSet[str] | None = None,
 ) -> Callable[[type[T]], type[T]]: ...
 
 
@@ -1547,6 +1568,7 @@ def json_object(
     pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
+    write_only: AbstractSet[str] | None = None,
 ) -> type[T] | Callable[[type[T]], type[T]]:
     """Decorate a ``JSONObject`` subclass to wire typed JSON fields.
 
@@ -1564,6 +1586,11 @@ def json_object(
         pk: Name of the primary-key field in the class.
         field_map: Optional mapping from Python attribute name to JSON key.
         exclude: Set of annotated attribute names to ignore.
+        write_only: Names of fields that the API accepts in writes but never
+            returns, such as a password. Such a field can be passed to
+            ``create()`` and assigned, and the next write sends it, but it is
+            not kept in the object's JSON, and reading it raises
+            ``AttributeError``.
 
     Returns:
         The decorated class, or a decorator function when used with arguments.
@@ -1583,8 +1610,21 @@ def json_object(
         reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
         fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
         _refuse_hidden_fields(cls, fields, set(_declared_fields(cls, exclude)))
-        _check_options(cls, pk, field_map, exclude)
-        _check_json_keys(cls, field_map, exclude)
+        hidden = set(write_only or ())
+        read_keys = dict(field_map)
+        for field in _declared_fields(cls, exclude):
+            # Look the attribute up without running descriptors. A field named
+            # like the class's ``api`` would otherwise resolve the API, which
+            # fails before one is registered, instead of reaching the check
+            # that refuses the name.
+            inherited = inspect.getattr_static(cls, field, None)
+            if not isinstance(inherited, JSONProperty):
+                continue
+            read_keys.setdefault(field, inherited.json_field)
+            if write_only is None and inherited.write_only:
+                hidden.add(field)
+        _check_options(cls, pk, read_keys, exclude, hidden)
+        _check_json_keys(cls, read_keys, exclude)
 
         inherited_pk: JSONProperty | None = getattr(cls, "_pk", None)
         if pk is not None:
@@ -1612,9 +1652,10 @@ def json_object(
                 defaulted.append(field)
             prop = JSONProperty(
                 cls,
-                field_map.get(field, field),
+                read_keys.get(field, field),
                 field,
                 is_primary_key=field == pk_field,
+                write_only=field in hidden,
             )
             prop._check_declaration()
             setattr(cls, field, prop)
@@ -1827,6 +1868,9 @@ class JSONProperty:
     json_field: str
     """Name of JSON field corresponding to this property."""
 
+    write_only: bool = False
+    """Whether the API accepts this field in writes but never returns it."""
+
     is_primary_key: bool = False
     """Whether this property is the primary key of the class that owns it.
 
@@ -1840,6 +1884,7 @@ class JSONProperty:
         json_field: str,
         field: str,
         is_primary_key: bool = False,
+        write_only: bool = False,
     ):
         """Initialize a property descriptor.
 
@@ -1848,11 +1893,14 @@ class JSONProperty:
             json_field: JSON key backing this attribute.
             field: Python attribute name.
             is_primary_key: Whether this property stores the primary key.
+            write_only: Whether the API accepts this field in writes but never
+                returns it.
         """
         self.cls = cls
         self.field = field
         self.json_field = json_field
         self.is_primary_key = is_primary_key
+        self.write_only = write_only
 
         # If this property is a primary key, then we store a reference to it in
         # the class's _pk attribute and the JSON field corresponding to the
@@ -1959,10 +2007,16 @@ class JSONProperty:
 
         Raises:
             AttributeError: If instance access targets a field missing from the
-                backing JSON.
+                backing JSON, or a write-only field.
         """
         if obj is None:
             return self
+
+        if self.write_only:
+            raise AttributeError(
+                f"{type(obj).__name__}.{self.field} is write-only, so it "
+                "cannot be read"
+            )
 
         if self._is_key_of(obj) and obj._json is None:
             return getattr(obj, "_pk_value", None)
@@ -2140,8 +2194,12 @@ class JSONObject:
     _prefetched_related: PrefetchMap
     """Prefetched related objects keyed by field name and primary key."""
 
-    _json: Any | None
-    """Object's JSON representation."""
+    _json: Any
+    """The JSON that the server sent, or ``None`` before the object loads.
+
+    It holds no pending update and no write-only field. A field read and
+    ``json`` see the pending updates laid over it.
+    """
 
     _json_is_partial: bool
     """Whether ``_json`` holds only some of the object's fields."""

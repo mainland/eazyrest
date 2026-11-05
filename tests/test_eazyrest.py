@@ -4483,6 +4483,30 @@ def test_a_load_of_a_partial_object_keeps_a_pending_value(
     assert patch.last_request.json() == {"title": "local"}
 
 
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"write_only": {"nope"}}, "names \\['nope'\\]"),
+        ({"write_only": {"id"}}, "primary key"),
+    ],
+)
+def test_write_only_must_name_a_readable_field(
+    options: dict[str, Any], match: str
+) -> None:
+    """``write_only`` must name fields of the class, and not its key.
+
+    Args:
+        options: Options for ``json_object()``.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+
+        @json_object(**options)
+        class Broken(JSONObject):
+            id: int
+            name: str
+
+
 TODO_URL = "https://example.com/v1/todos/1/"
 
 
