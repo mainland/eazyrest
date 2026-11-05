@@ -91,6 +91,11 @@ class User(JSONObject):
     resource_url: str
 ```
 
+Use `write_map=` for a field that the API returns under one key and accepts
+under another, such as a related object returned nested under `user` and
+written as its primary key under `user_id`. Reads and the object's JSON use the
+field's key, and writes send it under the mapped key.
+
 Use `write_only=` for a field that the API accepts in writes but never returns,
 such as a password. It can be passed to `create()` or assigned, and the next
 write sends it, but the object never keeps it in its JSON, assigning it does
@@ -507,10 +512,10 @@ admins = list(User.filter(role="admin"))
 ```
 
 Creation encodes declared fields with the same conversion used by assignment.
-Pass them by their Python names. The POST uses their mapped JSON keys. For
-example, creating a task with `owner=user` sends the related user's key. An
-extra key and its JSON value pass through to the POST. Two names that map to
-the same JSON key raise `TypeError` before the request.
+Pass them by their Python names. The POST uses their write keys. For example,
+creating a task with `owner=user` sends the related user's key. An extra key
+and its JSON value pass through to the POST. Two names that map to the same
+JSON key raise `TypeError` before the request.
 
 `get_or_create()` is not atomic. It sends a `GET` and then, if nothing matched,
 a `POST`, so two clients can both create the object. Rely on a uniqueness

@@ -53,7 +53,7 @@ class MockedUser(MockedBase):
         return {pk: cls(json={"id": pk, "name": "Ada"}, api=api) for pk in pks}
 
 
-@json_object(write_only={"password"})
+@json_object(write_only={"password"}, write_map={"owner": "owner_id"})
 class MockedDoc(MockedBase):
     """Resource combining the new write and relation features."""
 
@@ -139,6 +139,57 @@ def test_model_writes_refuse_streaming(
     assert doc._pending_updates == {"title": "new"}
 
 
+def test_create_rejects_colliding_write_names(requests_mock: Any) -> None:
+    """Mapped fields and raw wire names must not overwrite one another."""
+    with pytest.raises(TypeError, match="owner_id"):
+        MockedDoc.create(owner=MockedUser(id=2), owner_id=3)
+
+    assert not requests_mock.called
+
+
+def test_redeclared_fields_keep_their_options() -> None:
+    """Narrowing or repeating an annotation preserves its wire policy."""
+
+    @json_object(
+        field_map={"owner": "user"},
+        write_map={"owner": "user_id"},
+        write_only={"password"},
+    )
+    class Parent(MockedBase):
+        id: int
+        owner: MockedUser
+        password: str
+
+    @json_object
+    class Child(Parent):
+        owner: MockedUser
+        password: str
+
+    child = Child(json={"id": 1, "user": 2, "password": "dummy"})
+
+    assert child.owner.pk == 2
+    assert Child.owner.json_field == "user"  # type: ignore[attr-defined]
+    assert Child.owner.write_field == "user_id"  # type: ignore[attr-defined]
+    assert "password" not in child.json
+    with pytest.raises(AttributeError, match="write-only"):
+        _ = child.password
+
+
+def test_redeclared_field_can_explicitly_replace_its_policy() -> None:
+    """An explicit set or mapping overrides a redeclared field's policy."""
+
+    @json_object(write_only=set(), write_map={"owner": "owner"})
+    class Child(MockedDoc):
+        password: str
+        owner: MockedUser
+
+    child = Child(json={**DOC_JSON, "password": "dummy"})
+
+    assert child.password == "dummy"
+    assert Child.owner.write_field == "owner"  # type: ignore[attr-defined]
+    assert MockedDoc.owner.write_field == "owner_id"  # type: ignore[attr-defined]
+
+
 @pytest.mark.parametrize(
     "source", ["constructor", "push", "load", "create", "save"]
 )
@@ -199,6 +250,32 @@ def test_date_strings_use_the_same_format_on_every_python(value: str) -> None:
 
     with pytest.raises(FieldConversionError):
         _ = dated.date
+
+
+def test_mapped_write_only_field_is_created_under_its_write_key(
+    requests_mock: Any,
+) -> None:
+    """Creation sends a mapped write-only value but never keeps it."""
+
+    @json_object(write_only={"password"}, write_map={"password": "secret"})
+    class Account(MockedBase):
+        class_url = "/accounts/"
+
+        id: int
+        name: str
+        password: str
+
+    post = requests_mock.post(
+        "https://mocked.example/accounts/",
+        json={"id": 1, "name": "Ada", "secret": "echo", "password": "echo"},
+    )
+
+    account = Account.create(name="Ada", password="dummy")
+
+    assert post.last_request.json() == {"name": "Ada", "secret": "dummy"}
+    assert "password" not in account.json
+    with pytest.raises(AttributeError, match="write-only"):
+        _ = account.password
 
 
 def test_request_hooks_run_for_model_writes(requests_mock: Any) -> None:

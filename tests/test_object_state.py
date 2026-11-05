@@ -65,7 +65,7 @@ OWNER_NAMES = {1: "one", 2: "two", 3: "three"}
 """The name of each related object, which the server never changes."""
 
 
-@json_object(write_only={"secret"})
+@json_object(write_only={"secret"}, write_map={"owner": "owner_id"})
 class Doc(StateBase):
     """Model with scalar, list, dict, related, and write-only fields."""
 
@@ -80,6 +80,7 @@ class Doc(StateBase):
     extra: dict  # type: ignore[type-arg]
     # Converted, so a value can fail to encode.
     days: list[datetime.date]
+    # Read as {"id": 1} and written as owner_id=1.
     owner: Owner
     # Accepted in writes but never returned.
     secret: str
@@ -258,15 +259,21 @@ class ObjectStateMachine(RuleBasedStateMachine):
     def accept(self, body: dict[str, Any]) -> dict[str, Any]:
         """Check a write's keys and return its fields as the server keeps them.
 
-        The write-only value is kept apart from the object.
+        A write must send the owner under its write key and never under its
+        read key. The write-only value is kept apart from the object.
 
         Args:
             body: JSON body of a write.
 
         Returns:
-            The fields that the write sets, without the write-only value.
+            The fields that the write sets, with the owner as its key and
+            without the write-only value.
         """
         body = dict(body)
+        if "owner" in body:
+            self.violations.append(f"owner sent under its read key: {body}")
+        if "owner_id" in body:
+            body["owner"] = body.pop("owner_id")
         if "secret" in body:
             self.fake_secret = body.pop("secret")
         return body

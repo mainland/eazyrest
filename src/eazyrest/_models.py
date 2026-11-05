@@ -1229,6 +1229,28 @@ def _declared_fields(
     ]
 
 
+def _field_keys(
+    field: str, field_map: Mapping[str, str], write_map: Mapping[str, str]
+) -> tuple[str, str]:
+    """Return the JSON key that a field is read under and written under.
+
+    A field's JSON key is its entry in ``field_map``, or else its name, and its
+    write key is its entry in ``write_map``, or else its JSON key. This is the
+    one place that decides so, for the descriptors.
+
+    Args:
+        field: Python attribute name of the field.
+        field_map: Mapping from Python attribute name to JSON key.
+        write_map: Mapping from Python attribute name to the JSON key that
+            writes use.
+
+    Returns:
+        The JSON key and the write key.
+    """
+    json_field = field_map.get(field, field)
+    return json_field, write_map.get(field, json_field)
+
+
 def _check_json_keys(
     cls: type[JSONObject],
     field_map: Mapping[str, str],
@@ -1256,6 +1278,7 @@ def _check_options(
     field_map: Mapping[str, str],
     exclude: AbstractSet[str],
     write_only: AbstractSet[str] = frozenset(),
+    write_map: Mapping[str, str] | None = None,
 ) -> None:
     """Check that ``json_object()`` options name fields of ``cls``.
 
@@ -1268,6 +1291,8 @@ def _check_options(
         field_map: Mapping from Python attribute name to JSON key.
         exclude: Annotated attribute names to ignore.
         write_only: Names of fields that are written but never read.
+        write_map: Mapping from Python attribute name to the JSON key that
+            writes use.
 
     Raises:
         ValueError: If an option names no field of ``cls``, or the primary key
@@ -1546,6 +1571,7 @@ def json_object(
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
     write_only: AbstractSet[str] | None = None,
+    write_map: Mapping[str, str] | None = None,
 ) -> type[T]: ...
 
 
@@ -1558,6 +1584,7 @@ def json_object(
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
     write_only: AbstractSet[str] | None = None,
+    write_map: Mapping[str, str] | None = None,
 ) -> Callable[[type[T]], type[T]]: ...
 
 
@@ -1569,6 +1596,7 @@ def json_object(
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
     write_only: AbstractSet[str] | None = None,
+    write_map: Mapping[str, str] | None = None,
 ) -> type[T] | Callable[[type[T]], type[T]]:
     """Decorate a ``JSONObject`` subclass to wire typed JSON fields.
 
@@ -1586,6 +1614,13 @@ def json_object(
         pk: Name of the primary-key field in the class.
         field_map: Optional mapping from Python attribute name to JSON key.
         exclude: Set of annotated attribute names to ignore.
+        write_map: Optional mapping from Python attribute name to the JSON
+            key that writes use, for a field that the API returns under one
+            key and accepts under another. Django REST Framework, for
+            example, often returns a related object nested under ``user`` and
+            accepts its primary key as ``user_id``. Reads, queries, and the
+            object's JSON use the field's key. ``create()``, ``save()``, and
+            eager assignments send the field under its write key.
         write_only: Names of fields that the API accepts in writes but never
             returns, such as a password. Such a field can be passed to
             ``create()`` and assigned, and the next write sends it, but it is
@@ -1597,6 +1632,8 @@ def json_object(
     """
     if field_map is None:
         field_map = {}
+    if write_map is None:
+        write_map = {}
 
     def install(cls: type[T]) -> type[T]:
         """Install JSON descriptors on a ``JSONObject`` subclass.
@@ -1610,8 +1647,9 @@ def json_object(
         reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
         fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
         _refuse_hidden_fields(cls, fields, set(_declared_fields(cls, exclude)))
-        hidden = set(write_only or ())
         read_keys = dict(field_map)
+        write_keys = dict(write_map)
+        hidden = set(write_only or ())
         for field in _declared_fields(cls, exclude):
             # Look the attribute up without running descriptors. A field named
             # like the class's ``api`` would otherwise resolve the API, which
@@ -1621,6 +1659,8 @@ def json_object(
             if not isinstance(inherited, JSONProperty):
                 continue
             read_keys.setdefault(field, inherited.json_field)
+            if inherited.write_field != inherited.json_field:
+                write_keys.setdefault(field, inherited.write_field)
             if write_only is None and inherited.write_only:
                 hidden.add(field)
         _check_options(cls, pk, read_keys, exclude, hidden)
@@ -1650,10 +1690,12 @@ def json_object(
             given = vars(cls).get(field, _MISSING)
             if given is not _MISSING and not isinstance(given, JSONProperty):
                 defaulted.append(field)
+            json_field, write_field = _field_keys(field, read_keys, write_keys)
             prop = JSONProperty(
                 cls,
-                read_keys.get(field, field),
+                json_field,
                 field,
+                write_field,
                 is_primary_key=field == pk_field,
                 write_only=field in hidden,
             )
@@ -1871,6 +1913,9 @@ class JSONProperty:
     write_only: bool = False
     """Whether the API accepts this field in writes but never returns it."""
 
+    write_field: str
+    """JSON key that writes send this field under, usually ``json_field``."""
+
     is_primary_key: bool = False
     """Whether this property is the primary key of the class that owns it.
 
@@ -1883,6 +1928,7 @@ class JSONProperty:
         cls: type[JSONObject],
         json_field: str,
         field: str,
+        write_field: str,
         is_primary_key: bool = False,
         write_only: bool = False,
     ):
@@ -1892,6 +1938,7 @@ class JSONProperty:
             cls: Model class that owns this descriptor.
             json_field: JSON key backing this attribute.
             field: Python attribute name.
+            write_field: JSON key that writes send this field under.
             is_primary_key: Whether this property stores the primary key.
             write_only: Whether the API accepts this field in writes but never
                 returns it.
@@ -1901,6 +1948,7 @@ class JSONProperty:
         self.json_field = json_field
         self.is_primary_key = is_primary_key
         self.write_only = write_only
+        self.write_field = write_field
 
         # If this property is a primary key, then we store a reference to it in
         # the class's _pk attribute and the JSON field corresponding to the
@@ -2711,16 +2759,42 @@ class JSONObject:
             merged = _merge_request_options(merged, block)
         return merged
 
-    def _update_json_field(self, name: str, value: Any) -> None:
+    def _update_json_field(self, json_field: str, value: Any) -> None:
         """Queue one field or send it with any pending changes."""
         if self.write_mode == "eager":
-            self._queue_in_place_changes(replacing=name)
+            self._queue_in_place_changes(replacing=json_field)
             self._patch_fields(
-                {**self._pending_updates, name: value},
+                {**self._pending_updates, json_field: value},
                 **self._write_request_options(),
             )
         else:
-            self._queue_update(name, value)
+            self._queue_update(json_field, value)
+
+    @classmethod
+    def _to_wire(cls, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Return a write's JSON with each field under its write key.
+
+        Args:
+            payload: JSON members keyed by the fields' JSON keys, as the
+                object's JSON is, or other keys, which are kept.
+
+        Returns:
+            ``payload`` with each field that ``write_map`` names under its
+            write key.
+        """
+        write_keys = {
+            descriptor.json_field: descriptor.write_field
+            for field in getattr(cls, "_json_fields", ())
+            if (descriptor := getattr(cls, field)).write_field
+            != descriptor.json_field
+        }
+        wire = {}
+        for key, value in payload.items():
+            target = write_keys.get(key, key)
+            if target in wire:
+                raise TypeError(f"Multiple fields write the JSON key {target}")
+            wire[target] = value
+        return wire
 
     @classmethod
     def _write_only_keys(cls) -> frozenset[str]:
@@ -2770,7 +2844,9 @@ class JSONObject:
 
     def _patch_fields(self, changes: dict[str, Any], **options: Any) -> None:
         """Replace the local state after a successful update."""
-        resp = self._request_api().patch(self.url, json=changes, **options)
+        resp = self._request_api().patch(
+            self.url, json=self._to_wire(changes), **options
+        )
         readable = self._readable_json(changes)
         if self._json is None and not readable:
             result = self._readable_json(self._merged_response(resp, {}, {}))
@@ -3264,7 +3340,9 @@ class JSONObject:
             for key, value in payload.items()
             if key in json_keys
         }
-        resp = query.client.post(cls.class_url, json=payload, **options)
+        resp = query.client.post(
+            cls.class_url, json=cls._to_wire(payload), **options
+        )
         result = reader._merged_response(resp, {}, sent)
         obj = (
             cls(json=result)
