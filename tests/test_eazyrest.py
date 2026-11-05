@@ -2277,3 +2277,54 @@ def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
         _ = broken.value
     assert type(error.value.__cause__) is TypeError
     assert broken.id == 1
+
+
+def test_params_sends_reserved_names(requests_mock: Any) -> None:
+    """A wire parameter can have the same name as a query argument."""
+    User.register_api(API(ROOT))
+    lookup = requests_mock.get(URL, json=[])
+    names = {"api": "catalog", "prefetch": "one", "url": "u", "defaults": "d"}
+    assert list(User.filter(params=names, name="Ada")) == []
+    assert lookup.last_request.qs == {
+        k: [v.lower()] for k, v in {**names, "name": "Ada"}.items()
+    }
+    assert names["url"] == "u"
+
+
+def test_params_are_encoded_as_keyword_arguments(requests_mock: Any) -> None:
+    """The two forms send the same values to the server."""
+    User.register_api(API(ROOT))
+    lookup = requests_mock.get(URL, json=[{"id": 1}])
+    assert User.get(params={"id": 1}).pk == User.get(id=1).pk
+    assert [request.qs for request in lookup.request_history] == [
+        {"id": ["1"]}
+    ] * 2
+
+
+def test_name_given_both_ways_raises(requests_mock: Any) -> None:
+    """A duplicate argument fails before the request."""
+    User.register_api(API(ROOT))
+    with pytest.raises(TypeError, match="Query parameter id is given both"):
+        User.filter(params={"id": 1}, id=2)
+    with pytest.raises(TypeError, match="Field id is given both"):
+        User.create(fields={"id": 1}, id=2)
+    assert requests_mock.call_count == 0
+
+
+def test_get_or_create_sends_reserved_names(requests_mock: Any) -> None:
+    """Defaults and lookup fields keep their wire names during creation."""
+    User.register_api(API(ROOT))
+    lookup = requests_mock.get(URL, json=[])
+    made = requests_mock.post(URL, json={"id": 1})
+    names = {"params": "p", "prefetch": "q"}
+    obj, created = User.get_or_create(
+        params=names, defaults={"api": "catalog", "fields": "f"}
+    )
+    assert created
+    assert obj.pk == 1
+    assert lookup.last_request.qs == {"params": ["p"], "prefetch": ["q"]}
+    assert made.last_request.json() == {
+        **names,
+        "api": "catalog",
+        "fields": "f",
+    }

@@ -5,6 +5,9 @@ newer.
 
 ## Migrating from 0.9.0
 
+- Query methods accept parameters in `params=`, and `create()` accepts fields
+  in `fields=`. A name supplied in a mapping goes to the server even when the
+  method uses that name for an option.
 - `reset_session()` keeps the session's headers, cookies, and query parameters,
   which 0.9.0 dropped.
 - Requests send `Accept: application/json`, where 0.9.0 sent requests' `*/*`.

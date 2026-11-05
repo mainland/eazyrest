@@ -156,6 +156,13 @@ response over them. A response with no body, including `204 No Content`,
 confirms the sent values. Other fields keep their values until the server
 returns replacements or the object is refreshed.
 
+Pass a mapping to `filter(params=...)`, `get(params=...)`, or
+`get_or_create(params=...)` to send a query parameter whose name is also a
+method argument. A name in the mapping goes to the server even when it is
+`prefetch`, `defaults`, or `url`. A positional URL still selects the endpoint
+for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
+can accompany either mapping. Giving one name both ways raises `TypeError`.
+
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave

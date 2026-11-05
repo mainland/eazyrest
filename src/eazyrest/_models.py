@@ -238,6 +238,37 @@ def lenient_issubclass(cls: Any, class_or_tuple: Any) -> bool:
     return isinstance(cls, type) and issubclass(cls, class_or_tuple)
 
 
+def _query_params(
+    params: Mapping[str, Any] | None,
+    kwargs: Mapping[str, Any],
+    kind: str = "Query parameter",
+    argument: str = "params",
+    reserved: AbstractSet[str] = frozenset({"prefetch", "defaults", "params"}),
+) -> dict[str, Any]:
+    """Combine two sources of wire arguments, preserving their names."""
+    if params is not None:
+        if not isinstance(params, Mapping):
+            raise TypeError(f"{argument} must be a mapping")
+        if not all(isinstance(name, str) for name in params):
+            raise TypeError(f"{argument} must contain only string names")
+    clash = sorted(reserved & set(kwargs))
+    if clash:
+        name = clash[0]
+        raise TypeError(
+            f"{name}= is reserved. Pass a {kind.lower()} named "
+            f"{name} in {argument}={{{name!r}: ...}}"
+        )
+    if params is None:
+        return dict(kwargs)
+    both = sorted(set(params) & set(kwargs))
+    if both:
+        raise TypeError(
+            f"{kind} {both[0]} is given both as a keyword argument and in "
+            f"{argument}"
+        )
+    return {**params, **kwargs}
+
+
 class _OwnedJSON(dict[str, Any]):
     """JSON object that the library owns, so a constructor need not copy it.
 
@@ -2426,10 +2457,16 @@ class JSONObject:
         return dict(result)
 
     @classmethod
-    def create(cls: type[Self], **kwargs: Any) -> Self:
+    def create(
+        cls: type[Self],
+        *,
+        fields: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Self:
         """Create and return a new remote object.
 
         Args:
+            fields: Fields supplied as a mapping of wire names to values.
             **kwargs: Fields submitted as JSON in the ``POST`` request.
 
         Returns:
@@ -2437,13 +2474,14 @@ class JSONObject:
         """
         _check_inherited_fields(cls)
         _check_api_attribute(cls, UsageError)
+        payload = _query_params(fields, kwargs, "Field", "fields", frozenset())
         names = {getattr(cls, field).json_field for field in cls._json_fields}
         sent = {
             name: _copy_json(value, collection_root=True)
-            for name, value in kwargs.items()
+            for name, value in payload.items()
             if name in names
         }
-        resp = cls.api.post(cls.class_url, json=kwargs)
+        resp = cls.api.post(cls.class_url, json=payload)
         # The response identifies the new object. Run the hook before calling
         # its constructor with the returned identity.
         reader = object.__new__(cls)
@@ -2631,6 +2669,7 @@ class JSONObject:
         url: str | None = None,
         *,
         prefetch: str | Sequence[str] | None = None,
+        params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Iterable[Self]:
         """Query objects matching request parameters.
@@ -2638,12 +2677,14 @@ class JSONObject:
         Args:
             url: Optional endpoint override. Defaults to ``class_url``.
             prefetch: Related fields to bulk-load.
+            params: Query parameters supplied as a mapping of wire names.
             **kwargs: Query string parameters.
 
         Returns:
             Iterable of objects built from the response payload.
         """
         _check_inherited_fields(cls)
+        query = _query_params(params, kwargs)
         if url is None:
             url = cls.class_url
 
@@ -2653,7 +2694,7 @@ class JSONObject:
         ]
         batch_size = cls._checked_prefetch_batch_size() if fields else None
         api = cls.api
-        resp = api.get(url, params=kwargs)
+        resp = api.get(url, params=query)
         items = cls.collection_items_from_response(resp)
         objects = cls._collection_objects(items)
         return (
@@ -2683,12 +2724,14 @@ class JSONObject:
         cls: type[Self],
         *,
         prefetch: str | Sequence[str] | None = None,
+        params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Self:
         """Fetch exactly one object matching query parameters.
 
         Args:
             prefetch: Related fields to bulk-load.
+            params: Query parameters supplied as a mapping of wire names.
             **kwargs: Query string parameters.
 
         Returns:
@@ -2698,6 +2741,8 @@ class JSONObject:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
         """
+        if params is not None:
+            kwargs["params"] = params
         if prefetch is not None:
             kwargs["prefetch"] = prefetch
         results = iter(cls.filter(**kwargs))
@@ -2712,12 +2757,15 @@ class JSONObject:
     def get_or_create(
         cls: type[Self],
         defaults: Mapping[str, Any] | None = None,
+        *,
+        params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> tuple[Self, bool]:
         """Get one object by fields or create it if absent.
 
         Args:
             defaults: Values applied only to the creation payload.
+            params: Lookup parameters supplied as a mapping of wire names.
             **kwargs: Fields used both for lookup and creation.
 
         Returns:
@@ -2727,15 +2775,16 @@ class JSONObject:
         Raises:
             MultipleObjectsReturned: If lookup matches multiple objects.
         """
-        results = iter(cls.filter(**kwargs))
+        query = _query_params(params, kwargs)
+        results = iter(cls.filter(params=query))
         obj = next(results, None)
         if obj is not None:
             if next(results, None) is not None:
                 raise MultipleObjectsReturned
             return obj, False
 
-        creation = dict(kwargs)
+        creation = dict(query)
         if defaults is not None:
             creation.update(defaults)
-        obj = cls.create(**creation)
+        obj = cls.create(fields=creation)
         return obj, True
