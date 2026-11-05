@@ -42,6 +42,8 @@ class API:
         self,
         url: str,
         proxy: str | None = None,
+        *,
+        verify: bool | str = True,
         **kwargs: Any,
     ):
         """Initialize an API client.
@@ -49,6 +51,13 @@ class API:
         Args:
             url: Base URL for the API.
             proxy: Optional proxy URL for both HTTP and HTTPS traffic.
+            verify: Whether TLS certificates should be verified, or the path of
+                a CA bundle to verify them with, as for requests. A path or
+                ``False`` takes precedence over the ``REQUESTS_CA_BUNDLE`` and
+                ``CURL_CA_BUNDLE`` environment variables, which requests
+                otherwise uses. When ``False``, urllib3 warns with an
+                ``InsecureRequestWarning`` for each request, unless a warnings
+                filter ignores it.
             kwargs: If present, these are forwarded to a new
                 ``requests.adapters.HTTPAdapter`` and mounted on the session.
                 This allows for configuring connection pooling parameters,
@@ -56,7 +65,7 @@ class API:
         """
         self.base_url = url
 
-        self.reset_session(**kwargs)
+        self.reset_session(verify=verify, **kwargs)
 
         if proxy is not None:
             self.set_proxy(proxy)
@@ -88,7 +97,9 @@ class API:
 
         self.session.proxies.update(proxies)
 
-    def reset_session(self, verify: bool | None = None, **kwargs: Any) -> None:
+    def reset_session(
+        self, verify: bool | str | None = None, **kwargs: Any
+    ) -> None:
         """Replace the underlying ``requests.Session``.
 
         The new session keeps the configuration of the session it replaces,
@@ -100,9 +111,10 @@ class API:
         ``Accept: application/json``, which a request may override.
 
         Args:
-            verify: Whether TLS certificates should be verified. If omitted,
-                the new session keeps the replaced session's setting, and a
-                first session verifies certificates.
+            verify: Whether TLS certificates should be verified, or the path of
+                a CA bundle to verify them with. If omitted, the new session
+                keeps the replaced session's setting, and a first session
+                verifies certificates.
             kwargs: If present, these are forwarded to a new
                 ``requests.adapters.HTTPAdapter`` and mounted on the session.
                 This allows for configuring connection pooling parameters,
@@ -179,6 +191,12 @@ class API:
             Validated HTTP response.
         """
         kwargs.setdefault("timeout", self.timeout)
+        if self.session.verify is not True:
+            # With trust_env, requests replaces a verify setting of True with
+            # the CA bundle that REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE names,
+            # and then prefers it over the session's setting. Only a setting
+            # passed with the request is kept.
+            kwargs.setdefault("verify", self.session.verify)
         if self.session.proxies:
             # requests lets proxy environment variables override session
             # proxies, but not proxies passed with the request. requests adds

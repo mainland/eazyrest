@@ -12,11 +12,12 @@ for another type.
 Pass `proxy=` to send requests through a proxy. The proxy takes precedence over
 proxy environment variables such as `HTTPS_PROXY`.
 
-Pass `verify=False` to disable TLS certificate verification. urllib3 then warns
-with an `InsecureRequestWarning` for each request. eazyrest does not suppress
-the warning, because a filter applies to the whole process and would hide it
-for every other client too. To accept unverified connections everywhere, ignore
-it yourself:
+Pass `verify=` the path of a CA bundle to verify certificates against it, or
+`verify=False` to disable TLS certificate verification. urllib3 then warns with
+an `InsecureRequestWarning` for each request. eazyrest does not suppress the
+warning, because a filter applies to the whole process and would hide it for
+every other client too. To accept unverified connections everywhere, ignore it
+yourself:
 
 ```python
 import warnings
@@ -27,3 +28,7 @@ warnings.filterwarnings(
     "ignore", category=urllib3.exceptions.InsecureRequestWarning
 )
 ```
+
+Either `verify=` setting takes precedence over the `REQUESTS_CA_BUNDLE` and
+`CURL_CA_BUNDLE` environment variables. With the default, `verify=True`,
+requests uses the bundle that those variables name, if any.
