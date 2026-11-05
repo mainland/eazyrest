@@ -1,6 +1,6 @@
 """Every write of an object sends the options of its open blocks.
 
-``save()``, ``delete()``, and an assignment that writes at
+``save()``, ``save(full=True)``, ``delete()``, and an assignment that writes at
 once send the headers of the open ``write_options()`` blocks, with those of the
 call's ``request_options`` over them.
 """
@@ -43,6 +43,11 @@ def _save(note: Note, options: dict[str, Any]) -> None:
     note.save(request_options=options)
 
 
+def _save_full(note: Note, options: dict[str, Any]) -> None:
+    """Save every field."""
+    note.save(full=True, request_options=options)
+
+
 def _delete(note: Note, options: dict[str, Any]) -> None:
     """Delete the note."""
     note.delete(request_options=options)
@@ -50,6 +55,7 @@ def _delete(note: Note, options: dict[str, Any]) -> None:
 
 WRITES: dict[str, tuple[str, Callable[[Note, dict[str, Any]], None]]] = {
     "save": ("PATCH", _save),
+    "save(full=True)": ("PUT", _save_full),
     "delete": ("DELETE", _delete),
 }
 

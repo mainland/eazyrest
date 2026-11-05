@@ -217,23 +217,35 @@ def test_save_checks_options_even_without_changes(requests_mock: Any) -> None:
     assert not requests_mock.called
 
 
-@pytest.mark.parametrize("method", ["create", "save", "delete"])
+@pytest.mark.parametrize("method", ["create", "save", "full", "delete"])
 @pytest.mark.parametrize("status", [300, 304, 307, 308])
 @pytest.mark.parametrize("follow", [False, True])
 def test_model_write_requires_confirmation(
     requests_mock: Any, method: str, status: int, follow: bool
 ) -> None:
     """A terminal 3xx preserves pending edits and its response."""
-    http = {"create": "POST", "save": "PATCH", "delete": "DELETE"}[method]
+    http = {
+        "create": "POST",
+        "save": "PATCH",
+        "full": "PUT",
+        "delete": "DELETE",
+    }[method]
     url = BASE + ("notes/" if method == "create" else "notes/1/")
     requests_mock.register_uri(
         http, url, status_code=status, headers={"Location": "/elsewhere/"}
     )
     note = _changed()
     options = {"allow_redirects": follow}
-    write = Note.create if method == "create" else getattr(note, method)
+    write = (
+        Note.create
+        if method == "create"
+        else getattr(note, "save" if method == "full" else method)
+    )
+    kwargs: dict[str, Any] = {"request_options": options}
+    if method == "full":
+        kwargs["full"] = True
     with pytest.raises(RedirectError) as error:
-        write(request_options=options)
+        write(**kwargs)
     assert error.value.response is not None
     assert error.value.response.status_code == status
     assert note._pending_updates == {"text": "b"}

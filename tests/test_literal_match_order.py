@@ -118,8 +118,8 @@ def test_a_plain_member_is_read_before_an_enums_rule(
     assert type(read) is type(expected)
 
 
-def test_a_plain_member_that_is_assigned_is_read_and_patched() -> None:
-    """The member survives an assignment, a read, and a patch."""
+def test_a_plain_member_that_is_assigned_is_read_and_saved() -> None:
+    """The member survives an assignment, a read, and a full save."""
     with requests_mock.Mocker() as mocker:
         mocker.get(
             BASE + "tickets/1/",
@@ -128,9 +128,17 @@ def test_a_plain_member_that_is_assigned_is_read_and_patched() -> None:
         mocker.get(
             BASE + "tickets/2/", json={"id": 2, "title": "t", "status": "open"}
         )
+        mocker.put(BASE + "tickets/1/", json={})
         mocker.patch(BASE + "tickets/2/", json={})
         ticket = Ticket(pk=1, write_mode="lazy")
         assert ticket.status == "archived"
+        ticket.title = "new"
+        ticket.save(full=True)
+        assert mocker.last_request.json() == {
+            "id": 1,
+            "title": "new",
+            "status": "archived",
+        }
         other = Ticket(pk=2, write_mode="lazy")
         other.status = "archived"
         assert other.status == "archived"

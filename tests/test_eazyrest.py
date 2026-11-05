@@ -4783,6 +4783,46 @@ def test_write_map_must_name_fields_and_distinct_keys(
             title: str
 
 
+def test_full_save_puts_every_field(requests_mock: Any) -> None:
+    """``save(full=True)`` sends the whole object, encoded for writing."""
+    put = requests_mock.put(
+        "https://example.com/v1/chores/1/",
+        json={**CHORE_JSON, "title": "new"},
+    )
+    chore = Chore(json=CHORE_JSON)
+
+    chore.title = "new"
+    chore.save(full=True)
+
+    assert put.last_request.json() == {"id": 1, "title": "new", "owner_id": 2}
+    assert chore.title == "new"
+    assert chore._pending_updates == {}
+
+
+def test_full_save_loads_and_sends_without_changes(requests_mock: Any) -> None:
+    """A full save loads an unloaded object and sends even without changes."""
+    requests_mock.get("https://example.com/v1/todos/1/", json=TODO_JSON)
+    put = requests_mock.put("https://example.com/v1/todos/1/", status_code=204)
+
+    Todo(id=1).save(full=True)
+
+    assert put.last_request.json() == TODO_JSON
+
+
+def test_full_save_sends_pending_write_only_fields(requests_mock: Any) -> None:
+    """A full save includes a pending write-only field, and keeps none."""
+    put = requests_mock.put(
+        "https://example.com/v1/logins/1/", json=LOGIN_JSON
+    )
+    login = Login(json=LOGIN_JSON)
+
+    login.password = "hunter2"
+    login.save(full=True)
+
+    assert put.last_request.json() == {**LOGIN_JSON, "password": "hunter2"}
+    assert login.json == LOGIN_JSON
+
+
 TODO_URL = "https://example.com/v1/todos/1/"
 
 
@@ -5055,6 +5095,34 @@ def test_an_api_assigned_none_is_refused(requests_mock: Any) -> None:
         del Base.api
 
     assert requests_mock.call_count == 0
+
+
+def test_full_save_checks_the_api_of_an_existing_object(
+    requests_mock: Any,
+) -> None:
+    """A changed class attribute cannot redirect an existing object's PUT."""
+
+    class Base(JSONObject):
+        pass
+
+    @json_object
+    class Later(Base):
+        class_url = "/later/"
+        id: int
+        name: str
+
+    record = Later(
+        json={"id": 1, "name": "old"}, api=API("https://first.example/")
+    )
+    record.name = "new"
+    Base.api = API("https://second.example/")
+    try:
+        with pytest.raises(UsageError, match=r"Base\.register_api"):
+            record.save(full=True)
+    finally:
+        del Base.api
+    assert not requests_mock.called
+    assert record._pending_updates == {"name": "new"}
 
 
 def test_decorating_a_model_resolves_each_field_once(

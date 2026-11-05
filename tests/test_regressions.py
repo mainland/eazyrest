@@ -18,6 +18,8 @@ from eazyrest import (
 )
 
 if TYPE_CHECKING:
+    from builtins import int as FutureAmount
+
     from eazyrest._models import _Client
 
 
@@ -77,7 +79,7 @@ DOC_JSON = {
 }
 
 
-@pytest.mark.parametrize("operation", ["create", "delete"])
+@pytest.mark.parametrize("operation", ["create", "save", "full", "delete"])
 @pytest.mark.parametrize("status", [300, 307, 308])
 def test_model_writes_reject_unconfirmed_redirects(
     requests_mock: Any, operation: str, status: int
@@ -88,7 +90,12 @@ def test_model_writes_reject_unconfirmed_redirects(
         operation: Model write to perform.
         status: Non-success final status.
     """
-    method = {"create": "POST", "delete": "DELETE"}[operation]
+    method = {
+        "create": "POST",
+        "save": "PATCH",
+        "full": "PUT",
+        "delete": "DELETE",
+    }[operation]
     url = "https://mocked.example/docs/" if operation == "create" else DOC_URL
     requests_mock.register_uri(
         method, url, status_code=status, headers={"Location": "/elsewhere/"}
@@ -101,8 +108,10 @@ def test_model_writes_reject_unconfirmed_redirects(
         """Perform the requested operation."""
         if operation == "create":
             MockedDoc.create(title="new", request_options=options)
-        else:
+        elif operation == "delete":
             doc.delete(request_options=options)
+        else:
+            doc.save(full=operation == "full", request_options=options)
 
     with pytest.raises(RedirectError):
         write()
@@ -188,6 +197,36 @@ def test_redeclared_field_can_explicitly_replace_its_policy() -> None:
     assert child.password == "dummy"
     assert Child.owner.write_field == "owner"  # type: ignore[attr-defined]
     assert MockedDoc.owner.write_field == "owner_id"  # type: ignore[attr-defined]
+
+
+def test_read_only_fields_are_omitted_from_full_updates(
+    requests_mock: Any,
+) -> None:
+    """File URLs and computed values remain readable without being resent."""
+
+    @json_object(read_only={"image", "id"})
+    class Image(MockedBase):
+        class_url = "/images/"
+
+        id: int
+        title: str
+        image: str
+
+    payload = {"id": 1, "title": "old", "image": "/media/file.txt"}
+    requests_mock.get("https://mocked.example/images/1/", json=payload)
+    put = requests_mock.put(
+        "https://mocked.example/images/1/", status_code=204
+    )
+    image = Image(id=1)
+
+    image.save(full=True)
+
+    assert put.last_request.json() == {"title": "old"}
+    assert image.image == "/media/file.txt"
+    with pytest.raises(AttributeError, match="read-only"):
+        image.image = "/media/other.txt"
+    with pytest.raises(AttributeError, match="read-only"):
+        Image.create(image="/media/other.txt")
 
 
 def test_read_only_value_changed_in_place_is_not_sent(
@@ -281,6 +320,70 @@ def test_date_strings_use_the_same_format_on_every_python(value: str) -> None:
 
     with pytest.raises(FieldConversionError):
         _ = dated.date
+
+
+def test_mapped_write_only_field_stays_out_of_full_save_state(
+    requests_mock: Any,
+) -> None:
+    """Full and eager writes keep a write-only value only until it is sent."""
+
+    @json_object(write_only={"password"}, write_map={"password": "secret"})
+    class Account(MockedBase):
+        class_url = "/accounts/"
+
+        id: int
+        name: str
+        password: str
+
+    url = "https://mocked.example/accounts/1/"
+    put = requests_mock.put(url, json={"id": 1, "password": "echo"})
+    account = Account(json={"id": 1, "name": "Ada"})
+    account.password = "dummy"
+
+    account.save(full=True)
+
+    assert put.last_request.json() == {
+        "id": 1,
+        "name": "Ada",
+        "secret": "dummy",
+    }
+    assert "password" not in account.json
+    assert account._pending_updates == {}
+
+    patch = requests_mock.patch(url, status_code=204)
+    account.set_write_mode("eager")
+    account.password = "next"
+
+    assert patch.last_request.json() == {"secret": "next"}
+    assert "password" not in account.json
+
+
+def test_full_save_skips_absent_fields_and_retries_unresolved_types(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read a declared type only for a field that the object will send."""
+
+    @json_object
+    class Thing(MockedBase):
+        class_url = "/things/"
+        id: int
+        title: str
+        amount: FutureAmount
+
+    put = requests_mock.put(
+        "https://mocked.example/things/1/", status_code=204
+    )
+    obj = Thing(json={"id": 1, "title": "old", "amount": 3})
+    obj.title = "new"
+    with pytest.raises(NameError, match="FutureAmount"):
+        obj.save(full=True)
+    assert obj._pending_updates == {"title": "new"}
+    assert not put.called
+    Thing(json={"id": 1, "title": "present"}).save(full=True)
+    assert put.last_request.json() == {"id": 1, "title": "present"}
+    monkeypatch.setitem(globals(), "FutureAmount", int)
+    obj.save(full=True)
+    assert put.last_request.json() == {"id": 1, "title": "new", "amount": 3}
 
 
 def test_mapped_write_only_field_is_created_under_its_write_key(

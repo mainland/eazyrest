@@ -72,6 +72,7 @@ class World:
         self.mocker = mocker
         mocker.post(requests_mock.ANY, json={"postId": 9, "id": 9})
         mocker.patch(requests_mock.ANY, json={})
+        mocker.put(requests_mock.ANY, json={})
 
     @property
     def count(self) -> int:
@@ -289,6 +290,13 @@ def an_embedded_object_is_read_without_a_request(world: World) -> None:
     assert obj.owner is not None
     assert obj.owner.name == "a"
     assert world.count == 0
+
+
+@row(OWNER)
+def a_full_save_sends_an_embedded_owner_as_its_key(world: World) -> None:
+    obj = post(owner={"id": 7})
+    body = world.body(lambda: obj.save(full=True), "PUT")
+    assert body["owner"] == 7
 
 
 @row("creation")
