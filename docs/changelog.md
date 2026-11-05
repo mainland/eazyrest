@@ -564,3 +564,4 @@ the hook. `cls.api` continues to return the registered API.
   `FieldConversionError` for it, saying that the name is not defined. A field
   named like a builtin that its annotation names, as in `list: list[int]` of a
   `NamedTuple`, is read too.
+- Documentation, with a user guide and a guide to Django REST Framework APIs.

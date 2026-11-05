@@ -12,7 +12,9 @@ import pytest
 
 from eazyrest import API, APIError, DoesNotExist, JSONObject, json_object
 
-GUIDE = Path(__file__).resolve().parents[1] / "docs/guide.md"
+DOCS = Path(__file__).resolve().parents[1] / "docs"
+GUIDE = DOCS / "guide.md"
+DRF = DOCS / "drf.md"
 _PYTHON_BLOCK_RE = re.compile(
     r"^```python\n(.*?)^```$", re.MULTILINE | re.DOTALL
 )
@@ -99,7 +101,7 @@ def test_drf_error_example_keeps_eazyrest_exceptions(
         body: DRF error response body.
         kind: Name of the example's exception that the response raises.
     """
-    example = run_guide_example("class DRFAPIError")
+    example = run_guide_example("class DRFAPIError", doc=DRF)
     api = example["DRFAPI"]("https://api.example.com/")
     requests_mock.get(
         "https://api.example.com/users/9/", status_code=status, json=body

@@ -260,7 +260,8 @@ deps = [
   "pydantic==2.14.1",
 ]
 
-# Run the existing client tests with the server dependencies installed.
+# Test the server-side recipes in the Django REST Framework guide against
+# Django, DRF, and django-filter. Other environments skip these tests.
 [tool.tox.env.drf]
 base_python = ["3.12"]
 deps = ["django", "djangorestframework", "django-filter"]
@@ -271,7 +272,8 @@ commands = [
     "-m",
     "pytest",
     "-q",
-    "tests/test_eazyrest.py",
+    "tests/test_drf_recipes.py",
+    "tests/test_drf_client.py",
   ],
   ["coverage", "report"],
 ]
