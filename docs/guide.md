@@ -695,6 +695,13 @@ with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
+Pass a mapping to `filter(params=...)`, `get(params=...)`, or
+`get_or_create(params=...)` to send a query parameter whose name is also a
+method argument. A name in the mapping goes to the server even when it is
+`prefetch`, `defaults`, or `url`. A positional URL still selects the endpoint
+for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
+can accompany either mapping. Giving one name both ways raises `TypeError`.
+
 Supported methods:
 
 - `get()`
