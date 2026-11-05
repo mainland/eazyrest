@@ -859,7 +859,9 @@ with open("me.png", "rb") as image:
 
 The POST sends booleans as `true` or `false`, numbers as text, and a nonempty
 list of scalars as repeated form fields. A file under a field's Python name
-uses its write key. An empty `files` mapping sends a JSON body.
+uses its write key. To supply a primary key, pass it as an ordinary field. A
+file and a field cannot use the same form name. An empty `files` mapping sends
+a JSON body.
 
 Pass a mapping to `filter(params=...)`, `get(params=...)`, or
 `get_or_create(params=...)` to send a query parameter whose name is also a

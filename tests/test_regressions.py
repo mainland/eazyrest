@@ -426,6 +426,14 @@ def test_full_save_skips_absent_fields_and_retries_unresolved_types(
     assert put.last_request.json() == {"id": 1, "title": "new", "amount": 3}
 
 
+def test_file_aliases_cannot_overwrite_each_other(requests_mock: Any) -> None:
+    """File names are checked after write mappings have been applied."""
+    with pytest.raises(TypeError, match="owner_id"):
+        MockedDoc.create(files={"owner": ("a", b"a"), "owner_id": ("b", b"b")})
+
+    assert not requests_mock.called
+
+
 def test_mapped_write_only_field_is_created_under_its_write_key(
     requests_mock: Any,
 ) -> None:

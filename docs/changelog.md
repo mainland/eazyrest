@@ -11,7 +11,8 @@ Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
 - Pass `files=` to `create()` for a multipart POST. To send an ordinary field
-  named `files`, pass it in `fields=`.
+  named `files`, pass it in `fields=`. An upload that names the primary key or
+  repeats a form field raises `TypeError` before the POST.
 - The `files=` argument to `create()` and the `json=` argument to the
   constructor and `update_from_json()` require mappings with string keys. The
   constructor now rejects a list of pairs.
