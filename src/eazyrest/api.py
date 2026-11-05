@@ -10,6 +10,8 @@ import requests
 from ._urls import _check_uri_type, _uri_text
 from .write_mode import WriteMode, validate_write_mode
 
+__all__ = ["API"]
+
 _SESSION_SETTINGS = (
     "headers",
     "cookies",

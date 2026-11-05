@@ -106,3 +106,4 @@ newer.
   still works.
 - Import model classes and decorators from `eazyrest`. The former
   `eazyrest.eazyrest` module has moved to `eazyrest._models`.
+- `eazyrest.__version__` gives the installed package version.

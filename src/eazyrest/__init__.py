@@ -1,5 +1,7 @@
 """Public package exports for eazyrest."""
 
+from importlib.metadata import PackageNotFoundError, version
+
 from ._errors import (
     DoesNotExist,
     EazyrestError,
@@ -15,6 +17,12 @@ from ._models import (
 from .api import API
 from .dateparse import parse_datetime, parse_duration
 from .write_mode import WriteMode
+
+try:
+    __version__ = version("eazyrest")
+    """Version of the installed package."""
+except PackageNotFoundError:  # pragma: no cover - only without metadata
+    __version__ = "0+unknown"
 
 __all__ = [
     "API",
