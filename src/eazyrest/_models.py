@@ -2860,10 +2860,14 @@ class JSONObject:
         """Queue one field or send it with any pending changes."""
         if self.write_mode == "eager":
             self._queue_in_place_changes(replacing=json_field)
-            self._patch_fields(
-                {**self._pending_updates, json_field: value},
+            payload = dict(self._pending_updates)
+            payload[json_field] = value
+            resp = self._request_api().patch(
+                self.url,
+                json=self._to_wire(payload),
                 **self._write_request_options(),
             )
+            self._apply_patch_response(resp, payload)
         else:
             self._queue_update(json_field, value)
 
@@ -2939,35 +2943,6 @@ class JSONObject:
             and type(self).create_related is JSONObject.create_related
         )
 
-    def _patch_fields(self, changes: dict[str, Any], **options: Any) -> None:
-        """Replace the local state after a successful update."""
-        resp = self._request_api().patch(
-            self.url, json=self._to_wire(changes), **options
-        )
-        self._apply_write_response(resp, changes)
-
-    def _apply_write_response(
-        self, resp: requests.Response, changes: Mapping[str, Any]
-    ) -> None:
-        """Merge a successful write using the read names of the sent fields."""
-        readable = self._readable_json(changes)
-        if self._json is None and not readable:
-            result = self._readable_json(self._merged_response(resp, {}, {}))
-            if result:
-                self.update_from_json(result)
-            self._pending_updates.clear()
-            return
-        current = {
-            name: _copy_json(value, collection_root=True)
-            for name, value in self.json.items()
-        }
-        sent = {
-            name: _copy_json(value, collection_root=True)
-            for name, value in readable.items()
-        }
-        result = self._merged_response(resp, current, sent)
-        self._replace_json(result, clear_pending=True)
-
     def _queue_in_place_changes(self, *, replacing: str | None = None) -> None:
         """Queue changed encodings only after every value can be prepared.
 
@@ -2989,6 +2964,41 @@ class JSONObject:
                     snapshots[field] = _copy_json(encoded)
         self._pending_updates.update(changes)
         self._field_snapshots.update(snapshots)
+
+    def _apply_patch_response(
+        self,
+        resp: requests.Response,
+        payload: Mapping[str, Any],
+    ) -> None:
+        """Update local state after a successful ``PATCH`` or ``PUT`` request.
+
+        Args:
+            resp: Response to the request.
+            payload: JSON fields sent in the request.
+        """
+        # The object never keeps a write-only field's value.
+        write_only = self._write_only_keys()
+        sent = {k: v for k, v in payload.items() if k not in write_only}
+        if self._json is None and not sent:
+            # A write-only assignment can install partial JSON without a load.
+            json = self._readable_json(self._merged_response(resp, {}, {}))
+            if json:
+                self.update_from_json(json)
+            self._pending_updates.clear()
+            return
+
+        current = {
+            name: _copy_json(value, collection_root=True)
+            for name, value in self.json.items()
+        }
+        sent = {
+            name: _copy_json(value, collection_root=True)
+            for name, value in sent.items()
+        }
+        self._replace_json(
+            self._merged_response(resp, current, sent),
+            clear_pending=True,
+        )
 
     def _merged_response(
         self,
@@ -3013,9 +3023,19 @@ class JSONObject:
         return dict(result)
 
     def _replace_json(
-        self, result: dict[str, Any], *, clear_pending: bool = False
+        self,
+        result: dict[str, Any],
+        *,
+        clear_pending: bool = False,
+        partial: bool | None = None,
     ) -> None:
-        """Install a complete response after comparing its field inputs."""
+        """Install a complete response after comparing its field inputs.
+
+        Args:
+            result: The JSON sent by the server or assembled from a response.
+            clear_pending: Whether the write accepted the pending updates.
+            partial: The new partial status, or ``None`` to keep it.
+        """
         result = self._readable_json(result)
         pending = {} if clear_pending else self._pending_updates
         default_reader = self._uses_default_reader()
@@ -3036,6 +3056,8 @@ class JSONObject:
         self._json = result
         if clear_pending:
             self._pending_updates.clear()
+        if partial is not None:
+            self._json_is_partial = partial
         self._forget_fields(stale)
 
     def merge_response(
@@ -3100,12 +3122,27 @@ class JSONObject:
             resp = self._request_api().put(
                 self.url, json=self._to_wire(payload), **options
             )
-            self._apply_write_response(resp, payload)
-        elif self._pending_updates:
-            self._patch_fields(dict(self._pending_updates), **options)
+            self._apply_patch_response(resp, payload)
+            return
+        if len(self._pending_updates) == 0:
+            return
+
+        payload = dict(self._pending_updates)
+        resp = self._request_api().patch(
+            self.url, json=self._to_wire(payload), **options
+        )
+        self._apply_patch_response(resp, payload)
 
     def _full_payload(self) -> dict[str, Any]:
-        """Encode writable fields of the complete object for a PUT."""
+        """Return the whole object's JSON for a ``PUT``, keyed by read key.
+
+        Returns:
+            Each declared field that the object's JSON has, encoded as an
+            assignment encodes it, and each pending write-only field.
+
+        Raises:
+            FieldConversionError: If a field's value cannot be converted.
+        """
         if self._json_is_partial:
             self._load_json()
         json = self.json
@@ -3386,8 +3423,7 @@ class JSONObject:
                 result[prop.json_field] = self._json[prop.json_field]
             elif hasattr(self, "_pk_value"):
                 result[prop.json_field] = self.to_json(self._pk_value, prop.ty)
-        self._replace_json(result)
-        self._json_is_partial = False
+        self._replace_json(result, partial=False)
         if hasattr(self, "_pk_value"):
             del self._pk_value
 

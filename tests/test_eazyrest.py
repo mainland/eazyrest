@@ -5097,6 +5097,78 @@ def test_an_api_assigned_none_is_refused(requests_mock: Any) -> None:
     assert requests_mock.call_count == 0
 
 
+@pytest.mark.parametrize(
+    "request_kind",
+    [
+        "save",
+        "full save",
+        "delete",
+        "lazy load",
+        "eager assign",
+        "eager write-only",
+    ],
+)
+def test_an_api_assigned_after_an_object_is_built_is_refused(
+    requests_mock: Any, request_kind: str
+) -> None:
+    """An existing object's requests do not follow an assigned ``api``.
+
+    The assignment would send them through that API and ignore the API that the
+    object was built with.
+
+    Args:
+        request_kind: The request that the object sends.
+    """
+
+    class Base(JSONObject):
+        pass
+
+    @json_object(write_only={"secret"})
+    class Later(Base):
+        class_url = "/later/"
+
+        id: int
+        name: str
+        secret: str
+
+    for method in ("GET", "PATCH", "DELETE"):
+        requests_mock.register_uri(
+            method, re.compile(".*"), json={"id": 1, "name": "n"}
+        )
+    alice = API("https://alice.example.com")
+    if request_kind == "lazy load":
+        obj = Later(id=1, api=alice)
+    elif request_kind.startswith("eager"):
+        obj = Later(json={"id": 1, "name": "a"}, api=alice, write_mode="eager")
+    else:
+        obj = Later(json={"id": 1, "name": "a"}, api=alice)
+
+    def send() -> None:
+        if request_kind == "save":
+            obj.save()
+        elif request_kind == "full save":
+            obj.save(full=True)
+        elif request_kind == "eager assign":
+            obj.name = "b"
+        elif request_kind == "eager write-only":
+            obj.secret = "s"
+        elif request_kind == "delete":
+            obj.delete()
+        else:
+            _ = obj.name
+
+    if request_kind == "save":
+        obj.name = "b"
+    Base.api = API("https://mallory.example.com")
+    try:
+        with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+            send()
+    finally:
+        del Base.api
+
+    assert requests_mock.call_count == 0
+
+
 def test_full_save_checks_the_api_of_an_existing_object(
     requests_mock: Any,
 ) -> None:

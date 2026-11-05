@@ -11,6 +11,8 @@ Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
 - Creation accepts the primary key as `pk` or under its read or write name.
+- Use `save(full=True)` to replace a record with PUT, including pending changes
+  and the other writable fields.
 - Declare server-supplied fields with `read_only=` to keep them out of writes.
 - Use `write_map=` to send a field under a different key in creation or an
   update. The object keeps the field under its read key.

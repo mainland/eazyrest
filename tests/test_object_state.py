@@ -210,6 +210,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.mocker.get(OWNER_URL, text=self.handle_owner)
         self.mocker.get(URL, text=self.handle_get)
         self.mocker.patch(URL, text=self.handle_patch)
+        self.mocker.put(URL, text=self.handle_put)
         self.mocker.post(f"{BASE}/docs/", text=self.handle_post)
         # A related object whose name was changed but not saved, and the name.
         self.dirty_owner: Owner | None = None
@@ -327,6 +328,25 @@ class ObjectStateMachine(RuleBasedStateMachine):
         body = self.accept(request.json())
         self.fake.update(body)
         return self.answer(request, body, context)
+
+    def handle_put(self, request: Any, context: Any) -> str:
+        """Replace the whole object with a PUT and answer it.
+
+        A field that the body lacks is removed, as an API that replaces the
+        whole object on ``PUT`` would clear it.
+
+        Args:
+            request: Request that the mock received, whose JSON body holds the
+                whole object.
+            context: Mock response context, which ``answer()`` sets.
+
+        Returns:
+            The response text that ``answer()`` returns.
+        """
+        body = self.accept(request.json())
+        assert body.pop("id") == 1
+        self.fake = body
+        return self.answer(request, {"id": 1, **body}, context)
 
     def handle_post(self, request: Any, context: Any) -> str:
         """Answer the creation of the server's object.
@@ -454,6 +474,14 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.server.update(
             {name: copy.deepcopy(self.stored[name]) for name in self.pending}
         )
+        if self.pending_secret is not None:
+            self.server_secret = self.pending_secret
+
+    def send_full(self) -> None:
+        """Model a PUT of the whole object with its pending updates."""
+        self.server = {
+            name: copy.deepcopy(self.stored[name]) for name in self.DECLARED
+        }
         if self.pending_secret is not None:
             self.server_secret = self.pending_secret
 
@@ -756,6 +784,24 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.pending_secret = None
 
     @rule()
+    def save_full(self) -> None:
+        """A full save replaces the server's object with the whole object.
+
+        The object may be unloaded or partial, so the save must load it first
+        and keep its pending changes, or the server loses the fields that the
+        object did not know.
+        """
+        if self.poisoned:
+            self.refused(lambda: self.obj.save(full=True))
+            return
+
+        self.obj.save(full=True)
+        self.detect_in_place_changes()
+        self.send_full()
+        self.pending.clear()
+        self.pending_secret = None
+
+    @rule()
     def refresh(self) -> None:
         """Refresh discards every unsaved change, encodable or not."""
         self.obj.refresh()
@@ -808,7 +854,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
 
     @rule(mode=st.sampled_from(["full", "partial", "echo", "empty"]))
     def set_response_mode(self, mode: str) -> None:
-        """Change how the server answers a PATCH.
+        """Change how the server answers a write.
 
         Args:
             mode: How the server answers, ``"full"`` with the whole object,
