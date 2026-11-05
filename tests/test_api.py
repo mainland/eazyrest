@@ -243,6 +243,15 @@ def test_api_without_verification_keeps_warnings_on(
     assert disabled == []
 
 
+def test_package_reports_its_version() -> None:
+    """``eazyrest.__version__`` is the installed distribution's version."""
+    import importlib.metadata
+
+    import eazyrest
+
+    assert eazyrest.__version__ == importlib.metadata.version("eazyrest")
+
+
 def test_requests_accept_json(requests_mock: Any) -> None:
     """A request asks for JSON, also after the session is reset."""
     api = API("https://example.com/")
