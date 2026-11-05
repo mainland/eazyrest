@@ -117,6 +117,33 @@ DRFObject.register_api(api)
 Then put model-specific logic, such as field maps or bulk-prefetch support, on
 individual subclasses.
 
+## Configure authentication and CSRF
+
+`API` wraps a `requests.Session`, so DRF authentication usually belongs on the
+API object. For DRF's `TokenAuthentication`, set the session's `Authorization`
+header once, with DRF's keyword, `Token`:
+
+```python
+api = API("https://api.example.com/")
+api.session.headers.update({"Authorization": "Token KEY"})
+DRFObject.register_api(api)
+```
+
+A JSON Web Token package, such as `djangorestframework-simplejwt`, takes
+`Bearer` instead, as in `"Bearer TOKEN"`.
+
+For cookie-backed session authentication, assign cookies to the API session. If
+you make unsafe requests such as `POST`, `PATCH`, or `DELETE` against a
+CSRF-protected Django view, include the CSRF header expected by Django:
+
+```python
+api.session.headers.update({"X-CSRFToken": csrf_token})
+```
+
+Authentication, permission, and throttling failures should still flow through
+`API.raise_for_response()`, so keep DRF-specific error translation in the API
+layer.
+
 ## Use absolute URLs for hyperlinked APIs
 
 DRF APIs sometimes expose full resource URLs, especially when using serializers
@@ -389,6 +416,88 @@ or partial object is loaded, encoded as an assignment would encode it. If your
 serializer has fields that are required on create but read-only afterward, pass
 them to `create()` and let normal field assignment handle later PATCHable
 fields.
+
+## Unwrap DRF error responses
+
+DRF error payloads are often structured JSON such as:
+
+```json
+{"detail": "Not found."}
+```
+
+or validation errors such as:
+
+```json
+{"email": ["This field must be unique."]}
+```
+
+A failed request raises `APIError`, or `NotFound` for a 404. Both are
+`requests.HTTPError`, and `data` holds the parsed body, so a client can report
+each field's errors:
+
+```python
+from eazyrest import APIError
+
+try:
+    user.save()
+except APIError as err:
+    if isinstance(err.data, dict):
+        for field, messages in err.data.items():
+            print(field, messages)
+```
+
+The message names the status and the members of the body other than `detail`,
+as in
+`400 Client Error: Bad Request for PATCH https://api.example.com/users/1/ (body names 'email')`,
+but not their text, because DRF's messages can quote the submitted values, such
+as `"'abc' is not a valid choice."`. `NotFound` is also `DoesNotExist`, so
+`except DoesNotExist` catches an object that was deleted on the server when it
+is lazily loaded, as it catches a lookup that matched nothing.
+
+For exception types of your own, override `API.raise_for_response()`, and raise
+subclasses of `APIError`, and of `NotFound` for a 404, so that
+`except APIError` and `except DoesNotExist` still catch them. Calling
+`super().raise_for_response()` first keeps eazyrest's message, which does not
+quote the body, and its parsed `data`:
+
+```python
+from eazyrest import API, APIError, NotFound
+
+
+class DRFAPIError(APIError):
+    @property
+    def detail(self):
+        if isinstance(self.data, dict):
+            return self.data.get("detail")
+        return None
+
+    @property
+    def field_errors(self):
+        if isinstance(self.data, dict):
+            return {
+                name: messages
+                for name, messages in self.data.items()
+                if name != "detail"
+            }
+        return {}
+
+
+class DRFNotFound(DRFAPIError, NotFound):
+    pass
+
+
+class DRFAPI(API):
+    def raise_for_response(self, resp, **kwargs):
+        try:
+            super().raise_for_response(resp, **kwargs)
+        except NotFound as err:
+            raise DRFNotFound(str(err), response=resp, data=err.data) from None
+        except APIError as err:
+            raise DRFAPIError(str(err), response=resp, data=err.data) from None
+```
+
+That keeps DRF-specific error unwrapping in the API layer instead of spreading
+it across your models.
 
 ## Choose a DRF pagination class
 

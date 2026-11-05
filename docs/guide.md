@@ -1504,7 +1504,17 @@ The `API` class wraps a `requests.Session`, resolves request URLs relative to
 session sends `Accept: application/json`, so that a server that negotiates
 content, such as Django REST Framework's browsable API, answers with JSON.
 Change `api.session.headers["Accept"]`, or pass a request's own headers, to ask
-for another type.
+for another type. To customize error handling for a particular API, override
+`raise_for_response()` in an `API` subclass. An override should raise a
+subclass of `APIError`, and of `NotFound` for a 404, so that `except APIError`
+catches its errors and a lazy load of an object deleted on the server still
+raises `DoesNotExist`. The [Django REST Framework guide](drf.md) shows one that
+keeps the default message and `data`.
+
+Request paths are relative to the base URL's path, including paths that start
+with a slash. For example, a client based at `https://example.com/v1/` requests
+`/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
+different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
 A write or any request with a body follows no redirect. A request with any
 method but `GET`, from a model's `create()`, `save()`, or `delete()` or from
@@ -1718,11 +1728,6 @@ dict's keys given for a sequence annotation such as `list[str]` raises
 `TypeError` saying that a set has no order to write, as an assignment does.
 Under `set[str]` it returns the items sorted.
 
-Request paths are relative to the base URL's path, including paths that start
-with a slash. For example, a client based at `https://example.com/v1/` requests
-`/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
-different host. `api.resolve_url(uri)` returns the resolved URL as text.
-
 ### Limits
 
 A server can send more than a client should accept, by mistake or on purpose.
@@ -1792,50 +1797,6 @@ sends requests with different credentials, for example one `API` per user:
 
 ```python
 todos = Todo.filter(api=user_api, completed=False)
-```
-
-## HTTP errors
-
-For exception types of your own, override `API.raise_for_response()`, and raise
-subclasses of `APIError`, and of `NotFound` for a 404, so that
-`except APIError` and `except DoesNotExist` still catch them. Calling
-`super().raise_for_response()` first keeps eazyrest's message, which does not
-quote the body, and its parsed `data`:
-
-```python
-from eazyrest import API, APIError, NotFound
-
-
-class DRFAPIError(APIError):
-    @property
-    def detail(self):
-        if isinstance(self.data, dict):
-            return self.data.get("detail")
-        return None
-
-    @property
-    def field_errors(self):
-        if isinstance(self.data, dict):
-            return {
-                name: messages
-                for name, messages in self.data.items()
-                if name != "detail"
-            }
-        return {}
-
-
-class DRFNotFound(DRFAPIError, NotFound):
-    pass
-
-
-class DRFAPI(API):
-    def raise_for_response(self, resp, **kwargs):
-        try:
-            super().raise_for_response(resp, **kwargs)
-        except NotFound as err:
-            raise DRFNotFound(str(err), response=resp, data=err.data) from None
-        except APIError as err:
-            raise DRFAPIError(str(err), response=resp, data=err.data) from None
 ```
 
 ## Errors
