@@ -499,6 +499,122 @@ class DRFAPI(API):
 That keeps DRF-specific error unwrapping in the API layer instead of spreading
 it across your models.
 
+## Use explicit bulk endpoints for `prefetch`
+
+`eazyrest` prefetch is intentionally explicit. A related model must implement
+`bulk_get_by_pks()`, and that should map to a real DRF endpoint shape rather
+than guessing.
+
+For example, if your DRF viewset supports repeated query parameters:
+
+```python
+@json_object
+class User(DRFObject):
+    class_url = "/users/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(cls, pks, *, api, **kwargs):
+        users = list(cls.filter(id=sorted(pks), api=api))
+        return {user.pk: user for user in users}
+```
+
+Pass `api` on to `filter()`. Prefetch passes the query's client here, which is
+the query's `api=` or else the API registered for the parent's class, so that
+the related objects load from the same server, such as the same tenant's. They
+keep the query's API.
+
+That works well when the DRF endpoint accepts requests like:
+
+```text
+/users/?id=2&id=3
+```
+
+If your API uses a different shape, such as `id__in=2,3` or a custom bulk
+action, implement that shape directly in `bulk_get_by_pks()`.
+
+On the DRF server side, the simplest pattern is to expose a normal list
+endpoint that accepts repeated query parameters and filters by primary key:
+
+```python
+from rest_framework import viewsets
+
+
+class UserViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = UserSerializer
+    queryset = User.objects.all()
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        ids = self.request.query_params.getlist("id")
+        if ids:
+            queryset = queryset.filter(pk__in=ids)
+        return queryset
+```
+
+That gives the client a bulk lookup shape like:
+
+```text
+/users/?id=2&id=3&id=5
+```
+
+If you need tighter control, you can also expose a dedicated DRF action for
+bulk fetches and point `bulk_get_by_pks()` at that endpoint. For example:
+
+```python
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from rest_framework import viewsets
+
+
+class UserViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = UserSerializer
+    queryset = User.objects.all()
+
+    @action(detail=False, methods=["get"], url_path="bulk")
+    def bulk(self, request):
+        ids = request.query_params.getlist("id")
+        queryset = self.get_queryset().filter(pk__in=ids)
+        serializer = self.get_serializer(queryset, many=True)
+        return Response(serializer.data)
+```
+
+Then your client model can implement:
+
+```python
+@classmethod
+def bulk_get_by_pks(cls, pks, *, api, **kwargs):
+    resp = api.get("/users/bulk/", params={"id": sorted(pks)})
+    return {
+        user.pk: user
+        for user in (cls(json=item, api=api) for item in api.json(resp))
+    }
+```
+
+Server-side, continue using Django ORM `select_related()` and
+`prefetch_related()` inside the bulk endpoint when it helps serializers avoid
+database N+1 queries.
+
+## Preserve laziness with batch prefetch
+
+When you call:
+
+```python
+todos = Todo.filter(prefetch="user")
+```
+
+`eazyrest` can still yield parent objects lazily in batches. The related
+objects are bulk-loaded for the current batch, and relation access falls back
+to normal lazy loading when a related object was not prefetched.
+
+This works best when:
+
+- The parent DRF endpoint is paginated.
+- The related model has a real bulk lookup path.
+- The related field is represented as IDs or embedded objects.
+
 ## Choose a DRF pagination class
 
 For large DRF APIs, `CursorPagination` is usually the cleanest built-in choice:
@@ -521,3 +637,42 @@ Follow `next` links in the collection hooks, as the default does by reading
 each page with `collection_page()`, rather than in related-field conversion.
 Related fields should describe one object's payload. Page traversal should
 describe how to walk a collection endpoint.
+
+## Recommended DRF server-side setup
+
+For the best experience with `eazyrest`, a DRF app should usually provide:
+
+- Paginated list endpoints.
+- Stable primary keys in relation fields.
+- A documented bulk lookup shape for related resources.
+- Embedded objects only when you intentionally want payload expansion.
+- Next-page links with the public scheme and host.
+
+DRF builds next-page links from the request that Django receives. Behind a
+reverse proxy, that request names the proxy's upstream address and scheme
+unless Django is told to trust the proxy's headers. Set
+`USE_X_FORWARDED_HOST = True` if the proxy sends the public host in
+`X-Forwarded-Host` rather than `Host`, and set `SECURE_PROXY_SSL_HEADER` if TLS
+ends at the proxy. Otherwise a link such as
+`http://127.0.0.1:8000/users/?page=2` reaches the client, and a traversal that
+follows `next` links raises `PaginationError` instead of following it.
+
+On the Django side, continue using ORM-level `select_related()` and
+`prefetch_related()` inside DRF views and serializers. That solves database N+1
+problems inside the server. `eazyrest` prefetch solves HTTP-level N+1 problems
+in the client. They complement each other and do not replace each other.
+
+## Suggested pattern
+
+Use this split:
+
+- DRF: Optimize database access with queryset prefetching and paginate list
+  endpoints.
+- `eazyrest`: Model typed resources, keep collection iteration lazy, and use
+  explicit `bulk_get_by_pks()` for client-side relation prefetch.
+
+That gives you a clean separation:
+
+- Django/DRF controls query efficiency and pagination on the server.
+- `eazyrest` controls typed object conversion and HTTP-side relation loading on
+  the client.
