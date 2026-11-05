@@ -676,6 +676,23 @@ The JSON decoder refuses nonfinite constants and numbers that overflow to
 infinity. A model read raises `ResponseShapeError` and an HTTP error retains
 the response with `data=None`.
 
+## Page limit
+
+`API.max_pages` limits the pages that eazyrest requests in one traversal,
+counting the first, by `filter()`, `all()`, and `follow_next_links()`, to 1,000
+by default. A hook that requests its own pages is not bounded by it. Set the
+attribute on an instance or in a subclass to change the limit, or set it to
+`None` to remove it:
+
+```python
+api = API("https://api.example.com/v1/")
+api.max_pages = None
+```
+
+A limit is never met by truncating. A traversal that would read too many pages
+raises `LimitExceeded` rather than stopping early, so the items it yielded are
+never mistaken for the whole collection.
+
 ## Redirects
 
 A raw GET with `allow_redirects=False` can return a redirect. A model query

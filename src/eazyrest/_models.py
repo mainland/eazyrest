@@ -3648,6 +3648,8 @@ class JSONObject:
             attribute that is an integer, and ``None`` otherwise.
 
         Raises:
+            LimitExceeded: If a request or the traversal exceeds a limit of the
+                API.
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """
@@ -3701,6 +3703,8 @@ class JSONObject:
             Iterator over all objects, with ``count`` as for ``filter()``.
 
         Raises:
+            LimitExceeded: If a request or the traversal exceeds a limit of the
+                API.
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """

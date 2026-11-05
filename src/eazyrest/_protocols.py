@@ -117,6 +117,11 @@ class Client(Protocol):
         """Greatest nesting depth of a response's JSON, or ``None``."""
         ...
 
+    @property
+    def max_pages(self) -> int | None:
+        """Greatest number of pages one traversal reads, or ``None``."""
+        ...
+
     def resolve_url(self, uri: str) -> str:
         """Resolve a request URI against ``base_url``.
 

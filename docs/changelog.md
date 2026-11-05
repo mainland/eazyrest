@@ -223,6 +223,12 @@ the hook. `cls.api` continues to return the registered API.
   configuration, its authentication handler, or a session hook. A subclass that
   sent a next-page request through the session directly now has the redirects
   of that request checked, and its session response hooks run.
+- A traversal reads at most `API.max_pages` pages, 1,000 by default, counting
+  the first, and raises `LimitExceeded` rather than stop early, so a server
+  that links new pages without end cannot keep a client reading. Set
+  `API.max_pages` to change the limit or to `None` to remove it. `max_pages`
+  counts only the pages that eazyrest requests, so a `collection_items()` that
+  requests its own pages is not bounded by it.
 - A hook that returns the wrong kind of result raises an error that names the
   hook and what it must return. A collection hook must return a collection of
   items, not a mapping, a string, or bytes, and `bulk_get_by_pks()` a mapping,

@@ -7,7 +7,7 @@ from typing import Any
 
 import requests
 
-from ._errors import PaginationError, ResponseShapeError
+from ._errors import LimitExceeded, PaginationError, ResponseShapeError
 from ._protocols import Client
 from ._results import Results, _valid_count
 from ._urls import _base_origins, _join
@@ -107,6 +107,28 @@ def _resolve(base: str, link: str) -> str:
     raise PaginationError(_UNPARSABLE_PAGE_URL) from None
 
 
+def _check_page_origin(api: Client, url: str, page: str) -> None:
+    """Reject a page URL whose origin is not the API's base URL's.
+
+    The check is the one that the request makes before it sends, so a link that
+    cannot be requested is refused before it counts as a page.
+
+    Args:
+        api: Client that would request the page.
+        url: Absolute URL of the page.
+        page: Which page the link names, as ``"page 3"``.
+
+    Raises:
+        PaginationError: If ``url`` has another origin, or requests cannot
+            prepare it. The message of the second quotes none of it, and
+            attaches no error, as for ``_resolve()``. The message of the first
+            names the request by the page's position and the link's origin.
+    """
+    _as_api(api)._check_page_destination(
+        url, _base_origins(api.base_url), page
+    )
+
+
 def _request_page(
     api: Client, url: str, allow_other_origins: bool, page: str
 ) -> requests.Response:
@@ -166,10 +188,11 @@ def _follow_link(
     """Request the page that a link names, as every traversal does.
 
     This is the one place that follows a link. It refuses a link to a page
-    already read, then sends the request, which refuses a link whose origin is
-    not the API's base URL's unless the page that holds the link allows other
-    origins. It then records the URL that the link named and the URL that the
-    response came from, which is the response's own.
+    already read, then a link whose origin is not the API's base URL's unless
+    the page that holds the link allows other origins, then a page past the
+    API's ``max_pages``. It then sends the request and records the URL that the
+    link named and the URL that the response came from, which is the response's
+    own.
 
     Args:
         api: Client that requests the page.
@@ -185,12 +208,21 @@ def _follow_link(
     Raises:
         PaginationError: If ``url`` names a page already read, or if it or a
             redirect has another origin and other origins are not allowed.
+        LimitExceeded: If the page would be one more than ``max_pages``.
     """
     if url in trail.urls:
         subject = _page_url_subject(_as_api(api)._read_server_url(url), page)
         raise PaginationError(
             f"{subject} names a page that was already read, so following it "
             "would never end"
+        )
+    # A link that cannot be requested is refused before it counts as a page.
+    if not allow_other_origins:
+        _check_page_origin(api, url, page)
+    limit = api.max_pages
+    if limit is not None and trail.pages >= limit:
+        raise LimitExceeded(
+            "max_pages", f"The collection has more than {limit} pages"
         )
     resp = _request_page(api, url, allow_other_origins, page)
     return resp, _Trail(trail.urls | {url, resp.url}, trail.pages + 1)
@@ -222,6 +254,7 @@ class _PageReader:
 
         Raises:
             PaginationError: As for ``_follow_link()``.
+            LimitExceeded: As for ``_follow_link()``.
         """
         resp, self.trail = _follow_link(
             self.api,
@@ -320,6 +353,8 @@ def follow_next_links(
         RedirectError: If a redirect from a page request is refused, as for any
             request, or if the request does not follow redirects and a page
             request is redirected.
+        LimitExceeded: If the collection has more pages than the API's
+            ``max_pages``.
     """
     count = _count_of(payload, "count")
 
