@@ -7,6 +7,7 @@ uses up, is written as its items.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -34,7 +35,7 @@ class Tag(Base):
     id: int
 
 
-@json_object
+@json_object(write_only={"secrets"})
 class Post(Base):
     """A model with a field of each kind that a keyword may write."""
 
@@ -44,6 +45,7 @@ class Post(Base):
     marks: set[int]
     tags: list[Tag]
     owner: Tag | None
+    secrets: list[str]
     note: str
 
 
@@ -97,3 +99,28 @@ def test_a_one_shot_iterable_keyword_is_written_as_its_items(
         "constructor", mode, {"labels": (s for s in ["a", "b"])}
     )
     assert sent[-1] == ("PATCH", "/posts/1/", {"labels": ["a", "b"]})
+
+
+SENT: dict[str, tuple[Callable[[], dict[str, Any]], dict[str, Any]]] = {
+    "a generator for a write-only field": (
+        lambda: {"secrets": (s for s in ["p", "q"])},
+        {"secrets": ["p", "q"]},
+    ),
+    "a set": (lambda: {"marks": {3, 1, 2}}, {"marks": [1, 2, 3]}),
+    "a generator of related objects": (
+        lambda: {"tags": (Tag(id=i) for i in (1, 2))},
+        {"tags": [1, 2]},
+    ),
+    "a related object": (lambda: {"owner": Tag(id=4)}, {"owner": 4}),
+    "a scalar": (lambda: {"note": "n"}, {"note": "n"}),
+}
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize(("make", "body"), SENT.values(), ids=SENT)
+def test_a_keyword_sends_the_body_of_its_value(
+    make: Callable[[], dict[str, Any]], body: dict[str, Any], mode: str
+) -> None:
+    """The write that a keyword makes holds the converted value."""
+    sent, _, _ = _write("constructor", mode, make())
+    assert sent[-1] == ("PATCH", "/posts/1/", body)

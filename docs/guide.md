@@ -91,6 +91,26 @@ class User(JSONObject):
     resource_url: str
 ```
 
+Use `write_only=` for a field that the API accepts in writes but never returns,
+such as a password. It can be passed to `create()` or assigned, and the next
+write sends it, but the object never keeps it in its JSON, assigning it does
+not load the object, and reading it raises `AttributeError`:
+
+```python
+@json_object(write_only={"password"})
+class Account(JSONObject):
+    class_url = "/accounts/"
+
+    id: int
+    name: str
+    password: str
+
+
+account = Account(id=1)
+account.password = "correct horse battery staple"
+account.save()  # PATCH {"password": "..."}, without loading the account
+```
+
 A class attribute of a subclass that has the name of an inherited field, such
 as a property, a method, a plain value, or `None`, hides the field's
 descriptor, which the library reads. A decorated subclass raises `TypeError`
@@ -163,16 +183,25 @@ nothing or the wrong fields. Assign fields to change an object, and copy the
 payload with `copy.deepcopy()` before changing a value in it for another
 purpose.
 
-A model object refuses `copy.copy()`, `copy.deepcopy()`, and `pickle.dumps()`
-with a `TypeError` that names the model and the replacement. A deep copy or
-pickle of a container holding the model also raises. A shallow copy of the
-container shares the model. Loading an object that an earlier release pickled
-raises `TypeError` too. Use `User(json=user.json, api=api)` to build another
-object from the working JSON, passing the same client if needed. An assignment
-still pending on the original becomes a loaded value on the new object. A
-change made in place that has not been queued is absent. A field missing from
-the given JSON raises `AttributeError` on read. To load missing fields, build
-`User(pk=user.pk, api=api)` and call `update_from_json(user.json)` on it.
+An object cannot be copied or pickled. `copy.copy()`, `copy.deepcopy()`, and
+`pickle.dumps()` of an object raise `TypeError`, whose message names the model
+and the replacement, as do `copy.deepcopy()` and `pickle.dumps()` of a
+container that holds one. `copy.copy()` of a container that holds an object
+does not raise, since it copies the container and shares the object. Loading an
+object that an earlier release pickled raises `TypeError` too. Build another
+object from the JSON of the first, given the same `api=` if it had one, as
+`User(json=user.json, api=api)`. The new object owns its payload and its
+related objects, and holds the pending changes of the first as loaded values,
+so its `save()` sends nothing for them. It does not hold a write-only value
+that was assigned, since an object never keeps one, or a change that was made
+in place to a value that was read and not yet saved, since `json` does not hold
+it. The new object is not partial, even if the first was, such as an object
+that `create()` returned for a response that lacked fields. Reading a field
+that its JSON lacks raises `AttributeError` and does not load it. To keep that
+loading, build the object from its key, `User(pk=user.pk, api=api)`, and give
+it the JSON with `update_from_json(user.json)`. Read the object from the server
+again instead to start from the server's state. An `API` and the view that a
+query's hooks receive still pickle.
 
 A model object is no JSON value. `json=` and `update_from_json()` check the
 mapping's entries before copying and check the completed copy before using it.
