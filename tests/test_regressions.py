@@ -79,6 +79,46 @@ DOC_JSON = {
 }
 
 
+@pytest.mark.parametrize("source", ["push", "create", "write-only"])
+def test_full_save_completes_partial_state(
+    requests_mock: Any, source: str
+) -> None:
+    """Replacement writes load fields unknown to a partial object.
+
+    Args:
+        source: Operation that established the partial state.
+    """
+    detail = requests_mock.get(
+        DOC_URL,
+        json={**DOC_JSON, "title": "new" if source == "create" else "old"},
+    )
+    put = requests_mock.put(DOC_URL, status_code=204)
+    if source == "create":
+        requests_mock.post("https://mocked.example/docs/", json={"id": 1})
+        doc = MockedDoc.create(title="new")
+    else:
+        doc = MockedDoc(id=1)
+        if source == "push":
+            doc.update_from_json({"title": "old"})
+            doc.title = "new"
+        else:
+            requests_mock.patch(DOC_URL, json={"id": 1})
+            doc.password = "dummy"
+            doc.save()
+
+    doc.save(full=True)
+
+    assert detail.call_count == 1
+    assert put.last_request.json() == {
+        "id": 1,
+        "title": "old" if source == "write-only" else "new",
+        "body": "keep",
+        "tags": ["a"],
+        "owner_id": 2,
+    }
+    assert doc._pending_updates == {}
+
+
 @pytest.mark.parametrize("operation", ["create", "save", "full", "delete"])
 @pytest.mark.parametrize("status", [300, 307, 308])
 def test_model_writes_reject_unconfirmed_redirects(

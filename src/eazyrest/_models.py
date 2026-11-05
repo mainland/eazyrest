@@ -3088,7 +3088,8 @@ class JSONObject:
 
         Args:
             full: Send every present writable field and any pending write-only
-                fields, even when nothing changed.
+                fields, even when nothing changed. A replacement first loads
+                the detail record if the object's JSON is unloaded or partial.
             request_options: Transport options for the write. The model
                 supplies the request body and consumes the response.
         """
@@ -3105,6 +3106,8 @@ class JSONObject:
 
     def _full_payload(self) -> dict[str, Any]:
         """Encode writable fields of the complete object for a PUT."""
+        if self._json_is_partial:
+            self._load_json()
         json = self.json
         payload: dict[str, Any] = {}
         for field in sorted(getattr(self, "_json_fields", ())):
