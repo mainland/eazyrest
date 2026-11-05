@@ -68,6 +68,7 @@ class World:
     def __init__(self, mocker: Any) -> None:
         self.mocker = mocker
         mocker.patch(requests_mock.ANY, json={})
+        mocker.put(requests_mock.ANY, json={})
         mocker.post(requests_mock.ANY, json={"id": 1})
 
     @property
@@ -418,3 +419,10 @@ def a_related_object_is_posted_as_its_key(world: World) -> None:
 def related_objects_are_posted_as_keys(world: World) -> None:
     body = world.body(lambda: PPost.create(members=[PUser(id=7)]), "POST")
     assert body == {"members": [7]}
+
+
+@row(OWNER)
+def a_full_save_sends_an_embedded_owner_as_its_key(world: World) -> None:
+    obj = post(owner={"ID": 7})
+    body = world.body(lambda: obj.save(full=True), "PUT")
+    assert body["owner"] == 7

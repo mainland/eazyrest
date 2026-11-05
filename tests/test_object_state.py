@@ -151,6 +151,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.dirty_name: str | None = None
         self.mocker.get(URL, text=self.handle_get)
         self.mocker.patch(URL, text=self.handle_patch)
+        self.mocker.put(URL, text=self.handle_put)
         self.fake_secret: str | None = None
         self.response_mode = "full"
 
@@ -227,6 +228,23 @@ class ObjectStateMachine(RuleBasedStateMachine):
         if self.response_mode == "partial":
             return json.dumps(body)
         return json.dumps({"id": 1, **self.representation(self.fake)})
+
+    def handle_put(self, request: Any, context: Any) -> str:
+        """Replace the server record with the submitted fields."""
+        body = request.json()
+        assert body.pop("id") == 1
+        assert "owner" not in body
+        body["owner"] = body.pop("owner_id")
+        if "secret" in body:
+            self.fake_secret = body.pop("secret")
+        self.fake.clear()
+        self.fake.update(body)
+        if self.response_mode == "empty":
+            context.status_code = 204
+            return ""
+        if self.response_mode == "partial":
+            return json.dumps(body)
+        return json.dumps({"id": 1, **self.representation(body)})
 
     @initialize(
         data=st.data(),
@@ -579,6 +597,20 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.server.update(
             {name: copy.deepcopy(self.stored[name]) for name in self.pending}
         )
+        self.pending.clear()
+        self.pending_secret = None
+
+    @rule()
+    def save_full(self) -> None:
+        """Replace the whole server record, retaining every pending edit."""
+        if self.poisoned:
+            self.refused(lambda: self.obj.save(full=True))
+            return
+        self.obj.save(full=True)
+        self.detect_in_place_changes()
+        self.server = copy.deepcopy(self.stored)
+        if self.pending_secret is not None:
+            self.server_secret = self.pending_secret
         self.pending.clear()
         self.pending_secret = None
 

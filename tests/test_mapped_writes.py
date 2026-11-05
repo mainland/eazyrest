@@ -215,3 +215,19 @@ def test_redeclared_field_can_replace_its_write_key() -> None:
 
     assert Child.owner.write_field == "user"  # type: ignore[attr-defined]
     assert Chore.owner.write_field == "owner_id"  # type: ignore[attr-defined]
+
+
+def test_full_save_puts_every_field(requests_mock: Any) -> None:
+    """``save(full=True)`` sends the whole object, encoded for writing."""
+    put = requests_mock.put(
+        "https://example.com/v1/chores/1/",
+        json={**CHORE_JSON, "title": "new"},
+    )
+    chore = Chore(json=CHORE_JSON)
+
+    chore.title = "new"
+    chore.save(full=True)
+
+    assert put.last_request.json() == {"id": 1, "title": "new", "owner_id": 2}
+    assert chore.title == "new"
+    assert chore._pending_updates == {}

@@ -2474,6 +2474,12 @@ class JSONObject:
         resp = self._request_api().patch(
             self.url, json=self._to_wire(changes), **options
         )
+        self._apply_write_response(resp, changes)
+
+    def _apply_write_response(
+        self, resp: requests.Response, changes: Mapping[str, Any]
+    ) -> None:
+        """Merge a successful write using the read names of the sent fields."""
         readable = self._readable_json(changes)
         if self._json is None and not readable:
             result = self._readable_json(self._merged_response(resp, {}, {}))
@@ -2541,18 +2547,50 @@ class JSONObject:
         self._field_snapshots.update(snapshots)
 
     def save(
-        self, *, request_options: Mapping[str, Any] | None = None
+        self,
+        *,
+        full: bool = False,
+        request_options: Mapping[str, Any] | None = None,
     ) -> None:
-        """Send assignments and in-place edits together in one PATCH.
+        """Send pending changes in a PATCH, or replace the record with a PUT.
 
         Args:
-            request_options: Transport options for the PATCH. The model
+            full: Send every present writable field and any pending write-only
+                fields, even when nothing changed. A replacement first loads
+                the detail record if the object's JSON is unloaded or partial.
+            request_options: Transport options for the write. The model
                 supplies the request body and consumes the response.
         """
         options = self._write_request_options(request_options)
         self._queue_in_place_changes()
-        if self._pending_updates:
+        if full:
+            payload = self._full_payload()
+            resp = self._request_api().put(
+                self.url, json=self._to_wire(payload), **options
+            )
+            self._apply_write_response(resp, payload)
+        elif self._pending_updates:
             self._patch_fields(dict(self._pending_updates), **options)
+
+    def _full_payload(self) -> dict[str, Any]:
+        """Encode writable fields of the complete object for a PUT."""
+        if self._json_is_partial:
+            self._load_json()
+        current = self.json
+        payload = {}
+        for field in sorted(getattr(type(self), "_json_fields", ())):
+            prop: JSONProperty = getattr(type(self), field)
+            name = prop.json_field
+            if prop.write_only:
+                if name in self._pending_updates:
+                    payload[name] = self._pending_updates[name]
+            elif not prop.read_only and name in current:
+                ty = prop.ty
+                with _converting(type(self), field):
+                    payload[name] = self.to_json(
+                        self.from_json(current[name], ty), ty
+                    )
+        return payload
 
     def update_from_json(self, json: Mapping[str, Any]) -> None:
         """Merge a full or partial server payload without making a request.

@@ -223,6 +223,13 @@ server's JSON. Changing a key in that mapping has no effect on the object. Its
 values still belong to the object. To edit a nested value, change it through
 the field and call `save()`.
 
+Use `obj.save(full=True)` for an endpoint that replaces the record with a PUT.
+It loads an unloaded or partial record first, then sends every writable
+declared field present, even if nothing changed. It includes pending write-only
+fields and sends a related object under its write key as its identifier.
+Read-only fields and undeclared response members stay out of the request. The
+usual write options and response hook also apply to PUT.
+
 A successful PATCH keeps the fields it sent and applies the members of the
 response over them. A response with no body, including `204 No Content`,
 confirms the sent values. Other fields keep their values until the server
