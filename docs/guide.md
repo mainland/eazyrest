@@ -17,12 +17,6 @@ class User(JSONObject):
     name: str
 ```
 
-A decorated subclass keeps the fields and primary key of its base. Set `pk=` on
-the subclass to choose another key. The former key then behaves as an ordinary
-field on instances of the subclass. A model can inherit from a chain of
-decorated classes and from undecorated mixins. A class that inherits from two
-independent decorated models raises `TypeError` at its definition.
-
 The decorator also accepts options for common API naming differences:
 
 ```python
@@ -90,6 +84,47 @@ class User(JSONObject):
     id: int
     resource_url: str
 ```
+
+Use `write_map=` for a field that the API returns under one key and accepts
+under another, such as a related object returned nested under `user` and
+written as its primary key under `user_id`. Reads and the object's JSON use the
+field's key, and writes send it under the mapped key.
+
+Use `write_only=` for a field that the API accepts in writes but never returns,
+such as a password. It can be passed to `create()` or assigned, and the next
+write sends it, but the object never keeps it in its JSON, assigning it does
+not load the object, and reading it raises `AttributeError`:
+
+```python
+@json_object(write_only={"password"})
+class Account(JSONObject):
+    class_url = "/accounts/"
+
+    id: int
+    name: str
+    password: str
+
+
+account = Account(id=1)
+account.password = "correct horse battery staple"
+account.save()  # PATCH {"password": "..."}, without loading the account
+```
+
+A decorated subclass of a decorated model keeps the fields of its base class
+and adds its own. Redeclaring a field preserves its `field_map` and `write_map`
+keys unless an explicit mapping replaces them. It also inherits `write_only`
+and `read_only` policies when those options are omitted. An explicit set
+applies to the fields redeclared on that class, so an empty set clears their
+inherited policy. A model inherits fields through a single chain of decorated
+classes. A class whose decorated ancestors are not subclasses of one another,
+such as `class Both(Named, Dated)` for two decorated models, raises `TypeError`
+when it is defined. Put shared fields on one decorated base class instead.
+Undecorated base classes, which declare no fields, can be mixed in freely, for
+example to share hooks such as `collection_items()`.
+
+Use `read_only=` for returned values that ordinary writes must omit, such as
+computed values. These fields remain readable, but assigning them or passing
+them to `create()` raises `AttributeError`.
 
 A class attribute of a subclass that has the name of an inherited field, such
 as a property, a method, a plain value, or `None`, hides the field's
@@ -163,16 +198,25 @@ nothing or the wrong fields. Assign fields to change an object, and copy the
 payload with `copy.deepcopy()` before changing a value in it for another
 purpose.
 
-A model object refuses `copy.copy()`, `copy.deepcopy()`, and `pickle.dumps()`
-with a `TypeError` that names the model and the replacement. A deep copy or
-pickle of a container holding the model also raises. A shallow copy of the
-container shares the model. Loading an object that an earlier release pickled
-raises `TypeError` too. Use `User(json=user.json, api=api)` to build another
-object from the working JSON, passing the same client if needed. An assignment
-still pending on the original becomes a loaded value on the new object. A
-change made in place that has not been queued is absent. A field missing from
-the given JSON raises `AttributeError` on read. To load missing fields, build
-`User(pk=user.pk, api=api)` and call `update_from_json(user.json)` on it.
+An object cannot be copied or pickled. `copy.copy()`, `copy.deepcopy()`, and
+`pickle.dumps()` of an object raise `TypeError`, whose message names the model
+and the replacement, as do `copy.deepcopy()` and `pickle.dumps()` of a
+container that holds one. `copy.copy()` of a container that holds an object
+does not raise, since it copies the container and shares the object. Loading an
+object that an earlier release pickled raises `TypeError` too. Build another
+object from the JSON of the first, given the same `api=` if it had one, as
+`User(json=user.json, api=api)`. The new object owns its payload and its
+related objects, and holds the pending changes of the first as loaded values,
+so its `save()` sends nothing for them. It does not hold a write-only value
+that was assigned, since an object never keeps one, or a change that was made
+in place to a value that was read and not yet saved, since `json` does not hold
+it. The new object is not partial, even if the first was, such as an object
+that `create()` returned for a response that lacked fields. Reading a field
+that its JSON lacks raises `AttributeError` and does not load it. To keep that
+loading, build the object from its key, `User(pk=user.pk, api=api)`, and give
+it the JSON with `update_from_json(user.json)`. Read the object from the server
+again instead to start from the server's state. An `API` and the view that a
+query's hooks receive still pickle.
 
 A model object is no JSON value. `json=` and `update_from_json()` check the
 mapping's entries before copying and check the completed copy before using it.
@@ -224,6 +268,12 @@ parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
 the object partial. Reading a missing field loads the detail record.
 
+The name `pk` and the primary key's read and write names also supply the key on
+creation. The POST uses its write name, and the returned object keeps it under
+its read name. Give the key once. A Python field name takes precedence. If a
+wire name identifies the primary key and another field, use their Python names
+instead.
+
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary
@@ -265,7 +315,7 @@ Python types are converted automatically:
   naive `datetime` encodes without an offset. ISO 8601 offsets are whole
   minutes, so a `datetime` whose offset has seconds, as the historical local
   mean time of some time zones gives, raises `FieldConversionError` when it is
-  assigned. See `parse_datetime()`.
+  assigned or written. See `parse_datetime()`.
 - `datetime.date` values decode from extended ISO 8601 dates in `YYYY-MM-DD`
   form, such as `2024-04-01`, and encode back to that form on every supported
   Python. Basic and week dates are rejected. A date with a time is rejected,
@@ -306,14 +356,14 @@ its type, so `T | None` does not change conversion. A server that sends `null`
 for a field typed `list[int]` therefore reads as `None`, and assigning `None`
 to that field writes `null`.
 
-A value that a field cannot convert raises `FieldConversionError` when it is
-read or assigned. Its message names the model and field, as in
-`Booking.day: Date has a year, month, or day out of range`, but not the value,
-the same on every Python version, and the conversion's own error is its
-`__cause__`. It is both a `TypeError` and a `ValueError`, so code that catches
-either one keeps working. Assigning a string or a number to a field of another
-scalar type, such as `"x"` to a `datetime.date` field, does not raise. The
-value is sent as it is.
+A value that a field cannot convert, when it is read, assigned, or passed to
+`create()`, raises `FieldConversionError`. Its message names the model and
+field, as in `Booking.day: Date has a year, month, or day out of range`, but
+not the value, the same on every Python version, and the conversion's own error
+is its `__cause__`. It is both a `TypeError` and a `ValueError`, so code that
+catches either one keeps working. Assigning a string or a number to a field of
+another scalar type, such as `"x"` to a `datetime.date` field, does not raise.
+The value is sent as it is.
 
 An enum field reads a JSON scalar as a member and writes the member's value. A
 boolean and a number name different values.
@@ -477,6 +527,12 @@ users = list(User.all())
 admins = list(User.filter(role="admin"))
 ```
 
+Creation encodes declared fields with the same conversion used by assignment.
+Pass them by their Python names. The POST uses their write keys. For example,
+creating a task with `owner=user` sends the related user's key. An extra key
+and its JSON value pass through to the POST. Two names that map to the same
+JSON key raise `TypeError` before the request.
+
 `get_or_create()` is not atomic. It sends a `GET` and then, if nothing matched,
 a `POST`, so two clients can both create the object. Rely on a uniqueness
 constraint on the server, and handle the error it returns.
@@ -595,6 +651,17 @@ You can still override the mode for a specific object:
 todo = Todo(id=1, write_mode="eager")
 todo.completed = True
 ```
+
+### Full updates
+
+`save()` sends the changed fields in a `PATCH`. For an API that updates an
+object only with a `PUT` of the whole object, call `save(full=True)`. It sends
+every writable declared field that the object's JSON has, with its unsaved
+changes and any pending write-only fields, even if nothing changed. Each value
+is encoded as an assignment would encode it, so a related object is sent as its
+primary key, and a field that `write_map` names under its write key. It loads
+an unloaded or partial object first, preserving pending changes. Read-only
+fields are omitted.
 
 ### Request options
 

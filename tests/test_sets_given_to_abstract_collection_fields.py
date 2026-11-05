@@ -67,6 +67,7 @@ def loaded() -> Holder:
 WRITES: dict[str, Callable[[str, Any], Any]] = {
     "assignment": lambda f, v: setattr(loaded(), f, v),
     "constructor": lambda f, v: Holder(json=JSON, write_mode="lazy", **{f: v}),
+    "create": lambda f, v: Holder.create(**{f: v}),
 }
 REFUSING = ["sequence", "mutable", "collection", "iterable"]
 SETS: dict[str, Callable[[], Any]] = {

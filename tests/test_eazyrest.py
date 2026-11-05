@@ -53,6 +53,14 @@ ROOT = "https://example.com/"
 URL = ROOT + "users/"
 
 
+class ModelBase(JSONObject):
+    """Base object for test-only models."""
+
+
+test_api = API("https://example.com/v1/")
+ModelBase.register_api(test_api)
+
+
 @json_object
 class User(JSONObject):
     """User with an integer key and a display name."""
@@ -543,6 +551,19 @@ class Org(JSONObject):
 Org.register_api(API(ROOT))
 
 
+@json_object
+class Repo(JSONObject):
+    """Model related to a model with a string primary key."""
+
+    class_url = "/repos/"
+
+    id: int
+    org: Org
+
+
+Repo.register_api(Org.api)
+
+
 @json_object(field_map={"id": "ID"})
 class LegacyUser(JSONObject):
     """Model whose primary key has a different JSON name."""
@@ -642,6 +663,67 @@ def test_get_or_create_returns_existing_object_without_patch(
     _, created = User.get_or_create(name="lookup", defaults={"name": "new"})
     assert created
     assert post.last_request.json() == {"name": "new"}
+
+
+def test_create_encodes_json_backed_fields(requests_mock: Any) -> None:
+    """``create()`` should map and encode declared JSON-backed fields."""
+    post = requests_mock.post(
+        "https://example.com/v1/todos/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+
+    todo = Todo.create(
+        user=User(id=2),
+        title="a",
+        completed=False,
+        metadata={"source": "test"},
+    )
+
+    assert todo.id == 1
+    assert post.last_request.json() == {
+        "userId": 2,
+        "title": "a",
+        "completed": False,
+        "metadata": {"source": "test"},
+    }
+
+
+def test_create_encodes_datetime_fields(requests_mock: Any) -> None:
+    """``create()`` should use typed JSON encoding for scalar fields."""
+    Event.register_api(Todo.api)
+    starts_at = datetime.datetime(
+        2024,
+        4,
+        1,
+        12,
+        0,
+        tzinfo=datetime.UTC,
+    )
+    post = requests_mock.post(
+        "https://example.com/v1/events/",
+        json={"id": 1, "starts_at": "2024-04-01T12:00:00Z"},
+    )
+
+    event = Event.create(starts_at=starts_at)
+
+    assert event.id == 1
+    assert event.starts_at == starts_at
+    assert post.last_request.json() == {
+        "starts_at": "2024-04-01T12:00:00+00:00"
+    }
+
+
+def test_create_encodes_enum_fields(requests_mock: Any) -> None:
+    """``create()`` should encode enum fields using their JSON values."""
+    post = requests_mock.post(
+        "https://example.com/issues/",
+        json={"id": 1, "status": "open"},
+    )
+
+    issue = Issue.create(status=IssueStatus.OPEN)
+
+    assert issue.status is IssueStatus.OPEN
+    assert post.last_request.json() == {"status": "open"}
 
 
 def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
@@ -912,6 +994,46 @@ def test_datetime_field_decodes_iso_8601_and_timestamps(
 
     assert event.starts_at == expected
     assert event.starts_at.tzinfo == expected.tzinfo
+
+
+def test_naive_datetime_encodes_without_offset(requests_mock: Any) -> None:
+    """A naive datetime is written without inventing a UTC offset."""
+    Event.register_api(Todo.api)
+    post = requests_mock.post(
+        "https://example.com/v1/events/",
+        json={"id": 1, "starts_at": "2024-04-01T12:00:00"},
+    )
+
+    Event.create(
+        starts_at=datetime.datetime(2024, 4, 1, 12)  # noqa: DTZ001
+    )
+
+    assert post.last_request.json() == {"starts_at": "2024-04-01T12:00:00"}
+
+
+def test_datetime_with_sub_minute_offset_is_rejected(
+    requests_mock: Any,
+) -> None:
+    """A UTC offset with seconds raises rather than sending unreadable JSON.
+
+    Python writes such an offset, as ``+00:19:32``, but ISO 8601 has none, so
+    neither the field nor a server would read the value back.
+    """
+    Event.register_api(Todo.api)
+    offset = datetime.timezone(datetime.timedelta(minutes=19, seconds=32))
+    value = datetime.datetime(1900, 1, 1, tzinfo=offset)
+    event = Event(json={"id": 1, "starts_at": "2024-04-01T12:00:00Z"})
+
+    with pytest.raises(FieldConversionError, match="whole minutes"):
+        event.starts_at = value
+    with pytest.raises(FieldConversionError, match="whole minutes"):
+        Event.create(starts_at=value)
+
+    assert event.starts_at == datetime.datetime(
+        2024, 4, 1, 12, tzinfo=datetime.UTC
+    )
+    assert event._pending_updates == {}
+    assert requests_mock.call_count == 0
 
 
 @pytest.mark.parametrize("value", [True, {"seconds": 1}])
@@ -1360,6 +1482,100 @@ def test_assigning_enum_field_encodes_value(requests_mock: Any) -> None:
 
     assert patch.called
     assert patch.last_request.json() == {"status": "closed"}
+
+
+def test_create_encodes_nested_datetime_and_enum_collections(
+    requests_mock: Any,
+) -> None:
+    """``create()`` should recursively encode nested collection items."""
+    IssueSnapshot.register_api(Todo.api)
+    starts_at = [
+        datetime.datetime(
+            2024,
+            4,
+            1,
+            12,
+            0,
+            tzinfo=datetime.UTC,
+        ),
+        datetime.datetime(
+            2024,
+            4,
+            1,
+            13,
+            0,
+            tzinfo=datetime.UTC,
+        ),
+    ]
+    timeline_post = requests_mock.post(
+        "https://example.com/v1/timelines/",
+        json={
+            "id": 1,
+            "starts_at": ["2024-04-01T12:00:00Z", "2024-04-01T13:00:00Z"],
+        },
+    )
+    snapshot_post = requests_mock.post(
+        "https://example.com/v1/issue-snapshots/",
+        json={"id": 1, "statuses": ["open", "closed"]},
+    )
+
+    timeline = Timeline.create(starts_at=starts_at)
+    snapshot = IssueSnapshot.create(
+        statuses=(IssueStatus.OPEN, IssueStatus.CLOSED)
+    )
+
+    assert timeline.starts_at == starts_at
+    assert timeline_post.last_request.json() == {
+        "starts_at": ["2024-04-01T12:00:00+00:00", "2024-04-01T13:00:00+00:00"]
+    }
+    # eazyrest reads tuple[IssueStatus] as a tuple of any length, but mypy
+    # reads it as a tuple of one item.
+    statuses: tuple[IssueStatus, ...] = snapshot.statuses
+    assert statuses == (
+        IssueStatus.OPEN,
+        IssueStatus.CLOSED,
+    )
+    assert snapshot_post.last_request.json() == {
+        "statuses": ["open", "closed"]
+    }
+
+
+class Phase(str, enum.Enum):  # noqa: UP042
+    """A wire value that an enum member names."""
+
+    READY = "ready"
+
+
+@json_object(field_map={"starts": "times"})
+class Run(JSONObject):
+    """A record with remapped and nested typed fields."""
+
+    class_url = "/runs/"
+    id: int
+    starts: list[datetime.datetime]
+    phases: list[Phase]
+
+
+def test_creation_encodes_fields_and_preserves_extra_keys(
+    requests_mock: Any,
+) -> None:
+    """Python field names and values become JSON, and extras pass through."""
+    api = API("https://example.test/")
+    send = requests_mock.post("https://example.test/runs/", json={"id": 1})
+    start = datetime.datetime(2024, 4, 1, tzinfo=datetime.UTC)
+    run = Run.create(
+        api=api,
+        starts=[start],
+        fields={"phases": (Phase.READY,), "extra": [1]},
+    )
+    assert send.last_request.json() == {
+        "times": [start.isoformat()],
+        "phases": ["ready"],
+        "extra": [1],
+    }
+    assert run.starts == [start]
+    assert run.phases == [Phase.READY]
+    assert "extra" not in run.json
 
 
 def test_assigning_field_invalidates_cached_related_value(
@@ -2806,6 +3022,24 @@ def test_update_from_json_invalidates_inherited_fields() -> None:
     assert admin.name == "new"
 
 
+def test_create_accepts_string_primary_key_for_related_field(
+    requests_mock: Any,
+) -> None:
+    """Related fields accept primary keys of any type, not only ints."""
+    post = requests_mock.post(
+        "https://example.com/repos/",
+        json={"id": 1, "org": "acme"},
+    )
+
+    Repo.create(org="acme")
+    by_key = post.last_request.json()
+    Repo.create(org=Org(slug="acme"))
+    by_object = post.last_request.json()
+
+    assert by_key == {"org": "acme"}
+    assert by_object == {"org": "acme"}
+
+
 def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
     """A related key works when the primary key has a JSON name mapping."""
     requests_mock.get(
@@ -3425,13 +3659,14 @@ def test_create_merges_sent_fields_and_loads_missing_ones(
         json={"id": 9, "userId": 2, "title": "t", "completed": False},
     )
 
-    todo = Todo.create(title="t", password="secret")
+    todo = Todo.create(title="t", user=User(id=2), password="secret")
 
     assert post.last_request.json() == {
         "title": "t",
+        "userId": 2,
         "password": "secret",
     }
-    assert todo.json == {"id": 9, "title": "t"}
+    assert todo.json == {"id": 9, "title": "t", "userId": 2}
     assert get.call_count == 0
     assert todo.completed is False
     assert get.call_count == 1
@@ -3444,7 +3679,7 @@ def test_create_with_full_body_is_not_partial(requests_mock: Any) -> None:
         "https://example.com/v1/todos/", status_code=201, json=TODO_JSON
     )
 
-    todo = Todo.create(title="old")
+    todo = Todo.create(title="old", user=User(id=2))
 
     assert todo.completed is False
     assert requests_mock.call_count == 1
@@ -4171,6 +4406,115 @@ def test_delete_takes_request_options_by_keyword_only() -> None:
         todo.delete(headers={})  # type: ignore[call-arg]
 
 
+@json_object(write_only={"password"})
+class Login(JSONObject):
+    """Model with a field that the API accepts but never returns."""
+
+    class_url = "/logins/"
+
+    id: int
+    name: str
+    password: str
+
+
+Login.register_api(API("https://example.com/v1/"))
+
+
+LOGIN_JSON = {"id": 1, "name": "ada"}
+
+
+def test_write_only_field_is_sent_by_create_but_not_kept(
+    requests_mock: Any,
+) -> None:
+    """``create()`` sends a write-only field, and the object drops it."""
+    post = requests_mock.post(
+        "https://example.com/v1/logins/", json=LOGIN_JSON
+    )
+
+    login = Login.create(name="ada", password="hunter2")
+
+    assert post.last_request.json() == {"name": "ada", "password": "hunter2"}
+    assert login.json == LOGIN_JSON
+    with pytest.raises(AttributeError, match="write-only"):
+        _ = login.password
+
+
+@pytest.mark.parametrize("loaded", [True, False])
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_write_only_field_is_assigned_and_sent(
+    requests_mock: Any, write_mode: WriteMode, loaded: bool
+) -> None:
+    """Assigning a write-only field sends it without keeping or loading it.
+
+    Args:
+        write_mode: Write mode of the login.
+        loaded: Whether the login was loaded before the assignment.
+    """
+    get = requests_mock.get(
+        "https://example.com/v1/logins/1/", json=LOGIN_JSON
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/logins/1/", json=LOGIN_JSON
+    )
+    if loaded:
+        login = Login(json=LOGIN_JSON, write_mode=write_mode)
+    else:
+        login = Login(id=1, write_mode=write_mode)
+
+    login.password = "hunter2"
+    login.save()
+
+    assert patch.last_request.json() == {"password": "hunter2"}
+    assert not get.called
+    assert "password" not in (login._json or {})
+    assert login._pending_updates == {}
+    assert login.name == "ada"
+    assert "password" not in login.json
+
+
+@pytest.mark.parametrize(
+    "body", [{"password": "hunter2"}, {"detail": "ok"}, {"name": "ada"}]
+)
+def test_write_only_save_keeps_the_key_of_an_unloaded_object(
+    requests_mock: Any, body: dict[str, Any]
+) -> None:
+    """A write-only save whose body lacks the key can still load the object.
+
+    The body becomes the object's partial JSON, which keeps the key that the
+    object was saved under, so a read of another field loads from its URL.
+
+    Args:
+        body: Response body of the write, without the primary key.
+    """
+    get = requests_mock.get(
+        "https://example.com/v1/logins/1/", json=LOGIN_JSON
+    )
+    requests_mock.patch("https://example.com/v1/logins/1/", json=body)
+    login = Login(id=1)
+
+    login.password = "hunter2"
+    login.save()
+
+    assert login.id == 1
+    assert login.name == "ada"
+    assert get.call_count == (0 if "name" in body else 1)
+    assert "password" not in login.json
+
+
+def test_pending_write_only_field_is_not_kept_by_a_load(
+    requests_mock: Any,
+) -> None:
+    """A load before ``save()`` does not put the pending value in the JSON."""
+    requests_mock.get("https://example.com/v1/logins/1/", json=LOGIN_JSON)
+    login = Login(id=1)
+
+    login.password = "hunter2"
+
+    assert login.name == "ada"
+    assert login.json == LOGIN_JSON
+    assert login._pending_updates == {"password": "hunter2"}
+
+
 def test_json_shows_a_pending_value_over_the_servers() -> None:
     """``json`` and a field read show a pending value over the server's."""
     todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
@@ -4182,6 +4526,19 @@ def test_json_shows_a_pending_value_over_the_servers() -> None:
     assert todo._json is not None
     assert todo._json["title"] == "a"
     assert todo._pending_updates == {"title": "b"}
+
+
+def test_json_holds_no_pending_write_only_field(requests_mock: Any) -> None:
+    """A write-only value that is pending is not in ``json``."""
+    requests_mock.get("https://example.com/v1/logins/1/", json=LOGIN_JSON)
+    login = Login(id=1)
+
+    login.password = "hunter2"
+    login.name = "grace"
+
+    assert "password" not in login.json
+    assert login.json == {**LOGIN_JSON, "name": "grace"}
+    assert login._pending_updates == {"password": "hunter2", "name": "grace"}
 
 
 def test_json_returns_a_new_mapping_on_each_call() -> None:
@@ -4254,6 +4611,216 @@ def test_a_load_of_a_partial_object_keeps_a_pending_value(
     assert todo._json["title"] == "server"
     todo.save()
     assert patch.last_request.json() == {"title": "local"}
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"write_only": {"nope"}}, "names \\['nope'\\]"),
+        ({"write_only": {"id"}}, "primary key"),
+    ],
+)
+def test_write_only_must_name_a_readable_field(
+    options: dict[str, Any], match: str
+) -> None:
+    """``write_only`` must name fields of the class, and not its key.
+
+    Args:
+        options: Options for ``json_object()``.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+
+        @json_object(**options)
+        class Broken(JSONObject):
+            id: int
+            name: str
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"read_only": {"nope"}}, "names \\['nope'\\]"),
+        (
+            {"read_only": {"name"}, "write_only": {"name"}},
+            "both read-only and write-only",
+        ),
+    ],
+)
+def test_read_only_must_name_a_field_that_is_not_write_only(
+    options: dict[str, Any], match: str
+) -> None:
+    """``read_only`` must name fields of the class that are not write-only.
+
+    Args:
+        options: Options for ``json_object()``.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+
+        @json_object(**options)
+        class Broken(ModelBase):
+            id: int
+            name: str
+
+
+def test_redeclared_field_inherits_read_only() -> None:
+    """A redeclared field stays read-only unless ``read_only=`` says not."""
+
+    @json_object(read_only={"created"})
+    class Stamped(ModelBase):
+        class_url = "/stamped/"
+
+        id: int
+        created: str
+
+    @json_object
+    class Inherits(Stamped):
+        created: str
+
+    @json_object(read_only=set())
+    class Clears(Stamped):
+        created: str
+
+    with pytest.raises(AttributeError, match="read-only"):
+        Inherits(json={"id": 1, "created": "a"}).created = "x"
+    clears = Clears(json={"id": 1, "created": "a"}, write_mode="lazy")
+    clears.created = "x"
+    assert clears._pending_updates == {"created": "x"}
+
+
+@json_object(write_map={"owner": "owner_id"})
+class Chore(ModelBase):
+    """Model whose relation is read nested and written as a primary key."""
+
+    class_url = "/chores/"
+
+    id: int
+    title: str
+    owner: User
+
+
+CHORE_JSON = {"id": 1, "title": "t", "owner": {"id": 2, "name": "Ada"}}
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+@pytest.mark.parametrize("respond", [True, False])
+def test_write_map_sends_a_field_under_its_write_key(
+    requests_mock: Any, write_mode: WriteMode, respond: bool
+) -> None:
+    """A mapped field is read from its key and written under another.
+
+    Args:
+        write_mode: Write mode of the chore.
+        respond: Whether the server answers with the object or no content.
+    """
+    if respond:
+        patch = requests_mock.patch(
+            "https://example.com/v1/chores/1/",
+            json={**CHORE_JSON, "owner": {"id": 3, "name": "Bob"}},
+        )
+    else:
+        patch = requests_mock.patch(
+            "https://example.com/v1/chores/1/", status_code=204
+        )
+    chore = Chore(json=CHORE_JSON, write_mode=write_mode)
+    assert chore.owner.name == "Ada"
+    bob = User(id=3)
+
+    chore.owner = bob
+    chore.save()
+
+    assert patch.last_request.json() == {"owner_id": 3}
+    assert "owner_id" not in chore.json
+    if respond:
+        assert chore.json["owner"] == {"id": 3, "name": "Bob"}
+        assert chore.owner.name == "Bob"
+    else:
+        assert chore.json["owner"] == 3
+        assert chore.owner is bob
+    assert requests_mock.call_count == 1
+
+
+def test_write_map_applies_to_create_but_not_queries(
+    requests_mock: Any,
+) -> None:
+    """``create()`` writes the mapped key, and a query uses the read key."""
+    post = requests_mock.post(
+        "https://example.com/v1/chores/", json=CHORE_JSON
+    )
+    lookup = requests_mock.get("https://example.com/v1/chores/", json=[])
+
+    chore = Chore.create(title="t", owner=User(id=2))
+    list(Chore.filter(owner=2))
+
+    assert post.last_request.json() == {"title": "t", "owner_id": 2}
+    assert chore.owner.name == "Ada"
+    assert lookup.last_request.qs == {"owner": ["2"]}
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"write_map": {"nope": "x"}}, "maps \\['nope'\\]"),
+        ({"write_map": {"name": "title"}}, "both written under"),
+    ],
+)
+def test_write_map_must_name_fields_and_distinct_keys(
+    options: dict[str, Any], match: str
+) -> None:
+    """``write_map`` names fields, and no two fields share a write key.
+
+    Args:
+        options: Options for ``json_object()``.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+
+        @json_object(**options)
+        class Broken(ModelBase):
+            id: int
+            name: str
+            title: str
+
+
+def test_full_save_puts_every_field(requests_mock: Any) -> None:
+    """``save(full=True)`` sends the whole object, encoded for writing."""
+    put = requests_mock.put(
+        "https://example.com/v1/chores/1/",
+        json={**CHORE_JSON, "title": "new"},
+    )
+    chore = Chore(json=CHORE_JSON)
+
+    chore.title = "new"
+    chore.save(full=True)
+
+    assert put.last_request.json() == {"id": 1, "title": "new", "owner_id": 2}
+    assert chore.title == "new"
+    assert chore._pending_updates == {}
+
+
+def test_full_save_loads_and_sends_without_changes(requests_mock: Any) -> None:
+    """A full save loads an unloaded object and sends even without changes."""
+    requests_mock.get("https://example.com/v1/todos/1/", json=TODO_JSON)
+    put = requests_mock.put("https://example.com/v1/todos/1/", status_code=204)
+
+    Todo(id=1).save(full=True)
+
+    assert put.last_request.json() == TODO_JSON
+
+
+def test_full_save_sends_pending_write_only_fields(requests_mock: Any) -> None:
+    """A full save includes a pending write-only field, and keeps none."""
+    put = requests_mock.put(
+        "https://example.com/v1/logins/1/", json=LOGIN_JSON
+    )
+    login = Login(json=LOGIN_JSON)
+
+    login.password = "hunter2"
+    login.save(full=True)
+
+    assert put.last_request.json() == {**LOGIN_JSON, "password": "hunter2"}
+    assert login.json == LOGIN_JSON
 
 
 TODO_URL = "https://example.com/v1/todos/1/"
@@ -4528,6 +5095,106 @@ def test_an_api_assigned_none_is_refused(requests_mock: Any) -> None:
         del Base.api
 
     assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "request_kind",
+    [
+        "save",
+        "full save",
+        "delete",
+        "lazy load",
+        "eager assign",
+        "eager write-only",
+    ],
+)
+def test_an_api_assigned_after_an_object_is_built_is_refused(
+    requests_mock: Any, request_kind: str
+) -> None:
+    """An existing object's requests do not follow an assigned ``api``.
+
+    The assignment would send them through that API and ignore the API that the
+    object was built with.
+
+    Args:
+        request_kind: The request that the object sends.
+    """
+
+    class Base(JSONObject):
+        pass
+
+    @json_object(write_only={"secret"})
+    class Later(Base):
+        class_url = "/later/"
+
+        id: int
+        name: str
+        secret: str
+
+    for method in ("GET", "PATCH", "DELETE"):
+        requests_mock.register_uri(
+            method, re.compile(".*"), json={"id": 1, "name": "n"}
+        )
+    alice = API("https://alice.example.com")
+    if request_kind == "lazy load":
+        obj = Later(id=1, api=alice)
+    elif request_kind.startswith("eager"):
+        obj = Later(json={"id": 1, "name": "a"}, api=alice, write_mode="eager")
+    else:
+        obj = Later(json={"id": 1, "name": "a"}, api=alice)
+
+    def send() -> None:
+        if request_kind == "save":
+            obj.save()
+        elif request_kind == "full save":
+            obj.save(full=True)
+        elif request_kind == "eager assign":
+            obj.name = "b"
+        elif request_kind == "eager write-only":
+            obj.secret = "s"
+        elif request_kind == "delete":
+            obj.delete()
+        else:
+            _ = obj.name
+
+    if request_kind == "save":
+        obj.name = "b"
+    Base.api = API("https://mallory.example.com")
+    try:
+        with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+            send()
+    finally:
+        del Base.api
+
+    assert requests_mock.call_count == 0
+
+
+def test_full_save_checks_the_api_of_an_existing_object(
+    requests_mock: Any,
+) -> None:
+    """A changed class attribute cannot redirect an existing object's PUT."""
+
+    class Base(JSONObject):
+        pass
+
+    @json_object
+    class Later(Base):
+        class_url = "/later/"
+        id: int
+        name: str
+
+    record = Later(
+        json={"id": 1, "name": "old"}, api=API("https://first.example/")
+    )
+    record.name = "new"
+    Base.api = API("https://second.example/")
+    try:
+        with pytest.raises(UsageError, match=r"Base\.register_api"):
+            record.save(full=True)
+    finally:
+        del Base.api
+    assert not requests_mock.called
+    assert record._pending_updates == {"name": "new"}
 
 
 def test_decorating_a_model_resolves_each_field_once(

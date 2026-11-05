@@ -10,6 +10,16 @@ client for subsequent requests. Collection hooks receive that client as `api=`.
 Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
+- Creation accepts the primary key as `pk` or under its read or write name.
+- Use `save(full=True)` to replace a record with PUT, including pending changes
+  and the other writable fields.
+- Declare server-supplied fields with `read_only=` to keep them out of writes.
+- Use `write_map=` to send a field under a different key in creation or an
+  update. The object keeps the field under its read key.
+- Declare fields accepted only on writes with `json_object(write_only=...)`.
+  They can be created or assigned and stay out of the object's JSON.
+- `create()` maps declared fields to their JSON keys and encodes their Python
+  values. Extra names still send their supplied JSON values.
 - `with obj.write_options(headers=h):` applies the headers to eager
   assignments, saves, and deletes of that object until the block ends.
 - `save()` and `delete()` accept transport options in `request_options=`.

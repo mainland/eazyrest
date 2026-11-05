@@ -3,16 +3,7 @@
 from typing import Any
 
 import pytest
-from rows import PPost, Tag, World, hook_calls, post
-
-
-def test_assigning_a_textual_related_key(requests_mock: Any) -> None:
-    """A string or a model with that key has the same PATCH body."""
-    world = World(requests_mock)
-    for value in ("new", Tag(slug="new")):
-        obj = post()
-        obj.tag = value  # type: ignore[assignment]
-        assert world.body(obj.save, "PATCH") == {"tag": "new"}
+from rows import PPost, hook_calls, post
 
 
 @pytest.mark.parametrize("value", [True, 1.0, "1"])
