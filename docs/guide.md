@@ -1,0 +1,67 @@
+# Guide
+
+## API client
+
+The `API` class wraps a `requests.Session`, resolves request URLs relative to
+`base_url`, applies a default timeout, and raises for HTTP error responses. Its
+session sends `Accept: application/json`, so that a server that negotiates
+content, such as Django REST Framework's browsable API, answers with JSON.
+Change `api.session.headers["Accept"]`, or pass a request's own headers, to ask
+for another type.
+
+Pass `proxy=` to send requests through a proxy. The proxy takes precedence over
+proxy environment variables such as `HTTPS_PROXY`.
+
+A SOCKS proxy, such as the one that `ssh -D` opens, needs the `socks` extra,
+`pip install "eazyrest[socks]"`. Without it, the first request raises
+`requests.exceptions.InvalidSchema`. Use the `socks5h` scheme so that the proxy
+resolves host names. With `socks5`, names are resolved locally, which fails for
+a host that only the far side of the tunnel can resolve and sends the lookups
+outside the tunnel:
+
+```python
+# After: ssh -D 1080 gateway.example.com
+api = API(
+    "https://internal.example.com/api/", proxy="socks5h://localhost:1080"
+)
+```
+
+Pass `verify=` the path of a CA bundle to verify certificates against it, or
+`verify=False` to disable TLS certificate verification. urllib3 then warns with
+an `InsecureRequestWarning` for each request. eazyrest does not suppress the
+warning, because a filter applies to the whole process and would hide it for
+every other client too. To accept unverified connections everywhere, ignore it
+yourself:
+
+```python
+import warnings
+
+import urllib3
+
+warnings.filterwarnings(
+    "ignore", category=urllib3.exceptions.InsecureRequestWarning
+)
+```
+
+Either `verify=` setting takes precedence over the `REQUESTS_CA_BUNDLE` and
+`CURL_CA_BUNDLE` environment variables. With the default, `verify=True`,
+requests uses the bundle that those variables name, if any.
+
+Requests time out after 10 seconds by default. Set the `timeout` attribute to
+change the default, or pass `timeout=` to a single request. Extra keyword
+arguments to `API()` configure a `requests.adapters.HTTPAdapter` for the base
+URL's scheme, such as `max_retries=` for retries:
+
+```python
+from urllib3.util import Retry
+
+api = API("https://api.example.com/v1/", max_retries=Retry(total=3))
+api.timeout = 30
+```
+
+By default, urllib3 retries a failure to connect for every method. It resends a
+request that may have reached the server only if its method is idempotent, so
+it does not resend a `POST` then. `reset_session()` keeps the session's
+configuration but not its adapters, so pass the adapter arguments again when
+you call it. If the base URL or adapter arguments prevent the reset, the
+existing session keeps its mounted adapters.
