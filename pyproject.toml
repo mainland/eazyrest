@@ -282,7 +282,8 @@ deps = [
 ]
 
 # Test the server-side recipes in the Django REST Framework guide against
-# Django, DRF, and django-filter. Other environments skip these tests.
+# Django, DRF, and django-filter. Other environments skip these tests. Two
+# files run in seconds, so the workers would cost more than they save.
 [tool.tox.env.drf]
 base_python = ["3.12"]
 deps = ["django", "djangorestframework", "django-filter"]
@@ -294,6 +295,7 @@ commands = [
     "pytest",
     "-q",
     "tests/test_drf_recipes.py",
+    "tests/test_drf_client.py",
   ],
   ["coverage", "combine"],
   ["coverage", "report"],
