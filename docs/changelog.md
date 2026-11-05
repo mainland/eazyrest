@@ -17,3 +17,5 @@ newer.
   takes precedence over `REQUESTS_CA_BUNDLE`. `verify=False` no longer
   suppresses urllib3's `InsecureRequestWarning` for the whole process. Filter
   the warning yourself if you accept unverified connections.
+- Assigning `API.cookies` replaces the session's cookies rather than merging
+  into them. Call `api.cookies.update(jar)` to add cookies.
