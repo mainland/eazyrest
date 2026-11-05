@@ -13,6 +13,7 @@ newer.
 - The second positional argument of `API()` is `proxy`, not `pool_connections`.
   Pass connection-pool settings, and other `requests.adapters.HTTPAdapter`
   arguments such as `max_retries=`, as keyword arguments.
-- `verify=False` no longer suppresses urllib3's `InsecureRequestWarning` for
-  the whole process. Filter the warning yourself if you accept unverified
-  connections.
+- `verify=` takes a CA bundle path as well as a boolean, and a path or `False`
+  takes precedence over `REQUESTS_CA_BUNDLE`. `verify=False` no longer
+  suppresses urllib3's `InsecureRequestWarning` for the whole process. Filter
+  the warning yourself if you accept unverified connections.
