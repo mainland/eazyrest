@@ -2,8 +2,8 @@
 
 A conversion describes one Python type's JSON form: how to read the type
 from JSON, and how to write it. The default table holds eazyrest's
-conversions for ``datetime``, ``timedelta``, and enums. JSON scalars need
-none.
+conversions for ``date``, ``datetime``, ``timedelta``, and enums. JSON scalars
+need none.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 import enum
 import math
+import re
 import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -37,6 +38,54 @@ class Conversion:
     """Write a value of the declared type as JSON. It is called only for
     instances of the declared type, so any other value, such as a string
     assigned to a ``datetime`` field, is written as it is."""
+
+
+def _decode_date(value: Any) -> datetime.date:
+    """Decode a JSON ISO 8601 date string.
+
+    Args:
+        value: ISO 8601 date, such as ``"2024-04-01"``.
+
+    Returns:
+        Decoded ``date``.
+
+    Raises:
+        TypeError: If ``value`` is not a string.
+        ValueError: If ``value`` is not an ISO 8601 date. The message does not
+            quote ``value``.
+    """
+    if not isinstance(value, str):
+        raise TypeError(
+            f"Date values must be strings, got {type(value).__name__}"
+        )
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
+        raise ValueError("Date is not in ISO 8601 format (YYYY-MM-DD)")
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError as err:
+        # Python's message names a field out of range, and from Python 3.14
+        # its value.
+        raise ValueError(
+            "Date has a year, month, or day out of range"
+        ) from err
+
+
+def _encode_date(value: Any) -> Any:
+    """Encode a ``date`` as an ISO 8601 date.
+
+    Args:
+        value: Value of a ``date`` field.
+
+    Returns:
+        The ISO 8601 text.
+
+    Raises:
+        TypeError: If ``value`` is a ``datetime``, whose ISO 8601 form has a
+            time, which a date field cannot read back.
+    """
+    if isinstance(value, datetime.datetime):
+        raise TypeError("Date field values must be dates, got datetime")
+    return value.isoformat()
 
 
 def _member_reading(value: Any, member_values: Iterable[Any]) -> Any:
@@ -191,6 +240,10 @@ def _check_member_values(name: str, values: Iterable[Any]) -> None:
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
     {
         enum.Enum: Conversion(decode=_decode_enum_value, encode=_encode_enum),
+        datetime.date: Conversion(
+            decode=lambda value, _: _decode_date(value),
+            encode=lambda value, _: _encode_date(value),
+        ),
         datetime.datetime: Conversion(
             decode=lambda value, _: datetime.datetime.fromtimestamp(
                 value, datetime.UTC
