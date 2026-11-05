@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import enum
 import json
 import pickle
 from collections.abc import Callable
@@ -426,3 +427,28 @@ def a_full_save_sends_an_embedded_owner_as_its_key(world: World) -> None:
     obj = post(owner={"ID": 7})
     body = world.body(lambda: obj.save(full=True), "PUT")
     assert body["owner"] == 7
+
+
+class Level(int, enum.Enum):
+    """A number whose display name differs from its value."""
+
+    HIGH = 3
+
+
+@json_object(field_map={"level": "Level"})
+class Colored(Base):
+    """A model that takes an integer as a form field."""
+
+    class_url = "/colored/"
+    id: int
+    level: int
+
+
+SUBCLASS = "a-plain-field-given-a-subclasss-value"
+
+
+@row(SUBCLASS)
+def a_form_field_holds_the_plain_value(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"id": 9})
+    Colored.create(level=Level.HIGH, files={"f": b"x"})
+    assert b'name="Level"\r\n\r\n3\r\n' in world.mocker.last_request.body

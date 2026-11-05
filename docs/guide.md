@@ -223,6 +223,19 @@ server's JSON. Changing a key in that mapping has no effect on the object. Its
 values still belong to the object. To edit a nested value, change it through
 the field and call `save()`.
 
+Pass `files=` to `create()` to upload a file alongside the model fields.
+
+```python
+with open("me.png", "rb") as image:
+    avatar = Avatar.create(name="me", files={"image": image})
+```
+
+The POST sends booleans as `true` or `false`, numbers as text, and a nonempty
+list of scalars as repeated form fields. A file under a field's Python name
+uses its write key. To supply a primary key, pass it as an ordinary field. A
+file and a field cannot use the same form name. An empty `files` mapping sends
+a JSON body.
+
 Use `obj.save(full=True)` for an endpoint that replaces the record with a PUT.
 It loads an unloaded or partial record first, then sends every writable
 declared field present, even if nothing changed. It includes pending write-only
