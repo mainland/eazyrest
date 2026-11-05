@@ -25,3 +25,19 @@ api = API(
     "https://internal.example.com/api/", proxy="socks5h://localhost:1080"
 )
 ```
+
+Pass `verify=False` to disable TLS certificate verification. urllib3 then warns
+with an `InsecureRequestWarning` for each request. eazyrest does not suppress
+the warning, because a filter applies to the whole process and would hide it
+for every other client too. To accept unverified connections everywhere, ignore
+it yourself:
+
+```python
+import warnings
+
+import urllib3
+
+warnings.filterwarnings(
+    "ignore", category=urllib3.exceptions.InsecureRequestWarning
+)
+```

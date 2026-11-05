@@ -7,7 +7,6 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 import requests.adapters
-import urllib3
 
 # The configuration that reset_session() copies to a new session. These are the
 # attributes of requests.Session.__attrs__ other than adapters, which hold the
@@ -107,8 +106,7 @@ class API:
         Args:
             verify: Whether TLS certificates should be verified. If omitted,
                 the new session keeps the replaced session's setting, and a
-                first session verifies certificates. When ``False``, urllib3
-                warnings are suppressed for the whole process.
+                first session verifies certificates.
             kwargs: If present, these are forwarded to a new
                 ``requests.adapters.HTTPAdapter`` and mounted on the session.
                 This allows for configuring connection pooling parameters,
@@ -132,8 +130,6 @@ class API:
 
             if verify is not None:
                 session.verify = verify
-                if not verify:
-                    urllib3.disable_warnings()
 
             # Adapt session for multiple connections
             if len(kwargs) != 0:
