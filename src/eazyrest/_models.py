@@ -70,6 +70,7 @@ from ._errors import (
     UsageError,
 )
 from ._protocols import Client, Response
+from ._results import Results, _count_of
 from .api import (
     _REQUEST_OPTION_NAMES,
     API,
@@ -3609,7 +3610,7 @@ class JSONObject:
         request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
-    ) -> Iterable[Self]:
+    ) -> Results[Self]:
         """Query objects matching request parameters.
 
         Args:
@@ -3621,7 +3622,10 @@ class JSONObject:
             **kwargs: Query string parameters.
 
         Returns:
-            Iterable of objects built from the response payload.
+            Iterator over objects built from the response payload. Its
+            ``count`` is the size of the whole collection, if the iterable that
+            ``collection_items_from_response()`` returns has a ``count``
+            attribute that is an integer, and ``None`` otherwise.
         """
         _check_inherited_fields(cls)
         parameters = _query_params(params, kwargs)
@@ -3645,11 +3649,13 @@ class JSONObject:
             "collection_items_from_response",
             cls.collection_items_from_response(resp, api=query.client),
         )
+        count = _count_of(items)
         objects = cls._collection_objects(items, query.api)
-        return (
+        return Results(
             cls._prefetch_objects(objects, fields, query)
             if fields
-            else objects
+            else objects,
+            count,
         )
 
     @classmethod
@@ -3659,7 +3665,7 @@ class JSONObject:
         prefetch: str | Sequence[str] | None = None,
         api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
-    ) -> Iterable[Self]:
+    ) -> Results[Self]:
         """Return all objects for this resource type.
 
         Args:
@@ -3668,7 +3674,7 @@ class JSONObject:
             request_options: Transport options for each request of this query.
 
         Returns:
-            Iterable of all objects.
+            Iterator over all objects, with ``count`` as for ``filter()``.
         """
         options: dict[str, Any] = {}
         if prefetch is not None:

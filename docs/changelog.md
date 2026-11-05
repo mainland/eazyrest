@@ -199,6 +199,9 @@ the hook. `cls.api` continues to return the registered API.
   bulk lookup hooks receive. `API` still returns a `requests.Response`. An
   override annotated `requests.Response` or `API` fails type checking. Cast the
   response to use requests' other members, such as `ok` or `links`.
+- `filter()` and `all()` return a `Results` iterator. Its `count` is the size
+  of the whole collection when the iterable that the collection hooks return
+  has an integer `count` attribute, and `None` otherwise.
 - A hook that returns the wrong kind of result raises an error that names the
   hook and what it must return. A collection hook must return a collection of
   items, not a mapping, a string, or bytes, and `bulk_get_by_pks()` a mapping,

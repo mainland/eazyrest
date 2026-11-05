@@ -2,13 +2,13 @@
 
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from textwrap import dedent
 from typing import Any, Self
 
 import pytest
 
-from eazyrest import API, JSONObject, UsageError, json_object
+from eazyrest import API, JSONObject, Results, UsageError, json_object
 from eazyrest.api import _merge_request_options
 
 BASE = "https://option-merge.example/v1/"
@@ -822,7 +822,7 @@ def test_get_or_create_captures_hooks_after_checking_the_collection_url(
         @classmethod
         def filter(
             cls, url: str | None = None, **kwargs: Any
-        ) -> Iterable[Self]:
+        ) -> Results[Self]:
             """Record the lookup before delegating to the model query."""
             calls.append("filter")
             return super().filter(url, **kwargs)

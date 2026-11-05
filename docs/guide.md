@@ -119,6 +119,18 @@ before assigning a field that may need to load the object.
 Collection queries construct model instances as the results are iterated. Use
 `list(Model.filter(...))` to retain the results for indexing or reuse.
 
+The iterator is a `Results`, whose `count` is the size of the whole collection
+when the collection hooks report it, and `None` otherwise. It is known as soon
+as `filter()` returns, before any item is read:
+
+```python
+admins = User.filter(role="admin")
+print(f"{admins.count} admins")
+```
+
+`filter()` takes `count` from the iterable that the collection hooks return. A
+hook of your own can return any iterable with an integer `count` attribute.
+
 `Model.get_or_create(defaults=..., **lookup)` returns a matching object
 unchanged. On a miss, the creation payload combines the lookup fields with the
 values in `defaults`, which take precedence.

@@ -29,6 +29,7 @@ from eazyrest import (
     PrefetchNotSupported,
     Response,
     ResponseShapeError,
+    Results,
     UsageError,
     WriteMode,
     json_object,
@@ -579,6 +580,69 @@ def test_an_item_after_a_good_one_is_refused_at_its_own_position(
     assert next(results).id == 1
     with pytest.raises(TypeError, match=r"Item \[1\].*names are all strings"):
         next(results)
+
+
+def test_count_comes_from_a_custom_hook(requests_mock: Any) -> None:
+    """Any iterable with an integer ``count`` gives ``filter()`` its count."""
+
+    class Counted:
+        count = 42
+
+        def __init__(self, items: list[Any]) -> None:
+            self.items = items
+
+        def __iter__(self) -> Any:
+            return iter(self.items)
+
+    @json_object
+    class Custom(JSONObject):
+        class_url = "/custom/"
+
+        id: int
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            return Counted(payload["data"])
+
+    Custom.register_api(API(ROOT))
+    requests_mock.get(ROOT + "custom/", json={"data": [{"id": 1}]})
+
+    items = Custom.filter()
+
+    assert isinstance(items, Results)
+    assert items.count == 42
+    assert [item.id for item in items] == [1]
+    assert Custom.all().count == 42
+
+
+@pytest.mark.parametrize(
+    ("given", "kept"),
+    [(5, 5), (0, 0), ("5", None), (True, None), (5.0, None), (None, None)],
+    ids=["five", "zero", "'5'", "True", "5.0", "None"],
+)
+def test_filter_keeps_an_integer_count(
+    requests_mock: Any, given: Any, kept: int | None
+) -> None:
+    """``filter().count`` is the hook's count, or ``None`` for no integer."""
+
+    @json_object
+    class Counted(JSONObject):
+        class_url = "/counted/"
+
+        id: int
+
+        @classmethod
+        def collection_items_from_response(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Results[Any]:
+            return Results([], count=given)
+
+    Counted.register_api(API(ROOT))
+    requests_mock.get(ROOT + "counted/", json=[])
+
+    assert Counted.filter().count == kept
 
 
 @pytest.mark.parametrize(
