@@ -39,7 +39,7 @@ from eazyrest import (
     WriteMode,
     json_object,
 )
-from eazyrest.eazyrest import _api_registry
+from eazyrest._models import _api_registry
 
 if typing.TYPE_CHECKING:
     # Imported only for type checkers, so the name is unbound at run time.

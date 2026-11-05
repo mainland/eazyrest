@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from eazyrest.eazyrest import _json_equal
+from eazyrest._models import _json_equal
 
 
 def _dict(name: int) -> dict[str, Any]:
