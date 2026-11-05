@@ -1,11 +1,25 @@
 """HTTP API client primitives for eazyrest."""
 
+from collections.abc import Callable
 from http.cookiejar import CookieJar
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
-import urllib3
+
+_SESSION_SETTINGS = (
+    "headers",
+    "cookies",
+    "auth",
+    "proxies",
+    "hooks",
+    "params",
+    "verify",
+    "cert",
+    "stream",
+    "trust_env",
+    "max_redirects",
+)
 
 
 class API:
@@ -21,45 +35,74 @@ class API:
     session: requests.Session
     """Session object for API requests."""
 
-    timeout: float | None = 10.0
-    """Default request timeout."""
+    timeout: float | tuple[float, float] | None = 10.0
+    """Default request timeout in seconds, as requests accepts it.
+
+    A pair gives the connect and read timeouts separately, and ``None`` waits
+    forever. A request's own ``timeout`` argument takes precedence.
+    """
 
     def __init__(
         self,
         url: str,
-        pool_connections: int | None = None,
         proxy: str | None = None,
+        *,
+        verify: bool | str = True,
+        **kwargs: Any,
     ):
         """Initialize an API client.
 
         Args:
             url: Base URL for the API.
-            pool_connections: Optional size for the session's connection pool.
             proxy: Optional proxy URL for both HTTP and HTTPS traffic.
+            verify: Whether TLS certificates should be verified, or the path of
+                a CA bundle to verify them with, as for requests. A path or
+                ``False`` takes precedence over the ``REQUESTS_CA_BUNDLE`` and
+                ``CURL_CA_BUNDLE`` environment variables, which requests
+                otherwise uses. When ``False``, urllib3 warns with an
+                ``InsecureRequestWarning`` for each request, unless a warnings
+                filter ignores it.
+            kwargs: If present, these are forwarded to a new
+                ``requests.adapters.HTTPAdapter`` and mounted on the session.
+                This allows for configuring connection pooling parameters,
+                e.g., ``pool_connections`` and ``pool_maxsize``, and retries,
+                with ``max_retries``. To change the request timeout, set the
+                ``timeout`` attribute instead.
         """
         self.base_url = url
 
-        self.reset_session(pool_connections=pool_connections)
+        self.reset_session(verify=verify, **kwargs)
 
         if proxy is not None:
             self.set_proxy(proxy)
 
     @property
-    def cookies(self) -> CookieJar:
-        """Return cookies currently used by the session."""
+    def cookies(self) -> requests.cookies.RequestsCookieJar:
+        """The session's cookie jar.
+
+        Assigning a jar replaces the session's cookies with a copy of its
+        cookies. To add cookies, call ``api.cookies.update(jar)`` or
+        ``api.cookies.set(name, value)``.
+        """
         return self.session.cookies
 
     @cookies.setter
     def cookies(self, cookies: CookieJar) -> None:
-        """Merge cookies into the active session.
+        """Replace the session's cookies.
 
         Args:
-            cookies: Cookie jar to merge into the session cookie store.
+            cookies: Cookie jar whose cookies the session uses instead of its
+                own.
         """
-        self.session.cookies.update(cookies)
+        jar = requests.cookies.RequestsCookieJar()
+        jar.update(cookies)
+        self.session.cookies = jar
 
     def set_proxy(self, proxy: str) -> None:
         """Configure an HTTP/HTTPS proxy for subsequent requests.
+
+        The proxy takes precedence over proxy environment variables such as
+        ``HTTPS_PROXY``.
 
         Args:
             proxy: Proxy URL to apply to both ``http`` and ``https`` schemes.
@@ -69,31 +112,60 @@ class API:
         self.session.proxies.update(proxies)
 
     def reset_session(
-        self, verify: bool = True, pool_connections: int | None = None
+        self, verify: bool | str | None = None, **kwargs: Any
     ) -> None:
-        """Create and configure a fresh underlying ``requests.Session``.
+        """Replace the underlying ``requests.Session``.
+
+        The new session keeps the configuration of the session it replaces,
+        including its headers, authentication, cookies, proxies, query
+        parameters, hooks, and TLS settings. It does not keep connection pools
+        or mounted adapters. The replaced session is closed once the new one is
+        set up. A reset that raises closes the new session and leaves the
+        client's session as it was. A first session asks for JSON with
+        ``Accept: application/json``, which a request may override.
 
         Args:
-            verify: Whether TLS certificates should be verified.
-            pool_connections: Optional maximum number of pooled connections.
+            verify: Whether TLS certificates should be verified, or the path of
+                a CA bundle to verify them with. If omitted, the new session
+                keeps the replaced session's setting, and a first session
+                verifies certificates.
+            kwargs: If present, these are forwarded to a new
+                ``requests.adapters.HTTPAdapter`` and mounted on the session.
+                This allows for configuring connection pooling parameters,
+                e.g., ``pool_connections`` and ``pool_maxsize``.
+
+        Raises:
+            TypeError: If ``kwargs`` name an argument that ``HTTPAdapter`` does
+                not take.
         """
-        self.session = requests.Session()
+        session = requests.Session()
 
-        if verify:
-            self.session.verify = True
-        else:
-            self.session.verify = False
-            urllib3.disable_warnings()
+        old_session: requests.Session | None = getattr(self, "session", None)
+        try:
+            if old_session is not None:
+                for name in _SESSION_SETTINGS:
+                    setattr(session, name, getattr(old_session, name))
+            else:
+                # A server that negotiates content, such as Django REST
+                # Framework's browsable API, would otherwise answer with HTML.
+                session.headers["Accept"] = "application/json"
 
-        # Adapt session for multiple connections
-        if pool_connections is not None:
-            url = urlparse(self.base_url)
+            if verify is not None:
+                session.verify = verify
 
-            adapter = requests.adapters.HTTPAdapter(
-                pool_connections=pool_connections,
-                pool_maxsize=pool_connections,
-            )
-            self.session.mount(url.scheme + "://", adapter)
+            # Adapt session for multiple connections
+            if len(kwargs) != 0:
+                url = urlparse(self.base_url)
+
+                adapter = requests.adapters.HTTPAdapter(**kwargs)
+                session.mount(url.scheme + "://", adapter)
+        except BaseException:
+            session.close()
+            raise
+
+        self.session = session
+        if old_session is not None:
+            old_session.close()
 
     def close(self) -> None:
         """Close the underlying HTTP session."""
@@ -114,6 +186,40 @@ class API:
         resp.raise_for_status()
         return resp
 
+    def _send(
+        self,
+        send: Callable[..., requests.Response],
+        uri: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> requests.Response:
+        """Send a request with this client's defaults and check the response.
+
+        Args:
+            send: Session method that sends the request.
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``send``.
+            **kwargs: Keyword arguments forwarded to ``send``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        kwargs.setdefault("timeout", self.timeout)
+        if self.session.verify is not True:
+            # With trust_env, requests replaces a verify setting of True with
+            # the CA bundle that REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE names,
+            # and then prefers it over the session's setting. Only a setting
+            # passed with the request is kept.
+            kwargs.setdefault("verify", self.session.verify)
+        if self.session.proxies:
+            # requests lets proxy environment variables override session
+            # proxies, but not proxies passed with the request. requests adds
+            # environment proxies to the dict it receives, so pass a copy.
+            kwargs.setdefault("proxies", dict(self.session.proxies))
+
+        resp = send(urljoin(self.base_url, uri), *args, **kwargs)
+        return self._check_response(resp)
+
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``GET`` request.
 
@@ -125,9 +231,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault("timeout", self.timeout)
-        req = self.session.get(urljoin(self.base_url, uri), *args, **kwargs)
-        return self._check_response(req)
+        return self._send(self.session.get, uri, *args, **kwargs)
 
     def post(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``POST`` request.
@@ -140,9 +244,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault("timeout", self.timeout)
-        req = self.session.post(urljoin(self.base_url, uri), *args, **kwargs)
-        return self._check_response(req)
+        return self._send(self.session.post, uri, *args, **kwargs)
 
     def patch(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``PATCH`` request.
@@ -157,9 +259,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault("timeout", self.timeout)
-        req = self.session.patch(urljoin(self.base_url, uri), *args, **kwargs)
-        return self._check_response(req)
+        return self._send(self.session.patch, uri, *args, **kwargs)
 
     def delete(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``DELETE`` request.
@@ -174,6 +274,4 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault("timeout", self.timeout)
-        req = self.session.delete(urljoin(self.base_url, uri), *args, **kwargs)
-        return self._check_response(req)
+        return self._send(self.session.delete, uri, *args, **kwargs)

@@ -1,0 +1,199 @@
+"""Tests of the API client and its session."""
+
+from typing import Any, cast
+from unittest.mock import patch
+
+import pytest
+import requests
+import urllib3
+
+from eazyrest import API
+
+
+def test_api_mounts_adapter_with_retries() -> None:
+    """Extra keyword arguments configure the base URL's adapter."""
+    api = API("https://example.com/", max_retries=3)
+
+    adapter = cast(
+        requests.adapters.HTTPAdapter,
+        api.session.get_adapter("https://example.com/users/"),
+    )
+    assert adapter.max_retries.total == 3
+
+
+def test_api_reset_session_keeps_client_configuration() -> None:
+    """Resetting the session keeps the session's configuration."""
+    api = API("https://example.com/", proxy="http://proxy.example.com:3128")
+    old_session = api.session
+    old_session.headers["Authorization"] = "Bearer token"
+    old_session.auth = ("user", "password")
+    old_session.cookies.set("session", "abc")
+    old_session.params = {"format": "json"}
+    old_session.cert = "/path/to/client.pem"
+    closed = False
+
+    def close() -> None:
+        nonlocal closed
+        closed = True
+
+    old_session.close = close  # type: ignore[method-assign]
+
+    api.reset_session(pool_maxsize=4)
+
+    assert api.session is not old_session
+    assert closed
+    assert api.session.headers["Authorization"] == "Bearer token"
+    assert api.session.auth == ("user", "password")
+    assert api.session.cookies.get("session") == "abc"
+    assert api.session.proxies["https"] == "http://proxy.example.com:3128"
+    assert api.session.params == {"format": "json"}
+    assert api.session.cert == "/path/to/client.pem"
+
+
+def test_api_reset_session_that_fails_keeps_the_old_session() -> None:
+    """The old session keeps its adapters, and the replacement is closed.
+
+    So the caller can correct the configuration and keep using the client.
+    """
+    api = API("https://example.com/")
+    old = api.session
+    adapter = requests.adapters.HTTPAdapter()
+    old.mount("https://example.com/", adapter)
+    replacement = requests.Session()
+    with (
+        patch.object(requests, "Session", return_value=replacement),
+        patch.object(replacement, "close", wraps=replacement.close) as discard,
+        patch.object(adapter, "close", wraps=adapter.close) as retire,
+    ):
+        with pytest.raises(TypeError):
+            api.reset_session(unknown_argument=True)
+        assert api.session is old
+        retire.assert_not_called()
+        discard.assert_called_once_with()
+
+
+def test_requests_accept_json(requests_mock: Any) -> None:
+    """A request asks for JSON, also after the session is reset."""
+    api = API("https://example.com/")
+    requests_mock.get("https://example.com/a", json={})
+
+    api.get("/a")
+    api.reset_session()
+    api.get("/a")
+    api.get("/a", headers={"Accept": "text/csv"})
+
+    accepts = [
+        request.headers["Accept"] for request in requests_mock.request_history
+    ]
+    assert accepts == ["application/json", "application/json", "text/csv"]
+
+
+def test_api_proxy_takes_precedence_over_environment(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit proxy wins over proxy environment variables."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy.example.com:9999")
+    api = API("https://example.com/", proxy="http://proxy.example.com:3128")
+    requests_mock.get("https://example.com/users/1", json={"id": 1})
+
+    api.get("/users/1")
+
+    assert requests_mock.last_request.proxies["https"] == (
+        "http://proxy.example.com:3128"
+    )
+
+
+def test_api_without_verification_keeps_warnings_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``verify=False`` leaves urllib3's warnings to the application.
+
+    Suppressing them would hide them for every client in the process.
+    """
+    disabled: list[type[Warning]] = []
+    monkeypatch.setattr(urllib3, "disable_warnings", disabled.append)
+
+    api = API("https://example.com/", verify=False)
+
+    assert api.session.verify is False
+    assert disabled == []
+
+
+def test_api_reset_session_keeps_disabled_verification() -> None:
+    """Resetting without ``verify`` keeps ``verify=False``."""
+    api = API("https://example.com/", verify=False)
+
+    api.reset_session()
+
+    assert api.session.verify is False
+
+
+def test_api_reset_session_can_enable_verification() -> None:
+    """An explicit ``verify=True`` replaces ``verify=False``."""
+    api = API("https://example.com/", verify=False)
+
+    api.reset_session(verify=True)
+
+    assert api.session.verify is True
+
+
+def test_api_accepts_ca_bundle_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A CA bundle path verifies certificates and keeps warnings."""
+    disabled: list[type[Warning]] = []
+    monkeypatch.setattr(urllib3, "disable_warnings", disabled.append)
+
+    api = API("https://example.com/", verify="/etc/ssl/certs/internal.pem")
+
+    assert api.session.verify == "/etc/ssl/certs/internal.pem"
+    assert disabled == []
+
+
+@pytest.mark.parametrize("verify", ["/etc/ssl/certs/internal.pem", False])
+def test_api_verify_wins_over_environment_ca_bundle(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch, verify: bool | str
+) -> None:
+    """A configured ``verify`` is not replaced by an environment CA bundle.
+
+    With ``trust_env``, requests replaces a request's ``verify`` of ``True``
+    with ``REQUESTS_CA_BUNDLE`` and prefers it over the session's setting.
+
+    Args:
+        verify: Configured CA bundle path, or ``False``.
+    """
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/ssl/certs/public.pem")
+    monkeypatch.setenv("CURL_CA_BUNDLE", "/etc/ssl/certs/public.pem")
+    api = API("https://example.com/", verify=verify)
+    requests_mock.get("https://example.com/users/1", json={"id": 1})
+
+    api.get("/users/1")
+
+    assert requests_mock.last_request.verify == verify
+
+
+def test_api_default_verify_honors_environment_ca_bundle(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default ``verify=True`` uses requests' environment CA bundle."""
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/etc/ssl/certs/corporate.pem")
+    api = API("https://example.com/")
+    requests_mock.get("https://example.com/users/1", json={"id": 1})
+
+    api.get("/users/1")
+
+    assert requests_mock.last_request.verify == "/etc/ssl/certs/corporate.pem"
+
+
+def test_api_cookie_setter_replaces_cookies(requests_mock: Any) -> None:
+    """Assigning a jar replaces the session's cookies with its cookies."""
+    api = API("https://example.com/")
+    api.cookies.set("stale", "old", domain="example.com", path="/")
+    jar = requests.cookies.RequestsCookieJar()
+    jar.set("session", "abc", domain="example.com", path="/")
+    requests_mock.get("https://example.com/me", json={})
+
+    api.cookies = jar
+    jar.set("later", "x", domain="example.com", path="/")
+    api.get("/me")
+
+    assert requests_mock.last_request.headers["Cookie"] == "session=abc"
