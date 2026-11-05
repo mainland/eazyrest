@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 import requests
+import urllib3
 
 from eazyrest import API
 
@@ -101,3 +102,19 @@ def test_api_proxy_takes_precedence_over_environment(
     assert requests_mock.last_request.proxies["https"] == (
         "http://proxy.example.com:3128"
     )
+
+
+def test_api_without_verification_keeps_warnings_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``verify=False`` leaves urllib3's warnings to the application.
+
+    Suppressing them would hide them for every client in the process.
+    """
+    disabled: list[type[Warning]] = []
+    monkeypatch.setattr(urllib3, "disable_warnings", disabled.append)
+
+    api = API("https://example.com/", verify=False)
+
+    assert api.session.verify is False
+    assert disabled == []
