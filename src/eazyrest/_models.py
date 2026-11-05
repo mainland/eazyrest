@@ -2061,6 +2061,10 @@ class JSONProperty:
             obj: ``JSONObject`` instance being modified.
             value: New Python value to assign.
 
+        A write-only field's value is sent by the next write, as any other
+        assignment is, but it is not kept in the object's JSON, and assigning
+        it does not load the object.
+
         Raises:
             AttributeError: If the backing JSON does not contain this field.
         """
@@ -2181,6 +2185,14 @@ class JSONObject:
     _write_mode: WriteMode
     """Whether field assignment is saved eagerly or lazily."""
 
+    _pending_updates: dict[str, Any]
+    """JSON field updates queued for the next ``save()``.
+
+    This is the only place that a pending value is kept. ``_json`` does not
+    hold it, and a field read and ``json`` lay it over ``_json``. It holds the
+    value of a write-only field too, which no read shows.
+    """
+
     _field_cache: dict[str, Any]
     """Converted field values cached by Python attribute name."""
 
@@ -2264,7 +2276,7 @@ class JSONObject:
         self._prefetched_related = {}
         self._field_cache = {}
         self._field_snapshots = {}
-        self._pending_updates: dict[str, Any] = {}
+        self._pending_updates = {}
         if isinstance(json, _OwnedJSON):
             # The library owns this JSON, such as an item of a collection
             # response or an embedded object in a parent's JSON. It never
@@ -2277,6 +2289,8 @@ class JSONObject:
         else:
             self._json = None
         self._json_is_partial = False
+        if self._json is not None:
+            self._json = self._readable_json(self._json)
 
         # Other assignments may load the object, so its key comes first.
         primary = getattr(type(self), "_pk", None)
@@ -2718,11 +2732,25 @@ class JSONObject:
             if (descriptor := getattr(cls, field)).write_only
         )
 
+    @classmethod
+    def _readable_json(cls, json: Mapping[str, Any]) -> dict[str, Any]:
+        """Exclude write-only values from stored JSON.
+
+        Args:
+            json: Response or caller-provided object payload.
+
+        Returns:
+            JSON members other than declared write-only fields.
+        """
+        hidden = cls._write_only_keys()
+        return {key: value for key, value in json.items() if key not in hidden}
+
     def _queue_update(self, json_field: str, value: Any) -> None:
         """Queue a JSON field update for ``save()``.
 
         The update is kept only in the pending updates, where a field read and
-        ``json`` find it laid over the server's JSON.
+        ``json`` find it laid over the server's JSON. The value of a write-only
+        field is queued the same way, and no read shows it.
 
         Args:
             json_field: Name of the backing JSON field.
@@ -2799,6 +2827,7 @@ class JSONObject:
         self, result: dict[str, Any], *, clear_pending: bool = False
     ) -> None:
         """Install a complete response after comparing its field inputs."""
+        result = self._readable_json(result)
         pending = {} if clear_pending else self._pending_updates
         default_reader = self._uses_default_reader()
         stale = []
@@ -2942,7 +2971,7 @@ class JSONObject:
                 ):
                     continue
             stale.append(field)
-        self._json = backing | payload
+        self._json = backing | self._readable_json(payload)
         if old is None:
             self._json_is_partial = True
         self._forget_fields(stale)
@@ -3033,7 +3062,18 @@ class JSONObject:
 
     @property
     def json(self) -> Any:
-        """Return a new mapping with pending assignments over the server JSON.
+        """Return this object's JSON, with its pending updates.
+
+        The server's JSON, loaded if the object has not loaded, with the
+        pending updates laid over it and no write-only field. After
+        ``update_from_json()`` on an object that was not loaded, the server's
+        JSON is the partial payload received so far.
+
+        The mapping is new on each call, so changing it does not change the
+        object. Its values are the object's own, so changing one in place
+        bypasses change tracking, and ``save()`` may send nothing or the wrong
+        fields. Copy it with ``copy.deepcopy()`` before changing a value, and
+        assign fields to change the object.
 
         Returns:
             JSON payload representing this object.
@@ -3076,7 +3116,13 @@ class JSONObject:
         if pending is None:
             pending = self._pending_updates
         result = dict(json)
-        result.update(pending)
+        if pending:
+            hidden = self._write_only_keys()
+            result.update(
+                (key, value)
+                for key, value in pending.items()
+                if key not in hidden
+            )
         return result
 
     def _working_value(self, name: str) -> Any:
@@ -3152,6 +3198,12 @@ class JSONObject:
         **kwargs: Any,
     ) -> Self:
         """Create and return a new remote object.
+
+        The new object's JSON is the result of ``merge_response()``. By
+        default, it holds the JSON-backed fields that were sent, with the
+        object that the response body holds merged over them. If a field is in
+        neither, as when the body holds only the new primary key, reading it
+        loads the object.
 
         Args:
             api: Optional client for the request and the returned object.
