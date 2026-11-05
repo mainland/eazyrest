@@ -70,6 +70,11 @@ Field annotations drive JSON conversion when values are read from or written to
 model instances. Scalar fields preserve normal JSON values, while a few common
 Python types are converted automatically:
 
+- `datetime.date` values decode from extended ISO 8601 dates in `YYYY-MM-DD`
+  form, such as `2024-04-01`, and encode back to that form on every supported
+  Python. Basic and week dates are rejected. A date with a time is rejected,
+  and so is a `datetime.datetime` assigned to the field, although it is also a
+  `datetime.date`.
 - `datetime.timedelta` values decode from duration strings and encode to ISO
   8601 durations such as `P1DT2H`. Decoding accepts ISO 8601, Django's
   `DurationField` format, the format of `str(timedelta)`, unit forms such as
@@ -85,11 +90,15 @@ its type, so `T | None` does not change conversion. A server that sends `null`
 for a field typed `list[int]` therefore reads as `None`, and assigning `None`
 to that field writes `null`.
 
-When reading or assigning a field fails during conversion, eazyrest raises
-`FieldConversionError`. Its `model` and `field` attributes identify the field,
-and its `__cause__` is the converter's exception. Handlers for `TypeError` and
-`ValueError` can both catch it. Reading a Unix timestamp too large for the
-platform raises `OverflowError` or `OSError` instead.
+A value that a field cannot convert raises `FieldConversionError` when it is
+read or assigned. Its message names the model and field, as in
+`Booking.day: Date has a year, month, or day out of range`, but not the value,
+the same on every Python version, and the conversion's own error is its
+`__cause__`. It is both a `TypeError` and a `ValueError`, so code that catches
+either one keeps working. Reading a Unix timestamp too large for the platform
+raises `OverflowError` or `OSError` instead. Assigning a string or a number to
+a field of another scalar type, such as `"x"` to a `datetime.date` field, does
+not raise. The value is sent as it is.
 
 An enum field reads a JSON scalar as a member and writes the member's value. A
 boolean and a number name different values.

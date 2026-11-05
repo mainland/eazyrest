@@ -61,3 +61,4 @@ newer.
   negative timedelta strings correctly. It preserves microseconds and refuses
   calendar durations with years or months.
 - A timedelta field writes an ISO 8601 duration such as `P1DT2H`.
+- Date fields read and write extended ISO 8601 calendar dates.

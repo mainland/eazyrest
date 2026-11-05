@@ -6,6 +6,7 @@ import datetime
 import enum
 import json
 import typing
+import uuid
 from collections import deque
 from collections.abc import Collection, Iterable, MutableSequence, Sequence
 from http.cookiejar import CookieJar
@@ -155,6 +156,20 @@ class SequenceTeam(JSONObject):
 
 
 SequenceTeam.register_api(Todo.api)
+
+
+@json_object
+class Booking(JSONObject):
+    """Model with date and UUID fields."""
+
+    class_url = "/bookings/"
+
+    id: int
+    day: datetime.date
+    token: uuid.UUID
+
+
+Booking.register_api(Todo.api)
 
 
 @json_object
@@ -737,6 +752,20 @@ def test_enum_fallback_keeps_the_server_value(requests_mock: Any) -> None:
 
     assert patch.last_request.json() == {"title": "b"}
     assert task.json["priority"] == "urgent"
+
+
+def test_date_field_rejects_datetime() -> None:
+    """A ``datetime`` is not written to a ``date`` field."""
+    booking = Booking(
+        json={"id": 1, "day": "2026-01-02", "token": str(uuid.UUID(int=0))}
+    )
+
+    with pytest.raises(TypeError, match="must be dates, got datetime"):
+        booking.day = datetime.datetime(
+            2026, 1, 3, 10, 30, tzinfo=datetime.UTC
+        )
+
+    assert booking.day == datetime.date(2026, 1, 2)
 
 
 def test_iterable_datetime_field_is_materialized_when_not_related() -> None:
