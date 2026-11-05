@@ -683,6 +683,29 @@ def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
     return distinct
 
 
+def _check_names_mapping(values: Any, argument: str) -> None:
+    """Refuse an argument that is no mapping of names to values.
+
+    Args:
+        values: What the caller gave for ``argument``.
+        argument: Name of the argument, for the error message.
+
+    Raises:
+        TypeError: If ``values`` is not a mapping, or has a name that is not a
+            string.
+    """
+    if not isinstance(values, Mapping):
+        raise TypeError(
+            f"{argument}= must be a mapping, got {type(values).__name__}"
+        )
+    for name in values:
+        if not isinstance(name, str):
+            raise TypeError(
+                f"A name in {argument}= must be a string, got "
+                f"{type(name).__name__}"
+            )
+
+
 def _query_params(
     params: Mapping[str, Any] | None,
     kwargs: Mapping[str, Any],
@@ -2411,6 +2434,8 @@ class JSONObject:
                 assignment immediately.
             **kwargs: Field values, typically including the primary key.
         """
+        if json is not None and not isinstance(json, _OwnedJSON):
+            _check_names_mapping(json, "json")
         # A class's api can be assigned after the class is defined.
         _check_inherited_fields(type(self))
         _check_api_attribute(type(self), UsageError)
@@ -3186,11 +3211,7 @@ class JSONObject:
                 it has no fields to merge.
             ValueError: If the payload names a different primary key.
         """
-        given: object = json
-        if not isinstance(given, Mapping) or not all(
-            isinstance(name, str) for name in given
-        ):
-            raise TypeError("json must be a mapping with string keys")
+        _check_names_mapping(json, "json")
         if not hasattr(type(self), "_json_fields"):
             raise TypeError(
                 f"{type(self).__name__} is not decorated, so it has no "

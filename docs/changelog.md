@@ -10,6 +10,8 @@ client for subsequent requests. Collection hooks receive that client as `api=`.
 Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
+- The `json=` argument to the constructor and `update_from_json()` requires a
+  mapping with string keys. The constructor now rejects a list of pairs.
 - Creation accepts the primary key as `pk` or under its read or write name.
 - Use `save(full=True)` to replace a record with PUT, including pending changes
   and the other writable fields.
