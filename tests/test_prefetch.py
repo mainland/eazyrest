@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from eazyrest import API, JSONObject, WriteMode, json_object
-from eazyrest.eazyrest import _api_registry
+from eazyrest._models import _api_registry
 
 
 class Base(JSONObject):

@@ -7,13 +7,13 @@ from ._errors import (
     PrefetchNotSupported,
     UsageError,
 )
-from .api import API
-from .dateparse import parse_datetime, parse_duration
-from .eazyrest import (
+from ._models import (
     FieldConversionError,
     JSONObject,
     json_object,
 )
+from .api import API
+from .dateparse import parse_datetime, parse_duration
 from .write_mode import WriteMode
 
 __all__ = [

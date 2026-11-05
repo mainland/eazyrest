@@ -119,7 +119,7 @@ def test_patch_recomputes_a_reader_that_uses_another_field() -> None:
 
 def test_graph_comparison_checks_aliases_into_a_common_subtree() -> None:
     """A common subtree can contain a back edge or share another root."""
-    from eazyrest.eazyrest import _same_representation
+    from eazyrest._models import _same_representation
 
     shared: list[Any] = []
     common = [shared]
@@ -144,7 +144,7 @@ def test_graph_comparison_checks_aliases_into_a_common_subtree() -> None:
 
 def test_graph_comparison_preserves_raw_representation() -> None:
     """Compare what the decoder can observe, including a NaN payload."""
-    from eazyrest.eazyrest import _same_representation
+    from eazyrest._models import _same_representation
 
     nan = struct.unpack(">d", bytes.fromhex("7ff8000000000001"))[0]
     same_nan = struct.unpack(">d", bytes.fromhex("7ff8000000000001"))[0]
