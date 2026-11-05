@@ -66,3 +66,5 @@ newer.
   The date parser uses the offset in the text and reads an offset-free string
   as naive. Its `use_dateparser` and `tzinfo` arguments are removed. The guide
   shows how a model can continue writing numeric timestamps.
+- Time fields read and write ISO 8601 times. A UTC offset must be a whole
+  number of minutes.

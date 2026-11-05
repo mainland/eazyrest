@@ -12,11 +12,12 @@ from eazyrest import API, FieldConversionError, JSONObject, json_object
 
 @json_object
 class Event(JSONObject):
-    """A model with a calendar date."""
+    """A model with a date and a time."""
 
     class_url = "/events/"
     id: int
     day: datetime.date
+    at: datetime.time
 
 
 @pytest.mark.parametrize(
@@ -27,7 +28,7 @@ def test_a_date_that_is_no_string_names_its_type(
     value: Any, name: str
 ) -> None:
     """The message is eazyrest's, the same on every Python version."""
-    event = Event(json={"id": 1, "day": value})
+    event = Event(json={"id": 1, "day": value, "at": "09:30"})
     with pytest.raises(FieldConversionError) as caught:
         _ = event.day
     assert str(caught.value).endswith(
@@ -52,3 +53,11 @@ def test_a_date_field_writes_its_calendar_date(requests_mock: Any) -> None:
     event.save()
     assert patch.last_request.json() == {"day": "2024-04-02"}
     assert event.day == datetime.date(2024, 4, 2)
+
+
+def test_a_time_that_is_no_string_names_its_type() -> None:
+    """A time says the same of its own."""
+    event = Event(json={"id": 1, "day": "2024-04-01", "at": 5})
+    with pytest.raises(FieldConversionError) as caught:
+        _ = event.at
+    assert str(caught.value).endswith("Time values must be strings, got int")

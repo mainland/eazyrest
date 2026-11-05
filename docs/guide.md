@@ -90,6 +90,11 @@ Python types are converted automatically:
   with ties rounded to even. Durations with years or months are rejected in
   every format, even when the component is zero, because those units have no
   fixed length. See `parse_duration()`.
+- `datetime.time` values decode from ISO 8601 times such as `09:30`,
+  `09:30:00`, or `09:30:00.5+02:00`, and encode to ISO 8601 times such as
+  `09:30:00`. As for `datetime.datetime`, a time without an offset decodes to a
+  naive `time`, and an offset that is not a whole number of minutes raises
+  `FieldConversionError`.
 - `JSONObject` subclasses decode from embedded objects or primary keys.
 
 Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
