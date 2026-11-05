@@ -1,10 +1,10 @@
-"""``json=`` is a mapping of string names, or the call raises.
+"""``files=`` and ``json=`` are mappings of string names, or the call raises.
 
 The other mapping arguments, such as ``fields=`` and ``params=``, raise
 ``TypeError`` naming the argument for a value that is no mapping of string
-names. ``json=`` does the same, before anything else, instead of raising
-``AttributeError`` from a method of the wrong type, or the ``ValueError`` of
-``dict()``.
+names. ``files=`` and ``json=`` do the same, before anything else, instead of
+raising ``AttributeError`` from a method of the wrong type, or the
+``ValueError`` of ``dict()``.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
+import requests_mock
 
 from eazyrest import API, JSONObject, json_object
 
@@ -41,6 +42,9 @@ def loaded() -> Doc:
     return Doc(json={"id": 1, "name": "a"})
 
 
+FILES: dict[str, Callable[[Any], Any]] = {
+    "create": lambda value: Doc.create(name="a", files=value),
+}
 JSON: dict[str, Callable[[Any], Any]] = {
     "constructor": lambda value: Doc(json=value),
     "update_from_json": lambda value: loaded().update_from_json(value),
@@ -62,6 +66,19 @@ BAD_NAMES: dict[str, Any] = {
 
 
 @pytest.mark.parametrize("value", [*NO_MAPPING.values(), *BAD_NAMES.values()])
+@pytest.mark.parametrize("call", FILES.values(), ids=FILES.keys())
+def test_files_that_is_no_mapping_of_names_is_refused(
+    call: Callable[[Any], Any], value: Any
+) -> None:
+    """The error names ``files=`` and nothing is sent."""
+    with requests_mock.Mocker() as mocker:
+        mocker.register_uri(requests_mock.ANY, requests_mock.ANY, json={})
+        with pytest.raises(TypeError, match=r"files="):
+            call(value)
+        assert mocker.call_count == 0
+
+
+@pytest.mark.parametrize("value", [*NO_MAPPING.values(), *BAD_NAMES.values()])
 @pytest.mark.parametrize("call", JSON.values(), ids=JSON.keys())
 def test_json_that_is_no_mapping_of_names_is_refused(
     call: Callable[[Any], Any], value: Any
@@ -69,6 +86,17 @@ def test_json_that_is_no_mapping_of_names_is_refused(
     """The error names ``json=``."""
     with pytest.raises(TypeError, match=r"json="):
         call(value)
+
+
+@pytest.mark.parametrize("files", [None, {}, {"doc": b"x"}])
+def test_none_and_mappings_of_names_are_taken(files: Any) -> None:
+    """A mapping of string names, empty or not, and ``None``, are files."""
+    with requests_mock.Mocker() as mocker:
+        mocker.register_uri(
+            requests_mock.ANY, requests_mock.ANY, json={"id": 1}
+        )
+        Doc.create(name="a", files=files)
+        assert mocker.call_count == 1
 
 
 def test_a_json_mapping_of_any_kind_is_taken() -> None:

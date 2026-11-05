@@ -850,6 +850,17 @@ The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
 returned 3xx raises `RedirectError`, which holds the response. Pending edits
 remain available after a refused save.
 
+Pass `files=` to `create()` to upload a file alongside the model fields.
+
+```python
+with open("me.png", "rb") as image:
+    avatar = Avatar.create(name="me", files={"image": image})
+```
+
+The POST sends booleans as `true` or `false`, numbers as text, and a nonempty
+list of scalars as repeated form fields. A file under a field's Python name
+uses its write key. An empty `files` mapping sends a JSON body.
+
 Pass a mapping to `filter(params=...)`, `get(params=...)`, or
 `get_or_create(params=...)` to send a query parameter whose name is also a
 method argument. A name in the mapping goes to the server even when it is
