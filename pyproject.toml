@@ -273,6 +273,7 @@ commands = [
     "pytest",
     "-q",
     "tests/test_drf_recipes.py",
+    "tests/test_drf_client.py",
   ],
   ["coverage", "report"],
 ]
