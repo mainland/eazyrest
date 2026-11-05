@@ -1236,7 +1236,8 @@ def _field_keys(
 
     A field's JSON key is its entry in ``field_map``, or else its name, and its
     write key is its entry in ``write_map``, or else its JSON key. This is the
-    one place that decides so, for the descriptors.
+    one place that decides so, for the descriptors and for the check that no
+    two fields share a key.
 
     Args:
         field: Python attribute name of the field.
@@ -1255,20 +1256,59 @@ def _check_json_keys(
     cls: type[JSONObject],
     field_map: Mapping[str, str],
     exclude: AbstractSet[str],
+    write_map: Mapping[str, str] | None = None,
 ) -> None:
-    """Refuse two fields that would cache different values for the same key."""
+    """Check that no two fields of ``cls`` share a JSON key.
+
+    Each field caches its own converted value, so assigning one of two fields
+    backed by the same key would leave the other reading a stale value. Two
+    fields written under one key would overwrite each other in a write.
+
+    Args:
+        cls: Class being decorated.
+        field_map: Mapping from Python attribute name to JSON key.
+        exclude: Annotated attribute names to ignore.
+        write_map: Mapping from Python attribute name to the JSON key that
+            writes use.
+
+    Raises:
+        ValueError: If two fields, declared or inherited, map to one key, for
+            reads or for writes.
+    """
+    write_map = write_map or {}
     declared = _declared_fields(cls, exclude)
-    by_key: dict[str, str] = {}
-    for name in sorted(set(getattr(cls, "_json_fields", ())) - set(declared)):
-        prop = inspect.getattr_static(cls, name, None)
-        if isinstance(prop, JSONProperty):
-            by_key[prop.json_field] = name
-    for field in declared:
-        key = field_map.get(field, field)
-        if (other := by_key.setdefault(key, field)) != field:
+    inherited = sorted(
+        field
+        for field in getattr(cls, "_json_fields", ())
+        if field not in declared
+    )
+
+    fields_by_key: dict[str, str] = {}
+    for field in [*inherited, *declared]:
+        if field in declared:
+            json_field = _field_keys(field, field_map, write_map)[0]
+        else:
+            json_field = getattr(cls, field).json_field
+
+        other = fields_by_key.setdefault(json_field, field)
+        if other != field:
             raise ValueError(
-                f"Fields {cls.__name__}.{other} and "
-                f"{cls.__name__}.{field} both map to the JSON key {key!r}"
+                f"Fields {cls.__name__}.{other} and {cls.__name__}.{field} "
+                f"both map to the JSON key {json_field!r}"
+            )
+
+    write_fields_by_key: dict[str, str] = {}
+    for field in [*inherited, *declared]:
+        if field in declared:
+            write_field = _field_keys(field, field_map, write_map)[1]
+        else:
+            write_field = getattr(cls, field).write_field
+
+        other = write_fields_by_key.setdefault(write_field, field)
+        if other != field:
+            raise ValueError(
+                f"Fields {cls.__name__}.{other} and {cls.__name__}.{field} "
+                f"are both written under the JSON key {write_field!r}"
             )
 
 
@@ -1313,6 +1353,13 @@ def _check_options(
         raise ValueError(
             f"json_object(field_map=...) maps {unknown_mapped}, which are not "
             f"fields declared on {cls.__name__}"
+        )
+
+    unknown_write_mapped = sorted(set(write_map or {}).difference(declared))
+    if unknown_write_mapped:
+        raise ValueError(
+            f"json_object(write_map=...) maps {unknown_write_mapped}, which "
+            f"are not fields declared on {cls.__name__}"
         )
 
     unknown_write_only = sorted(set(write_only).difference(declared))
@@ -1629,6 +1676,15 @@ def json_object(
 
     Returns:
         The decorated class, or a decorator function when used with arguments.
+
+    Raises:
+        ValueError: If a field would replace a ``JSONObject`` attribute, such
+            as ``url`` or ``json``. Map such a JSON key to a different
+            attribute name with ``field_map``. Also raised if ``pk`` names no
+            field of the class, if a ``field_map`` key names no field declared
+            on the class, if ``exclude`` names no annotated attribute of the
+            class, or if two fields, declared or inherited, map to the same
+            JSON key.
     """
     if field_map is None:
         field_map = {}
@@ -1663,8 +1719,8 @@ def json_object(
                 write_keys.setdefault(field, inherited.write_field)
             if write_only is None and inherited.write_only:
                 hidden.add(field)
-        _check_options(cls, pk, read_keys, exclude, hidden)
-        _check_json_keys(cls, read_keys, exclude)
+        _check_options(cls, pk, read_keys, exclude, hidden, write_keys)
+        _check_json_keys(cls, read_keys, exclude, write_keys)
 
         inherited_pk: JSONProperty | None = getattr(cls, "_pk", None)
         if pk is not None:

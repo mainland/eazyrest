@@ -4706,6 +4706,31 @@ def test_write_map_applies_to_create_but_not_queries(
     assert lookup.last_request.qs == {"owner": ["2"]}
 
 
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"write_map": {"nope": "x"}}, "maps \\['nope'\\]"),
+        ({"write_map": {"name": "title"}}, "both written under"),
+    ],
+)
+def test_write_map_must_name_fields_and_distinct_keys(
+    options: dict[str, Any], match: str
+) -> None:
+    """``write_map`` names fields, and no two fields share a write key.
+
+    Args:
+        options: Options for ``json_object()``.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+
+        @json_object(**options)
+        class Broken(ModelBase):
+            id: int
+            name: str
+            title: str
+
+
 TODO_URL = "https://example.com/v1/todos/1/"
 
 
