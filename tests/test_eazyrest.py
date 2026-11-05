@@ -4637,6 +4637,58 @@ def test_write_only_must_name_a_readable_field(
             name: str
 
 
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"read_only": {"nope"}}, "names \\['nope'\\]"),
+        (
+            {"read_only": {"name"}, "write_only": {"name"}},
+            "both read-only and write-only",
+        ),
+    ],
+)
+def test_read_only_must_name_a_field_that_is_not_write_only(
+    options: dict[str, Any], match: str
+) -> None:
+    """``read_only`` must name fields of the class that are not write-only.
+
+    Args:
+        options: Options for ``json_object()``.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+
+        @json_object(**options)
+        class Broken(ModelBase):
+            id: int
+            name: str
+
+
+def test_redeclared_field_inherits_read_only() -> None:
+    """A redeclared field stays read-only unless ``read_only=`` says not."""
+
+    @json_object(read_only={"created"})
+    class Stamped(ModelBase):
+        class_url = "/stamped/"
+
+        id: int
+        created: str
+
+    @json_object
+    class Inherits(Stamped):
+        created: str
+
+    @json_object(read_only=set())
+    class Clears(Stamped):
+        created: str
+
+    with pytest.raises(AttributeError, match="read-only"):
+        Inherits(json={"id": 1, "created": "a"}).created = "x"
+    clears = Clears(json={"id": 1, "created": "a"}, write_mode="lazy")
+    clears.created = "x"
+    assert clears._pending_updates == {"created": "x"}
+
+
 @json_object(write_map={"owner": "owner_id"})
 class Chore(ModelBase):
     """Model whose relation is read nested and written as a primary key."""

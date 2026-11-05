@@ -190,6 +190,37 @@ def test_redeclared_field_can_explicitly_replace_its_policy() -> None:
     assert MockedDoc.owner.write_field == "owner_id"  # type: ignore[attr-defined]
 
 
+def test_read_only_value_changed_in_place_is_not_sent(
+    requests_mock: Any,
+) -> None:
+    """A read-only value changed in place does not block later writes.
+
+    It used to be queued, and then every ``save()`` raised
+    ``AttributeError``, whatever else it sent.
+    """
+
+    @json_object(read_only={"tags"})
+    class Tagged(MockedBase):
+        class_url = "/tagged/"
+
+        id: int
+        title: str
+        tags: list[str]
+
+    patch = requests_mock.patch(
+        "https://mocked.example/tagged/1/", status_code=204
+    )
+    tagged = Tagged(json={"id": 1, "title": "old", "tags": ["a"]})
+
+    tagged.tags.append("b")
+    tagged.save()
+    tagged.title = "new"
+    tagged.save()
+
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"title": "new"}
+
+
 @pytest.mark.parametrize(
     "source", ["constructor", "push", "load", "create", "save"]
 )

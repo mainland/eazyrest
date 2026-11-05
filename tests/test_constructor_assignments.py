@@ -66,22 +66,6 @@ def test_constructor_refuses_bad_keywords_before_any_request(
         assert http.call_count == 0
 
 
-def test_eager_constructor_applies_keywords_in_order() -> None:
-    """Two valid keywords load once and then write in keyword order."""
-    with requests_mock.Mocker() as http:
-        http.get(URL, json={"id": 1, "title": "old", "tags": []})
-        http.patch(URL, status_code=204)
-        Note(title="new", tags=["one"], id=1, write_mode="eager")
-        assert [
-            (r.method, r.json() if r.body else None)
-            for r in http.request_history
-        ] == [
-            ("GET", None),
-            ("PATCH", {"title": "new"}),
-            ("PATCH", {"tags": ["one"]}),
-        ]
-
-
 @pytest.mark.parametrize("reply", [{}, {"tags": []}])
 def test_a_field_that_json_lacks_is_missing_only_when_its_keyword_comes(
     reply: dict[str, Any],

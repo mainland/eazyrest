@@ -17,12 +17,6 @@ class User(JSONObject):
     name: str
 ```
 
-A decorated subclass keeps the fields and primary key of its base. Set `pk=` on
-the subclass to choose another key. The former key then behaves as an ordinary
-field on instances of the subclass. A model can inherit from a chain of
-decorated classes and from undecorated mixins. A class that inherits from two
-independent decorated models raises `TypeError` at its definition.
-
 The decorator also accepts options for common API naming differences:
 
 ```python
@@ -115,6 +109,22 @@ account = Account(id=1)
 account.password = "correct horse battery staple"
 account.save()  # PATCH {"password": "..."}, without loading the account
 ```
+
+A decorated subclass of a decorated model keeps the fields of its base class
+and adds its own. Redeclaring a field preserves its `field_map` and `write_map`
+keys unless an explicit mapping replaces them. It also inherits `write_only`
+and `read_only` policies when those options are omitted. An explicit set
+applies to the fields redeclared on that class, so an empty set clears their
+inherited policy. A model inherits fields through a single chain of decorated
+classes. A class whose decorated ancestors are not subclasses of one another,
+such as `class Both(Named, Dated)` for two decorated models, raises `TypeError`
+when it is defined. Put shared fields on one decorated base class instead.
+Undecorated base classes, which declare no fields, can be mixed in freely, for
+example to share hooks such as `collection_items()`.
+
+Use `read_only=` for returned values that ordinary writes must omit, such as
+computed values. These fields remain readable, but assigning them or passing
+them to `create()` raises `AttributeError`.
 
 A class attribute of a subclass that has the name of an inherited field, such
 as a property, a method, a plain value, or `None`, hides the field's
