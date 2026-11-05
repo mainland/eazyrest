@@ -1,4 +1,4 @@
-"""Transport options apply to a model query and its creation on a miss."""
+"""Transport options accepted by model queries and writes."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 import requests
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, JSONObject, RedirectError, json_object
 from eazyrest._models import _checked_request_options, _Client
 
 BASE = "https://example.com/v1/"
@@ -295,3 +295,151 @@ def test_hook_that_does_not_follow_a_redirect_gets_it_back(
     list(Probe.filter(request_options=options))
 
     assert statuses == [301]
+
+
+def _note() -> Note:
+    """Return a note that can be written."""
+    return Note(json={"id": 1, "text": "a"})
+
+
+WRITES: dict[str, Call] = {
+    "save": lambda options: _changed().save(request_options=options),
+    "delete": lambda options: _note().delete(request_options=options),
+    "create": lambda options: Note.create(id=2, request_options=options),
+}
+
+
+def _changed() -> Note:
+    """Return a note with a pending change."""
+    note = _note()
+    note.set_write_mode("lazy")
+    note.text = "b"
+    return note
+
+
+@pytest.mark.parametrize("call", WRITES.values(), ids=WRITES)
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"json": {}}, "cannot set json, because the write builds"),
+        ({"data": "x"}, "cannot set data, because the write builds"),
+        ({"files": {}}, "cannot set files, because the write builds"),
+        ({"stream": True}, "Model writes cannot stream"),
+        ({"stream": True, "json": {}}, "cannot set json"),
+        ({"method": "POST"}, "cannot set method"),
+        ({"headers": []}, "headers request option must be a mapping"),
+    ],
+)
+def test_a_write_refuses_what_it_cannot_send(
+    requests_mock: Any, call: Call, options: Any, match: str
+) -> None:
+    """The error is raised before any request is sent."""
+    with pytest.raises(TypeError, match=match):
+        call(options)
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("kind", ["query", "write"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"timeout": 5},
+        {"headers": {"X": "1"}},
+        {"allow_redirects": False, "verify": False},
+    ],
+)
+def test_both_kinds_take_the_options_that_requests_takes(
+    kind: Any, options: dict[str, Any]
+) -> None:
+    """A copy of the options comes back."""
+    assert _checked_request_options(options, kind) == options
+    assert _checked_request_options(options, kind) is not options
+
+
+def test_only_a_write_takes_params() -> None:
+    """A query builds its own parameters."""
+    assert _checked_request_options({"params": {"a": 1}}, "write") == {
+        "params": {"a": 1}
+    }
+    with pytest.raises(TypeError, match="cannot set params"):
+        _checked_request_options({"params": {"a": 1}}, "query")
+
+
+def test_a_false_stream_is_dropped_by_a_query_and_kept_by_a_write() -> None:
+    """Asking for no streaming is what a query does anyway."""
+    assert _checked_request_options({"stream": False}, "query") == {}
+    assert _checked_request_options({"stream": False}, "write") == {
+        "stream": False
+    }
+
+
+@pytest.mark.parametrize("method", ["save", "delete"])
+def test_object_write_sends_options(requests_mock: Any, method: str) -> None:
+    """A call's headers and query parameters reach the request."""
+    http_method = "PATCH" if method == "save" else "DELETE"
+    sent = requests_mock.register_uri(
+        http_method, BASE + "notes/1/", status_code=204
+    )
+    note = _changed()
+    options = {"headers": {"If-Match": '"v1"'}, "params": {"rev": 2}}
+    getattr(note, method)(request_options=options)
+    assert sent.call_count == 1
+    assert sent.last_request.headers["If-Match"] == '"v1"'
+    assert sent.last_request.qs == {"rev": ["2"]}
+    if method == "save":
+        assert sent.last_request.json() == {"text": "b"}
+
+
+@pytest.mark.parametrize("call", ["save", "delete"])
+def test_invalid_options_preserve_pending_edits(
+    requests_mock: Any, call: str
+) -> None:
+    """Refusing options leaves the change available for a corrected save."""
+    note = _changed()
+    with pytest.raises(TypeError, match="must be a mapping"):
+        getattr(note, call)(request_options=[("headers", {})])
+    assert not requests_mock.called
+    assert note._pending_updates == {"text": "b"}
+
+
+def test_save_checks_options_even_without_changes(requests_mock: Any) -> None:
+    """An invalid option is refused before checking whether a PATCH is due."""
+    with pytest.raises(TypeError, match="unknown"):
+        _note().save(request_options={"unknown": None})
+    assert not requests_mock.called
+
+
+def test_delete_takes_request_options_by_keyword_only(
+    requests_mock: Any,
+) -> None:
+    """Pass options for DELETE through its named argument."""
+    with pytest.raises(TypeError, match="positional"):
+        _note().delete({})  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        _note().delete(headers={})  # type: ignore[call-arg]
+    assert not requests_mock.called
+
+
+@pytest.mark.parametrize("method", ["create", "save", "delete"])
+@pytest.mark.parametrize("status", [300, 304, 307, 308])
+@pytest.mark.parametrize("follow", [False, True])
+def test_model_write_requires_confirmation(
+    requests_mock: Any, method: str, status: int, follow: bool
+) -> None:
+    """A terminal 3xx preserves pending edits and its response."""
+    http = {"create": "POST", "save": "PATCH", "delete": "DELETE"}[method]
+    url = BASE + ("notes/" if method == "create" else "notes/1/")
+    requests_mock.register_uri(
+        http, url, status_code=status, headers={"Location": "/elsewhere/"}
+    )
+    note = _changed()
+    options = {"allow_redirects": follow}
+    write = Note.create if method == "create" else getattr(note, method)
+    with pytest.raises(RedirectError) as error:
+        write(request_options=options)
+    assert error.value.response is not None
+    assert error.value.response.status_code == status
+    assert note._pending_updates == {"text": "b"}
+    assert requests_mock.call_count == 1

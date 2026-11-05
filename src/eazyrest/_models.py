@@ -2157,14 +2157,17 @@ class JSONObject:
             return value.value
         return value
 
-    def delete(self, *args: Any, **kwargs: Any) -> None:
+    def delete(
+        self, *, request_options: Mapping[str, Any] | None = None
+    ) -> None:
         """Delete this object from the remote API.
 
         Args:
-            *args: Positional arguments forwarded to ``API.delete``.
-            **kwargs: Keyword arguments forwarded to ``API.delete``.
+            request_options: Transport options for the DELETE, such as
+                headers or query parameters.
         """
-        self._request_api().delete(self.url, *args, **kwargs)
+        options = _checked_request_options(request_options, "write")
+        self._request_api().delete(self.url, **options)
 
     @property
     def write_mode(self) -> WriteMode:
@@ -2194,9 +2197,9 @@ class JSONObject:
             and type(self).create_related is JSONObject.create_related
         )
 
-    def _patch_fields(self, changes: dict[str, Any]) -> None:
+    def _patch_fields(self, changes: dict[str, Any], **options: Any) -> None:
         """Replace the local state after a successful update."""
-        resp = self._request_api().patch(self.url, json=changes)
+        resp = self._request_api().patch(self.url, json=changes, **options)
         current = {
             name: _copy_json(value, collection_root=True)
             for name, value in self.json.items()
@@ -2255,11 +2258,19 @@ class JSONObject:
         self._pending_updates.update(changes)
         self._field_snapshots.update(snapshots)
 
-    def save(self) -> None:
-        """Send assignments and in-place edits together in one PATCH."""
+    def save(
+        self, *, request_options: Mapping[str, Any] | None = None
+    ) -> None:
+        """Send assignments and in-place edits together in one PATCH.
+
+        Args:
+            request_options: Transport options for the PATCH. The model
+                supplies the request body and consumes the response.
+        """
+        options = _checked_request_options(request_options, "write")
         self._queue_in_place_changes()
         if self._pending_updates:
-            self._patch_fields(dict(self._pending_updates))
+            self._patch_fields(dict(self._pending_updates), **options)
 
     def update_from_json(self, json: Mapping[str, Any]) -> None:
         """Merge a full or partial server payload without making a request.

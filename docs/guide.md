@@ -180,6 +180,12 @@ changes in one PATCH. `obj.refresh()` discards them. Set
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.
 
+Pass transport options to `save()` and `delete()` in `request_options=`. For
+example, `obj.save(request_options={"headers": {"If-Match": etag}})` sends the
+precondition with the PATCH. A write accepts query parameters in `params`,
+supplies its own body, and reads its response. Invalid options raise
+`TypeError` before the request, even when a save has nothing to send.
+
 The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
 returned 3xx raises `RedirectError`, which holds the response. Pending edits
 remain available after a refused save.

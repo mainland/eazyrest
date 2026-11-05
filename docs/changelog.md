@@ -10,6 +10,9 @@ client for subsequent requests. Collection hooks receive that client as `api=`.
 Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
+- `save()` and `delete()` accept transport options in `request_options=`.
+  Replace `obj.delete(headers=h)` with
+  `obj.delete(request_options={"headers": h})`.
 - Model queries accept transport options in `request_options=`. To send a wire
   parameter with that name, pass it in `params=`.
 - `create(request_options=...)` sets transport options for the POST. Use
