@@ -262,3 +262,12 @@ def test_write_mode_and_certificate_positional_arguments() -> None:
     api = API("https://example.com/", None, "eager", "/tmp/test-ca.pem")
     assert api.default_write_mode == "eager"
     assert api.session.verify == "/tmp/test-ca.pem"
+
+
+def test_package_reports_its_version() -> None:
+    """``eazyrest.__version__`` is the installed distribution's version."""
+    import importlib.metadata
+
+    import eazyrest
+
+    assert eazyrest.__version__ == importlib.metadata.version("eazyrest")

@@ -104,3 +104,6 @@ newer.
 - Reading an ordinary field whose dotted annotation names a missing attribute
   raises `FieldConversionError` before loading the field. Reading another field
   still works.
+- Import model classes and decorators from `eazyrest`. The former
+  `eazyrest.eazyrest` module has moved to `eazyrest._models`.
+- `eazyrest.__version__` gives the installed package version.
