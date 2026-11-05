@@ -64,7 +64,7 @@ OWNER_NAMES = {1: "one", 2: "two", 3: "three"}
 """The name of each related object, which the server never changes."""
 
 
-@json_object(write_only={"secret"})
+@json_object(write_map={"owner": "owner_id"}, write_only={"secret"})
 class Doc(StateBase):
     """Model with scalar, list, and dict fields."""
 
@@ -215,6 +215,9 @@ class ObjectStateMachine(RuleBasedStateMachine):
             the JSON text of the whole updated object.
         """
         body = request.json()
+        assert "owner" not in body
+        if "owner_id" in body:
+            body["owner"] = body.pop("owner_id")
         if "secret" in body:
             self.fake_secret = body.pop("secret")
         self.fake.update(body)
@@ -289,6 +292,9 @@ class ObjectStateMachine(RuleBasedStateMachine):
             The whole object or its key as JSON text.
         """
         body = request.json()
+        assert "owner" not in body
+        if "owner_id" in body:
+            body["owner"] = body.pop("owner_id")
         assert body.pop("id") == 1
         self.fake_secret = body.pop("secret")
         self.fake = body

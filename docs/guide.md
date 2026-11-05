@@ -235,6 +235,12 @@ method argument. A name in the mapping goes to the server even when it is
 for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
 can accompany either mapping. Giving one name both ways raises `TypeError`.
 
+Use `write_map=` when the server accepts a field under a different key from the
+one it returns. For example, with `write_map={"owner": "owner_id"}`, creating a
+task or assigning its owner sends the owner's key under `owner_id`. The
+object's JSON and its response hook still use `owner`. A redeclared field
+inherits the separate write key unless the subclass supplies another one.
+
 Declare fields that the server accepts only on writes with
 `@json_object(write_only={"password"})`. Pass a value to `create()` or assign
 it on an existing object. Lazy assignments wait for `save()`. Eager assignments
@@ -244,10 +250,10 @@ JSON even if the server echoes it in a response. A pushed update that names the
 field clears its pending value.
 
 Creation encodes declared fields with the same conversion used by assignment.
-Pass them by their Python names. The POST uses their mapped JSON keys. For
-example, creating a task with `owner=user` sends the related user's key. An
-extra key and its JSON value pass through to the POST. Two names that map to
-the same JSON key raise `TypeError` before the request.
+Pass them by their Python names. The POST uses their write keys. For example,
+creating a task with `owner=user` sends the related user's key. An extra key
+and its JSON value pass through to the POST. Two names that map to the same
+JSON key raise `TypeError` before the request.
 
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of

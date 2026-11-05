@@ -1328,25 +1328,54 @@ def _check_options(
         )
 
 
+def _field_keys(
+    field: str, field_map: Mapping[str, str], write_map: Mapping[str, str]
+) -> tuple[str, str]:
+    """Return the JSON key that a field is read under and written under.
+
+    A field's JSON key is its entry in ``field_map``, or else its name, and its
+    write key is its entry in ``write_map``, or else its JSON key. This is the
+    one place that decides so, for the descriptors and for the check that no
+    two fields share a key.
+
+    Args:
+        field: Python attribute name of the field.
+        field_map: Mapping from Python attribute name to JSON key.
+        write_map: Mapping from Python attribute name to the JSON key that
+            writes use.
+
+    Returns:
+        The JSON key and the write key.
+    """
+    json_field = field_map.get(field, field)
+    return json_field, write_map.get(field, json_field)
+
+
 def _check_json_keys(
     cls: type[JSONObject],
     declared: Mapping[str, Any],
     field_map: Mapping[str, str],
+    write_map: Mapping[str, str],
 ) -> None:
-    """Refuse two fields that would cache different values for the same key."""
-    by_key: dict[str, str] = {}
-    for name in sorted(
-        set(getattr(cls, "_json_fields", ())) - declared.keys()
-    ):
-        prop = inspect.getattr_static(cls, name, None)
-        if isinstance(prop, JSONProperty):
-            by_key[prop.json_field] = name
-    for field in declared:
-        key = field_map.get(field, field)
-        if (other := by_key.setdefault(key, field)) != field:
+    """Refuse two fields that share a read key or share a write key."""
+    by_read_key: dict[str, str] = {}
+    by_write_key: dict[str, str] = {}
+    inherited = sorted(set(getattr(cls, "_json_fields", ())) - declared.keys())
+    for field in [*inherited, *declared]:
+        if field in declared:
+            read, write = _field_keys(field, field_map, write_map)
+        else:
+            prop = inspect.getattr_static(cls, field)
+            read, write = prop.json_field, prop.write_field
+        if (other := by_read_key.setdefault(read, field)) != field:
             raise ValueError(
                 f"Fields {cls.__name__}.{other} and "
-                f"{cls.__name__}.{field} both map to the JSON key {key!r}"
+                f"{cls.__name__}.{field} both map to the JSON key {read!r}"
+            )
+        if (other := by_write_key.setdefault(write, field)) != field:
+            raise ValueError(
+                f"Fields {cls.__name__}.{other} and {cls.__name__}.{field} "
+                f"are both written under the JSON key {write!r}"
             )
 
 
@@ -1359,6 +1388,7 @@ def json_object(
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
     write_only: AbstractSet[str] | None = None,
+    write_map: Mapping[str, str] | None = None,
 ) -> type[T]: ...
 
 
@@ -1371,6 +1401,7 @@ def json_object(
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
     write_only: AbstractSet[str] | None = None,
+    write_map: Mapping[str, str] | None = None,
 ) -> Callable[[type[T]], type[T]]: ...
 
 
@@ -1382,6 +1413,7 @@ def json_object(
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
     write_only: AbstractSet[str] | None = None,
+    write_map: Mapping[str, str] | None = None,
 ) -> type[T] | Callable[[type[T]], type[T]]:
     """Decorate a ``JSONObject`` subclass to wire typed JSON fields.
 
@@ -1394,6 +1426,8 @@ def json_object(
         pk: Name of the primary-key field in the class.
         field_map: Optional mapping from Python attribute name to JSON key.
         exclude: Set of annotated attribute names to ignore.
+        write_map: Names to use in POST and PATCH bodies for declared fields.
+            Stored JSON and response hooks use their read keys.
         write_only: Fields accepted on writes and hidden on reads. An omitted
             setting preserves the policy of a redeclared field.
 
@@ -1422,14 +1456,23 @@ def json_object(
         _refuse_hidden_fields(cls, fields, declared.keys())
         hidden = set(write_only or ())
         read_keys = dict(field_map)
+        write_keys = dict(write_map or {})
         for field in declared:
             inherited = inspect.getattr_static(cls, field, None)
             if isinstance(inherited, JSONProperty):
                 read_keys.setdefault(field, inherited.json_field)
+                if inherited.write_field != inherited.json_field:
+                    write_keys.setdefault(field, inherited.write_field)
                 if write_only is None and inherited.write_only:
                     hidden.add(field)
         _check_options(cls, annotations, declared, pk, read_keys, exclude)
-        _check_json_keys(cls, declared, read_keys)
+        unknown_write_mapped = sorted(set(write_keys).difference(declared))
+        if unknown_write_mapped:
+            raise ValueError(
+                f"json_object(write_map=...) maps {unknown_write_mapped}, "
+                f"which are not fields declared on {cls.__name__}"
+            )
+        _check_json_keys(cls, declared, read_keys, write_keys)
         unknown = sorted(hidden.difference(declared))
         if unknown:
             raise ValueError(
@@ -1460,12 +1503,14 @@ def json_object(
             given = vars(cls).get(field, _MISSING)
             if given is not _MISSING and not isinstance(given, JSONProperty):
                 defaulted.append(field)
+            json_field, write_field = _field_keys(field, read_keys, write_keys)
             prop = JSONProperty(
                 cls,
-                read_keys.get(field, field),
+                json_field,
                 field,
                 is_primary_key=field == pk_field,
                 write_only=field in hidden,
+                write_field=write_field,
             )
             prop._check_declaration()
             setattr(cls, field, prop)
@@ -1647,6 +1692,8 @@ class JSONProperty:
         field: str,
         is_primary_key: bool = False,
         write_only: bool = False,
+        *,
+        write_field: str,
     ):
         """Initialize a property descriptor.
 
@@ -1656,12 +1703,14 @@ class JSONProperty:
             field: Python attribute name.
             is_primary_key: Whether this property stores the primary key.
             write_only: Whether the field can only be written.
+            write_field: JSON key for this field in a write request.
         """
         self.cls = cls
         self.field = field
         self.json_field = json_field
         self.is_primary_key = is_primary_key
         self.write_only = write_only
+        self.write_field = write_field
 
         # If this property is a primary key, then we store a reference to it in
         # the class's _pk attribute and the JSON field corresponding to the
@@ -2340,6 +2389,32 @@ class JSONObject:
         return merged
 
     @classmethod
+    def _to_wire(cls, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Return a write's JSON with each field under its write key.
+
+        Args:
+            payload: JSON members keyed by the fields' JSON keys, as the
+                object's JSON is, or other keys, which are kept.
+
+        Returns:
+            ``payload`` with each field that ``write_map`` names under its
+            write key.
+        """
+        write_keys = {
+            descriptor.json_field: descriptor.write_field
+            for field in getattr(cls, "_json_fields", ())
+            if (descriptor := getattr(cls, field)).write_field
+            != descriptor.json_field
+        }
+        wire = {}
+        for key, value in payload.items():
+            target = write_keys.get(key, key)
+            if target in wire:
+                raise TypeError(f"Multiple fields write the JSON key {target}")
+            wire[target] = value
+        return wire
+
+    @classmethod
     def _readable_json(cls, values: Mapping[str, Any]) -> dict[str, Any]:
         """Return only values that the object may keep after a write."""
         hidden = {
@@ -2371,7 +2446,9 @@ class JSONObject:
 
     def _patch_fields(self, changes: dict[str, Any], **options: Any) -> None:
         """Replace the local state after a successful update."""
-        resp = self._request_api().patch(self.url, json=changes, **options)
+        resp = self._request_api().patch(
+            self.url, json=self._to_wire(changes), **options
+        )
         readable = self._readable_json(changes)
         if self._json is None and not readable:
             result = self._readable_json(self._merged_response(resp, {}, {}))
@@ -2825,7 +2902,9 @@ class JSONObject:
             for name, value in payload.items()
             if name in names
         }
-        resp = query.client.post(cls.class_url, json=payload, **options)
+        resp = query.client.post(
+            cls.class_url, json=cls._to_wire(payload), **options
+        )
         result = reader._merged_response(resp, {}, sent)
         obj = (
             cls(json=result)
