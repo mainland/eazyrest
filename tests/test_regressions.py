@@ -6,6 +6,7 @@ import datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import requests
 
 from eazyrest import (
     API,
@@ -76,7 +77,7 @@ DOC_JSON = {
 }
 
 
-@pytest.mark.parametrize("operation", ["create"])
+@pytest.mark.parametrize("operation", ["create", "delete"])
 @pytest.mark.parametrize("status", [300, 307, 308])
 def test_model_writes_reject_unconfirmed_redirects(
     requests_mock: Any, operation: str, status: int
@@ -87,7 +88,7 @@ def test_model_writes_reject_unconfirmed_redirects(
         operation: Model write to perform.
         status: Non-success final status.
     """
-    method = {"create": "POST"}[operation]
+    method = {"create": "POST", "delete": "DELETE"}[operation]
     url = "https://mocked.example/docs/" if operation == "create" else DOC_URL
     requests_mock.register_uri(
         method, url, status_code=status, headers={"Location": "/elsewhere/"}
@@ -98,7 +99,10 @@ def test_model_writes_reject_unconfirmed_redirects(
 
     def write() -> None:
         """Perform the requested operation."""
-        MockedDoc.create(title="new", request_options=options)
+        if operation == "create":
+            MockedDoc.create(title="new", request_options=options)
+        else:
+            doc.delete(request_options=options)
 
     with pytest.raises(RedirectError):
         write()
@@ -107,7 +111,7 @@ def test_model_writes_reject_unconfirmed_redirects(
     assert requests_mock.call_count == 1
 
 
-@pytest.mark.parametrize("operation", ["create"])
+@pytest.mark.parametrize("operation", ["create", "save", "delete"])
 def test_model_writes_refuse_streaming(
     requests_mock: Any, operation: str
 ) -> None:
@@ -121,7 +125,12 @@ def test_model_writes_refuse_streaming(
 
     def write() -> None:
         """Perform the requested operation."""
-        MockedDoc.create(title="new", request_options={"stream": True})
+        if operation == "create":
+            MockedDoc.create(title="new", request_options={"stream": True})
+        elif operation == "delete":
+            doc.delete(request_options={"stream": True})
+        else:
+            doc.save(request_options={"stream": True})
 
     with pytest.raises(TypeError, match="stream"):
         write()
@@ -157,6 +166,30 @@ def test_date_strings_use_the_same_format_on_every_python(value: str) -> None:
 
     with pytest.raises(FieldConversionError):
         _ = dated.date
+
+
+def test_request_hooks_run_for_model_writes(requests_mock: Any) -> None:
+    """A write's own response hooks run, and the redirect guard still runs."""
+    seen: list[tuple[str, int]] = []
+
+    def record(resp: requests.Response, **kwargs: Any) -> None:
+        seen.append((resp.request.method or "", resp.status_code))
+
+    requests_mock.post("https://mocked.example/docs/", json={"id": 1})
+    doc = MockedDoc.create(
+        title="new", request_options={"hooks": {"response": [record]}}
+    )
+    requests_mock.patch(
+        DOC_URL, status_code=307, headers={"Location": "https://evil.example/"}
+    )
+    doc.title = "next"
+
+    with pytest.raises(RedirectError):
+        doc.save(request_options={"hooks": {"response": record}})
+
+    assert seen == [("POST", 200), ("PATCH", 307)]
+    assert doc._pending_updates == {"title": "next"}
+    assert requests_mock.call_count == 2
 
 
 @json_object

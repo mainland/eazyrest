@@ -733,6 +733,12 @@ iterator once and uses its callbacks on each request, including the POST when
 requires a string `class_url`. A missing or non-string declaration raises
 `UsageError` before the lookup reads the callbacks.
 
+Pass transport options to `save()` and `delete()` in `request_options=`. For
+example, `obj.save(request_options={"headers": {"If-Match": etag}})` sends the
+precondition with the PATCH. A write accepts query parameters in `params`,
+supplies its own body, and reads its response. Invalid options raise
+`TypeError` before the request, even when a save has nothing to send.
+
 The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
 returned 3xx raises `RedirectError`, which holds the response. Pending edits
 remain available after a refused save.
