@@ -1310,3 +1310,128 @@ def test_datetime_field_refuses_subminute_offsets(requests_mock: Any) -> None:
     with pytest.raises(FieldConversionError, match="whole minutes"):
         event.starts_at = datetime.datetime(1900, 1, 1, 12, tzinfo=tz)
     assert requests_mock.request_history == []
+
+
+@json_object
+class Shop(JSONObject):
+    """A shop with an opening time."""
+
+    class_url = "/shops/"
+    id: int
+    opens: datetime.time
+
+
+SHOP_URL = ROOT + "shops/1/"
+Shop.register_api(API(ROOT))
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("09:30", datetime.time(9, 30)),
+        ("09:30:15", datetime.time(9, 30, 15)),
+        ("09:30:15.5", datetime.time(9, 30, 15, 500000)),
+        ("09:30:15.123456", datetime.time(9, 30, 15, 123456)),
+        ("09:30Z", datetime.time(9, 30, tzinfo=datetime.UTC)),
+        (
+            "09:30:00-05:30",
+            datetime.time(
+                9,
+                30,
+                tzinfo=datetime.timezone(
+                    -datetime.timedelta(hours=5, minutes=30)
+                ),
+            ),
+        ),
+    ],
+)
+def test_time_field_reads_iso_8601(
+    value: str, expected: datetime.time
+) -> None:
+    """A time reads from ISO 8601 as documented, whatever Python reads.
+
+    ``time.fromisoformat()`` accepts different forms on different Python
+    versions, so the field checks the format itself.
+
+    Args:
+        value: ISO 8601 time.
+        expected: Time that the field reads.
+    """
+    shop = Shop(json={"id": 1, "opens": value})
+
+    assert shop.opens == expected
+    assert shop.opens.tzinfo == expected.tzinfo
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["9:30", "0930", "24:00", "09:60", "09:30:00.1234567", "09:30+24:00", ""],
+)
+def test_time_field_rejects_other_strings(value: str) -> None:
+    """A string that is not an ISO 8601 time, or is out of range, raises.
+
+    Args:
+        value: String that the field cannot read.
+    """
+    shop = Shop(json={"id": 1, "opens": value})
+
+    with pytest.raises(FieldConversionError, match=r"^Shop\.opens: "):
+        _ = shop.opens
+
+
+def test_time_field_rejects_numbers() -> None:
+    """A number is not read as seconds since midnight."""
+    shop = Shop(json={"id": 1, "opens": 3600})
+
+    with pytest.raises(FieldConversionError, match="must be strings"):
+        _ = shop.opens
+
+
+def test_time_field_writes_iso_8601(requests_mock: Any) -> None:
+    """A time is written in ISO 8601, and an offset with seconds is refused."""
+    patch = requests_mock.patch(
+        SHOP_URL, json={"id": 1, "opens": "08:15:00.000500"}
+    )
+    shop = Shop(json={"id": 1, "opens": "09:30:00"})
+    odd = datetime.timezone(datetime.timedelta(minutes=19, seconds=32))
+
+    with pytest.raises(FieldConversionError, match="whole minutes"):
+        shop.opens = datetime.time(8, tzinfo=odd)
+    shop.opens = datetime.time(8, 15, 0, 500)
+    shop.save()
+
+    assert patch.last_request.json() == {"opens": "08:15:00.000500"}
+
+
+@pytest.mark.parametrize(
+    "text", ["09:30:00+00:99", "09:30:00-00:60", "09:30+23:75"]
+)
+def test_a_time_offset_has_fewer_than_sixty_minutes(text: str) -> None:
+    """A UTC offset's minutes must be under 60.
+
+    Args:
+        text: Time with an offset out of range.
+    """
+    shop = Shop(json={"id": 1, "opens": text})
+
+    with pytest.raises(FieldConversionError, match="offset out of range"):
+        _ = shop.opens
+
+
+@pytest.mark.parametrize("text", ["09:30+24:00", "09:30+23:60", "09:30-24:00"])
+def test_a_time_with_an_offset_out_of_range_has_eazyrests_message(
+    text: str,
+) -> None:
+    """Python's own message for the offset is not the one that is raised."""
+
+    @json_object
+    class Holder(JSONObject):
+        """A model with a time."""
+
+        class_url = "/holders/"
+        id: int
+        value: datetime.time
+
+    with pytest.raises(FieldConversionError) as caught:
+        _ = Holder(json={"id": 1, "value": text}).value
+    assert str(caught.value).endswith("Time has a UTC offset out of range")

@@ -227,6 +227,11 @@ when their count is zero.
 Assigning a `datetime.timedelta` writes an ISO 8601 duration. For example,
 assigning one day and two hours sends `"P1DT2H"`.
 
+A `datetime.time` field reads ISO 8601 times such as `09:30` or
+`09:30:00.5+02:00` and writes times such as `09:30:00`. A time without an
+offset reads as a naive time. Writing an offset with seconds raises
+`FieldConversionError`.
+
 A `datetime.date` field reads and writes a calendar date in `YYYY-MM-DD` form.
 A datetime assigned to a date field raises `FieldConversionError`.
 

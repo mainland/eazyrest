@@ -2,7 +2,7 @@
 
 A conversion describes one Python type's JSON form: how to read the type
 from JSON, and how to write it. The default table holds eazyrest's
-conversions for ``date``, ``datetime``, ``timedelta``, and enums. JSON scalars
+conversions for dates, datetimes, times, timedeltas, and enums. JSON scalars
 need none.
 """
 
@@ -61,6 +61,86 @@ def _check_whole_minute_offset(
         raise ValueError(
             f"{kind} field values must have a UTC offset of whole minutes"
         )
+
+
+_TIME = re.compile(
+    r"([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.([0-9]{1,6}))?)?"
+    r"(Z|[+-][0-9]{2}:[0-9]{2})?"
+)
+"""An ISO 8601 time of day, with optional seconds, fraction, and offset."""
+
+
+def _decode_time(value: Any) -> datetime.time:
+    """Decode a JSON ISO 8601 time string.
+
+    Python's ``time.fromisoformat()`` accepts different forms on different
+    versions, so the format is checked here, and the documented forms hold on
+    every version.
+
+    Args:
+        value: ISO 8601 time, such as ``"09:30"``, ``"09:30:00.5"``, or
+            ``"09:30:00+02:00"``.
+
+    Returns:
+        Decoded ``time``. A UTC offset becomes a ``datetime.timezone``.
+
+    Raises:
+        TypeError: If ``value`` is not a string.
+        ValueError: If ``value`` is not an ISO 8601 time. The message does not
+            quote ``value``.
+    """
+    if not isinstance(value, str):
+        raise TypeError(
+            f"Time values must be strings, got {type(value).__name__}"
+        )
+    match = _TIME.fullmatch(value)
+    if match is None:
+        raise ValueError(
+            "Time is not in ISO 8601 format (HH:MM[:SS[.ffffff]][+HH:MM])"
+        )
+
+    hour, minute, second, fraction, offset = match.groups()
+    tzinfo: datetime.tzinfo | None = None
+    if offset == "Z":
+        tzinfo = datetime.UTC
+    elif offset is not None:
+        hours, minutes = int(offset[1:3]), int(offset[4:6])
+        if hours > 23 or minutes > 59:
+            raise ValueError("Time has a UTC offset out of range")
+        sign = -1 if offset[0] == "-" else 1
+        tzinfo = datetime.timezone(
+            sign * datetime.timedelta(hours=hours, minutes=minutes)
+        )
+    try:
+        return datetime.time(
+            int(hour),
+            int(minute),
+            int(second or 0),
+            int((fraction or "0").ljust(6, "0")),
+            tzinfo=tzinfo,
+        )
+    except ValueError as err:
+        # Python's message names the field, and from Python 3.14 its value.
+        raise ValueError(
+            "Time has an hour, minute, or second out of range"
+        ) from err
+
+
+def _encode_time(value: datetime.time) -> str:
+    """Encode a time as an ISO 8601 string.
+
+    Args:
+        value: Time to encode.
+
+    Returns:
+        ``value`` in ISO 8601, such as ``"09:30:00"``.
+
+    Raises:
+        ValueError: If ``value`` has a UTC offset that is not a whole number of
+            minutes, which ISO 8601 cannot write.
+    """
+    _check_whole_minute_offset(value, "Time")
+    return value.isoformat()
 
 
 def _encode_datetime(value: Any) -> Any:
@@ -282,6 +362,10 @@ def _check_member_values(name: str, values: Iterable[Any]) -> None:
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
     {
         enum.Enum: Conversion(decode=_decode_enum_value, encode=_encode_enum),
+        datetime.time: Conversion(
+            decode=lambda value, _: _decode_time(value),
+            encode=lambda value, _: _encode_time(value),
+        ),
         datetime.date: Conversion(
             decode=lambda value, _: _decode_date(value),
             encode=lambda value, _: _encode_date(value),
