@@ -965,6 +965,16 @@ todo = Todo.create(fields={"api": "v2"}, title="Write docs")
 Other keywords can accompany either mapping. Giving one name both ways raises
 `TypeError`.
 
+`get()` and `get_or_create()` trust the server to apply every lookup parameter.
+A server that ignores a parameter, as django-filter does for one that names no
+filter, returns objects whatever their value for that field. `get()` can then
+return an object that does not match, and `get_or_create()` can return one with
+`created=False` instead of creating an object. `eazyrest` does not check the
+returned objects, because it cannot know how the server matches a parameter,
+for example case-insensitively. Make sure that the API filters on each field
+you look up by. The Django REST Framework guide shows
+[a filter backend that rejects unknown parameters](drf.md#reject-unknown-filter-parameters).
+
 `get()` queries the collection, as `filter()` does, and expects exactly one
 object, so `get()` without parameters requires a collection of one object. To
 load an object by its primary key, construct it, as in `User(id=1)`. `get()`

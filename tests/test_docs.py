@@ -18,7 +18,10 @@ from eazyrest import (
     json_object,
 )
 
-GUIDE = Path(__file__).resolve().parents[1] / "docs/guide.md"
+DOCS = Path(__file__).resolve().parents[1] / "docs"
+GUIDE = DOCS / "guide.md"
+DRF = DOCS / "drf.md"
+
 _PYTHON_BLOCK_RE = re.compile(
     r"^```python\n(.*?)^```$", re.MULTILINE | re.DOTALL
 )
