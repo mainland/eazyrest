@@ -96,6 +96,163 @@ The default `collection_page()` works the same way for all three pagination
 styles because DRF exposes the next page as a URL in each case. The only
 difference is how DRF encodes that URL.
 
+## Add a base model for DRF conventions
+
+It usually helps to centralize DRF-specific behavior, such as serializer field
+conversions, hooks, or API-specific helpers, on one base class, and to register
+the API there:
+
+```python
+from eazyrest import API, JSONObject
+
+
+class DRFObject(JSONObject):
+    pass
+
+
+api = API("https://api.example.com/")
+DRFObject.register_api(api)
+```
+
+Then put model-specific logic, such as field maps or bulk-prefetch support, on
+individual subclasses.
+
+## Use absolute URLs for hyperlinked APIs
+
+DRF APIs sometimes expose full resource URLs, especially when using serializers
+such as `HyperlinkedModelSerializer`. `JSONObject.url` returns the model's
+resource URL, while `JSONObject.absolute_url` resolves that URL against the
+registered API base URL:
+
+```python
+todo = Todo(id=1)
+
+print(todo.url)
+# /todos/1/
+
+print(todo.absolute_url)
+# https://api.example.com/todos/1/
+```
+
+This uses the same URL resolution as `API.get()`, `API.post()`, and the other
+request helpers. If a model's `class_url` is already absolute, `absolute_url`
+leaves it unchanged.
+
+`HyperlinkedModelSerializer` puts each object's own URL in a JSON field named
+`url`, in place of its primary key. eazyrest identifies an object by its key,
+so add the key to the serializer's fields, as in
+`fields = ["url", "id", "name"]`. `url` is reserved for `JSONObject.url`, so
+map the field to another attribute name:
+
+```python
+@json_object(field_map={"resource_url": "url"})
+class Todo(DRFObject):
+    class_url = "/todos/"
+
+    id: int
+    resource_url: str
+```
+
+A `HyperlinkedRelatedField`, which `HyperlinkedModelSerializer` uses for every
+relation, represents a related object by its URL rather than its primary key.
+eazyrest reads a relation by key, so it does not read a URL as a related
+object. Configure the serializer to send the related object's primary key, with
+a `PrimaryKeyRelatedField` for the field, and annotate it as the related model,
+as in `owner: User`. A field that must keep the URL is annotated as `str`.
+
+## Match DRF serializer fields
+
+DRF serializer fields usually emit JSON-friendly primitives. Most of those can
+be represented directly with annotations, but a few common DRF fields benefit
+from explicit model conventions.
+
+DRF `DateTimeField` emits ISO 8601 strings by default, and `eazyrest` decodes
+and encodes them without an override, including the `Z` suffix that DRF uses
+for UTC. A string without an offset, which DRF emits when Django's `USE_TZ`
+setting is `False`, decodes to a naive `datetime`.
+
+DRF `DurationField` emits Django's duration format, such as `1 02:03:04`,
+unless it is configured to emit ISO 8601. `eazyrest` parses both formats into
+`datetime.timedelta` and encodes `timedelta` values as ISO 8601 durations,
+which DRF accepts as input. If your API requires another wire format, replace
+the `timedelta` conversion in a model's `conversions`, as the guide's
+[Custom field conversion](guide.md#custom-field-conversion) section shows.
+
+DRF `DecimalField` emits a string such as `"1.10"` by default, or a number when
+the `COERCE_DECIMAL_TO_STRING` setting is `False`. Annotate it as
+`decimal.Decimal`, which reads both and writes a string, which DRF accepts.
+Keep the default, because a number with more digits than a float holds loses
+them when the JSON is decoded. DRF `TimeField` emits ISO 8601 times, such as
+`09:30:00`, which a `datetime.time` field reads and writes.
+
+A serializer field with `write_only=True`, such as a password, appears in
+requests but never in responses. Declare it, and list it in
+`json_object(write_only=...)`, so that it can be assigned and saved like any
+other field without being kept or read back.
+
+DRF `ChoiceField` maps well to `enum.Enum` annotations, and
+`MultipleChoiceField` maps well to collection annotations such as `set[MyEnum]`
+or `list[MyEnum]`. DRF `FileField` and `ImageField` return the file's URL, so
+declare them as `str` and list them in `json_object(read_only=...)` to omit
+their returned URLs from full updates. Upload a file with `files=` on
+`create()` or `save()`, which sends a multipart request that DRF's
+`MultiPartParser` reads.
+
+## Map serializer names and relation shapes
+
+Use `field_map` when a DRF serializer's JSON field name does not match the
+Python attribute name you want on the model:
+
+```python
+@json_object(field_map={"user": "user_id"})
+class Todo(DRFObject):
+    class_url = "/todos/"
+
+    id: int
+    user: User
+    title: str
+```
+
+Related fields can be represented as primary keys, embedded objects, or
+hyperlinks depending on the serializer. Primary keys and embedded objects work
+naturally with `JSONObject` annotations. A hyperlink reads as a `str`, as the
+section on [absolute URLs](#use-absolute-urls-for-hyperlinked-apis) explains.
+
+A common serializer reads a relation nested and writes it as a primary key
+under another name:
+
+```python
+class TodoSerializer(serializers.ModelSerializer):
+    user = UserSerializer(read_only=True)
+    user_id = serializers.PrimaryKeyRelatedField(
+        source="user", queryset=User.objects.all(), write_only=True
+    )
+```
+
+Use `write_map` to send such a field under its write key. Reads, queries, and
+the object's JSON keep using `user`, and `create()`, `save()`, and eager
+assignments send the related object's primary key as `user_id`. The response's
+nested object then replaces the assigned one:
+
+```python
+@json_object(write_map={"user": "user_id"})
+class Todo(DRFObject):
+    class_url = "/todos/"
+
+    id: int
+    user: User
+    title: str
+
+
+todo.user = User(id=3)
+todo.save()  # PATCH {"user_id": 3}
+```
+
+For read-only serializer fields that you still want to read, annotate them
+normally. For server-computed values that should not be JSON-backed on the
+client, use `exclude=`. For write-only serializer fields such as passwords,
+declare them and list them in `json_object(write_only=...)`.
+
 ## Pass through filtering, search, and ordering
 
 DRF filtering backends are query-parameter based, so `eazyrest` can pass them
@@ -219,6 +376,19 @@ widget reads under another name, in the view's `extra_query_params` attribute.
 The backend was tested with Django 5.2 and 6.1, DRF 3.15 and 3.18, and
 django-filter 24.3 and 26.2, with page-number, limit-offset, and cursor
 pagination.
+
+## Match DRF write behavior
+
+Lazy field assignment and `save()` use `PATCH`, which matches DRF viewsets that
+support partial updates. `create()` uses `POST` against `class_url`, and
+`delete()` uses `DELETE` against the object URL.
+
+If a DRF endpoint does not allow partial updates, call `save(full=True)`, which
+sends a `PUT` holding every writable declared field present after an unloaded
+or partial object is loaded, encoded as an assignment would encode it. If your
+serializer has fields that are required on create but read-only afterward, pass
+them to `create()` and let normal field assignment handle later PATCHable
+fields.
 
 ## Choose a DRF pagination class
 

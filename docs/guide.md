@@ -86,7 +86,9 @@ as above.
 Use `write_map=` for a field that the API returns under one key and accepts
 under another, such as a related object returned nested under `user` and
 written as its primary key under `user_id`. Reads and the object's JSON use the
-field's key, and writes send it under the mapped key.
+field's key, and writes send it under the mapped key. The
+[Django REST Framework guide](drf.md#map-serializer-names-and-relation-shapes)
+shows an example.
 
 Use `write_only=` for a field that the API accepts in writes but never returns,
 such as a password. It can be passed to `create()` or assigned, and the next
