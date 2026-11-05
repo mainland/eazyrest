@@ -241,6 +241,14 @@ task or assigning its owner sends the owner's key under `owner_id`. The
 object's JSON and its response hook still use `owner`. A redeclared field
 inherits the separate write key unless the subclass supplies another one.
 
+Declare fields that the server supplies with `read_only=`, for example
+`@json_object(read_only={"id", "updated"})`. Read these fields from the
+response. An assignment or a creation value for one raises `AttributeError`. A
+lazy object can take its initial primary key to identify the record to load.
+Editing a read-only collection in place does not queue an update. A subclass
+inherits the policy on a redeclared field unless it supplies `read_only=`
+itself.
+
 Declare fields that the server accepts only on writes with
 `@json_object(write_only={"password"})`. Pass a value to `create()` or assign
 it on an existing object. Lazy assignments wait for `save()`. Eager assignments

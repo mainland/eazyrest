@@ -1389,6 +1389,7 @@ def json_object(
     exclude: AbstractSet[str] = frozenset(),
     write_only: AbstractSet[str] | None = None,
     write_map: Mapping[str, str] | None = None,
+    read_only: AbstractSet[str] | None = None,
 ) -> type[T]: ...
 
 
@@ -1402,6 +1403,7 @@ def json_object(
     exclude: AbstractSet[str] = frozenset(),
     write_only: AbstractSet[str] | None = None,
     write_map: Mapping[str, str] | None = None,
+    read_only: AbstractSet[str] | None = None,
 ) -> Callable[[type[T]], type[T]]: ...
 
 
@@ -1414,6 +1416,7 @@ def json_object(
     exclude: AbstractSet[str] = frozenset(),
     write_only: AbstractSet[str] | None = None,
     write_map: Mapping[str, str] | None = None,
+    read_only: AbstractSet[str] | None = None,
 ) -> type[T] | Callable[[type[T]], type[T]]:
     """Decorate a ``JSONObject`` subclass to wire typed JSON fields.
 
@@ -1426,6 +1429,8 @@ def json_object(
         pk: Name of the primary-key field in the class.
         field_map: Optional mapping from Python attribute name to JSON key.
         exclude: Set of annotated attribute names to ignore.
+        read_only: Fields supplied by the server. An initial primary key can
+            still identify a lazy object.
         write_map: Names to use in POST and PATCH bodies for declared fields.
             Stored JSON and response hooks use their read keys.
         write_only: Fields accepted on writes and hidden on reads. An omitted
@@ -1455,6 +1460,7 @@ def json_object(
         fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
         _refuse_hidden_fields(cls, fields, declared.keys())
         hidden = set(write_only or ())
+        readonly = set(read_only or ())
         read_keys = dict(field_map)
         write_keys = dict(write_map or {})
         for field in declared:
@@ -1465,6 +1471,8 @@ def json_object(
                     write_keys.setdefault(field, inherited.write_field)
                 if write_only is None and inherited.write_only:
                     hidden.add(field)
+                if read_only is None and inherited.read_only:
+                    readonly.add(field)
         _check_options(cls, annotations, declared, pk, read_keys, exclude)
         unknown_write_mapped = sorted(set(write_keys).difference(declared))
         if unknown_write_mapped:
@@ -1479,6 +1487,15 @@ def json_object(
                 f"json_object(write_only=...) names {unknown}, which are "
                 f"not fields declared on {cls.__name__}"
             )
+
+        unknown = sorted(readonly.difference(declared))
+        if unknown:
+            raise ValueError(
+                f"json_object(read_only=...) names {unknown}, which are "
+                f"not fields declared on {cls.__name__}"
+            )
+        if readonly & hidden:
+            raise ValueError("A field cannot be both read-only and write-only")
 
         reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
         inherited_key = getattr(cls, "_pk", None)
@@ -1510,6 +1527,7 @@ def json_object(
                 field,
                 is_primary_key=field == pk_field,
                 write_only=field in hidden,
+                read_only=field in readonly,
                 write_field=write_field,
             )
             prop._check_declaration()
@@ -1694,6 +1712,7 @@ class JSONProperty:
         write_only: bool = False,
         *,
         write_field: str,
+        read_only: bool = False,
     ):
         """Initialize a property descriptor.
 
@@ -1704,12 +1723,14 @@ class JSONProperty:
             is_primary_key: Whether this property stores the primary key.
             write_only: Whether the field can only be written.
             write_field: JSON key for this field in a write request.
+            read_only: Whether the field can only be read.
         """
         self.cls = cls
         self.field = field
         self.json_field = json_field
         self.is_primary_key = is_primary_key
         self.write_only = write_only
+        self.read_only = read_only
         self.write_field = write_field
 
         # If this property is a primary key, then we store a reference to it in
@@ -1840,7 +1861,7 @@ class JSONProperty:
                 try:
                     with _converting(type(obj), self.field):
                         value = obj.from_json(raw, ty)
-                        if not isinstance(
+                        if not self.read_only and not isinstance(
                             value, (*_UNCHANGEABLE_VALUES, JSONObject)
                         ):
                             # Compare encodings so that alternate spellings
@@ -1870,7 +1891,11 @@ class JSONProperty:
         self._apply_assignment(obj, value, self._encode_value(obj, value))
 
     def _encode_value(self, obj: JSONObject, value: Any) -> Any:
-        """Resolve the field before encoding an assignment or a cached edit."""
+        """Check the write policy and encode a value for the field."""
+        if self.read_only:
+            raise AttributeError(
+                f"{type(obj).__name__}.{self.field} is read-only"
+            )
         ty = self.ty
         with _converting(type(obj), self.field):
             return obj.to_json(value, ty)
