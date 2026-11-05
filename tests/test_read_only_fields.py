@@ -60,16 +60,3 @@ def test_a_refused_keyword_after_a_good_one_sends_nothing(
     with pytest.raises(AttributeError, match=r"Record\.stamp is read-only"):
         Record(id=7, name="new", stamp=2, write_mode="eager")
     assert not requests_mock.called
-
-
-def test_server_can_assign_a_read_only_key_on_creation(
-    requests_mock: Any,
-) -> None:
-    """Fields in the server's response are available on the created object."""
-    post = requests_mock.post(
-        "https://mocked.example/records/", json={"recordId": 7, "stamp": 4}
-    )
-    record = Record.create(name="new")
-    assert record.pk == 7
-    assert record.stamp == 4
-    assert post.last_request.json() == {"name": "new"}

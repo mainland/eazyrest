@@ -7984,6 +7984,12 @@ class JSONObject:
     ) -> Self:
         """Fetch exactly one object matching query parameters.
 
+        The server must apply every query parameter. If it ignores one, as
+        django-filter does for a parameter that names no filter, this method
+        can return an object that does not match it. The returned object is not
+        checked against the parameters, because the server decides how they
+        match, for example case-insensitively.
+
         Args:
             prefetch: Optional related field name or field names to bulk-load
                 explicitly. Prefetched related objects may be shared by
