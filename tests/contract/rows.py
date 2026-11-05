@@ -68,6 +68,8 @@ class World:
     def __init__(self, mocker: Any) -> None:
         self.mocker = mocker
         mocker.patch(requests_mock.ANY, json={})
+        mocker.put(requests_mock.ANY, json={})
+        mocker.post(requests_mock.ANY, json={"id": 1})
 
     @property
     def count(self) -> int:
@@ -123,11 +125,17 @@ def assigned_owner_update(value: Any, world: World) -> Any:
 def a_key_or_object_of_the_model_is_sent_as_its_key(world: World) -> None:
     for value in (8, User(id=8), Admin(id=8)):
         assert assigned_owner_update(value, world) == {"owner": 8}
+        assert world.body(lambda: Post.create(owner=value), "POST") == {
+            "owner": 8
+        }
 
 
 @row(OWNER)
 def none_is_sent_as_null(world: World) -> None:
     assert assigned_owner_update(None, world) == {"owner": None}
+    assert world.body(lambda: Post.create(owner=None), "POST") == {
+        "owner": None
+    }
 
 
 @row(OWNER)
@@ -397,3 +405,24 @@ def an_object_rebuilt_from_the_json_keeps_the_api_given(world: World) -> None:
     assert rebuilt.api is api
     assert rebuilt.owner is not None
     assert rebuilt.owner.api is api
+
+
+@row("creation")
+def a_related_object_is_posted_as_its_key(world: World) -> None:
+    assert world.body(lambda: Post.create(tag=Tag(slug="a")), "POST") == {
+        "tag": "a"
+    }
+    assert world.body(lambda: Post.create(tag="a"), "POST") == {"tag": "a"}
+
+
+@row("creation")
+def related_objects_are_posted_as_keys(world: World) -> None:
+    body = world.body(lambda: PPost.create(members=[PUser(id=7)]), "POST")
+    assert body == {"members": [7]}
+
+
+@row(OWNER)
+def a_full_save_sends_an_embedded_owner_as_its_key(world: World) -> None:
+    obj = post(owner={"ID": 7})
+    body = world.body(lambda: obj.save(full=True), "PUT")
+    assert body["owner"] == 7

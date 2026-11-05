@@ -43,6 +43,11 @@ def _save(note: Note, options: dict[str, Any]) -> None:
     note.save(request_options=options)
 
 
+def _full_save(note: Note, options: dict[str, Any]) -> None:
+    """Replace the note with its current fields."""
+    note.save(full=True, request_options=options)
+
+
 def _delete(note: Note, options: dict[str, Any]) -> None:
     """Delete the note."""
     note.delete(request_options=options)
@@ -50,6 +55,7 @@ def _delete(note: Note, options: dict[str, Any]) -> None:
 
 WRITES: dict[str, tuple[str, Callable[[Note, dict[str, Any]], None]]] = {
     "save": ("PATCH", _save),
+    "full": ("PUT", _full_save),
     "delete": ("DELETE", _delete),
 }
 

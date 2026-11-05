@@ -223,6 +223,13 @@ server's JSON. Changing a key in that mapping has no effect on the object. Its
 values still belong to the object. To edit a nested value, change it through
 the field and call `save()`.
 
+Use `obj.save(full=True)` for an endpoint that replaces the record with a PUT.
+It loads an unloaded or partial record first, then sends every writable
+declared field present, even if nothing changed. It includes pending write-only
+fields and sends a related object under its write key as its identifier.
+Read-only fields and undeclared response members stay out of the request. The
+usual write options and response hook also apply to PUT.
+
 A successful PATCH keeps the fields it sent and applies the members of the
 response over them. A response with no body, including `204 No Content`,
 confirms the sent values. Other fields keep their values until the server
@@ -234,6 +241,40 @@ method argument. A name in the mapping goes to the server even when it is
 `prefetch`, `defaults`, or `url`. A positional URL still selects the endpoint
 for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
 can accompany either mapping. Giving one name both ways raises `TypeError`.
+
+Use `write_map=` when the server accepts a field under a different key from the
+one it returns. For example, with `write_map={"owner": "owner_id"}`, creating a
+task or assigning its owner sends the owner's key under `owner_id`. The
+object's JSON and its response hook still use `owner`. A redeclared field
+inherits the separate write key unless the subclass supplies another one.
+
+Declare fields that the server supplies with `read_only=`, for example
+`@json_object(read_only={"id", "updated"})`. Read these fields from the
+response. An assignment or a creation value for one raises `AttributeError`. A
+lazy object can take its initial primary key to identify the record to load.
+Editing a read-only collection in place does not queue an update. A subclass
+inherits the policy on a redeclared field unless it supplies `read_only=`
+itself.
+
+Declare fields that the server accepts only on writes with
+`@json_object(write_only={"password"})`. Pass a value to `create()` or assign
+it on an existing object. Lazy assignments wait for `save()`. Eager assignments
+send a PATCH at once. Neither assignment needs to load the detail record.
+Reading the field raises `AttributeError`. The object omits the field from its
+JSON even if the server echoes it in a response. A pushed update that names the
+field clears its pending value.
+
+Creation encodes declared fields with the same conversion used by assignment.
+Pass them by their Python names. The POST uses their write keys. For example,
+creating a task with `owner=user` sends the related user's key. An extra key
+and its JSON value pass through to the POST. Two names that map to the same
+JSON key raise `TypeError` before the request.
+
+The name `pk` and the primary key's read and write names also supply the key on
+creation. The POST uses its write name, and the returned object keeps it under
+its read name. Give the key once. A Python field name takes precedence. If a
+wire name identifies the primary key and another field, use their Python names
+instead.
 
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of

@@ -118,7 +118,7 @@ def test_a_plain_member_is_read_before_an_enums_rule(
     assert type(read) is type(expected)
 
 
-def test_a_plain_member_that_is_assigned_is_read_and_patched() -> None:
+def test_a_plain_member_that_is_assigned_is_read_and_saved() -> None:
     """The member survives an assignment, a read, and a patch."""
     with requests_mock.Mocker() as mocker:
         mocker.get(
@@ -139,6 +139,13 @@ def test_a_plain_member_that_is_assigned_is_read_and_patched() -> None:
         assert other.status == "archived"
         other.save()
         assert mocker.last_request.json() == {"status": "archived"}
+        put = mocker.put(BASE + "tickets/2/", status_code=204)
+        other.save(full=True)
+        assert put.last_request.json() == {
+            "id": 2,
+            "title": "t",
+            "status": "archived",
+        }
 
 
 @pytest.mark.parametrize(
