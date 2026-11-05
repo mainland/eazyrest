@@ -18,7 +18,7 @@ import pytest
 import requests_mock
 
 from eazyrest import API, JSONObject, json_object
-from eazyrest.eazyrest import _copy_json
+from eazyrest._models import _copy_json
 
 BASE = "https://merge-copies.example/"
 api = API(BASE)

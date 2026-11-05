@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from eazyrest import FieldConversionError, JSONObject, json_object
-from eazyrest.eazyrest import _at_position
+from eazyrest._models import _at_position
 
 
 @json_object
