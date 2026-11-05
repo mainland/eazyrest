@@ -10,6 +10,8 @@ client for subsequent requests. Collection hooks receive that client as `api=`.
 Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
+- Declare fields accepted only on writes with `json_object(write_only=...)`.
+  They can be created or assigned and stay out of the object's JSON.
 - `create()` maps declared fields to their JSON keys and encodes their Python
   values. Extra names still send their supplied JSON values.
 - `with obj.write_options(headers=h):` applies the headers to eager

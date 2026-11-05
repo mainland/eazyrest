@@ -235,6 +235,14 @@ method argument. A name in the mapping goes to the server even when it is
 for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
 can accompany either mapping. Giving one name both ways raises `TypeError`.
 
+Declare fields that the server accepts only on writes with
+`@json_object(write_only={"password"})`. Pass a value to `create()` or assign
+it on an existing object. Lazy assignments wait for `save()`. Eager assignments
+send a PATCH at once. Neither assignment needs to load the detail record.
+Reading the field raises `AttributeError`. The object omits the field from its
+JSON even if the server echoes it in a response. A pushed update that names the
+field clears its pending value.
+
 Creation encodes declared fields with the same conversion used by assignment.
 Pass them by their Python names. The POST uses their mapped JSON keys. For
 example, creating a task with `owner=user` sends the related user's key. An

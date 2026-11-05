@@ -64,7 +64,7 @@ OWNER_NAMES = {1: "one", 2: "two", 3: "three"}
 """The name of each related object, which the server never changes."""
 
 
-@json_object
+@json_object(write_only={"secret"})
 class Doc(StateBase):
     """Model with scalar, list, and dict fields."""
 
@@ -73,6 +73,7 @@ class Doc(StateBase):
     id: int
     title: str
     count: int
+    secret: str
     tags: list[str]
     meta: dict[str, int]
     # A bare dict is not converted, so its value is passed through as it is.
@@ -150,6 +151,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.dirty_name: str | None = None
         self.mocker.get(URL, text=self.handle_get)
         self.mocker.patch(URL, text=self.handle_patch)
+        self.fake_secret: str | None = None
         self.response_mode = "full"
 
     def teardown(self) -> None:
@@ -213,6 +215,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
             the JSON text of the whole updated object.
         """
         body = request.json()
+        if "secret" in body:
+            self.fake_secret = body.pop("secret")
         self.fake.update(body)
         if self.response_mode == "empty":
             context.status_code = 204
@@ -233,6 +237,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
             how: Start unloaded, create with a full or key-only POST response,
                 or receive a pushed subset of the server fields.
         """
+        self.server_secret: str | None = None
+        self.pending_secret: str | None = None
         self.fake: dict[str, Any] = {
             field: data.draw(self.VALUES[field])
             for field in (*self.FIELDS, "owner")
@@ -261,13 +267,16 @@ class ObjectStateMachine(RuleBasedStateMachine):
             return
         self.caller = copy.deepcopy(self.fake)
         self.create_body = how
+        self.server_secret = "initial"
         self.mocker.post(
             "https://state.example.com/docs/", text=self.handle_post
         )
         creation_fields = dict(self.caller)
         creation_fields["days"] = python_value("days", self.caller["days"])
         creation_fields["owner"] = Owner(id=self.caller["owner"])
-        self.obj = self.MODEL.create(id=1, **creation_fields)
+        self.obj = self.MODEL.create(
+            id=1, secret=self.server_secret, **creation_fields
+        )
 
     def handle_post(self, request: Any, context: Any) -> str:
         """Store the fields sent at creation and return the chosen response.
@@ -281,6 +290,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         """
         body = request.json()
         assert body.pop("id") == 1
+        self.fake_secret = body.pop("secret")
         self.fake = body
         context.status_code = 201
         if self.create_body == "create-full":
@@ -425,10 +435,33 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.detect_in_place_changes()
         self.stored[field] = copy.deepcopy(value)
         self.pending.add(field)
+        if self.pending_secret is not None:
+            self.server_secret = self.pending_secret
         self.server.update(
             {name: copy.deepcopy(self.stored[name]) for name in self.pending}
         )
         self.pending.clear()
+        self.pending_secret = None
+
+    @rule(secret=WORDS)
+    def assign_secret(self, secret: str) -> None:
+        """A write-only assignment reaches the server on the next write."""
+        if self.obj.write_mode == "eager" and self.poisoned:
+            self.refused(lambda: setattr(self.obj, "secret", secret))
+            return
+        self.obj.secret = secret
+        self.pending_secret = secret
+        if self.obj.write_mode == "eager":
+            self.detect_in_place_changes()
+            self.server.update(
+                {
+                    name: copy.deepcopy(self.stored[name])
+                    for name in self.pending
+                }
+            )
+            self.pending.clear()
+            self.server_secret = secret
+            self.pending_secret = None
 
     @precondition(lambda self: "tags" in self.cached)
     @rule(word=WORDS)
@@ -535,10 +568,13 @@ class ObjectStateMachine(RuleBasedStateMachine):
             return
         self.obj.save()
         self.detect_in_place_changes()
+        if self.pending_secret is not None:
+            self.server_secret = self.pending_secret
         self.server.update(
             {name: copy.deepcopy(self.stored[name]) for name in self.pending}
         )
         self.pending.clear()
+        self.pending_secret = None
 
     @rule()
     def refresh(self) -> None:
@@ -547,6 +583,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.stored = copy.deepcopy(self.server)
         self.expected = copy.deepcopy(self.server)
         self.pending.clear()
+        self.pending_secret = None
         self.in_place.clear()
         self.cached.clear()
         self.poisoned = False
@@ -600,6 +637,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         """The fake server holds what the model says it holds."""
         if hasattr(self, "fake"):
             assert self.fake == self.server
+            assert self.fake_secret == self.server_secret
 
     @invariant()
     def json_matches_model(self) -> None:
@@ -607,6 +645,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         if not hasattr(self, "obj") or vars(self.obj)["_json"] is None:
             return
         state = self.obj.json
+        assert "secret" not in state
         for field in self.FIELDS:
             if field in state:
                 assert state[field] == self.stored[field]
