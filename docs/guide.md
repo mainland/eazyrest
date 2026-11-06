@@ -690,7 +690,7 @@ class Host(APIObject):
 
 `decode` reads a JSON value as the declared type, and `encode` writes a value
 of the declared type as JSON. `schema`, which is optional, is the JSON schema
-of the JSON form, for a model's `json_schema()` method, or a function of the
+of the JSON form, for [`json_schema()`](#json-schemas), or a function of the
 declared type and the mode, `"read"` or `"write"`, that returns it. Without
 one, the type's schema allows any value. Both receive the declared type, so one
 conversion can serve a family of types, as the default one for enums does. The
@@ -754,6 +754,62 @@ class TimestampObject(JSONObject):
         ),
     }
 ```
+
+## JSON schemas
+
+`json_schema()` returns a JSON schema of the objects that a class reads, or
+with `mode="write"`, of what its writes send, so a client can check its models
+against a server's OpenAPI schema:
+
+```python
+schema = Todo.json_schema()
+assert schema["properties"]["userId"] == {
+    "anyOf": [
+        {"type": "integer"},
+        {
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "integer"}},
+        },
+    ]
+}
+```
+
+The read schema's properties are the JSON keys after `field_map`, without
+write-only fields. The write schema's are the keys after `write_map`, without
+read-only fields and with write-only ones. A type with a conversion has the
+conversion's schema, so a built-in one gives its JSON form, such as a string
+with `format` `date-time` for `datetime.datetime` and an enum the values of its
+members, and a `Literal` gives its members' JSON values. A read schema also
+allows a number for `datetime.datetime` and `datetime.timedelta`, which read a
+Unix timestamp and a number of seconds, and for `decimal.Decimal`. `T | None`
+also allows `null`, and a collection is an array, whose items are unique for a
+set. A primary key has the schema of its declared type, never `null`, even when
+its annotation is optional. A relation is the related model's primary key, and
+a read also accepts the related object embedded as JSON, which must hold the
+related model's key. The definitions of a conversion's schema move into the
+schema's `$defs`, renamed with the references to them when two share a name. A
+type whose JSON form `eazyrest` does not check, such as `Any`, allows any
+value.
+
+A read schema requires the primary key's JSON name, and the key of a related
+object that a read embeds, although eazyrest also reads an object without its
+key. A write schema requires nothing, because the server may assign the key. No
+other field is required, and every field reads `null` as `None`, but the schema
+allows `null` only where the annotation does, so that it describes the declared
+types, as a server's schema does. It allows properties that the class does not
+declare, which a server may send. Validating a payload with the schema is
+therefore not the same as reading it.
+
+A field that is a `TypedDict`, a `NamedTuple`, a dataclass, a mapping, a
+fixed-length tuple, or a union has no schema yet, and `json_schema()` raises
+`FieldConversionError` for its model.
+
+The schema is in the JSON Schema 2020-12 dialect, which its `$schema` names.
+OpenAPI 3.1 uses the same dialect, but OpenAPI 3.0, which Django REST
+Framework's schema generator writes, uses an older one, which has no
+`prefixItems`, the keyword of a fixed-length tuple's items, and no `$defs`.
+Compare such a schema property by property, rather than validating with it.
 
 ## Collections
 

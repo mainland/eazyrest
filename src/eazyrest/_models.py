@@ -4417,6 +4417,30 @@ def _hoist_nested_defs(value: Any, defs: dict[str, Any]) -> Any:
     return result
 
 
+def _key_schema(cls: type[JSONObject], mode: str) -> dict[str, Any]:
+    """Return the JSON schema of a model's primary key.
+
+    A key is built from the value as given, before any field conversion, and a
+    model has no conversion of its key's type, so the schema is that of the
+    type under the default conversions.
+
+    Args:
+        cls: Model that has a key field.
+        mode: ``"read"`` or ``"write"``.
+
+    Returns:
+        The schema of the key's type, such as ``integer`` for an ``int`` key,
+        in reads and writes alike. A key is never ``null``, even if its
+        annotation is optional.
+    """
+    analyzed = cls._pk.analyzed_type
+    if isinstance(analyzed, OptionalType):
+        analyzed = analyzed.inner_type
+    if isinstance(analyzed, BaseType):
+        return _base_schema(analyzed.base_type, mode, DEFAULT_CONVERSIONS)
+    return {}
+
+
 def _json_schema_of(
     analyzed: AnalyzedType,
     mode: str,
@@ -4458,6 +4482,23 @@ def _json_schema_of(
             if _READ_AS[collection_type] in (set, frozenset):
                 schema["uniqueItems"] = True
             return schema
+        case RelatedType(model_type):
+            pk = model_type._pk
+            key = _key_schema(model_type, mode)
+            # A read also accepts the related object embedded as JSON, which
+            # names its key, as every object of the model has one.
+            if mode == "read":
+                return {
+                    "anyOf": [
+                        key,
+                        {
+                            "type": "object",
+                            "required": [pk.json_field],
+                            "properties": {pk.json_field: key},
+                        },
+                    ]
+                }
+            return key
         case BaseType(base_type):
             return _base_schema(base_type, mode, table)
     raise TypeError(f"Unsupported analyzed type {type(analyzed).__name__}")
@@ -4800,6 +4841,17 @@ class JSONProperty:
         """
         # A model without a key field has none.
         return getattr(type(obj), "_pk", None) is self
+
+    def _is_key_of_class(self, cls: type[JSONObject]) -> bool:
+        """Return whether this property is the primary key of a class.
+
+        Args:
+            cls: The class that owns this property, or a subclass.
+
+        Returns:
+            Whether this property is ``cls``'s key.
+        """
+        return getattr(cls, "_pk", None) is self
 
     def _resolve_type(self, *, include_extras: bool = True) -> Any:
         """Resolve this field, with each named type alias expanded.
@@ -7094,6 +7146,24 @@ class JSONObject:
         ``write_map``, without read-only fields and with write-only ones.
         Properties follow the declaration order, base classes first.
 
+        A built-in conversion gives its JSON form, such as a string with
+        ``format`` ``date-time`` for ``datetime.datetime``. ``T | None`` allows
+        ``null``, a collection is an array, and a relation is the related
+        model's primary key, which a read also accepts as an embedded object.
+        The definitions of a conversion's schema move into the schema's
+        ``$defs``, renamed with the references to them when two share a name. A
+        type whose JSON form eazyrest does not check, such as ``Any``, allows
+        any value.
+
+        A read schema requires the primary key's JSON name, because every
+        object that is read holds its key, and a write schema requires nothing,
+        because the server may assign the key. Both allow other properties,
+        which a server may send. A key's ``integer`` is JSON Schema's, which
+        takes ``7.0``, but the key's builder refuses a float, so a key that the
+        schema accepts as ``7.0`` still raises ``FieldConversionError``. The
+        schema is a JSON Schema 2020-12 schema, as its ``$schema`` says, which
+        differs from the dialect of OpenAPI 3.0.
+
         Args:
             mode: ``"read"`` or ``"write"``.
 
@@ -7139,8 +7209,15 @@ class JSONObject:
                     continue
                 key = descriptor.write_field
             with _converting(cls, field):
-                properties[key] = _json_schema_of(
-                    descriptor.analyzed_type, mode, defs, _table_of(cls)
+                properties[key] = (
+                    _key_schema(cls, mode)
+                    if descriptor._is_key_of_class(cls)
+                    else _json_schema_of(
+                        descriptor.analyzed_type,
+                        mode,
+                        defs,
+                        _table_of(cls),
+                    )
                 )
 
         # A conversion's schema may hold definitions of its own, also inside
@@ -7162,6 +7239,13 @@ class JSONObject:
             "properties": properties,
             "additionalProperties": True,
         }
+        key_property = getattr(cls, "_pk", None)
+        if (
+            mode == "read"
+            and key_property is not None
+            and key_property.json_field in properties
+        ):
+            schema["required"] = [key_property.json_field]
         if defs:
             schema["$defs"] = defs
         return schema

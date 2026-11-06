@@ -5771,6 +5771,105 @@ class Specimen(ModelBase):
     created: datetime.datetime
 
 
+def test_json_schema_describes_what_a_model_reads() -> None:
+    """The read schema uses read keys and omits write-only fields."""
+    owner = {
+        "anyOf": [
+            {"type": "integer"},
+            {
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"type": "integer"}},
+            },
+        ]
+    }
+
+    assert Specimen.json_schema() == {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Specimen",
+        "type": "object",
+        "properties": {
+            "id": {"type": "integer"},
+            "name": {"type": "string"},
+            "score": {"type": "number"},
+            "flag": {"type": "boolean"},
+            "when": {
+                "anyOf": [
+                    {"type": "string", "format": "date-time"},
+                    {"type": "number"},
+                ]
+            },
+            "day": {"type": "string", "format": "date"},
+            "token": {"type": "string", "format": "uuid"},
+            "length": {
+                "anyOf": [
+                    {"type": "string", "format": "duration"},
+                    {"type": "number"},
+                ]
+            },
+            "shade": {"enum": ["light", "dark"]},
+            "type": {"enum": ["a", "b"]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "labels": {
+                "type": "array",
+                "items": {"type": "string"},
+                "uniqueItems": True,
+            },
+            "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "owner": owner,
+            "created": {
+                "anyOf": [
+                    {"type": "string", "format": "date-time"},
+                    {"type": "number"},
+                ]
+            },
+        },
+        "required": ["id"],
+        "additionalProperties": True,
+    }
+
+
+def test_json_schema_describes_what_a_model_writes() -> None:
+    """The write schema uses write keys and keeps only writable fields."""
+    properties = Specimen.json_schema("write")["properties"]
+
+    assert "created" not in properties
+    assert properties["secret"] == {"type": "string"}
+    assert properties["owner_id"] == {"type": "integer"}
+    assert "owner" not in properties
+    assert list(properties)[:3] == ["id", "name", "score"]
+
+
+def test_json_schema_of_a_self_relation_has_the_models_key_schema() -> None:
+    """A relation to the model itself is written as the model's own key."""
+
+    @json_object
+    class Employee(ModelBase):
+        class_url = "/employees/"
+
+        id: int
+        manager: Employee | None
+        reports: list[Employee]
+
+    assert Employee.json_schema("write")["properties"]["manager"] == {
+        "anyOf": [{"type": "integer"}, {"type": "null"}]
+    }
+    assert Employee.json_schema("write")["properties"]["reports"] == {
+        "type": "array",
+        "items": {"type": "integer"},
+    }
+    assert Employee.json_schema()["properties"]["reports"]["items"] == {
+        "anyOf": [
+            {"type": "integer"},
+            {
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"type": "integer"}},
+            },
+        ]
+    }
+
+
 def test_json_schema_follows_declaration_order() -> None:
     """Properties follow declaration order, a redeclared field staying put."""
 
