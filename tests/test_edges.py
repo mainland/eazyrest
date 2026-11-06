@@ -9,8 +9,8 @@ that no other test reaches.
 from __future__ import annotations
 
 import datetime
-from collections.abc import Callable
-from typing import Any, Union
+from collections.abc import Callable, Mapping
+from typing import Any, ClassVar, Union
 
 import pytest
 import requests
@@ -18,6 +18,7 @@ from typing_extensions import TypedDict
 
 from eazyrest import (
     API,
+    Conversion,
     FieldConversionError,
     JSONObject,
     LimitExceeded,
@@ -300,6 +301,86 @@ def test_a_scheme_relative_uri_is_not_a_path(requests_mock: Any) -> None:
         api.get("//other.example.net/x")
 
     assert requests_mock.call_count == 0
+
+
+class Part:
+    """Value whose schema has a definition of its own."""
+
+
+class Whole:
+    """Value whose schema has two definitions, one named as a rename."""
+
+
+class DefsBase(EdgeBase):
+    """Base whose conversions' schemas define the same names."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Part: Conversion(
+            decode=lambda value, cls: value,
+            encode=lambda value, cls: value,
+            schema={
+                "$ref": "#/$defs/Item",
+                "$defs": {"Item": {"type": "integer"}},
+            },
+        ),
+        Whole: Conversion(
+            decode=lambda value, cls: value,
+            encode=lambda value, cls: value,
+            schema={
+                "type": "array",
+                "prefixItems": [
+                    {"$ref": "#/$defs/Item"},
+                    {"$ref": "#/$defs/Item_2"},
+                ],
+                "$defs": {
+                    "Item": {"type": "string"},
+                    "Item_2": {"type": "boolean"},
+                },
+            },
+        ),
+    }
+
+
+@json_object
+class Assembly(DefsBase):
+    """Model with both values."""
+
+    class_url = "/assemblies/"
+
+    id: int
+    part: Part
+    whole: Whole
+
+
+def _resolve(schema: Any, root: Any) -> Any:
+    """Follow references to a schema's definitions.
+
+    Args:
+        schema: Schema, which may be a reference.
+        root: Schema whose ``$defs`` the references name.
+
+    Returns:
+        The schema that the references lead to.
+    """
+    while isinstance(schema, dict) and "$ref" in schema:
+        schema = root["$defs"][schema["$ref"].removeprefix("#/$defs/")]
+    return schema
+
+
+@pytest.mark.parametrize("mode", ["read", "write"])
+def test_a_renamed_definition_does_not_take_a_siblings_name(mode: str) -> None:
+    """Two of a schema's own definitions never take one new name.
+
+    Args:
+        mode: Schema mode.
+    """
+    schema = Assembly.json_schema(mode)  # type: ignore[arg-type]
+    properties = schema["properties"]
+
+    assert _resolve(properties["part"], schema) == {"type": "integer"}
+    first, second = properties["whole"]["prefixItems"]
+    assert _resolve(first, schema) == {"type": "string"}
+    assert _resolve(second, schema) == {"type": "boolean"}
 
 
 def test_link_headers_page_refuses_another_origin_by_default(

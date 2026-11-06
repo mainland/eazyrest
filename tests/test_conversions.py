@@ -768,6 +768,35 @@ def test_a_discriminator_mapping_keeps_a_bare_definition_name() -> None:
     )
 
 
+def test_definitions_that_refer_to_renamed_ones_are_renamed() -> None:
+    """A definition whose dependency is renamed is renamed too.
+
+    Two conversions each define ``Tree``, which refers to a ``Leaf`` of their
+    own. Renaming one ``Leaf`` changes its ``Tree``, which then collides in
+    turn, so both of the second conversion's definitions are renamed.
+    """
+
+    def tree(leaf: str) -> dict[str, Any]:
+        return {
+            "$ref": "#/$defs/Tree",
+            "$defs": {
+                "Tree": {
+                    "type": "object",
+                    "properties": {"leaf": {"$ref": "#/$defs/Leaf"}},
+                },
+                "Leaf": {"type": leaf},
+            },
+        }
+
+    model = _codes_model(tree("integer"), tree("string"))
+
+    validator = jsonschema.Draft202012Validator(model.json_schema())
+
+    assert validator.is_valid({"a": {"leaf": 1}, "b": {"leaf": "x"}})
+    assert not validator.is_valid({"a": {"leaf": "x"}, "b": {"leaf": "x"}})
+    assert not validator.is_valid({"a": {"leaf": 1}, "b": {"leaf": 1}})
+
+
 def test_encode_json_converts_by_a_models_table() -> None:
     """``encode_json(model=)`` writes a value as that model's fields do."""
     address = ipaddress.IPv4Address("10.0.0.9")

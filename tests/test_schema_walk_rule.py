@@ -296,6 +296,58 @@ def test_a_definition_named_like_a_keyword_is_a_definition(make: Any) -> None:
 
 
 @pytest.mark.parametrize("make", MAKERS, ids=lambda f: f.__name__)
+def test_encoded_pointer_paths_follow_renamed_definitions(make: Any) -> None:
+    """Keep URI escapes and JSON Pointer token escapes separate."""
+    name = "Part/a%2Fb"
+    property_name = "x/y%value"
+    reference = "#/$defs/Part~1a%252Fb%2Fproperties%2Fx~1y%25value"
+
+    def definition(kind: str) -> dict[str, Any]:
+        return {"properties": {property_name: {"type": kind}}}
+
+    def fragment(kind: str) -> dict[str, Any]:
+        return {
+            "$defs": {name: definition(kind)},
+            "$ref": reference,
+            "discriminator": {
+                "propertyName": "kind",
+                "mapping": {"x": reference},
+            },
+        }
+
+    integer_schema = fragment("integer")
+    string_schema = fragment("string")
+    for source, valid, invalid in (
+        (integer_schema, 17, "no"),
+        (string_schema, "yes", 17),
+    ):
+        validator = Draft202012Validator(source)
+        assert validator.is_valid(valid)
+        assert not validator.is_valid(invalid)
+
+    @json_object
+    class Holder(JSONObject):
+        conversions = {  # noqa: RUF012
+            Thing: make(integer_schema),
+            Kennel: make(string_schema),
+        }
+        id: int
+        thing: Thing
+        kennel: Kennel
+
+    schema = Holder.json_schema()
+    assert set(schema["$defs"]) == {name, f"{name}_2"}
+    for field in ("thing", "kennel"):
+        prop = schema["properties"][field]
+        assert prop["discriminator"]["mapping"]["x"] == prop["$ref"]
+
+    validator = Draft202012Validator(schema)
+    assert validator.is_valid({"id": 1, "thing": 17, "kennel": "yes"})
+    assert not validator.is_valid({"id": 1, "thing": "no", "kennel": "yes"})
+    assert not validator.is_valid({"id": 1, "thing": 17, "kennel": 17})
+
+
+@pytest.mark.parametrize("make", MAKERS, ids=lambda f: f.__name__)
 def test_encoded_definition_separator_stays_within_local_definitions(
     make: Any,
 ) -> None:
