@@ -18,6 +18,7 @@ from eazyrest import (
     Client,
     JSONObject,
     LimitExceeded,
+    Page,
     Response,
     Results,
     follow_next_links,
@@ -214,6 +215,20 @@ def test_the_bound_applies_before_prefetch_reads_ahead(
     assert not owners.called
 
 
+def test_the_default_hooks_bound_pages_and_a_page_alike(
+    requests_mock: Any,
+) -> None:
+    """A page over the bound raises for ``get_page()`` as for ``filter()``."""
+    model = _declare(None, "plain")
+    _serve(requests_mock, "plain", 3)
+    api = API(BASE)
+    api.max_items = 2
+
+    for read in (model.filter, model.all, model.get_page):
+        with pytest.raises(LimitExceeded, match="more than 2 items"):
+            list(read(api=api))
+
+
 @pytest.mark.parametrize(
     ("given", "kept"),
     [(5, 5), (0, 0), (-1, None), ("5", None), (True, None), (5.0, None)],
@@ -238,6 +253,39 @@ class TestACountThatAHookReports:
         requests_mock.get(f"{BASE}counted{given!r}/", json={"results": []})
 
         assert model.filter().count == kept
+
+    def test_a_page_in_a_payload_keeps_a_valid_count(
+        self, requests_mock: Any, given: Any, kept: int | None
+    ) -> None:
+        """The default hooks read the payload's count the same way."""
+        model = _declare(None, "payload" + repr(given))
+        requests_mock.get(
+            f"{BASE}payload{given!r}/",
+            json={"results": [], "count": given},
+        )
+
+        assert model.filter().count == kept
+        assert model.get_page().count == kept
+
+
+def test_a_page_and_results_built_by_hand_keep_any_count() -> None:
+    """The constructors keep what they are given."""
+    assert Page([], url=BASE, count=-1).count == -1
+    assert Results([], count=-1).count == -1
+
+
+@pytest.mark.parametrize("method", ["filter", "all"])
+def test_a_page_over_the_bound_is_refused_before_any_item_is_yielded(
+    requests_mock: Any, method: str
+) -> None:
+    """The default hooks read a page whole, and refuse it with its first."""
+    model = _declare(None, "firstpage")
+    _serve(requests_mock, "firstpage", 3)
+    api = API(BASE)
+    api.max_items = 2
+
+    with pytest.raises(LimitExceeded, match="more than 2 items"):
+        next(getattr(model, method)(api=api))
 
 
 def test_the_default_hooks_refuse_a_later_page_before_yielding_its_items(

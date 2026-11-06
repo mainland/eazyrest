@@ -698,7 +698,7 @@ def test_a_false_valued_hooks_mapping_supplies_its_callbacks(
 
 
 @pytest.mark.parametrize(
-    "entry", ["direct", "save", "query", "create", "write block"]
+    "entry", ["direct", "save", "query", "get_page", "create", "write block"]
 )
 @pytest.mark.parametrize(
     ("make_hooks", "expected"),
@@ -733,6 +733,8 @@ def test_response_hook_selection_uses_the_callbacks(
             item.save()
     elif entry == "query":
         list(Item.filter(request_options=options))
+    elif entry == "get_page":
+        Item.get_page(request_options=options)
     else:
         server.post(SBASE + "items/", json={"id": 1})
         Item.create(id=1, request_options=options)
@@ -838,12 +840,10 @@ def test_get_or_create_captures_hooks_after_checking_the_collection_url(
         text: str
 
         @classmethod
-        def filter(
-            cls, url: str | None = None, **kwargs: Any
-        ) -> Results[Self]:
+        def filter(cls, **kwargs: Any) -> Results[Self]:
             """Record the lookup before delegating to the model query."""
             calls.append("filter")
-            return super().filter(url, **kwargs)
+            return super().filter(**kwargs)
 
         @classmethod
         def create(cls, **kwargs: Any) -> Self:
@@ -984,6 +984,9 @@ READS: dict[str, Callable[[Any, dict[str, Any]], list[int]]] = {
     ],
     "get()": lambda api, top: [
         Item.get(id=1, api=api, request_options=top).id
+    ],
+    "get_page()": lambda api, top: [
+        i.id for i in Item.get_page(api=api, request_options=top)
     ],
     "a request of the API or a view": lambda api, top: [
         o["id"] for o in api.get(SBASE + "items/", **top).json()

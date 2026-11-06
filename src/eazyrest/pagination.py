@@ -708,6 +708,56 @@ def follow_link_headers(
     return Results(items())
 
 
+def _follow_pages(
+    api: Client,
+    first: Page[Any],
+    read_page: Callable[[Response], Page[Any]],
+) -> Results[Any]:
+    """Iterate the items of a page and of the pages that it links to.
+
+    The next page is requested only after the items of the current page have
+    been consumed. The limits, the check for a link to a page already read, and
+    the origin check are those of ``follow_next_links()``, and ``max_pages``
+    and ``max_items`` count the whole traversal. A page without a way to read
+    others ends the traversal after its items.
+
+    Args:
+        api: Client that requests the later pages.
+        first: The first page.
+        read_page: Reads a page from the response that requested it.
+
+    Returns:
+        Iterator over the items of every page, in order. Its ``count`` is the
+        first page's.
+
+    Raises:
+        PaginationError: If a next-page URL names a page already read, or has
+            another origin and the pages do not allow other origins.
+        LimitExceeded: If the pages hold more items than the API's
+            ``max_items``, or are more than its ``max_pages``.
+    """
+
+    def items() -> Iterator[Any]:
+        """Yield the items of every page.
+
+        Yields:
+            Items from every page, in order.
+        """
+        page = first
+        reader = _PageReader(api, first._forward.urls)
+        while True:
+            yield from reader.bound.admit(page.items)
+            if page._source is None or page.next_url is None:
+                return
+            # The page that holds the link says whether it may be followed to
+            # another origin.
+            page = read_page(
+                reader.read(page.next_url, page._allow_other_origins)
+            )
+
+    return Results(items(), first.count)
+
+
 class _PageSource(Generic[T]):
     """Reads the page at a URL, as the pages that it returns link to it."""
 
@@ -737,6 +787,9 @@ class Page(Generic[T]):
     URL's unless the page allows other origins, a link to a page already read
     in the same direction raises ``PaginationError``, and reading more pages
     in one direction than the API's ``max_pages`` raises ``LimitExceeded``.
+
+    A page without items is false, even when it links to another page, so
+    loop over pages with ``while page is not None``.
     """
 
     items: list[T]

@@ -1,6 +1,6 @@
 """A member that a subclass may override is read through one checked call.
 
-The five hooks and the property ``url`` are overridable. A result of the wrong
+The six hooks and the property ``url`` are overridable. A result of the wrong
 type raises an error that names the class and the member, before the library's
 own code fails on it, and the error is never an ``AttributeError``, which
 ``hasattr()`` and ``getattr()`` with a default would swallow. A response that
@@ -76,6 +76,16 @@ class ByResponse(JSONObject):
 
 
 @json_object
+class ByPage(JSONObject):
+    """A model whose page hook gives the chosen result."""
+
+    class_url = "/by-page/"
+    id: int
+
+    collection_page = classmethod(_result)
+
+
+@json_object
 class Merged(JSONObject):
     """A model whose write hook gives the chosen result."""
 
@@ -117,7 +127,7 @@ class Plain(JSONObject):
     name: str
 
 
-for model in (Member, Team, ByItems, ByResponse, Merged, Wrapped):
+for model in (Member, Team, ByItems, ByResponse, ByPage, Merged, Wrapped):
     model.register_api(api)
 Located.register_api(api)
 Plain.register_api(api)
@@ -132,6 +142,7 @@ def served() -> Iterator[requests_mock.Mocker]:
         mocker.get(BASE + "teams/", json=[{"id": 1, "lead": 7}])
         mocker.get(BASE + "by-items/", json=[{"id": 1}])
         mocker.get(BASE + "by-response/", json=[{"id": 1}])
+        mocker.get(BASE + "by-page/", json=[{"id": 1}])
         mocker.get(BASE + "wrapped/1/", json={"id": 1, "name": "a"})
         mocker.patch(BASE + "merged/1/", json={"id": 1, "name": "b"})
         yield mocker
@@ -167,6 +178,11 @@ HOOKS: dict[str, tuple[Callable[[], Any], str, type[Exception]]] = {
     "collection_items_from_response": (
         lambda: list(ByResponse.filter()),
         r"ByResponse\.collection_items_from_response\(\)",
+        TypeError,
+    ),
+    "collection_page": (
+        lambda: list(ByPage.filter()),
+        r"ByPage\.collection_page\(\)",
         TypeError,
     ),
     "merge_response": (
@@ -342,8 +358,14 @@ def create_one() -> None:
     Merged.create(name="a")
 
 
+def get_one_page() -> None:
+    """Read one page, whose items ``collection_page()`` gives."""
+    ByPage.get_page()
+
+
 # A member that two entry points read gives one error at both.
 SHARED_MEMBERS: dict[str, tuple[Callable[[], Any], Callable[[], Any]]] = {
+    "collection_page": (lambda: list(ByPage.filter()), get_one_page),
     "merge_response": (lazy_save, create_one),
 }
 

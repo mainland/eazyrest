@@ -33,6 +33,13 @@ the hook. `cls.api` continues to return the registered API.
   `ResponseShapeError`. An error response with such a body has no JSON data.
 - Collection queries raise `RedirectError` on a final 3xx status, including
   when automatic redirects were disabled.
+- `filter(url=...)` is removed, and raises `TypeError`. Override `class_url`,
+  or call the API directly.
+- Each query method refuses the options of the query methods that it does not
+  take, `api`, `prefetch`, `defaults`, `request_options`, `params`, and `url`,
+  as keyword arguments. Pass a query parameter with one of these names in
+  `params=`. `create()` reserves `api`, `fields`, `files`, and
+  `request_options` and takes field values with those names in `fields=`.
 - A raw GET with `allow_redirects=False` returns a redirect unless requests
   fails to prepare its next request with a value error. Then it raises
   `RedirectError` with the response.
@@ -214,6 +221,15 @@ the hook. `cls.api` continues to return the registered API.
   the API's `redirect_origins`, as for every request. A link to a page that was
   already read raises `PaginationError`. An override of `collection_items()`
   that only read such pages can go.
+- A class that overrides only `collection_page()` now reads `filter()` and
+  `all()` through it, as it reads `get_page()`. The default
+  `collection_items_from_response()` reads the response with
+  `collection_page()` and the pages that it links to, where `v1.0.0a5` read
+  only Django REST Framework's page shape and a list, and a class for another
+  page shape had to override `collection_items_from_response()` too. A class
+  that overrides `collection_items()` or `collection_items_from_response()` is
+  read through it as before. A page that a hook builds with `Page(...)` and no
+  source ends `filter()` after its items.
 - A request for a next page does not go through `API.get()`, so an override of
   `get()` sees none of them. `v1.0.0a5` sent a next-page request through
   `get()`, so a subclass could count it, rewrite its URL, or add a credential

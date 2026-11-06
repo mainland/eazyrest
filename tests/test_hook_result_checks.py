@@ -73,6 +73,16 @@ class ByResponse(JSONObject):
 
 
 @json_object
+class ByPage(JSONObject):
+    """A model whose page hook gives the chosen result."""
+
+    class_url = "/by-page/"
+    id: int
+
+    collection_page = classmethod(_result)
+
+
+@json_object
 class Merged(JSONObject):
     """A model whose write hook gives the chosen result."""
 
@@ -94,7 +104,7 @@ class Wrapped(JSONObject):
     object_json = classmethod(_result)
 
 
-for model in (Member, Team, ByItems, ByResponse, Merged, Wrapped):
+for model in (Member, Team, ByItems, ByResponse, ByPage, Merged, Wrapped):
     model.register_api(api)
 
 WRONG: dict[str, Callable[[], Any]] = {
@@ -113,6 +123,7 @@ def mocked() -> Iterator[requests_mock.Mocker]:
         mocker.get(BASE + "teams/", json=[{"id": 1, "lead": 7}])
         mocker.get(BASE + "by-items/", json=[{"id": 1}])
         mocker.get(BASE + "by-response/", json=[{"id": 1}])
+        mocker.get(BASE + "by-page/", json=[{"id": 1}])
         mocker.get(BASE + "wrapped/1/", json={"id": 1, "name": "a"})
         mocker.patch(BASE + "merged/1/", json={"id": 1, "name": "b"})
         mocker.post(BASE + "merged/", json={"id": 1, "name": "b"})
@@ -129,8 +140,11 @@ def choose(result: Any) -> None:
 @pytest.mark.parametrize("wrong", sorted(WRONG))
 @pytest.mark.parametrize(
     "query",
-    [lambda: list(Team.filter(prefetch="lead"))],
-    ids=["filter"],
+    [
+        lambda: list(Team.filter(prefetch="lead")),
+        lambda: Team.get_page(prefetch="lead"),
+    ],
+    ids=["filter", "get_page"],
 )
 def test_a_bulk_lookup_must_return_a_mapping(
     query: Callable[[], Any], wrong: str
@@ -173,6 +187,14 @@ def test_a_collection_hook_may_return_a_list_or_a_generator(
     """Any iterable of JSON objects is a collection."""
     choose(WRONG[make]())
     assert query() == [1]
+
+
+@pytest.mark.parametrize("wrong", sorted(WRONG))
+def test_a_page_hook_must_return_a_page(wrong: str) -> None:
+    """A list, a generator, or ``None`` from the page hook is refused."""
+    choose(WRONG[wrong]())
+    with pytest.raises(TypeError, match=r"ByPage\.collection_page\(\) must"):
+        list(ByPage.filter())
 
 
 @pytest.mark.parametrize("wrong", sorted(WRONG))
