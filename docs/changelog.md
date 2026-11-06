@@ -10,12 +10,14 @@ client for subsequent requests. Collection hooks receive that client as `api=`.
 Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
+- Pass `files=` to `save()` for a multipart PATCH or PUT. A pending file upload
+  sends a request even when no field has changed.
 - Pass `files=` to `create()` for a multipart POST. To send an ordinary field
   named `files`, pass it in `fields=`. An upload that names the primary key or
   repeats a form field raises `TypeError` before the POST.
-- The `files=` argument to `create()` and the `json=` argument to the
-  constructor and `update_from_json()` require mappings with string keys. The
-  constructor now rejects a list of pairs.
+- The `files=` argument to `create()` and `save()` and the `json=` argument to
+  the constructor and `update_from_json()` require mappings with string keys.
+  The constructor now rejects a list of pairs.
 - Creation accepts the primary key as `pk` or under its read or write name.
 - Use `save(full=True)` to replace a record with PUT, including pending changes
   and the other writable fields.

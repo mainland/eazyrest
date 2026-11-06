@@ -2669,10 +2669,16 @@ class JSONObject:
             and type(self).create_related is JSONObject.create_related
         )
 
-    def _patch_fields(self, changes: dict[str, Any], **options: Any) -> None:
+    def _patch_fields(
+        self,
+        changes: dict[str, Any],
+        *,
+        files: Mapping[str, Any] | None = None,
+        **options: Any,
+    ) -> None:
         """Replace the local state after a successful update."""
         resp = self._request_api().patch(
-            self.url, json=self._to_wire(changes), **options
+            self.url, **self._write_body(changes, files), **options
         )
         self._apply_write_response(resp, changes)
 
@@ -2750,6 +2756,7 @@ class JSONObject:
         self,
         *,
         full: bool = False,
+        files: Mapping[str, Any] | None = None,
         request_options: Mapping[str, Any] | None = None,
     ) -> None:
         """Send pending changes in a PATCH, or replace the record with a PUT.
@@ -2758,19 +2765,24 @@ class JSONObject:
             full: Send every present writable field and any pending write-only
                 fields, even when nothing changed. A replacement first loads
                 the detail record if the object's JSON is unloaded or partial.
+            files: Named files to upload alongside the fields. An upload sends
+                a request even when there are no pending field changes.
             request_options: Transport options for the write. The model
                 supplies the request body and consumes the response.
         """
+        _check_files(files)
         options = self._write_request_options(request_options)
         self._queue_in_place_changes()
         if full:
             payload = self._full_payload()
             resp = self._request_api().put(
-                self.url, json=self._to_wire(payload), **options
+                self.url, **self._write_body(payload, files), **options
             )
             self._apply_write_response(resp, payload)
-        elif self._pending_updates:
-            self._patch_fields(dict(self._pending_updates), **options)
+        elif self._pending_updates or files:
+            self._patch_fields(
+                dict(self._pending_updates), files=files, **options
+            )
 
     def _full_payload(self) -> dict[str, Any]:
         """Encode writable fields of the complete object for a PUT."""

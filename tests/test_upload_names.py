@@ -57,17 +57,37 @@ def test_create_refuses_an_upload_that_names_the_key(call: Any) -> None:
         assert mocker.call_count == 0
 
 
+@pytest.mark.parametrize("name", ["id", "pk", "docId"])
+def test_save_refuses_an_upload_that_names_the_key(name: str) -> None:
+    """A save sends nothing when an upload names the key."""
+    obj = Renamed(id=1)
+    with requests_mock.Mocker() as mocker:
+        with pytest.raises(TypeError, match="primary key"):
+            obj.save(files={name: FILE})
+        assert mocker.call_count == 0
+
+
 def test_an_upload_under_a_field_that_the_form_has_is_refused() -> None:
-    """Two values for one form field are refused before creation."""
+    """Two values for one form field are not sent."""
     with requests_mock.Mocker() as mocker:
         with pytest.raises(TypeError, match="already writes"):
             Renamed.create(id=1, name="a", files={"name": FILE})
         assert mocker.call_count == 0
+        obj = Renamed(json={"docId": 1, "name": "a"})
+        obj.name = "b"
+        with pytest.raises(TypeError, match="already writes"):
+            obj.save(files={"title": FILE})
+        assert mocker.call_count == 0
 
 
 def test_an_upload_under_another_name_is_sent() -> None:
-    """A file named by a model field uses its write key."""
+    """An upload that names no key and no form field is sent as before."""
     with requests_mock.Mocker() as mocker:
-        mocker.post("https://upload.example/renamed/", json={"docId": 1})
+        mocker.post(
+            "https://upload.example/renamed/", json={"docId": 1, "title": "a"}
+        )
+        mocker.patch("https://upload.example/renamed/1/", json={})
         Renamed.create(id=1, files={"name": FILE})
-    assert b'name="title"' in mocker.last_request.body
+        Renamed(id=1).save(files={"attachment": (None, "x")})
+    assert b'name="title"' in mocker.request_history[0].body
+    assert b'name="attachment"' in mocker.request_history[1].body

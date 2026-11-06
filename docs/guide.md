@@ -236,6 +236,11 @@ uses its write key. To supply a primary key, pass it as an ordinary field. A
 file and a field cannot use the same form name. An empty `files` mapping sends
 a JSON body.
 
+Pass `files=` to `save()` to send an upload even when no fields have changed.
+Pending fields and the upload travel in one PATCH. With `full=True`, the PUT
+includes the other writable fields. Declare a server-supplied file URL
+read-only to omit the stored URL while sending a replacement file.
+
 Use `obj.save(full=True)` for an endpoint that replaces the record with a PUT.
 It loads an unloaded or partial record first, then sends every writable
 declared field present, even if nothing changed. It includes pending write-only

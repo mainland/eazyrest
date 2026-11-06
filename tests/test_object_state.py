@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import copy
 import datetime
+import email
+import email.message
 import json
 import re
 from collections.abc import Callable
@@ -126,6 +128,59 @@ def python_value(field: str, value: Any) -> Any:
     return copy.deepcopy(value)
 
 
+FORM_INTEGERS = frozenset({"id", "count", "owner_id"})
+"""Form fields whose text the server reads as an integer."""
+
+FORM_LISTS = frozenset({"tags", "days"})
+"""Form fields that the server reads as a list of their repeated values."""
+
+
+def sent_fields(request: Any) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Return the fields and files of a write, as the server reads them.
+
+    A JSON body's members are its fields. A multipart body's form fields
+    are text, which the server reads back by each field's type, as Django
+    REST Framework's serializers do: a repeated field is a list, and the
+    key, count, and owner are integers.
+
+    Args:
+        request: Request that the mock received.
+
+    Returns:
+        The write's fields, and the content of each uploaded file by name.
+    """
+    content_type = request.headers.get("Content-Type", "")
+    if not content_type.startswith("multipart/form-data"):
+        return request.json(), {}
+
+    message = email.message_from_bytes(
+        b"Content-Type: " + content_type.encode() + b"\r\n\r\n" + request.body
+    )
+    payload = message.get_payload()
+    assert isinstance(payload, list)
+    text: dict[str, list[str]] = {}
+    files: dict[str, bytes] = {}
+    for part in payload:
+        assert isinstance(part, email.message.Message)
+        name = str(part.get_param("name", header="content-disposition"))
+        content = part.get_payload(decode=True)
+        assert isinstance(content, bytes)
+        if part.get_filename() is not None:
+            files[name] = content
+        else:
+            text.setdefault(name, []).append(content.decode())
+
+    fields: dict[str, Any] = {}
+    for name, values in text.items():
+        if name in FORM_LISTS:
+            fields[name] = values
+        elif name in FORM_INTEGERS:
+            fields[name] = int(values[-1])
+        else:
+            fields[name] = values[-1]
+    return fields, files
+
+
 class ObjectStateMachine(RuleBasedStateMachine):
     """Compare one object's behavior with a model of its state.
 
@@ -152,6 +207,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.mocker.get(URL, text=self.handle_get)
         self.mocker.patch(URL, text=self.handle_patch)
         self.mocker.put(URL, text=self.handle_put)
+        self.uploads: dict[str, bytes] = {}
         self.fake_secret: str | None = None
         self.response_mode = "full"
 
@@ -205,8 +261,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
         """Apply a PATCH and answer it as ``response_mode`` says.
 
         Args:
-            request: Request that the mock received, whose JSON body holds the
-                changed fields.
+            request: Request that the mock received, whose JSON or multipart
+                body holds the changed fields.
             context: Mock response context. Its status code becomes 204 when
                 ``response_mode`` is ``"empty"``.
 
@@ -215,7 +271,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
             text of the request body when it is ``"partial"``, and otherwise
             the JSON text of the whole updated object.
         """
-        body = request.json()
+        body, files = sent_fields(request)
+        self.uploads.update(files)
         assert "owner" not in body
         if "owner_id" in body:
             body["owner"] = body.pop("owner_id")
@@ -527,6 +584,48 @@ class ObjectStateMachine(RuleBasedStateMachine):
         for items in self.caller["extra"].values():
             items.append(98)
 
+    def form_ready(self) -> bool:
+        """Return whether every pending value can be sent as a form field.
+
+        A form field holds text, and a list as repeated fields, so a mapping
+        and an empty list cannot be sent.
+
+        Returns:
+            Whether a multipart write can hold every pending update.
+        """
+        values = [self.stored[name] for name in self.pending]
+        return not any(
+            isinstance(value, dict) or value == [] for value in values
+        )
+
+    @rule(content=st.binary(max_size=8))
+    def save_with_file(self, content: bytes) -> None:
+        """Save with a file, which sends the changes as form fields.
+
+        The save detects in-place changes first, as every save does, and
+        raises ``TypeError`` before sending anything if a pending value
+        cannot be a form field. The changes then stay pending.
+
+        Args:
+            content: Content of the uploaded file.
+        """
+        upload = {"upload": ("upload.bin", content)}
+        if self.poisoned:
+            self.refused(lambda: self.obj.save(files=upload))
+            return
+
+        before = len(self.mocker.request_history)
+        self.detect_in_place_changes()
+        if not self.form_ready():
+            with pytest.raises(TypeError, match="form field"):
+                self.obj.save(files=upload)
+            assert len(self.mocker.request_history) == before
+            return
+
+        self.obj.save(files=upload)
+        assert self.uploads.pop("upload") == content
+        self.record_saved_fields()
+
     def refused(self, step: Callable[[], object]) -> None:
         """Check that a step fails on the poisoned days and sends nothing.
 
@@ -592,6 +691,10 @@ class ObjectStateMachine(RuleBasedStateMachine):
             return
         self.obj.save()
         self.detect_in_place_changes()
+        self.record_saved_fields()
+
+    def record_saved_fields(self) -> None:
+        """Apply a successful partial write to the expected server state."""
         if self.pending_secret is not None:
             self.server_secret = self.pending_secret
         self.server.update(

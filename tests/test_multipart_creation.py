@@ -1,4 +1,4 @@
-"""Multipart creation sends the model's fields and named files together."""
+"""Multipart model writes send fields and named files together."""
 
 from __future__ import annotations
 
@@ -108,3 +108,61 @@ def test_unrepresentable_form_fields_send_no_request(
     with pytest.raises(TypeError, match="form field"):
         Photo.create(extra=value, files={"image": b"x"})
     assert requests_mock.call_count == 0
+
+
+def test_save_uploads_files_without_other_changes(requests_mock: Any) -> None:
+    """``save(files=...)`` uploads even when no field changed."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/photos/1/",
+        json={**PHOTO_JSON, "image": "https://cdn.example.com/2.png"},
+    )
+    photo = Photo(json=PHOTO_JSON)
+
+    photo.save(files={"image": ("b.png", b"PNG2")})
+
+    assert _form(patch.last_request) == {"image": [("b.png", b"PNG2")]}
+    assert photo.image == "https://cdn.example.com/2.png"
+
+
+@pytest.mark.parametrize(("field", "value"), [("meta", {"a": 1})])
+def test_values_that_a_form_cannot_hold_raise(
+    requests_mock: Any, field: str, value: Any
+) -> None:
+    """A mapping cannot be a form field, so the upload is not sent.
+
+    Args:
+        field: Field whose value a form field cannot express.
+        value: That value.
+    """
+    photo = Photo(json=PHOTO_JSON)
+    setattr(photo, field, value)
+
+    with pytest.raises(TypeError, match=f"Field {field} cannot be sent"):
+        photo.save(files={"image": ("a.png", b"PNG")})
+    with pytest.raises(TypeError, match=f"Field {field} cannot be sent"):
+        Photo.create(files={"image": ("a.png", b"PNG")}, **{field: value})
+
+    assert requests_mock.call_count == 0
+    assert photo._pending_updates == {field: value}
+
+
+def test_full_save_uploads_a_read_only_file(requests_mock: Any) -> None:
+    """A replacement sends the new file and writable fields together."""
+
+    @json_object(read_only={"id", "image"})
+    class Avatar(ModelBase):
+        class_url = "/avatars/"
+        id: int
+        name: str
+        image: str
+
+    url = "https://example.com/v1/avatars/1/"
+    put = requests_mock.put(url, json={"id": 1, "name": "new", "image": "/b"})
+    avatar = Avatar(json={"id": 1, "name": "old", "image": "/a"})
+    avatar.name = "new"
+    avatar.save(full=True, files={"image": ("b.png", b"PNG")})
+    assert _form(put.last_request) == {
+        "name": [(None, b"new")],
+        "image": [("b.png", b"PNG")],
+    }
+    assert avatar.image == "/b"
