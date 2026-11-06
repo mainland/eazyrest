@@ -199,6 +199,18 @@ def a_refused_copy_leaves_the_object_as_it_was(world: World) -> None:
     assert original.title == "changed"
 
 
+@row(EQ)
+def an_object_rebuilt_from_the_json_keeps_the_api_given(
+    world: World,
+) -> None:
+    api = API("https://given.example/")
+    original = Post(json=post().json, api=api)
+    rebuilt = Post(json=original.json, api=api)
+    assert rebuilt.api is api
+    assert rebuilt.owner is not None
+    assert rebuilt.owner.api is api
+
+
 @row("assigning-a-relation")
 def a_refused_assignment_to_an_unloaded_object_sends_nothing(
     world: World,
