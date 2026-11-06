@@ -51,6 +51,9 @@ WRITES: dict[str, Call] = {
     "save": lambda options: _changed().save(request_options=options),
     "delete": lambda options: _note().delete(request_options=options),
     "create": lambda options: Note.create(id=2, request_options=options),
+    "write_options": lambda options: (
+        _note().write_options(**options).__enter__()
+    ),
 }
 
 

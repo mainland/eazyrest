@@ -210,18 +210,6 @@ def test_object_write_sends_options(requests_mock: Any, method: str) -> None:
         assert sent.last_request.json() == {"text": "b"}
 
 
-@pytest.mark.parametrize("call", ["save", "delete"])
-def test_invalid_options_preserve_pending_edits(
-    requests_mock: Any, call: str
-) -> None:
-    """Refusing options leaves the change available for a corrected save."""
-    note = _changed()
-    with pytest.raises(TypeError, match="must be a mapping"):
-        getattr(note, call)(request_options=[("headers", {})])
-    assert not requests_mock.called
-    assert note._pending_updates == {"text": "b"}
-
-
 def test_save_checks_options_even_without_changes(requests_mock: Any) -> None:
     """An invalid option is refused before checking whether a PATCH is due."""
     with pytest.raises(TypeError, match="unknown"):

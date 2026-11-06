@@ -4314,6 +4314,31 @@ def test_write_options_are_restored_when_the_block_raises() -> None:
     assert dict(todo._write_options) == {}
 
 
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"json": {}}, "cannot set json"),
+        ({"stream": True}, "stream"),
+        ({"method": "PUT"}, "cannot set method"),
+    ],
+)
+def test_write_options_reject_invalid_options(
+    options: dict[str, Any], match: str
+) -> None:
+    """Options that a write cannot send raise at the ``with`` statement.
+
+    Args:
+        options: Options that a write rejects.
+        match: Pattern that the ``TypeError`` message should match.
+    """
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+
+    with pytest.raises(TypeError, match=match), todo.write_options(**options):
+        pass
+
+    assert dict(todo._write_options) == {}
+
+
 def test_save_rejects_unknown_request_option(requests_mock: Any) -> None:
     """A name that is not a request option fails before anything is sent."""
     todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})

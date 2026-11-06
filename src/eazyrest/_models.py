@@ -2558,12 +2558,20 @@ class JSONObject:
         writes of related objects do not send them.
 
         Args:
-            **options: Keyword arguments for the requests of the writes.
+            **options: Keyword arguments for the requests of the writes. They
+                cannot set the body or enable response streaming.
 
         Yields:
             This object.
+
+        Raises:
+            TypeError: If ``options`` set the body, enable streaming, name an
+                argument that is not a request option, or set ``headers`` or
+                ``hooks`` to a value that is not a mapping.
         """
-        checked = _reusable_response_hooks(options)
+        checked = _reusable_response_hooks(
+            _checked_request_options(options, "write")
+        )
         self._write_options = checked
         try:
             yield self
