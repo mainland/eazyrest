@@ -12,10 +12,11 @@ from ._errors import (
     PaginationError,
     ResponseShapeError,
     UsageError,
+    _asked_url,
 )
 from ._protocols import Client, Response
 from ._results import Results, _valid_count
-from ._urls import _base_origins, _join
+from ._urls import Source, _asked_text, _base_origins, _join
 from .api import (
     _UNPARSABLE_PAGE_URL,
     _as_api,
@@ -778,6 +779,8 @@ class Page(Generic[T]):
         self.next_url = next_url
         self.previous_url = previous_url
         self._source: _PageSource[T] | None = None
+        self._asked_url: str | None = None
+        """URL that was asked for to read the page, if it was read."""
         self._allow_other_origins = False
         self._forward = _Trail(frozenset({url}), 1)
         self._backward = _Trail(frozenset({url}), 1)
@@ -804,6 +807,7 @@ class Page(Generic[T]):
                 of their requests, may have another origin.
         """
         self._source = source
+        self._asked_url = _asked_url(resp)
         self._allow_other_origins = allow_other_origins
         self._forward = self._backward = _Trail(frozenset({resp.url}), 1)
 
@@ -822,6 +826,27 @@ class Page(Generic[T]):
             Number of items.
         """
         return len(self.items)
+
+    def __repr__(self) -> str:
+        """Return the page's URL and size.
+
+        The URL is shown as an error message shows it, since a representation
+        reaches logs in the same way. A page that was read shows what a message
+        shows of the URL that eazyrest was asked to send, which is the origin
+        of a page link, or the origin and path of the URL that the caller gave,
+        and not the URL that a redirect chose. A page that was built by hand
+        shows the origin of its ``url``.
+
+        Returns:
+            Representation of the page.
+        """
+        asked = self._asked_url
+        url = (
+            _asked_text(self.url, None, Source.SERVER)
+            if asked is None
+            else asked
+        )
+        return f"<Page url={url!r} items={len(self.items)}>"
 
     def next_page(self) -> Page[T] | None:
         """Request the next page.

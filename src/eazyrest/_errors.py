@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import requests
 
 from ._protocols import Response
-from ._urls import Source, _Origin, _read_url, _request_name, _shown
+from ._urls import Source, _asked_text, _Origin, _request_name
 
 if TYPE_CHECKING:
     from .api import _Budget
@@ -473,6 +473,20 @@ class _PageLimit:
     """Return the error to raise for a redirect outside ``origins``."""
 
 
+def _asked_url(resp: Response) -> str | None:
+    """Return the URL that eazyrest was asked to send for a response.
+
+    Args:
+        resp: Response, which an ``API`` request returned or recorded in its
+            history.
+
+    Returns:
+        What a message shows of that URL, as ``_shown()`` returns it unquoted,
+        or ``None`` if ``resp`` did not come from an ``API`` request.
+    """
+    return cast("str | None", getattr(resp, "_asked_url", None))
+
+
 def _response_name(resp: Response) -> str:
     """Return the request that a message names for a response.
 
@@ -496,8 +510,7 @@ def _response_name(resp: Response) -> str:
     if budget is not None and budget.request is not None:
         return budget.request
     return _request_name(
-        resp.request.method,
-        _shown(_read_url(resp.url), Source.SERVER, quoted=False),
+        resp.request.method, _asked_text(resp.url, None, Source.SERVER)
     )
 
 

@@ -26,6 +26,7 @@ from eazyrest import (
     follow_link_headers,
     follow_next_links,
     link_headers_page,
+    next_links_page,
 )
 from eazyrest.api import _check_final_response
 
@@ -366,6 +367,20 @@ def _caller_unpreparable(url: str) -> Callable[[Any], object]:
     return run
 
 
+def _caller_page_repr(mock: Any) -> object:
+    """Show a page that the caller's URL named.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The page.
+    """
+    mock.get(ANY, json={"results": [1]})
+    api = _api()
+    return next_links_page(api, api.get(_url("h.test", "CALLERPATH")))
+
+
 def _caller_resolution(mock: Any) -> object:
     """Resolve a URL whose host normalizes to another host.
 
@@ -440,6 +455,7 @@ CALLER_CASES = {
         unreadable=True,
         mocked=False,
     ),
+    "caller-page-repr": Case(_caller_page_repr, shows=("CALLERPATH", "?...")),
     "caller-host-that-normalizes": Case(
         _caller_resolution, hides=(HOST,), unreadable=True, mocked=False
     ),
