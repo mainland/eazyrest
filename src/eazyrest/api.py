@@ -18,11 +18,13 @@ import requests
 from requests.structures import CaseInsensitiveDict
 from urllib3.exceptions import (
     DecodeError,
+    MaxRetryError,
     ProtocolError,
     ReadTimeoutError,
     SSLError,
 )
-from urllib3.util import Timeout
+from urllib3.response import BaseHTTPResponse
+from urllib3.util import Retry, Timeout
 
 from ._errors import (
     LimitExceeded,
@@ -464,32 +466,43 @@ _READ_SIZE = 64 * 1024
 
 
 class _Budget:
-    """Keep the deadline and initiating request for one API call."""
+    """The limits of one request: its body bytes and its total time."""
 
     def __init__(
         self,
         max_bytes: int | None,
         total_timeout: float | None,
-        request: str = "The request",
         streamed: bool = False,
+        request: str | None = None,
     ) -> None:
-        """Start the deadline for the initiating request.
+        """Start the budget of a request.
 
         Args:
-            max_bytes: Greatest decoded size of the bodies held by the request.
-            total_timeout: Seconds available, or ``None`` for no deadline.
-            request: Display name for errors raised while sending the request.
-            streamed: Whether the caller reads the final response body.
+            max_bytes: Greatest decoded size of all the bodies that the request
+                keeps, those of its redirects, of the challenges that an
+                authentication handler answers, and of its final response, or
+                ``None`` for no limit.
+            total_timeout: Seconds that the request may take, including
+                redirects and reading bodies, or ``None`` for no limit.
+            streamed: Whether the caller reads the body of a successful final
+                response, so that the adapter leaves it unread.
+            request: Name of the request, as ``"GET http://host/path?..."``,
+                for the URL as the caller gave it, resolved against the base
+                URL, and shown as ``_shown()`` shows a caller's URL. An error
+                names the request by it, and never by a URL that a response
+                supplied. ``None`` if unknown.
         """
         self.max_bytes = max_bytes
+        self.request = request
         self.held = 0
+        """Bytes of the bodies that the request holds so far."""
         self.total_timeout = total_timeout
+        self.streamed = streamed
+        self.unfollowed: requests.Response | None = None
+        """Final response that is a redirect that requests does not follow."""
         self.deadline = (
             None if total_timeout is None else time.monotonic() + total_timeout
         )
-        self.request = request
-        self.streamed = streamed
-        self.unfollowed: requests.Response | None = None
 
     def remaining(self) -> float | None:
         """Return the time that remains of the request.
@@ -547,6 +560,20 @@ class _Budget:
             )
         return min(timeout, remaining)
 
+    def _name(self, resp: requests.Response) -> str:
+        """Return the method and URL that an error names for a response.
+
+        Args:
+            resp: Response being handled.
+
+        Returns:
+            The request's method and URL, as for ``request``, or, for a budget
+            without one, what ``_response_name()`` gives for ``resp``.
+        """
+        if self.request is not None:
+            return self.request
+        return _response_name(resp)
+
     def check_time(self, resp: requests.Response | None = None) -> None:
         """Raise if the request has run out of time.
 
@@ -560,15 +587,16 @@ class _Budget:
         """
         remaining = self.remaining()
         if remaining is not None and remaining <= 0:
-            where = self.request
+            where = self.request or "The request"
             if resp is not None:
                 resp.close()
+                where = self._name(resp)
             raise LimitExceeded(
                 "total_timeout",
                 f"{where} took at least {self.total_timeout} seconds",
             )
 
-    def read_body(self, resp: requests.Response) -> None:
+    def read_body(self, resp: requests.Response, held: bool = True) -> None:
         """Read a streamed response's body within the budget.
 
         The body is read into the response, so ``resp.content`` and
@@ -584,6 +612,9 @@ class _Budget:
 
         Args:
             resp: Response sent with ``stream=True``, whose body is unread.
+            held: Whether the request keeps the body, so that it counts against
+                the size limit of the bodies the request holds. A response that
+                a retry discards does not.
 
         Raises:
             LimitExceeded: If the body, with the bodies read before it, is
@@ -595,7 +626,9 @@ class _Budget:
             return
 
         allowed = (
-            None if self.max_bytes is None else self.max_bytes - self.held
+            None
+            if self.max_bytes is None
+            else self.max_bytes - (self.held if held else 0)
         )
         # A response without a body, by its status or its request, may still
         # declare the length of the entity that it describes, as a 304 does.
@@ -623,7 +656,7 @@ class _Budget:
         ):
             digits = declared.lstrip("0") or "0"
             if len(digits) > len(str(allowed)) or int(digits) > allowed:
-                self._too_large(resp)
+                self._too_large(resp, held)
 
         raw = resp.raw
         read = getattr(raw, "read1", None) or raw.read
@@ -637,7 +670,7 @@ class _Budget:
                     break
                 size += len(chunk)
                 if allowed is not None and size > allowed:
-                    self._too_large(resp)
+                    self._too_large(resp, held)
                 chunks.append(chunk)
         except (ProtocolError, DecodeError, ReadTimeoutError, SSLError) as err:
             if isinstance(err, ReadTimeoutError):
@@ -657,25 +690,28 @@ class _Budget:
             raise error_type(err, request=resp.request, response=resp) from err
         self.check_time(resp)
 
-        self.held += size
+        if held:
+            self.held += size
         resp._content = b"".join(chunks)
         resp._content_consumed = True  # type: ignore[attr-defined]
         release = getattr(raw, "release_conn", None)
         if release is not None:
             release()
 
-    def _too_large(self, resp: requests.Response) -> None:
+    def _too_large(self, resp: requests.Response, held: bool) -> None:
         """Close a response whose body is too large, and raise.
 
         Args:
             resp: Response whose body exceeds the limit.
+            held: Whether the request keeps the body, so that the bodies read
+                before it count.
 
         Raises:
             LimitExceeded: Always.
         """
         resp.close()
-        where = self.request
-        if self.held:
+        where = self._name(resp)
+        if held and self.held:
             raise LimitExceeded(
                 "max_response_bytes",
                 f"The response to {where}, with the {self.held} bytes of "
@@ -688,8 +724,134 @@ class _Budget:
         )
 
 
+class _BudgetRetry(Retry):
+    """Apply the active request's budget to urllib3's internal retries."""
+
+    @classmethod
+    def wrap(cls, retry: Retry) -> Self:
+        """Copy a retry configuration without changing its policy.
+
+        Args:
+            retry: Configuration that the HTTP adapter accepted.
+
+        Returns:
+            The same settings, with budget checks around retry work.
+        """
+        return cls(
+            total=retry.total,
+            connect=retry.connect,
+            read=retry.read,
+            redirect=retry.redirect,
+            status=retry.status,
+            other=retry.other,
+            allowed_methods=retry.allowed_methods,
+            status_forcelist=retry.status_forcelist,
+            backoff_factor=retry.backoff_factor,
+            backoff_max=retry.backoff_max,
+            retry_after_max=retry.retry_after_max,
+            raise_on_redirect=retry.raise_on_redirect,
+            raise_on_status=retry.raise_on_status,
+            history=retry.history,
+            respect_retry_after_header=retry.respect_retry_after_header,
+            remove_headers_on_redirect=retry.remove_headers_on_redirect,
+            backoff_jitter=retry.backoff_jitter,
+        )
+
+    def increment(
+        self,
+        method: str | None = None,
+        url: str | None = None,
+        response: BaseHTTPResponse | None = None,
+        error: Exception | None = None,
+        _pool: Any = None,
+        _stacktrace: Any = None,
+    ) -> Self:
+        """Bound an intermediate response before urllib3 drains its body.
+
+        Args:
+            method: Request method.
+            url: Request URL.
+            response: Response that would cause a retry, if any.
+            error: Transport failure that would cause a retry, if any.
+            _pool: Connection pool, forwarded to urllib3.
+            _stacktrace: Transport failure's traceback, forwarded to urllib3.
+
+        Returns:
+            Retry configuration for the next attempt.
+
+        Raises:
+            LimitExceeded: If the response or request exceeds its budget.
+            MaxRetryError: If the retry policy has been exhausted.
+        """
+        budget = _request_budget.get()
+        wrapped = None
+        if budget is not None:
+            if response is not None:
+                wrapped = requests.Response()
+                wrapped.raw = response
+                wrapped.status_code = response.status
+                wrapped.headers.update(response.headers)
+                wrapped.url = ""
+                wrapped.request = requests.PreparedRequest()
+                wrapped.request.method = method
+            budget.check_time(wrapped)
+
+        try:
+            retry = super().increment(
+                method, url, response, error, _pool, _stacktrace
+            )
+        except MaxRetryError:
+            # With raise_on_status=False, urllib3 returns the unread response
+            # to Requests, and the adapter reads it under the same budget.
+            if (
+                budget is not None
+                and wrapped is not None
+                and self.raise_on_status
+            ):
+                budget.read_body(wrapped, held=False)
+            raise
+        if budget is not None and wrapped is not None:
+            budget.read_body(wrapped, held=False)
+        return retry
+
+    def sleep(self, response: BaseHTTPResponse | None = None) -> None:
+        """Wait between attempts without sleeping past the request deadline.
+
+        Args:
+            response: Response whose Retry-After header may set the delay.
+
+        Raises:
+            LimitExceeded: If the request deadline is reached.
+        """
+        budget = _request_budget.get()
+        if budget is None or budget.deadline is None:
+            super().sleep(response)
+            return
+        budget.check_time()
+        delay = (
+            self.get_retry_after(response)
+            if self.respect_retry_after_header and response is not None
+            else None
+        )
+        if not delay:
+            delay = self.get_backoff_time()
+        remaining = max(budget.remaining() or 0.0, 0.0)
+        if delay > 0:
+            time.sleep(min(delay, remaining))
+        budget.check_time()
+
+
 class _HTTPAdapter(requests.adapters.HTTPAdapter):
-    """Read response bodies within the request limits before hooks run."""
+    """Requests adapter whose standard retry policy obeys the API budget."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Configure connection pools and budget-aware retries.
+
+        Args:
+            kwargs: Arguments accepted by Requests' HTTPAdapter.
+        """
+        super().__init__(**kwargs)
+        self.max_retries = _BudgetRetry.wrap(self.max_retries)
 
     def send(
         self,
@@ -1106,7 +1268,7 @@ class API:
             options["allow_redirects"] = False
         streamed = bool(options.get("stream"))
         state = _Budget(
-            self.max_response_bytes, self.total_timeout, name, streamed
+            self.max_response_bytes, self.total_timeout, streamed, name
         )
         options["stream"] = True
         options["timeout"] = state.timeout(options.get("timeout"))

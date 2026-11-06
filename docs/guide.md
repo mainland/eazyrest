@@ -48,6 +48,8 @@ api.timeout = 30
 ```
 
 urllib3 retries only idempotent methods by default, so a `POST` is not resent.
+With the adapters that `API` creates, retry delays and intermediate response
+bodies obey the same total-time and body-size budgets as the final response.
 `reset_session()` keeps the session's configuration but not its adapters, so
 pass the adapter arguments again when you call it.
 

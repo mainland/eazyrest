@@ -22,6 +22,9 @@ the hook. `cls.api` continues to return the registered API.
   exceptions.
 - A request has a five-minute deadline by default. Set `API.total_timeout` to
   change it or to `None` to disable it.
+- Response limits also cover intermediate retry bodies and retry delays with
+  the adapters that `API` creates. The body of an attempt that a retry discards
+  does not count toward the bodies that the request holds.
 - A response whose JSON contains a nonfinite number raises
   `ResponseShapeError`. An error response with such a body has no JSON data.
 - Collection queries raise `RedirectError` on a final 3xx status, including

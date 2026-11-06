@@ -241,7 +241,7 @@ def _response_name(resp: requests.Response) -> str:
     if isinstance(name, str):
         return name
     budget = _request_budget.get()
-    if budget is not None:
+    if budget is not None and budget.request is not None:
         return budget.request
     method: object = getattr(resp.request, "method", None)
     verb = method if isinstance(method, str) else "HTTP request"

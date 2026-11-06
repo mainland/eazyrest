@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import http.server
+import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -11,8 +12,7 @@ from typing import Any
 
 import pytest
 import requests
-from requests_mock import ANY as requests_mock_ANY
-from urllib3.util import Timeout
+from urllib3.util import Retry, Timeout
 
 from eazyrest import API, LimitExceeded, RedirectError
 from eazyrest.api import _Budget
@@ -372,9 +372,196 @@ def test_the_api_sends_no_head_request() -> None:
     assert not hasattr(API, "request")
 
 
+def _unavailable_once(attempts: list[str], body: bytes = b"") -> Any:
+    """Return a handler that answers 503 once and then a JSON object.
+
+    Args:
+        attempts: List to which each request's path is appended.
+        body: Body of the 503 response.
+
+    Returns:
+        Handler for ``local_server``.
+    """
+
+    def handle(handler: Any) -> None:
+        attempts.append(handler.path)
+        if len(attempts) == 1:
+            handler.send_response(503)
+            handler.send_header("Retry-After", "0")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", "2")
+        handler.end_headers()
+        handler.wfile.write(b"{}")
+
+    return handle
+
+
+def test_retry_without_total_timeout_still_sleeps_and_retries(
+    local_server: Callable[[Any], str],
+) -> None:
+    """Removing the time limit leaves urllib3's own retry delays in place."""
+    attempts: list[str] = []
+    api = API(
+        local_server(_unavailable_once(attempts)),
+        max_retries=Retry(total=1, status_forcelist=[503]),
+    )
+    api.total_timeout = None
+
+    assert api.get("/retry").json() == {}
+    assert attempts == ["/retry", "/retry"]
+
+
+def test_session_used_directly_still_retries(
+    local_server: Callable[[Any], str],
+) -> None:
+    """The API's adapter retries a request sent outside the API's budget."""
+    attempts: list[str] = []
+    base = local_server(_unavailable_once(attempts))
+    api = API(base, max_retries=Retry(total=1, status_forcelist=[503]))
+
+    assert api.session.get(f"{base}retry").status_code == 200
+    assert attempts == ["/retry", "/retry"]
+
+
+def test_exhausted_retry_body_obeys_the_size_limit(
+    local_server: Callable[[Any], str],
+) -> None:
+    """The body of the attempt that exhausts the retries is bounded too."""
+    attempts: list[str] = []
+    api = API(
+        local_server(_unavailable_once(attempts, b"x" * 200)),
+        max_retries=Retry(total=0, status_forcelist=[503]),
+    )
+    api.max_response_bytes = 100
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/retry")
+
+    assert attempts == ["/retry"]
+
+
+def test_connection_retries_keep_requests_exception_type() -> None:
+    """A retried connection failure, which has no response, is not a limit."""
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    api = API(f"http://127.0.0.1:{port}/", max_retries=Retry(total=1))
+
+    with pytest.raises(requests.ConnectionError):
+        api.get("/refused")
+
+
+class _FakeClock:
+    """A clock that moves only when the test or a sleep moves it."""
+
+    def __init__(self) -> None:
+        """Start the clock at zero."""
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        """Return the fake time.
+
+        Returns:
+            Seconds since the clock started.
+        """
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        """Advance the fake time instead of waiting.
+
+        Args:
+            seconds: Seconds to advance.
+        """
+        self.now += seconds
+
+
+@pytest.mark.parametrize(
+    ("expire", "expected", "attempts"),
+    [
+        (False, requests.exceptions.RetryError, 2),
+        (True, LimitExceeded, 1),
+    ],
+)
+def test_retry_budget_distinguishes_exhaustion_from_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    local_server: Callable[[Any], str],
+    expire: bool,
+    expected: type[Exception],
+    attempts: int,
+) -> None:
+    """Use the clock to control whether the first response uses the budget."""
+    clock = _FakeClock()
+    monkeypatch.setattr("eazyrest.api.time", clock)
+    paths: list[str] = []
+
+    def unavailable(handler: Any) -> None:
+        paths.append(handler.path)
+        if expire:
+            clock.now = 5.0
+        handler.send_response(503)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    api = API(
+        local_server(unavailable),
+        max_retries=Retry(total=1, status_forcelist=[503]),
+    )
+    api.total_timeout = 5.0
+
+    with pytest.raises(expected) as raised:
+        api.get("/retry")
+
+    if isinstance(raised.value, LimitExceeded):
+        assert raised.value.limit == "total_timeout"
+    assert paths == ["/retry"] * attempts
+
+
+def _refused_url() -> str:
+    """Return the URL of a port that refuses connections, with credentials.
+
+    Returns:
+        A URL whose user and password no message may quote.
+    """
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    return f"http://user:dummy-pass@127.0.0.1:{port}/"
+
+
+def test_retry_without_a_response_past_the_deadline_names_the_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connection error that retries after the deadline names its request."""
+    clock = _FakeClock()
+    monkeypatch.setattr("eazyrest.api.time", clock)
+    timeout = _Budget.timeout
+
+    def timeout_then_expire(budget: _Budget, value: Any) -> Any:
+        capped = timeout(budget, value)
+        clock.now = 100.0
+        return capped
+
+    monkeypatch.setattr(_Budget, "timeout", timeout_then_expire)
+    url = _refused_url()
+    api = API(url, max_retries=Retry(total=1))
+    api.total_timeout = 5.0
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.get("/refused")
+
+    assert (
+        f"GET {url.replace('user:dummy-pass@', '')}refused took at least "
+        "5.0 seconds"
+    ) in str(raised.value)
+
+
 @pytest.mark.parametrize("space", ["\xa0", "\u3000", "\x85", "\u2028"])
 def test_expired_total_timeout_leaves_out_credentials_after_unicode_space(
-    requests_mock: Any,
     space: str,
 ) -> None:
     """A base URL after Unicode whitespace is quoted without credentials.
@@ -385,10 +572,7 @@ def test_expired_total_timeout_leaves_out_credentials_after_unicode_space(
     Args:
         space: Unicode whitespace character before the base URL.
     """
-    url = "http://user:dummy-pass@example.test/"
-    requests_mock.register_uri(
-        requests_mock_ANY, requests_mock_ANY, content=b"ok"
-    )
+    url = _refused_url()
     api = API(space + url)
     api.total_timeout = 0.0
 
@@ -399,14 +583,112 @@ def test_expired_total_timeout_leaves_out_credentials_after_unicode_space(
     assert "dummy-pass" not in repr(raised.value)
 
 
-def test_bytes_uri_past_the_deadline_names_the_decoded_url(
-    requests_mock: Any,
+def test_retry_wait_past_the_deadline_names_the_request(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A ``bytes`` URI is quoted as text, without its user and password."""
-    url = "http://user:dummy-pass@example.test/"
-    requests_mock.register_uri(
-        requests_mock_ANY, requests_mock_ANY, content=b"ok"
+    """A backoff that runs out the deadline raises with the request named."""
+    clock = _FakeClock()
+    monkeypatch.setattr("eazyrest.api.time", clock)
+    url = _refused_url()
+    api = API(url, max_retries=Retry(total=5, backoff_factor=1))
+    api.total_timeout = 5.0
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.post("/refused", json={})
+
+    assert clock.now == 5.0
+    assert (
+        f"POST {url.replace('user:dummy-pass@', '')}refused took at least "
+        "5.0 seconds"
+    ) in str(raised.value)
+
+
+def _retried_response_api(
+    local_server: Callable[[Any], str], body: bytes = b""
+) -> tuple[API, str]:
+    """Return an API whose first response is a 503 that the retry policy sees.
+
+    Args:
+        local_server: Fixture that serves a handler.
+        body: Body of the 503 response.
+
+    Returns:
+        The API, with a ``total_timeout`` of 5 seconds and one retry on 503,
+        and its base URL.
+    """
+    base = local_server(_unavailable_once([], body))
+    api = API(base, max_retries=Retry(total=1, status_forcelist=[503]))
+    api.total_timeout = 5.0
+    return api, base
+
+
+def test_retried_response_past_the_deadline_names_the_request(
+    monkeypatch: pytest.MonkeyPatch, local_server: Callable[[Any], str]
+) -> None:
+    """A 503 that arrives after the deadline is named by its full URL."""
+    clock = _FakeClock()
+    monkeypatch.setattr("eazyrest.api.time", clock)
+    timeout = _Budget.timeout
+
+    def timeout_then_expire(budget: _Budget, value: Any) -> Any:
+        capped = timeout(budget, value)
+        clock.now = 100.0
+        return capped
+
+    monkeypatch.setattr(_Budget, "timeout", timeout_then_expire)
+    api, base = _retried_response_api(local_server)
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.get("/retry?q=1")
+
+    assert f"GET {base}retry?... took at least 5.0 seconds" in str(
+        raised.value
     )
+
+
+def test_retried_response_body_past_the_deadline_names_the_request(
+    monkeypatch: pytest.MonkeyPatch, local_server: Callable[[Any], str]
+) -> None:
+    """A 503 body that is read after the deadline is named by its full URL."""
+    clock = _FakeClock()
+    monkeypatch.setattr("eazyrest.api.time", clock)
+    read_body = _Budget.read_body
+
+    def expire_then_read(
+        budget: _Budget, resp: requests.Response, held: bool = True
+    ) -> None:
+        clock.now = 100.0
+        read_body(budget, resp, held)
+
+    monkeypatch.setattr(_Budget, "read_body", expire_then_read)
+    api, base = _retried_response_api(local_server, b"x" * 10)
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.get("/retry?q=1")
+
+    assert f"GET {base}retry?... took at least 5.0 seconds" in str(
+        raised.value
+    )
+
+
+def test_retried_response_over_the_size_limit_names_the_request(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A 503 body that is too large is named by its full URL."""
+    api, base = _retried_response_api(local_server, b"x" * 200)
+    api.max_response_bytes = 100
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as raised:
+        api.get("/retry?q=1")
+
+    assert f"The response to GET {base}retry?... is larger" in str(
+        raised.value
+    )
+
+
+def test_bytes_uri_past_the_deadline_names_the_decoded_url() -> None:
+    """A ``bytes`` URI is quoted as text, without its user and password."""
+    url = _refused_url()
     api = API("http://example.invalid/")
     api.total_timeout = 0.0
 
@@ -422,7 +704,6 @@ def test_bytes_uri_past_the_deadline_names_the_decoded_url(
 
 @pytest.mark.parametrize("method", ["get", "post", "put", "patch", "delete"])
 def test_total_timeout_error_names_the_method_of_the_request(
-    requests_mock: Any,
     method: str,
 ) -> None:
     """The error names the method that the caller used.
@@ -430,10 +711,7 @@ def test_total_timeout_error_names_the_method_of_the_request(
     Args:
         method: Name of the API method that sends the request.
     """
-    url = "http://user:dummy-pass@example.test/"
-    requests_mock.register_uri(
-        requests_mock_ANY, requests_mock_ANY, content=b"ok"
-    )
+    url = _refused_url()
     api = API(url)
     api.total_timeout = 0.0
 
@@ -779,6 +1057,100 @@ def test_chunked_body_is_limited_after_decoding(
         api.get("/items")
 
 
+def test_retry_after_cannot_outlast_the_request_budget(
+    local_server: Callable[[Any], str],
+) -> None:
+    """Retry sleeps stop at the deadline before another attempt is sent."""
+    attempts = []
+
+    def unavailable(handler: Any) -> None:
+        attempts.append(handler.path)
+        handler.send_response(503)
+        handler.send_header("Retry-After", "1")
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    api = API(
+        local_server(unavailable),
+        max_retries=Retry(total=1, status_forcelist=[503]),
+    )
+    api.total_timeout = 0.1
+    started = time.monotonic()
+
+    with pytest.raises(LimitExceeded, match="total_timeout"):
+        api.get("/retry")
+
+    assert time.monotonic() - started < 0.8
+    assert attempts == ["/retry"]
+
+
+@pytest.mark.parametrize("compress", [False, True])
+@pytest.mark.parametrize("declared", [False, True])
+def test_retried_response_body_obeys_the_size_limit(
+    local_server: Callable[[Any], str], compress: bool, declared: bool
+) -> None:
+    """An intermediate failure is bounded before urllib3 drains its body.
+
+    Args:
+        compress: Whether the body is gzip-compressed.
+        declared: Whether the response declares its encoded length.
+    """
+    attempts = []
+
+    def unavailable(handler: Any) -> None:
+        attempts.append(handler.path)
+        body = gzip.compress(b"x" * 200) if compress else b"x" * 200
+        handler.send_response(503)
+        if declared:
+            handler.send_header("Content-Length", str(len(body)))
+        if compress:
+            handler.send_header("Content-Encoding", "gzip")
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    api = API(
+        local_server(unavailable),
+        max_retries=Retry(total=1, status_forcelist=[503]),
+    )
+    api.max_response_bytes = 100
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/retry")
+
+    assert attempts == ["/retry"]
+
+
+def test_discarded_retry_bodies_do_not_count_against_the_size_limit(
+    local_server: Callable[[Any], str],
+) -> None:
+    """The bodies of attempts that a retry discards are not held.
+
+    Two failed attempts and the final response each have a body of 80 bytes,
+    which total more than the limit of 100, but the request holds only the
+    final body.
+    """
+    attempts = []
+
+    def handle(handler: Any) -> None:
+        attempts.append(handler.path)
+        handler.send_response(503 if len(attempts) < 3 else 200)
+        handler.send_header("Content-Length", "80")
+        handler.end_headers()
+        handler.wfile.write(b"x" * 80)
+
+    api = API(
+        local_server(handle),
+        max_retries=Retry(total=3, status_forcelist=[503]),
+    )
+    api.max_response_bytes = 100
+
+    resp = api.get("/retry")
+
+    assert resp.status_code == 200
+    assert resp.content == b"x" * 80
+    assert len(attempts) == 3
+
+
 @pytest.mark.parametrize(
     ("method", "status"), [("GET", 204), ("GET", 304), ("HEAD", 200)]
 )
@@ -851,3 +1223,53 @@ def test_a_head_that_a_session_hook_sends_may_declare_a_length_over_the_limit(
 
     assert api.get("/item").status_code == 200
     assert sizes == ["1000"]
+
+
+def test_exhausted_retry_can_return_its_error_body(
+    local_server: Callable[[Any], str],
+) -> None:
+    """Disabling retry exhaustion errors preserves the final API error data."""
+    from eazyrest import APIError
+
+    def unavailable(handler: Any) -> None:
+        body = b'{"detail":"try later"}'
+        handler.send_response(503)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    api = API(
+        local_server(unavailable),
+        max_retries=Retry(
+            total=1, status_forcelist=[503], raise_on_status=False
+        ),
+    )
+
+    with pytest.raises(APIError) as info:
+        api.get("/retry")
+
+    assert info.value.data == {"detail": "try later"}
+
+
+def test_retry_backoff_cannot_outlast_the_request_budget(
+    local_server: Callable[[Any], str],
+) -> None:
+    """Exponential backoff stops before the next attempt at the deadline."""
+    attempts = []
+
+    def unavailable(handler: Any) -> None:
+        attempts.append(handler.path)
+        handler.send_response(503)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    api = API(
+        local_server(unavailable),
+        max_retries=Retry(total=3, status_forcelist=[503], backoff_factor=1),
+    )
+    api.total_timeout = 0.1
+
+    with pytest.raises(LimitExceeded, match="total_timeout"):
+        api.get("/retry")
+
+    assert attempts == ["/retry", "/retry"]
