@@ -22,6 +22,7 @@ from collections.abc import (
     Callable,
     Collection,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     MutableSequence,
@@ -101,6 +102,42 @@ class Conversion:
             _plain_schema(self.schema)
 
 
+# Keywords whose values are schemas or lists of them, and keywords whose values
+# map names to schemas. The value of any other keyword, such as ``const``,
+# ``enum``, ``example``, an extension's, or a vocabulary's that is not listed,
+# is JSON data.
+_SCHEMA_KEYWORDS = frozenset(
+    {
+        "additionalItems",
+        "additionalProperties",
+        "allOf",
+        "anyOf",
+        "contains",
+        "contentSchema",
+        "else",
+        "if",
+        "items",
+        "not",
+        "oneOf",
+        "prefixItems",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+_SCHEMA_MAPS = frozenset(
+    {
+        "$defs",
+        "definitions",
+        "dependencies",
+        "dependentSchemas",
+        "patternProperties",
+        "properties",
+    }
+)
+
+
 def _plain_schema(schema: Any) -> dict[str, Any]:
     """Copy a schema into plain dictionaries and lists.
 
@@ -142,6 +179,102 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_plain(item) for item in value]
     return value
+
+
+class _SchemaPart(NamedTuple):
+    """A subschema of a schema, or a reference in it, with its place.
+
+    Attributes:
+        kind: ``"schema"`` for a subschema, ``"$ref"`` for the value of a
+            ``$ref``, and ``"mapping"`` for a value in the ``mapping`` of a
+            ``discriminator``.
+        holder: The dictionary or list that holds the part.
+        key: The part's key or index in ``holder``.
+        value: The part, which is ``holder[key]``.
+    """
+
+    kind: Literal["schema", "$ref", "mapping"]
+    holder: Any
+    key: Any
+    value: Any
+
+
+def _schema_parts(schema: Any) -> Iterator[_SchemaPart]:
+    """Yield each subschema of a schema and each reference in it.
+
+    This is the one place that decides which values of a schema are schemas,
+    which are JSON data, and which are references. A keyword that is not listed
+    as holding schemas, such as ``const`` or ``enum``, holds JSON, so nothing
+    in it is yielded. The keywords that map names to schemas yield the schemas
+    and not the names, so a property named ``"$id"`` is no keyword. A
+    ``discriminator`` yields the values of its ``mapping`` as references, and
+    nothing else of it.
+
+    The schema must hold dictionaries and lists only, as ``_plain()`` gives. A
+    consumer may change a subschema where it is yielded, since the walk reads
+    the subschema's members after it yields it. A subschema is yielded before
+    the subschemas in it.
+
+    Args:
+        schema: A schema.
+
+    Yields:
+        Each part, the schema itself first.
+    """
+    yield from _schema_parts_at([schema], 0)
+
+
+def _schema_parts_at(holder: Any, key: Any) -> Iterator[_SchemaPart]:
+    """Yield the subschemas and references of a part of a schema.
+
+    Args:
+        holder: The dictionary or list that holds the part.
+        key: The part's key or index in ``holder``.
+
+    Yields:
+        Each part, as ``_schema_parts()`` does.
+    """
+    value = holder[key]
+    if isinstance(value, list):
+        for index in range(len(value)):
+            yield from _schema_parts_at(value, index)
+        return
+    if not isinstance(value, dict):
+        return
+    yield _SchemaPart("schema", holder, key, value)
+    for name, item in list(value.items()):
+        if name == "$ref":
+            yield _SchemaPart("$ref", value, name, item)
+        elif name == "discriminator" and isinstance(item, dict):
+            mapping = item.get("mapping")
+            if isinstance(mapping, dict):
+                for tag, target in list(mapping.items()):
+                    yield _SchemaPart("mapping", mapping, tag, target)
+        elif name in _SCHEMA_MAPS:
+            if isinstance(item, dict):
+                for member in list(item):
+                    yield from _schema_parts_at(item, member)
+        elif name in _SCHEMA_KEYWORDS:
+            yield from _schema_parts_at(value, name)
+
+
+def _renamed_references(schema: Any, rename: Callable[[Any], Any]) -> Any:
+    """Return a copy of a schema with each reference replaced.
+
+    Args:
+        schema: A schema.
+        rename: Function that takes the value of a ``$ref`` or of a
+            ``discriminator``'s ``mapping`` and returns its replacement.
+
+    Returns:
+        A copy of ``schema`` in dictionaries and lists, that shares no
+        container with it.
+    """
+    copy = _plain(schema)
+    for part in _schema_parts(copy):
+        if part.kind != "schema":
+            part.holder[part.key] = rename(part.value)
+    return copy
 
 
 _UUID_TEXT = re.compile(

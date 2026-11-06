@@ -54,7 +54,7 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import requests
 
@@ -73,7 +73,10 @@ from ._conversion import (
     _is_typed_dict,
     _keeps_members,
     _names_member_value,
+    _plain,
+    _renamed_references,
     _schema_of_entry,
+    _schema_parts,
     _supertype,
     _table_of,
 )
@@ -4338,6 +4341,82 @@ def _base_schema(
     return {}
 
 
+def _hoist_defs(schema: dict[str, Any], defs: dict[str, Any]) -> Any:
+    """Move a schema's definitions into shared ones, renaming on collision.
+
+    Args:
+        schema: A conversion's JSON schema, which may hold ``$defs``.
+        defs: Definitions shared by the model's schema, updated in place.
+
+    Returns:
+        ``schema`` without ``$defs``, with its references rewritten to the
+        names under which its definitions were added.
+    """
+    own = dict(schema.pop("$defs", {}))
+    renamed: dict[str, str] = {}
+    for name, definition in own.items():
+        new = name
+        suffix = 2
+        while new in defs and defs[new] != definition:
+            new = f"{name}_{suffix}"
+            suffix += 1
+        renamed[name] = new
+
+    def reference(item: Any) -> Any:
+        """Return a reference into a definition, renamed.
+
+        Args:
+            item: A reference, such as ``#/$defs/Cat`` or
+                ``#/$defs/Cat/properties/name``, whose first token after
+                ``$defs`` names the definition, escaped as a JSON Pointer
+                in a URI fragment.
+
+        Returns:
+            The reference with the definition's new name, or ``item`` if it
+            does not name one of the schema's definitions.
+        """
+        if not isinstance(item, str) or not item.startswith("#/$defs/"):
+            return item
+        token, slash, rest = item[8:].partition("/")
+        name = unquote(token).replace("~1", "/").replace("~0", "~")
+        if name not in renamed:
+            return item
+        # A new name only adds a suffix, which needs no escaping.
+        return f"#/$defs/{token}{renamed[name][len(name) :]}{slash}{rest}"
+
+    for name, definition in own.items():
+        defs[renamed[name]] = _renamed_references(definition, reference)
+    return _renamed_references(schema, reference)
+
+
+def _hoist_nested_defs(value: Any, defs: dict[str, Any]) -> Any:
+    """Move the definitions of schemas embedded in a schema into shared ones.
+
+    A conversion's schema is a standalone schema, whose local references,
+    such as ``#/$defs/Part``, name its own ``$defs``. Embedded in a model's
+    schema, its definitions move into the model's ``$defs``, renamed on
+    collision, and only its own references are rewritten.
+
+    Args:
+        value: Part of a schema, after the model's own definitions have been
+            hoisted.
+        defs: Definitions shared by the model's schema, updated in place.
+
+    Returns:
+        A copy of ``value`` with no ``$defs`` below it, and its references
+        rewritten.
+    """
+    result = _plain(value)
+    for part in _schema_parts(result):
+        if part.kind == "schema" and "$defs" in part.value:
+            # The walk reads the subschema's members after this, so it sees the
+            # subschema without its definitions.
+            hoisted = _hoist_defs(dict(part.value), defs)
+            part.value.clear()
+            part.value.update(hoisted)
+    return result
+
+
 def _json_schema_of(
     analyzed: AnalyzedType,
     mode: str,
@@ -7064,6 +7143,18 @@ class JSONObject:
                     descriptor.analyzed_type, mode, defs, _table_of(cls)
                 )
 
+        # A conversion's schema may hold definitions of its own, also inside
+        # a definition, which move into the shared ones until none remain.
+        properties = {
+            key: _hoist_nested_defs(value, defs)
+            for key, value in properties.items()
+        }
+        done: set[str] = set()
+        while todo := [name for name in defs if name not in done]:
+            for name in todo:
+                defs[name] = _hoist_nested_defs(defs[name], defs)
+                done.add(name)
+
         schema: dict[str, Any] = {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "title": cls.__name__,
@@ -7071,6 +7162,8 @@ class JSONObject:
             "properties": properties,
             "additionalProperties": True,
         }
+        if defs:
+            schema["$defs"] = defs
         return schema
 
     @classmethod
