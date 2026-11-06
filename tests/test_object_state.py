@@ -12,11 +12,14 @@ object when its stored representation stays the same.
 from __future__ import annotations
 
 import copy
+import datetime
 import json
 import re
+from collections.abc import Callable
 from typing import Any, ClassVar
 
 import hypothesis.strategies as st
+import pytest
 import requests_mock
 from hypothesis import HealthCheck, settings
 from hypothesis.stateful import (
@@ -27,7 +30,13 @@ from hypothesis.stateful import (
     rule,
 )
 
-from eazyrest import API, JSONObject, WriteMode, json_object
+from eazyrest import (
+    API,
+    FieldConversionError,
+    JSONObject,
+    WriteMode,
+    json_object,
+)
 
 
 class StateBase(JSONObject):
@@ -67,15 +76,22 @@ class Doc(StateBase):
     tags: list[str]
     meta: dict[str, int]
     # A bare dict is not converted, so its value is passed through as it is.
+    days: list[datetime.date]
     owner: Owner
     extra: dict  # type: ignore[type-arg]
 
 
-FIELDS = ("title", "count", "tags", "meta", "extra")
+FIELDS = ("title", "count", "tags", "meta", "extra", "days")
 """Fields that the machine reads and writes."""
 
 WORDS = st.text(alphabet="abc", max_size=3)
 VALUES = {
+    "days": st.lists(
+        st.dates(datetime.date(2024, 1, 1), datetime.date(2024, 1, 9)).map(
+            datetime.date.isoformat
+        ),
+        max_size=2,
+    ),
     "owner": st.integers(min_value=1, max_value=3),
     "title": WORDS,
     "count": st.integers(min_value=-3, max_value=3),
@@ -85,6 +101,28 @@ VALUES = {
         WORDS, st.lists(st.integers(0, 3), max_size=2), max_size=2
     ),
 }
+
+
+BAD_VALUES: dict[str, Any] = {
+    "tags": 5,
+    "days": [datetime.datetime(2024, 1, 2, 3)],  # noqa: DTZ001
+}
+"""A value of each converted collection field that cannot be encoded."""
+
+
+def python_value(field: str, value: Any) -> Any:
+    """Return the Python value whose JSON is a field's JSON value.
+
+    Args:
+        field: Name of the field.
+        value: JSON value of the field.
+
+    Returns:
+        The value, with the ISO 8601 strings of ``days`` as dates.
+    """
+    if field == "days":
+        return [datetime.date.fromisoformat(day) for day in value]
+    return copy.deepcopy(value)
 
 
 class ObjectStateMachine(RuleBasedStateMachine):
@@ -205,6 +243,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.pending: set[str] = set()
         self.in_place: set[str] = set()
         self.cached: set[str] = set()
+        self.poisoned = False
         self.caller: dict[str, Any] = {}
         if how == "load":
             self.obj = self.MODEL(id=1)
@@ -272,7 +311,9 @@ class ObjectStateMachine(RuleBasedStateMachine):
             field: Name of the field to read.
         """
         self.detect_before_load(field)
-        assert getattr(self.obj, field) == self.expected[field]
+        value = getattr(self.obj, field)
+        if not (field == "days" and self.poisoned):
+            assert value == python_value(field, self.expected[field])
         self.cached.add(field)
 
     @rule()
@@ -297,7 +338,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
 
     @precondition(
         lambda self: (
-            vars(self.obj).get("_json_is_partial", False)
+            self.obj._json is not None
+            and self.obj._json_is_partial
             and any(field not in self.obj.json for field in self.FIELDS)
         )
     )
@@ -350,13 +392,25 @@ class ObjectStateMachine(RuleBasedStateMachine):
         """
         value = data.draw(self.VALUES[field])
         self.detect_before_load(field)
-        setattr(self.obj, field, copy.deepcopy(value))
+        unchanged = value == self.stored[field] and not (
+            self.obj.write_mode == "eager" and field in self.pending
+        )
+        if (
+            self.poisoned
+            and field != "days"
+            and (self.obj.write_mode == "eager" and not unchanged)
+        ):
+            self.refused(
+                lambda: setattr(self.obj, field, python_value(field, value))
+            )
+            return
+        setattr(self.obj, field, python_value(field, value))
+        if field == "days":
+            self.poisoned = False
         self.cached.discard(field)
         self.in_place.discard(field)
         self.expected[field] = copy.deepcopy(value)
-        if value == self.stored[field] and not (
-            self.obj.write_mode == "eager" and field in self.pending
-        ):
+        if unchanged:
             return
 
         if self.obj.write_mode == "lazy":
@@ -413,9 +467,69 @@ class ObjectStateMachine(RuleBasedStateMachine):
         for items in self.caller["extra"].values():
             items.append(98)
 
+    def refused(self, step: Callable[[], object]) -> None:
+        """Check that a step fails on the poisoned days and sends nothing.
+
+        The write includes the in-place change to days, which cannot be
+        encoded. The refusal leaves every change as it was.
+
+        Args:
+            step: Step that would send a write.
+        """
+        before = len(self.mocker.request_history)
+        with pytest.raises(FieldConversionError, match=r"Doc\.days"):
+            step()
+        assert len(self.mocker.request_history) == before
+
+    @rule(field=st.sampled_from(sorted(BAD_VALUES)))
+    def assign_bad(self, field: str) -> None:
+        """Assigning a value that cannot be encoded changes nothing.
+
+        The assignment checks the value before any load or write.
+
+        Args:
+            field: Name of the converted collection field to assign.
+        """
+        before = len(self.mocker.request_history)
+        state = copy.deepcopy(self.obj._json)
+        pending = copy.deepcopy(self.obj._pending_updates)
+        cached = dict(self.obj._field_cache)
+        with pytest.raises(FieldConversionError, match=rf"Doc\.{field}"):
+            setattr(self.obj, field, BAD_VALUES[field])
+
+        assert len(self.mocker.request_history) == before
+        assert self.obj._json == state
+        assert self.obj._pending_updates == pending
+        assert self.obj._field_cache.keys() == cached.keys()
+        assert all(
+            self.obj._field_cache[name] is value
+            for name, value in cached.items()
+        )
+
+    @precondition(
+        lambda self: (
+            "days" in self.cached
+            and not self.poisoned
+            and not vars(self.obj).get("_json_is_partial", False)
+        )
+    )
+    @rule()
+    def poison_days(self) -> None:
+        """Change the cached days in place to a value that cannot be encoded.
+
+        A datetime is a date, so the list accepts it, but a date field cannot
+        write it. Only a complete object is poisoned, so that no read loads
+        it, because a load detects the change too.
+        """
+        self.obj.days.append(datetime.datetime(2024, 1, 2, 3))  # noqa: DTZ001
+        self.poisoned = True
+
     @rule()
     def save(self) -> None:
         """Save sends every change, including those made in place."""
+        if self.poisoned:
+            self.refused(self.obj.save)
+            return
         self.obj.save()
         self.detect_in_place_changes()
         self.server.update(
@@ -432,6 +546,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.pending.clear()
         self.in_place.clear()
         self.cached.clear()
+        self.poisoned = False
 
     @rule(data=st.data(), field=st.sampled_from((*FIELDS, "owner")))
     def push(self, data: st.DataObject, field: str) -> None:
@@ -453,6 +568,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.pending.discard(field)
         self.in_place.discard(field)
         self.cached.discard(field)
+        if field == "days":
+            self.poisoned = False
 
     @rule(mode=st.sampled_from(["lazy", "eager"]))
     def set_write_mode(self, mode: WriteMode) -> None:
@@ -490,6 +607,46 @@ class ObjectStateMachine(RuleBasedStateMachine):
         for field in self.FIELDS:
             if field in state:
                 assert state[field] == self.stored[field]
+
+
+class FixedData:
+    """Stand-in for a Hypothesis data object that draws given values."""
+
+    def __init__(self, *values: Any) -> None:
+        """Hold the values to draw, in order.
+
+        Args:
+            *values: The value of each draw.
+        """
+        self.values = list(values)
+
+    def draw(self, strategy: st.SearchStrategy[Any]) -> Any:
+        """Return the next value, whatever the strategy.
+
+        Args:
+            strategy: Strategy that a data object would draw from.
+
+        Returns:
+            The next given value.
+        """
+        return self.values.pop(0)
+
+
+def test_invalid_assignment_keeps_an_in_place_change_unqueued() -> None:
+    """A refused assignment to a missing field leaves a partial cache alone."""
+    machine = ObjectStateMachine()
+    try:
+        machine.create_object(
+            FixedData("", 0, [], {}, {}, [], 1, {"meta"}),
+            how="pushed",
+        )
+        machine.read("meta")
+        machine.set_meta("", 0)
+        machine.assign_bad("days")
+        machine.json_matches_model()
+        machine.read("meta")
+    finally:
+        machine.teardown()
 
 
 ObjectStateMachine.TestCase.settings = settings(
