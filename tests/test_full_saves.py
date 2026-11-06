@@ -205,3 +205,17 @@ def test_full_save_checks_the_api_of_an_existing_object(
         del Base.api
     assert not requests_mock.called
     assert record._pending_updates == {"name": "new"}
+
+
+def test_empty_multipart_list_is_rejected_before_sending(
+    requests_mock: Any,
+) -> None:
+    """An empty list cannot silently disappear from a multipart update."""
+    doc = MockedDoc(json=DOC_JSON)
+    doc.tags = []
+
+    with pytest.raises(TypeError, match="tags"):
+        doc.save(files={"image": ("dummy.txt", b"dummy")})
+
+    assert not requests_mock.called
+    assert doc._pending_updates == {"tags": []}
