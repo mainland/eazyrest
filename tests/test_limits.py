@@ -23,6 +23,7 @@ from eazyrest import (
     JSONObject,
     LimitExceeded,
     RedirectError,
+    follow_link_headers,
     follow_next_links,
     json_object,
 )
@@ -1086,6 +1087,24 @@ def test_endless_pages_raise(requests_mock: Any) -> None:
         )
 
     assert requests_mock.call_count == 4
+
+
+def test_too_many_items_raise(requests_mock: Any) -> None:
+    """A traversal stops before yielding more than ``max_items`` items."""
+    api = API("https://example.com/v1/")
+    api.max_items = 3
+    requests_mock.get(
+        "https://example.com/v1/items/",
+        json=[{"id": 3}, {"id": 4}],
+        headers={"Link": '</v1/items/?page=3>; rel="next"'},
+    )
+    first = requests.get("https://example.com/v1/items/", timeout=1)
+
+    items = follow_link_headers(api, first)
+
+    assert [next(items), next(items)] == [{"id": 3}, {"id": 4}]
+    with pytest.raises(LimitExceeded, match="max_items"):
+        next(items)
 
 
 def test_digest_challenge_body_obeys_the_size_limit(

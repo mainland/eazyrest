@@ -15,13 +15,18 @@ from eazyrest import (
     API,
     Client,
     JSONObject,
+    LimitExceeded,
+    Page,
     PaginationError,
     RedirectError,
     Response,
     ResponseShapeError,
     Results,
+    follow_link_headers,
     follow_next_links,
     json_object,
+    link_headers_page,
+    next_links_page,
     pagination,
 )
 from eazyrest._urls import _read_url
@@ -60,6 +65,41 @@ class Item(JSONObject):
 
 
 Item.register_api(API("https://example.com/v1/"))
+
+
+class LinkPagedBase(JSONObject):
+    """Base object whose collection pages are linked by Link headers."""
+
+    @classmethod
+    def collection_items_from_response(
+        cls, resp: Response, *, api: Client, **kwargs: Any
+    ) -> Any:
+        """Read every page named by a Link header.
+
+        Args:
+            resp: Response for the collection's first page.
+            api: The query's client.
+
+        Returns:
+            An iterator over the items of every page, following ``Link``
+            headers.
+        """
+        return follow_link_headers(api, resp)
+
+
+LinkPagedBase.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class LinkedItem(LinkPagedBase):
+    """Model whose collection endpoint names its next page in a header."""
+
+    class_url = "/linked/"
+
+    id: int
+
+
+LINKED = "https://example.com/v1/linked/"
 
 
 @json_object
@@ -154,6 +194,55 @@ def test_next_page_is_not_requested_through_get(requests_mock: Any) -> None:
 
     assert items == [{"id": 1}, {"id": 2}]
     assert calls == []
+
+
+@pytest.mark.parametrize("allow_other_origins", [False, True])
+def test_unparsable_next_link_raises_pagination_error(
+    requests_mock: Any, allow_other_origins: bool
+) -> None:
+    """A next link that cannot be parsed raises ``PaginationError``.
+
+    Args:
+        allow_other_origins: Whether links to other origins are followed.
+    """
+    api = API("https://example.com/v1/")
+    first_page = {"next": "http://[::1/items/", "results": [{"id": 1}]}
+
+    with pytest.raises(PaginationError, match="cannot be parsed"):
+        list(
+            follow_next_links(
+                api, first_page, allow_other_origins=allow_other_origins
+            )
+        )
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("allow_other_origins", [False, True])
+def test_unrequestable_next_link_raises_pagination_error(
+    requests_mock: Any, allow_other_origins: bool
+) -> None:
+    """A link that requests cannot send raises ``PaginationError``.
+
+    Its port is out of range, which the origin check finds, and requests,
+    when links to other origins are followed.
+
+    Args:
+        allow_other_origins: Whether links to other origins are followed.
+    """
+    api = API("https://example.com/v1/")
+    first_page = {"next": "https://example.com:99999/x", "results": []}
+
+    with pytest.raises(PaginationError, match="cannot be") as raised:
+        list(
+            follow_next_links(
+                api, first_page, allow_other_origins=allow_other_origins
+            )
+        )
+
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert requests_mock.call_count == 0
 
 
 PARSED = "A page URL cannot be parsed, so nothing was sent."
@@ -506,6 +595,33 @@ def test_unfollowed_page_redirect_raises_redirect_error(
                 api._scoped({"allow_redirects": False}),
                 first_page,
                 allow_other_origins=allow_other_origins,
+            )
+        )
+
+
+@pytest.mark.parametrize("allow_other_origins", [False, True])
+def test_unparsable_page_redirect_raises_redirect_error(
+    requests_mock: Any, allow_other_origins: bool
+) -> None:
+    """A page redirected to a location that cannot be parsed raises.
+
+    The API's own guard refuses it, as for any request.
+
+    Args:
+        allow_other_origins: Whether links to other origins are followed.
+    """
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/2",
+        status_code=302,
+        headers={"Location": "http://[::1/x"},
+    )
+    first_page = {"next": "https://example.com/v1/items/2", "results": []}
+
+    with pytest.raises(RedirectError, match="cannot be parsed"):
+        list(
+            follow_next_links(
+                api, first_page, allow_other_origins=allow_other_origins
             )
         )
 
@@ -1368,6 +1484,91 @@ def test_object_built_by_a_scoped_hook_keeps_the_view(
     assert get.last_request.headers["X-Trace"] == "t"
 
 
+def test_link_headers_are_followed_lazily(requests_mock: Any) -> None:
+    """Absolute and relative next links are followed only when reached."""
+    requests_mock.get(
+        LINKED,
+        json=[{"id": 1}],
+        headers={
+            "Link": f'<{LINKED}?page=2>; rel="next", '
+            f'<{LINKED}?page=3>; rel="last"'
+        },
+    )
+    requests_mock.get(
+        LINKED + "?page=2",
+        json=[{"id": 2}],
+        headers={"Link": '</v1/linked/?page=3>; rel="next"'},
+    )
+    requests_mock.get(LINKED + "?page=3", json=[{"id": 3}])
+
+    items = LinkedItem.filter()
+    first = next(items)
+
+    assert first.id == 1
+    assert requests_mock.call_count == 1
+    assert [item.id for item in items] == [2, 3]
+    assert requests_mock.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "rel", ['"next last"', '"last next"', "next", '"NEXT"', '"Next prev"']
+)
+def test_link_headers_find_next_among_relation_types(
+    requests_mock: Any, rel: str
+) -> None:
+    """A link is followed when ``next`` is one of its relation types.
+
+    Args:
+        rel: Value of the link's ``rel`` parameter.
+    """
+    requests_mock.get(
+        LINKED,
+        json=[{"id": 1}],
+        headers={"Link": f"<{LINKED}?page=2>; rel={rel}"},
+    )
+    requests_mock.get(LINKED + "?page=2", json=[{"id": 2}])
+
+    assert [item.id for item in LinkedItem.filter()] == [1, 2]
+    assert requests_mock.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("link", "error", "match"),
+    [
+        (
+            '<https://other.example.com/linked/?page=2>; rel="next"',
+            ValueError,
+            "different origin",
+        ),
+        (f'<{LINKED}>; rel="next"', ValueError, "already read"),
+    ],
+)
+def test_link_headers_reject_unsafe_links(
+    requests_mock: Any, link: str, error: type[Exception], match: str
+) -> None:
+    """A link to another origin or to a page already read raises.
+
+    Args:
+        link: ``Link`` header of the first page.
+        error: Exception type that reading the collection raises.
+        match: Pattern that the exception's message matches.
+    """
+    requests_mock.get(LINKED, json=[{"id": 1}], headers={"Link": link})
+
+    with pytest.raises(error, match=match):
+        list(LinkedItem.filter())
+
+    assert requests_mock.call_count == 1
+
+
+def test_link_header_pages_must_be_lists(requests_mock: Any) -> None:
+    """A page body that is not a list raises ``TypeError``."""
+    requests_mock.get(LINKED, json={"results": []})
+
+    with pytest.raises(TypeError, match="must be JSON lists"):
+        list(LinkedItem.filter())
+
+
 def test_prefetch_reads_ahead_across_pages(requests_mock: Any) -> None:
     """A prefetch batch fills from later pages before the first object."""
     requests_mock.get(
@@ -1534,6 +1735,45 @@ def test_next_link_that_is_not_a_string_is_a_shape_error(link: Any) -> None:
     assert next(items) == {"id": 1}
     with pytest.raises(ResponseShapeError, match="must be a URL"):
         next(items)
+
+
+def _page(api: API, requests_mock: Any, url: str, **body: Any) -> Page[Any]:
+    """Return the page that a mocked ``url`` answers with ``body``.
+
+    Args:
+        api: Client to read the page with.
+        requests_mock: Mocker that serves the page.
+        url: Absolute URL of the page.
+        **body: Members of the JSON page.
+
+    Returns:
+        The page, read with ``next_links_page()``.
+    """
+    requests_mock.get(url, json=body)
+    return next_links_page(api, api.get(url))
+
+
+def test_page_larger_than_max_items_is_refused(requests_mock: Any) -> None:
+    """A single page with more items than ``max_items`` raises."""
+    api = API("https://example.com/v1/")
+    api.max_items = 1
+
+    with pytest.raises(LimitExceeded, match="more than 1 items"):
+        _page(
+            api,
+            requests_mock,
+            "https://example.com/v1/items/",
+            results=[{"id": 1}, {"id": 2}],
+        )
+
+
+def test_link_headers_page_must_be_a_list(requests_mock: Any) -> None:
+    """A Link-header page whose body is not a JSON list is misshapen."""
+    api = API("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/items/", json={"results": []})
+
+    with pytest.raises(ResponseShapeError, match="JSON lists"):
+        link_headers_page(api, api.get("/items/"))
 
 
 def test_page_link_that_fails_is_named_by_its_position(

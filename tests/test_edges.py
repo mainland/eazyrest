@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 import requests
 
-from eazyrest import API, PaginationError, follow_next_links
+from eazyrest import API, PaginationError, follow_next_links, next_links_page
 
 BASE = "https://edges.example.com/v1/"
 
@@ -78,3 +78,12 @@ def test_a_link_to_where_a_redirect_ended_is_a_cycle(
         list(follow_next_links(api, first.json(), url="items/"))
 
     assert second.call_count == 1
+
+
+def test_a_page_of_exactly_max_items_is_read(requests_mock: Any) -> None:
+    """A page of exactly ``max_items`` items is within the limit."""
+    api = API(BASE)
+    api.max_items = 2
+    requests_mock.get(BASE + "items/", json={"results": [1, 2], "next": None})
+
+    assert list(next_links_page(api, api.get("items/"))) == [1, 2]

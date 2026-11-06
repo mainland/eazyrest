@@ -439,6 +439,28 @@ def test_api_refuses_a_redirect_of_a_write_to_another_origin(
 
 
 @pytest.mark.parametrize(
+    "location", ["http://[::1/p", "http://example.com\uff0f.evil.test/p"]
+)
+def test_unparsable_redirect_raises_redirect_error(
+    requests_mock: Any, location: str
+) -> None:
+    """A redirect to a location that cannot be parsed raises RedirectError.
+
+    Args:
+        location: The redirect's ``Location`` header.
+    """
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/r",
+        status_code=302,
+        headers={"Location": location},
+    )
+
+    with pytest.raises(RedirectError, match="cannot be parsed"):
+        api.get("/r")
+
+
+@pytest.mark.parametrize(
     ("method", "status", "target"),
     [
         ("get", 302, "https://other.example.net/users/1"),

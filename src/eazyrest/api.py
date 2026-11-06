@@ -44,6 +44,7 @@ from ._errors import (
 from ._protocols import Client, Response
 from ._urls import (
     Source,
+    _asked_text,
     _base_origins,
     _check_uri_type,
     _is_absolute,
@@ -1680,6 +1681,7 @@ class API:
                 raise _unpreparable_redirect(rejected, name) from None
             _drop_response_hooks(resp)
             for hop in (*resp.history, resp):
+                hop._asked_url = asked  # type: ignore[attr-defined]
                 hop._asked_name = name  # type: ignore[attr-defined]
             if no_follow and _is_unfollowed_redirect(resp.status_code):
                 raise _redirected_write(resp, name, what)
@@ -1741,12 +1743,11 @@ class API:
                 return
             request_name = name
             if request_name is None:
-                asked = _shown(
-                    _read_url(url, self.session), Source.CALLER, quoted=False
-                )
+                asked = _asked_text(url, self.session, Source.CALLER)
                 request_name = _request_name(resp.request.method, asked)
             try:
                 target = self.session.get_redirect_target(resp)
+                # requests follows no redirect to an empty target.
                 if not target:
                     return
                 prepared = _prepare_redirect(self.session, resp, target)

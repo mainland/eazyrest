@@ -234,6 +234,15 @@ the hook. `cls.api` continues to return the registered API.
   origin, and quotes no part of the target. A target that requests cannot
   prepare raises the API's `RedirectError`, which quotes none of it, and not a
   `PaginationError` that quoted it.
+- A `PaginationError` for a next-page link or a `Link` header link that
+  requests cannot prepare or send quotes none of the link, and has no
+  `__cause__` or `__context__`, since the error that rejected the link, such as
+  one for a port that is not a number, can quote it. This holds also with
+  `allow_other_origins=True`. A link to another origin, or to a page already
+  read, is named by the page's position and the link's origin alone.
+  `Page.next_url` and `Page.previous_url` hold the whole link. A link that is
+  not an HTTP or HTTPS URL is not quoted, since its text can read as a user and
+  password.
 - A traversal reads at most `API.max_pages` pages, 1,000 by default, counting
   the first, and raises `LimitExceeded` rather than stop early, so a server
   that links new pages without end cannot keep a client reading. Set
