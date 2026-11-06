@@ -15,6 +15,8 @@ from eazyrest import (
     API,
     Client,
     JSONObject,
+    LimitExceeded,
+    Page,
     PaginationError,
     RedirectError,
     Response,
@@ -23,6 +25,7 @@ from eazyrest import (
     follow_link_headers,
     follow_next_links,
     json_object,
+    next_links_page,
     pagination,
 )
 from eazyrest._urls import _read_url
@@ -1551,6 +1554,36 @@ def test_next_link_that_is_not_a_string_is_a_shape_error(link: Any) -> None:
     assert next(items) == {"id": 1}
     with pytest.raises(ResponseShapeError, match="must be a URL"):
         next(items)
+
+
+def _page(api: API, requests_mock: Any, url: str, **body: Any) -> Page[Any]:
+    """Return the page that a mocked ``url`` answers with ``body``.
+
+    Args:
+        api: Client to read the page with.
+        requests_mock: Mocker that serves the page.
+        url: Absolute URL of the page.
+        **body: Members of the JSON page.
+
+    Returns:
+        The page, read with ``next_links_page()``.
+    """
+    requests_mock.get(url, json=body)
+    return next_links_page(api, api.get(url))
+
+
+def test_page_larger_than_max_items_is_refused(requests_mock: Any) -> None:
+    """A single page with more items than ``max_items`` raises."""
+    api = API("https://example.com/v1/")
+    api.max_items = 1
+
+    with pytest.raises(LimitExceeded, match="more than 1 items"):
+        _page(
+            api,
+            requests_mock,
+            "https://example.com/v1/items/",
+            results=[{"id": 1}, {"id": 2}],
+        )
 
 
 def test_default_page_hook_reads_pages_lazily_and_reports_the_count(

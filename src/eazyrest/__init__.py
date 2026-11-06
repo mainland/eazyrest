@@ -24,7 +24,12 @@ from ._protocols import Client, Request, Response
 from ._results import Results
 from .api import API
 from .dateparse import parse_datetime, parse_duration
-from .pagination import follow_link_headers, follow_next_links
+from .pagination import (
+    Page,
+    follow_link_headers,
+    follow_next_links,
+    next_links_page,
+)
 from .write_mode import WriteMode
 
 try:
@@ -44,6 +49,7 @@ __all__ = [
     "LimitExceeded",
     "MultipleObjectsReturned",
     "NotFound",
+    "Page",
     "PaginationError",
     "PrefetchNotSupported",
     "RedirectError",
@@ -56,6 +62,7 @@ __all__ = [
     "follow_link_headers",
     "follow_next_links",
     "json_object",
+    "next_links_page",
     "parse_datetime",
     "parse_duration",
 ]

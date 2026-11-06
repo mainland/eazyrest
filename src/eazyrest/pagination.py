@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sized
-from typing import Any, TypeVar
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sized
+from typing import Any, Generic, TypeVar
 
 import requests
 
-from ._errors import LimitExceeded, PaginationError, ResponseShapeError
+from ._errors import (
+    LimitExceeded,
+    PaginationError,
+    ResponseShapeError,
+    UsageError,
+)
 from ._protocols import Client, Response
 from ._results import Results, _valid_count
 from ._urls import _base_origins, _join
@@ -19,7 +24,12 @@ from .api import (
     _page_url_subject,
 )
 
-__all__ = ["follow_link_headers", "follow_next_links"]
+__all__ = [
+    "Page",
+    "follow_link_headers",
+    "follow_next_links",
+    "next_links_page",
+]
 
 T = TypeVar("T")
 
@@ -665,3 +675,295 @@ def follow_link_headers(
             )
 
     return Results(items())
+
+
+class _PageSource(Generic[T]):
+    """Reads the page at a URL, as the pages that it returns link to it."""
+
+    @property
+    def api(self) -> Client:
+        """Client that requests the pages, which never changes."""
+        raise NotImplementedError
+
+    def page(self, resp: Response) -> Page[T]:
+        """Read a page from the response that requested it.
+
+        Args:
+            resp: Response for the page.
+
+        Returns:
+            The page, which can read the pages it links to.
+        """
+        raise NotImplementedError
+
+
+class Page(Generic[T]):
+    """One page of a collection, with links to the pages around it.
+
+    Iterating a page yields its items. ``next_page()`` and ``previous_page()``
+    request the pages that it links to. A link is checked as
+    ``follow_next_links()`` checks one: its origin must be the API's base
+    URL's unless the page allows other origins, a link to a page already read
+    in the same direction raises ``PaginationError``, and reading more pages
+    in one direction than the API's ``max_pages`` raises ``LimitExceeded``.
+    """
+
+    items: list[T]
+    """The page's items."""
+
+    url: str
+    """Absolute URL of the page, after any redirect."""
+
+    count: int | None
+    """Size of the whole collection, if the page reports it."""
+
+    next_url: str | None
+    """Absolute URL of the next page, or ``None`` on the last page."""
+
+    def __init__(
+        self,
+        items: Iterable[T],
+        *,
+        url: str,
+        count: int | None = None,
+        next_url: str | None = None,
+        previous_url: str | None = None,
+    ) -> None:
+        """Create a page.
+
+        A page that a collection hook builds this way cannot read other pages.
+        Build one with ``next_links_page()`` to navigate.
+
+        Args:
+            items: The page's items.
+            url: Absolute URL of the page.
+            count: Size of the whole collection, if known.
+            next_url: Absolute URL of the next page, if any.
+            previous_url: Absolute URL of the previous page, if any.
+        """
+        self.items = list(items)
+        self.url = url
+        self.count = count
+        self.next_url = next_url
+        self.previous_url = previous_url
+        self._source: _PageSource[T] | None = None
+        self._allow_other_origins = False
+        self._forward = _Trail(frozenset({url}), 1)
+        self._backward = _Trail(frozenset({url}), 1)
+
+    previous_url: str | None
+
+    """Absolute URL of the previous page, or ``None`` on the first page."""
+
+    def _attach(
+        self,
+        source: _PageSource[T],
+        resp: Response,
+        allow_other_origins: bool,
+    ) -> None:
+        """Record how a page was read, so that it can read the pages around it.
+
+        The pages that it reads count from the URL that the response came from,
+        and not from the ``url`` that a hook gave the page.
+
+        Args:
+            source: Reads the pages that this page links to.
+            resp: The response that the page was read from.
+            allow_other_origins: Whether this page's links, and the redirects
+                of their requests, may have another origin.
+        """
+        self._source = source
+        self._allow_other_origins = allow_other_origins
+        self._forward = self._backward = _Trail(frozenset({resp.url}), 1)
+
+    def __iter__(self) -> Iterator[T]:
+        """Iterate the page's items.
+
+        Returns:
+            Iterator over ``items``.
+        """
+        return iter(self.items)
+
+    def __len__(self) -> int:
+        """Return the number of items on the page.
+
+        Returns:
+            Number of items.
+        """
+        return len(self.items)
+
+    def next_page(self) -> Page[T] | None:
+        """Request the next page.
+
+        Returns:
+            The next page, or ``None`` if this is the last page.
+
+        Raises:
+            UsageError: If the page was built without a way to read others.
+            PaginationError: If the link names a page already read going
+                forward, or its origin is not allowed.
+            LimitExceeded: If reading it would read more than the API's
+                ``max_pages`` going forward.
+        """
+        return self._adjacent(self.next_url, forward=True)
+
+    def previous_page(self) -> Page[T] | None:
+        """Request the previous page.
+
+        Returns:
+            The previous page, or ``None`` if this is the first page.
+
+        Raises:
+            UsageError: If the page was built without a way to read others.
+            PaginationError: If the link names a page already read going
+                back, or its origin is not allowed.
+            LimitExceeded: If reading it would read more than the API's
+                ``max_pages`` going back.
+        """
+        return self._adjacent(self.previous_url, forward=False)
+
+    def _adjacent(self, url: str | None, *, forward: bool) -> Page[T] | None:
+        """Request the page at a link, guarding against endless traversals.
+
+        Args:
+            url: Absolute URL of the page, or ``None``.
+            forward: Whether the link is the next page's.
+
+        Returns:
+            The page, or ``None`` if ``url`` is ``None``.
+
+        Raises:
+            UsageError: If the page has no source.
+            PaginationError: If ``url`` names a page already read in that
+                direction, or has another origin and the page does not allow
+                other origins.
+            LimitExceeded: If the page would be one more than ``max_pages``.
+        """
+        if url is None:
+            return None
+        if self._source is None:
+            raise UsageError(
+                "This page cannot read other pages. Build it with "
+                "next_links_page()."
+            )
+        trail = self._forward if forward else self._backward
+        resp, extended = _follow_link(
+            self._source.api,
+            trail,
+            url,
+            self._allow_other_origins,
+            "the next page" if forward else "the previous page",
+        )
+        read = self._source.page(resp)
+        if forward:
+            read._forward = extended
+        else:
+            read._backward = extended
+        return read
+
+
+class _JSONPageSource(_PageSource[Any]):
+    """Reads pages of JSON items with one of the page helpers."""
+
+    def __init__(
+        self,
+        api: Client,
+        parse: Callable[[Response], Page[Any]],
+        allow_other_origins: bool,
+    ) -> None:
+        """Read pages through ``api`` with ``parse``.
+
+        Args:
+            api: Client that requests the pages.
+            parse: Reads a page from its response.
+            allow_other_origins: Whether pages may have other origins.
+        """
+        self._api = api
+        self._parse = parse
+        self._allow_other_origins = allow_other_origins
+
+    @property
+    def api(self) -> Client:
+        """Client that requests the pages."""
+        return self._api
+
+    def page(self, resp: Response) -> Page[Any]:
+        """Read a page from its response and attach this source.
+
+        Args:
+            resp: Response for the page.
+
+        Returns:
+            The page, which can read the pages it links to.
+        """
+        page = self._parse(resp)
+        _ItemBound(self.api).admit(page.items)
+        page._attach(self, resp, self._allow_other_origins)
+        return page
+
+
+def next_links_page(
+    api: Client,
+    resp: Response,
+    *,
+    results_key: str = "results",
+    next_key: str = "next",
+    previous_key: str = "previous",
+    count_key: str = "count",
+    allow_other_origins: bool = False,
+) -> Page[Any]:
+    """Read one page of a collection whose pages link to each other.
+
+    The defaults match Django REST Framework's paginators: a page is a
+    mapping whose ``results`` member holds its items, whose ``next`` and
+    ``previous`` members hold the URLs of the pages around it, and whose
+    ``count`` member holds the size of the whole collection. A list payload
+    is a single unpaginated page without links. Links are resolved against
+    the page's URL, and checked when they are followed, as for
+    ``follow_next_links()``.
+
+    Return the page from ``collection_page()`` to navigate a model's
+    collection with ``get_page()``.
+
+    Args:
+        api: Client that requests the other pages.
+        resp: Response for the page.
+        results_key: Member of a page that holds its items.
+        next_key: Member of a page that holds the next page's URL.
+        previous_key: Member of a page that holds the previous page's URL.
+        count_key: Member of a page that holds the collection's size.
+        allow_other_origins: Whether linked pages, and redirects from their
+            requests, may have an origin other than the API's base URL.
+
+    Returns:
+        The page of JSON items.
+
+    Raises:
+        ResponseShapeError: If the page is not JSON, is neither a list nor a
+            mapping, has no list of items, or holds a link that is not a URL.
+        LimitExceeded: If the page has more items than the API's
+            ``max_items``, or exceeds another of its limits.
+    """
+
+    def parse(resp: Response) -> Page[Any]:
+        """Read a page from its response.
+
+        Args:
+            resp: Response for the page.
+
+        Returns:
+            The page.
+        """
+        payload = api.json(resp)
+        results = _page_results(payload, results_key)
+        if results is None:
+            return Page(payload, url=resp.url)
+        return Page(
+            results,
+            url=resp.url,
+            count=_count_of(payload, count_key),
+            next_url=_page_link(payload, next_key, resp.url),
+            previous_url=_page_link(payload, previous_key, resp.url),
+        )
+
+    return _JSONPageSource(api, parse, allow_other_origins).page(resp)
