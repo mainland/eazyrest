@@ -568,6 +568,11 @@ requires a collection. It raises `RedirectError` for any final status from 300
 through 399 before reading the response as a collection. The error holds the
 response.
 
+If requests cannot prepare the next request for an unfollowed redirect, the
+client raises `RedirectError`. The message names the initiating request and
+omits the Location. The response retains the header. A response hook that
+raises its own error passes that error to the caller.
+
 A GET with a body follows no redirect, including a redirect to the same origin.
 A nonempty `data=` or `files=` argument, or any `json=` value other than
 `None`, invokes this rule. After a 3xx the client raises `RedirectError` with

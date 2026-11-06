@@ -292,6 +292,25 @@ def _caller_final_redirect(mock: Any) -> object:
     return _caught(lambda: _check_final_response(resp, "nothing was read"))
 
 
+def _caller_redirect_unparsable(mock: Any) -> object:
+    """Send a request that a server redirects to a port that is no number.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(
+        ANY,
+        status_code=302,
+        headers={
+            "Location": _url("other.test:99999", "SERVERPATH", header=True)
+        },
+    )
+    return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
+
+
 CALLER_CASES = {
     "caller-server-error": Case(
         _caller_status(500), shows=("CALLERPATH", "?..."), hides=(HOST,)
@@ -319,6 +338,11 @@ CALLER_CASES = {
         _caller_final_redirect,
         shows=("CALLERPATH",),
         hides=("SERVERPATH",),
+    ),
+    "caller-redirect-unparsable": Case(
+        _caller_redirect_unparsable,
+        shows=("CALLERPATH",),
+        hides=("SERVERPATH", "other.test"),
     ),
     "caller-scheme-without-adapter": Case(
         _caller_unpreparable(

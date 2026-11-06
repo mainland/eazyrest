@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import http.server
 import pickle
+import socket
 import threading
 import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
 import requests
@@ -31,6 +33,7 @@ from eazyrest import (
     json_object,
 )
 from eazyrest._errors import _response_json, _response_name
+from eazyrest._urls import _prepare_redirect
 from eazyrest.api import _check_final_response
 
 
@@ -913,6 +916,7 @@ def test_followed_redirect_is_refused_if_either_reading_cannot_be_prepared(
         "https://other.example.net/v1/items/?token=SECRETQ",
         "/v1/items/\x1b[2Jforged?token=SECRETQ",
         "mailto:alice:hunter2@example.com?token=SECRETQ",
+        "http://[::1/?token=SECRETQ",
         "https://example.com:99999/?token=SECRETQ",
     ],
 )
@@ -1190,22 +1194,25 @@ CHAINED_HEADERS = [
 ]
 
 
+@pytest.mark.parametrize("follow", [False, True])
 @pytest.mark.parametrize(("header", "parts"), CHAINED_HEADERS)
 def test_redirect_error_does_not_chain_the_error_that_rejected_the_header(
     requests_mock: Any,
     monkeypatch: pytest.MonkeyPatch,
     header: bytes,
     parts: list[str],
+    follow: bool,
 ) -> None:
     """A redirect error has no cause that quotes the ``Location``.
 
     The error that rejected the header can quote its host and its password, and
     a traceback prints it. The redirect error keeps no cause or context, and
-    its traceback quotes nothing, on a followed redirect.
+    its traceback quotes nothing, on a followed and an unfollowed redirect.
 
     Args:
         header: The bytes of the ``Location`` header.
         parts: Text of the header that no printed text may hold.
+        follow: Whether the request allows redirects.
     """
     monkeypatch.setenv("NO_PROXY", "*")
     api = API("https://example.com/")
@@ -1216,7 +1223,7 @@ def test_redirect_error_does_not_chain_the_error_that_rejected_the_header(
     )
 
     with pytest.raises(RedirectError) as raised:
-        api.get("/a", allow_redirects=True)
+        api.get("/a", allow_redirects=follow)
 
     _assert_error_holds_no_header(raised.value, header, parts)
 
@@ -1237,3 +1244,377 @@ def test_unfollowed_final_redirect_after_a_redirect_names_the_url_asked_for(
         "collection to read"
     )
     _assert_unsigned(raised.value)
+
+
+# Locations that requests cannot prepare, with the parts of each after its
+# scheme, which no message may quote.
+UNPREPARABLE_LOCATIONS = [
+    ("http://[::1/x", ["[::1", "/x"]),
+    ("http://[::1/x?email=a@b.test", ["email=a", "b.test", "[::1"]),
+    ("http://[::1/x@evil.test/y", ["evil.test", "[::1", "/y"]),
+    ("//[::1/#a@b", ["[::1", "a@b"]),
+    ("http://alice:hunter2@[::1/x@evil.test", ["alice", "hunter2", "evil"]),
+    ("http://user:hunter2\\@[::1/x", ["user", "hunter2", "[::1"]),
+    ("http://x\uff20alice:hunter2@h.test/p", ["alice", "hunter2", "h.test"]),
+    ("http://x\ufe6balice:hunter2@h.test/p", ["alice", "hunter2", "h.test"]),
+    ("\x01http://alice:hunter2@[::1/x@evil.test", ["hunter2", "evil.test"]),
+    ("\x0c//alice:hunter2@[::1/x", ["alice", "hunter2", "[::1"]),
+    (" \t\x01http://a\tlice:hunter2@[::1/x", ["alice", "hunter2", "[::1"]),
+    (
+        "http://alice:hunter2@h.test:abc/p\u00e5th",
+        ["alice", "hunter2", "h.test"],
+    ),
+    ("http://alice:hunter2#@[::1/x", ["alice", "hunter2", "[::1"]),
+    ("http://alice:hunter2?@h.test/x", ["alice", "hunter2", "h.test"]),
+    ("http://alice:hunter2/@h.test/x", ["alice", "hunter2", "h.test"]),
+    ("http://alice:hunter2@h.test:abc/p", ["alice", "hunter2", "h.test"]),
+    ("http://h.test:abc/p", ["h.test", "abc"]),
+    ("//alice:hunter2@h.test:99999/x", ["alice", "hunter2", "h.test"]),
+    ("http://alice:hunter2#@h.test/x", ["alice", "hunter2", "h.test"]),
+]
+
+
+@pytest.mark.parametrize("digest", [False, True])
+def test_unfollowed_redirect_that_requests_cannot_prepare_pickles(
+    requests_mock: Any, digest: bool
+) -> None:
+    """The error keeps no response hook, so it reaches another process.
+
+    Args:
+        digest: Whether the session authenticates with a digest handler, which
+            also puts hooks on the request.
+    """
+    api = API("https://example.com/v1/")
+    if digest:
+        api.session.auth = requests.auth.HTTPDigestAuth("user", "dummy")
+    requests_mock.get(
+        "https://example.com/v1/x",
+        status_code=302,
+        headers={"Location": "http://[::1/"},
+    )
+
+    with pytest.raises(RedirectError, match="cannot prepare") as raised:
+        api.get("/x", allow_redirects=False)
+
+    assert raised.value.response is not None
+    assert raised.value.response.request.hooks["response"] == []
+    copy = pickle.loads(pickle.dumps(raised.value))
+    assert type(copy) is RedirectError
+    assert "cannot prepare" in str(copy)
+
+
+@pytest.mark.parametrize(("location", "parts"), UNPREPARABLE_LOCATIONS)
+def test_unpreparable_redirect_message_quotes_no_part_of_the_location(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    parts: list[str],
+) -> None:
+    """A ``Location`` that requests cannot prepare is left out of the message.
+
+    No rule says which of its text is a host and which is a password, so the
+    message quotes none of it. The error's response holds the header.
+
+    Args:
+        location: The redirect's ``Location`` header.
+        parts: Text of the header after its scheme, which the message must not
+            quote.
+    """
+    # A no-proxy list makes requests read the port of the redirect's host.
+    monkeypatch.setenv("NO_PROXY", "example.invalid")
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/a",
+        status_code=302,
+        headers={"Location": location},
+    )
+
+    with pytest.raises(RedirectError, match="cannot prepare") as raised:
+        api.get("/a", allow_redirects=False)
+
+    for text in (str(raised.value), repr(raised.value)):
+        assert (
+            "GET https://example.com/a was redirected with status 302 to a "
+            "location that requests cannot prepare, so it was not followed."
+        ) in text
+        assert "The response of this error holds the Location header" in text
+        for part in parts:
+            assert part not in text
+    assert raised.value.response is not None
+    assert raised.value.response.headers["Location"] == location
+
+
+def _followed_problem(location: str) -> str:
+    """Return how a followed redirect's error says that it cannot be followed.
+
+    Args:
+        location: The redirect's ``Location`` header.
+
+    Returns:
+        ``cannot be parsed`` for a target that requests cannot decode or
+        ``urlparse()`` rejects, and ``requests cannot prepare`` for one that it
+        accepts but whose origin cannot be read.
+    """
+    try:
+        # Requests decodes the header's Latin-1 text as UTF-8.
+        urlparse(location.encode("latin1").decode("utf-8"))
+    except ValueError:
+        return "cannot be parsed"
+    return "requests cannot prepare"
+
+
+@pytest.mark.parametrize(("location", "parts"), UNPREPARABLE_LOCATIONS)
+def test_followed_redirect_that_requests_cannot_prepare_quotes_no_part(
+    requests_mock: Any, location: str, parts: list[str]
+) -> None:
+    """A followed redirect leaves out a ``Location`` that requests rejects.
+
+    The target may parse, as one with a port that is not a number does, and
+    still have no origin to read. The message is then the one of an unfollowed
+    redirect, and quotes none of the header.
+
+    Args:
+        location: The redirect's ``Location`` header.
+        parts: Text of the header after its scheme, which the message must not
+            quote.
+    """
+    problem = _followed_problem(location)
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/a",
+        status_code=302,
+        headers={"Location": location},
+    )
+
+    with pytest.raises(RedirectError, match="location that") as raised:
+        api.get("/a")
+
+    for text in (str(raised.value), repr(raised.value)):
+        assert (
+            "GET https://example.com/a was redirected with status 302 to a "
+            f"location that {problem}, so it was not followed."
+        ) in text
+        assert "origin differs" not in text
+        for part in parts:
+            assert part not in text
+    assert raised.value.response is not None
+    assert raised.value.response.headers["Location"] == location
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://alice:hunter2@evil.test/p?q=SECRET#SECRET",
+        "https://alice:hunter2\\@evil.test/p?q=SECRET",
+        "https://evil.test\\@example.com/p?q=SECRET",
+        "https://example.com\\@evil.test/p?q=SECRET",
+        "https://alice:hunter2#@evil.test/p?q=SECRET",
+        "https://evil.test?@example.com/p#SECRET",
+        "https://evil.test/p?@example.com#SECRET",
+        "\x01https://alice:hunter2@evil.test/p?q=SECRET",
+        "https://alice:hunter2%40evil.test/p?q=SECRET",
+        "https://evil.test/p\x7f\n?q=SECRET",
+        "//alice:hunter2@evil.test/p?q=SECRET",
+        "https://[2001:DB8::1]:8443/p?q=SECRET",
+        "http://Alice:hunter2@H.TEST:8080/x[1]",
+        "https://b\u00fccher.test/p?q=SECRET",
+        "https://files.test/obj?X-Amz-Signature=SECRETSIG#SECRETFRAG",
+        "mailto:alice:hunter2@evil.test?subject=SECRET",
+        "ftp://alice:hunter2@evil.test/x",
+        "ftp:///alice:hunter2?@[v1.x/a b",
+        "\x01mailto:alice:hunter2@evil.test/x@y",
+        "MailTo:alice:hunter2@evil.test:abc/x",
+    ],
+)
+def test_refused_redirect_quotes_no_part_of_the_location(
+    requests_mock: Any, location: str
+) -> None:
+    """A redirect that is not followed is named by the request alone.
+
+    The message holds no origin, user, password, path, query, or fragment of
+    the target, however requests reads it. The error's response holds the
+    header.
+
+    Args:
+        location: The redirect's ``Location`` header.
+    """
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/a",
+        status_code=302,
+        # requests decodes a header's bytes as Latin-1, then as UTF-8.
+        headers={"Location": location.encode("utf-8").decode("latin-1")},
+    )
+
+    with pytest.raises(RedirectError) as raised:
+        api.get("/a")
+
+    response = raised.value.response
+    assert response is not None
+    target = api.session.get_redirect_target(response)
+    assert target is not None
+    if _prepare_redirect(api.session, response, target) is None:
+        outcome = (
+            "to a location that requests cannot prepare, so it was not "
+            "followed. The response of this error holds the Location header."
+        )
+    else:
+        outcome = (
+            "to another origin, so it was not followed. The response of this "
+            "error holds the Location header. Add its origin to "
+            "API.redirect_origins to follow it."
+        )
+    assert str(raised.value) == (
+        f"GET https://example.com/a was redirected with status 302 {outcome}"
+    )
+    for text in _printed(raised.value):
+        for secret in (
+            "SECRET",
+            "hunter2",
+            "alice",
+            "evil",
+            "files",
+            "h.test",
+        ):
+            assert secret not in text
+    assert response.headers["Location"] == location.encode("utf-8").decode(
+        "latin-1"
+    )
+
+
+def test_redirect_that_cannot_be_parsed_closes_the_response(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A redirect that requests would follow is closed before it is refused."""
+    closed: list[requests.Response] = []
+    original = requests.Response.close
+
+    def spy(self: requests.Response) -> None:
+        closed.append(self)
+        original(self)
+
+    monkeypatch.setattr(requests.Response, "close", spy)
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/a",
+        status_code=302,
+        headers={"Location": "http://[::1/x"},
+    )
+
+    with pytest.raises(RedirectError, match="cannot be parsed") as raised:
+        api.get("/a")
+
+    assert raised.value.response in closed
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        b"http://[::1/x?email=a@b.test",
+        b"http://[::1/x@evil.test/y",
+        b"//[::1/#a@b",
+        b"http://alice:hunter2@[::1/x@evil.test",
+        b"http://alice:hunter2#@[::1/x",
+        b"http://alice:hunter2@h.test:abc/p",
+        b"http://x\xef\xbc\xa0alice:hunter2@h.test/p",
+        b"http://x\xef\xb9\xabalice:hunter2@h.test/p",
+        b"\x01http://alice:hunter2@[::1/x@evil.test",
+        b"\x0bhttp://alice:hunter2@[::1/x",
+        b"\x1fhttp://alice:hunter2\\@[::1/x",
+        b"\x0c//alice:hunter2@[::1/x",
+        b"\x01http://alice:hunter2@h.test:abc/p\xe5th",
+        b"http://[::1/p\xc3\xa5th",
+    ],
+)
+def test_unpreparable_redirect_message_quotes_no_raw_location_bytes(
+    monkeypatch: pytest.MonkeyPatch, header: bytes
+) -> None:
+    """A server's raw ``Location`` bytes are left out of the message.
+
+    http.client strips only a leading space or tab from a header value, so a
+    real server can send a leading control character. The bytes may be UTF-8,
+    which requests decodes, or not.
+
+    Args:
+        header: The bytes of the ``Location`` header.
+    """
+    monkeypatch.setenv("NO_PROXY", "*")
+
+    def serve(listener: socket.socket) -> None:
+        conn, _ = listener.accept()
+        with conn:
+            conn.recv(65536)
+            conn.sendall(
+                b"HTTP/1.1 302 Found\r\nLocation: "
+                + header
+                + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        # A request that never connects ends the server's wait, not the run.
+        listener.settimeout(10)
+        thread = threading.Thread(target=serve, args=(listener,))
+        thread.start()
+        api = API(f"http://127.0.0.1:{listener.getsockname()[1]}/")
+        try:
+            with pytest.raises(
+                RedirectError, match="cannot prepare"
+            ) as raised:
+                api.get("/a", allow_redirects=False)
+        finally:
+            thread.join()
+
+    for text in (str(raised.value), repr(raised.value)):
+        assert "location that requests cannot prepare" in text
+        for part in ("hunter2", "alice", "evil", "[::1", "a@b", "h.test"):
+            assert part not in text
+    assert raised.value.response is not None
+    assert raised.value.response.headers["Location"] == header.decode(
+        "latin1"
+    ).lstrip(" \t")
+
+
+@pytest.mark.parametrize("follow", [False, True])
+@pytest.mark.parametrize(("header", "parts"), CHAINED_HEADERS)
+def test_redirect_error_of_raw_header_bytes_does_not_chain_a_cause(
+    monkeypatch: pytest.MonkeyPatch,
+    header: bytes,
+    parts: list[str],
+    follow: bool,
+) -> None:
+    """A header's bytes from a socket appear in no traceback of its error.
+
+    Args:
+        header: The bytes of the ``Location`` header.
+        parts: Text of the header that no printed text may hold.
+        follow: Whether the request allows redirects.
+    """
+    monkeypatch.setenv("NO_PROXY", "*")
+
+    def serve(listener: socket.socket) -> None:
+        conn, _ = listener.accept()
+        with conn:
+            conn.recv(65536)
+            conn.sendall(
+                b"HTTP/1.1 302 Found\r\nLocation: "
+                + header
+                + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        # A request that never connects ends the server's wait, not the run.
+        listener.settimeout(10)
+        thread = threading.Thread(target=serve, args=(listener,))
+        thread.start()
+        api = API(f"http://127.0.0.1:{listener.getsockname()[1]}/")
+        try:
+            with pytest.raises(RedirectError) as raised:
+                api.get("/a", allow_redirects=follow)
+        finally:
+            thread.join()
+
+    _assert_error_holds_no_header(raised.value, header, parts)

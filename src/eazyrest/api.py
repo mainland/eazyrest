@@ -400,6 +400,62 @@ def _redirected_write(
     )
 
 
+def _unquotable_redirect(
+    resp: requests.Response, problem: str, name: str
+) -> RedirectError:
+    """Describe a redirect whose ``Location`` the message cannot quote.
+
+    The message quotes no part of the header. Where a parser rejects the
+    header, no rule says which of its text is the host and which is a password,
+    so any part of it might be either. The header stays on ``resp``.
+
+    Args:
+        resp: Response that holds the ``Location``.
+        problem: What is wrong with the location, completing "to a location
+            that".
+        name: The request's method and URL, as shown to the caller.
+
+    Returns:
+        The error to raise. ``resp`` is closed first.
+    """
+    resp.close()
+    return RedirectError(
+        f"{name} was redirected with status {resp.status_code} to a location "
+        f"that {problem}, so it was not followed. The response of this error "
+        "holds the Location header.",
+        response=resp,
+    )
+
+
+def _unpreparable_redirect(
+    resp: requests.Response, name: str
+) -> RedirectError:
+    """Describe an unfollowed redirect that requests cannot prepare.
+
+    The message quotes no part of the ``Location``. A target that requests
+    cannot prepare has no URL that the message could quote without naming a
+    password or a host that a reader would take for the destination, whatever a
+    parser makes of its text.
+
+    Args:
+        resp: Final response, a redirect that requests does not follow.
+        name: The request's method and URL, as shown to the caller.
+
+    Returns:
+        The error to raise instead of the one that requests raised while it
+        prepared ``Response.next``. ``resp`` is closed first, and its requests
+        lose their response hooks, so that the error pickles.
+    """
+    _drop_response_hooks(resp)
+    return _unquotable_redirect(resp, "requests cannot prepare", name)
+
+
+class _RedirectState:
+    """Keep the final redirect while requests prepares its next request."""
+
+    unfollowed: requests.Response | None = None
+
+
 def _permitted_origins(
     base_url: str,
     redirect_origins: tuple[str, ...] | list[str] | frozenset[str],
@@ -739,29 +795,47 @@ class API:
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         write = method != "GET"
         no_follow = write or _carries_body(options)
+        what = "a write" if write else "a request with a body"
         if no_follow:
             options["allow_redirects"] = False
+        state = _RedirectState()
         options["hooks"] = self._guard_redirects(
             url,
             options.get("hooks"),
             bool(options.get("allow_redirects", True)),
             name,
+            state,
         )
+        rejected: requests.Response | None = None
         try:
             resp = send(url, *args, **options)
-        except requests.RequestException as err:
-            _drop_response_hooks(err.response, err.request)
-            raise
+        except (requests.RequestException, ValueError) as err:
+            if isinstance(err, ValueError) and state.unfollowed is not None:
+                rejected = state.unfollowed
+            else:
+                if isinstance(err, requests.RequestException):
+                    _drop_response_hooks(err.response, err.request)
+                raise
+        # The preparation error can quote the raw header. Raise outside its
+        # handler so the header is absent from the exception chain.
+        if rejected is not None:
+            if no_follow:
+                raise _redirected_write(rejected, name, what) from None
+            raise _unpreparable_redirect(rejected, name) from None
         _drop_response_hooks(resp)
         for hop in (*resp.history, resp):
             hop._asked_name = name  # type: ignore[attr-defined]
         if no_follow and _is_unfollowed_redirect(resp.status_code):
-            what = "a write" if write else "a request with a body"
             raise _redirected_write(resp, name, what)
         return self._check_response(resp)
 
     def _guard_redirects(
-        self, url: str, hooks: dict[str, Any] | None, follow: bool, name: str
+        self,
+        url: str,
+        hooks: dict[str, Any] | None,
+        follow: bool,
+        name: str,
+        state: _RedirectState,
     ) -> dict[str, Any]:
         """Add a final hook that checks each redirect before following it.
 
@@ -770,6 +844,8 @@ class API:
             hooks: Hooks passed with the request, if any.
             follow: Whether the request follows redirects.
             name: Method and displayed URL of the initiating request.
+            state: Holds an unfollowed redirect while requests prepares its
+                next request.
 
         Returns:
             The effective hooks, with the guard after the response callbacks.
@@ -779,6 +855,8 @@ class API:
         def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
             """Close a response whose target cannot be followed safely."""
             if not follow:
+                if resp.is_redirect:
+                    state.unfollowed = resp
                 return
             try:
                 target = self.session.get_redirect_target(resp)
@@ -786,10 +864,10 @@ class API:
                     return
                 prepared = _prepare_redirect(self.session, resp, target)
             except ValueError:
-                problem = "to a location that cannot be parsed"
+                problem = "cannot be parsed"
             else:
                 if prepared is None:
-                    problem = "to a location that requests cannot prepare"
+                    problem = "requests cannot prepare"
                 elif all(
                     _origin_matches(item.origin, allowed) for item in prepared
                 ):
@@ -804,13 +882,7 @@ class API:
                         "API.redirect_origins to follow it.",
                         response=resp,
                     )
-            resp.close()
-            raise RedirectError(
-                f"{name} was redirected with status {resp.status_code} "
-                f"{problem}, so it was not followed. The response of this "
-                "error holds the Location header.",
-                response=resp,
-            ) from None
+            raise _unquotable_redirect(resp, problem, name) from None
 
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,
