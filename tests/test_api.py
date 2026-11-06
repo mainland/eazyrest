@@ -9,7 +9,8 @@ import pytest
 import requests
 import urllib3
 
-from eazyrest import API
+from eazyrest import API, JSONObject
+from eazyrest.api import _ScopedAPI
 
 
 def test_api_preserves_base_path_prefix_in_relative_requests(
@@ -250,6 +251,130 @@ def test_package_reports_its_version() -> None:
     import eazyrest
 
     assert eazyrest.__version__ == importlib.metadata.version("eazyrest")
+
+
+def test_scoped_client_shares_its_session() -> None:
+    """The view shares the session and leaves the API's options alone."""
+    api = API("https://example.com/v1/")
+
+    scoped = api._scoped({"headers": {"X-Tenant": "a"}})
+
+    assert scoped.session is api.session
+    assert api._scoped({})._scoped({"timeout": 1})._request_options == {
+        "timeout": 1
+    }
+
+
+def test_scoped_view_sends_every_request_through_the_apis_methods(
+    requests_mock: Any,
+) -> None:
+    """A subclass that overrides a request method sees a scoped request."""
+
+    class Counting(API):
+        """An API that counts the requests that reach its methods."""
+
+        calls: tuple[str, ...] = ()
+        """The methods so far, kept on the instance."""
+
+        def get(
+            self, uri: str, *args: Any, **kwargs: Any
+        ) -> requests.Response:
+            self.calls += ("get",)
+            return super().get(uri, *args, **kwargs)
+
+        def post(
+            self, uri: str, *args: Any, **kwargs: Any
+        ) -> requests.Response:
+            self.calls += ("post",)
+            return super().post(uri, *args, **kwargs)
+
+    api = Counting("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/items/", json=[])
+    requests_mock.post("https://example.com/v1/items/", json={})
+    scoped = api._scoped({"headers": {"X-Tenant": "a"}})
+
+    scoped.get("/items/")
+    scoped.post("/items/", json={})
+
+    assert api.calls == ("get", "post")
+    assert requests_mock.last_request.headers["X-Tenant"] == "a"
+
+
+def test_scoped_view_reads_other_attributes_from_the_api() -> None:
+    """The view reads the API's attributes, and a subclass's helpers."""
+
+    class Signed(API):
+        """An API with a helper of its own."""
+
+        def request_headers(self) -> dict[str, str]:
+            return {"X-Signed": "yes"}
+
+    api = Signed("https://example.com/v1/")
+    api.timeout = 7
+    scoped = api._scoped({"timeout": 1})
+
+    assert scoped.request_headers() == {"X-Signed": "yes"}
+    assert scoped.timeout == 7
+    assert scoped.base_url == api.base_url
+    assert scoped.resolve_url("/items/") == api.resolve_url("/items/")
+    assert not isinstance(cast(Any, scoped), API)
+
+
+def test_scoped_view_refuses_assignment() -> None:
+    """Assigning an attribute on the view raises, so it never diverges."""
+    api = API("https://example.com/v1/")
+    scoped = api._scoped({"timeout": 1})
+
+    with pytest.raises(AttributeError, match="cannot assign 'timeout'"):
+        scoped.timeout = 2
+    with pytest.raises(AttributeError, match="cannot assign 'extra'"):
+        scoped.extra = 1
+    assert api.timeout != 2
+
+
+def test_scoped_view_without_an_api_raises_attribute_error() -> None:
+    """Reading an attribute of a view that has no API does not recurse."""
+    bare = _ScopedAPI.__new__(_ScopedAPI)
+
+    with pytest.raises(AttributeError):
+        _ = bare.anything
+
+
+def test_scoped_view_cannot_be_registered_as_an_api() -> None:
+    """The registry holds an ``API``, so a view raises ``TypeError``."""
+
+    class Registered(JSONObject):
+        pass
+
+    scoped = API("https://example.com/v1/")._scoped({"timeout": 1})
+
+    with pytest.raises(TypeError, match="only through an API"):
+        Registered.register_api(scoped)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("status", [300, 302, 304, 307])
+def test_scoped_client_returns_a_redirect_that_it_does_not_follow(
+    requests_mock: Any, status: int
+) -> None:
+    """A scoped client adds its options and nothing else.
+
+    A request that does not follow redirects gets the 3xx back, as it does from
+    the client that the scope was made from.
+
+    Args:
+        status: Final redirect status.
+    """
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/",
+        status_code=status,
+        headers={"Location": "/elsewhere/"},
+    )
+
+    scoped = api._scoped({"allow_redirects": False}).get("/items/")
+
+    assert scoped.status_code == status
+    assert api.get("/items/", allow_redirects=False).status_code == status
 
 
 def test_requests_accept_json(requests_mock: Any) -> None:

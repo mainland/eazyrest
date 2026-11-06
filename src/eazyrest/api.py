@@ -1,7 +1,10 @@
 """HTTP API client primitives for eazyrest."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Mapping
 from http.cookiejar import CookieJar
+from types import MappingProxyType
 from typing import Any, Self
 from urllib.parse import urlparse
 
@@ -298,6 +301,10 @@ class API:
 
         return f"{self.base_url.rstrip('/')}/{text.lstrip('/')}"
 
+    def _scoped(self, options: Mapping[str, Any]) -> _ScopedAPI:
+        """Return a view that sends its requests through this API."""
+        return _ScopedAPI(self, _merge_request_options({}, options))
+
     def _send(
         self,
         send: Callable[..., requests.Response],
@@ -417,3 +424,144 @@ class API:
             requests.RequestException: As for ``get()``.
         """
         return self._send(self.session.delete, uri, *args, **kwargs)
+
+
+class _ScopedAPI:
+    """A view that adds request options and delegates to the original API."""
+
+    __slots__ = ("_api", "_request_options")
+
+    _api: API
+    _request_options: Mapping[str, Any]
+
+    def __init__(self, api: API, options: Mapping[str, Any]) -> None:
+        """Wrap ``api`` with the options that its requests send.
+
+        Args:
+            api: The client that sends the requests.
+            options: Request options that every request sends.
+        """
+        object.__setattr__(self, "_api", api)
+        object.__setattr__(self, "_request_options", MappingProxyType(options))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Refuse to assign an attribute, which the ``API`` would not see.
+
+        Args:
+            name: Attribute name.
+            value: Value that was assigned.
+
+        Raises:
+            AttributeError: Always.
+        """
+        raise AttributeError(
+            f"cannot assign {name!r} on a request-scoped view of an API. "
+            "Assign it on the API"
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        """Read an attribute that the view does not define from the ``API``.
+
+        Args:
+            name: Attribute name.
+
+        Returns:
+            The ``API``'s attribute.
+        """
+        return getattr(object.__getattribute__(self, "_api"), name)
+
+    def __repr__(self) -> str:
+        """Return the view's API.
+
+        Returns:
+            Representation of the view.
+        """
+        return f"<request-scoped view of {self._api!r}>"
+
+    def _send(
+        self,
+        send: Callable[..., requests.Response],
+        uri: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> requests.Response:
+        """Send a request with the API's method, adding this view's options.
+
+        Args:
+            send: The API's method for the request's HTTP method.
+            uri: Relative or absolute request URI.
+            args: Positional arguments for the method.
+            kwargs: Keyword arguments for the method, which take precedence
+                over this view's options.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return send(
+            uri, *args, **_merge_request_options(self._request_options, kwargs)
+        )
+
+    def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``GET`` request through the API with this view's options.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``API.get``.
+            **kwargs: Keyword arguments forwarded to ``API.get``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self._api.get, uri, args, kwargs)
+
+    def post(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``POST`` request through the API with this view's options.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``API.post``.
+            **kwargs: Keyword arguments forwarded to ``API.post``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self._api.post, uri, args, kwargs)
+
+    def patch(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``PATCH`` request through the API with this view's options.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``API.patch``.
+            **kwargs: Keyword arguments forwarded to ``API.patch``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self._api.patch, uri, args, kwargs)
+
+    def put(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``PUT`` request through the API with this view's options.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``API.put``.
+            **kwargs: Keyword arguments forwarded to ``API.put``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self._api.put, uri, args, kwargs)
+
+    def delete(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``DELETE`` request through the API with this view's options.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``API.delete``.
+            **kwargs: Keyword arguments forwarded to ``API.delete``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self._api.delete, uri, args, kwargs)

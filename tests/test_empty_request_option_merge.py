@@ -1,4 +1,4 @@
-"""Check how direct requests combine request options."""
+"""Check how direct requests and scoped clients combine request options."""
 
 from __future__ import annotations
 
@@ -53,6 +53,26 @@ def server(requests_mock: Any) -> Any:
     return requests_mock
 
 
+def _view(lower: dict[str, Any]) -> Any:
+    """Return the API with ``lower`` as the options of a view over it."""
+    return SERVER._scoped(lower)
+
+
+def _view_method(method: str) -> Merge:
+    def send(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+        getattr(_view(lower), method)(SBASE + "items/1/", **top)
+        return mock.last_request
+
+    return send
+
+
+def _view_of_view(
+    mock: Any, lower: dict[str, Any], top: dict[str, Any]
+) -> Any:
+    _view(lower)._scoped(top).get(SBASE + "items/")
+    return mock.last_request
+
+
 def _direct_method(method: str) -> Merge:
     def send(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
         assert not lower
@@ -62,13 +82,23 @@ def _direct_method(method: str) -> Merge:
     return send
 
 
+# Entry points that send options laid over options under them.
+LAYERED: dict[str, Merge] = {
+    "a view's get()": _view_method("get"),
+    "a view's post()": _view_method("post"),
+    "a view's put()": _view_method("put"),
+    "a view's patch()": _view_method("patch"),
+    "a view's delete()": _view_method("delete"),
+    "a view of a view": _view_of_view,
+}
+
 # Entry points with only the API's own settings under the request.
 DIRECT: dict[str, Merge] = {
     f"the API's {method}()": _direct_method(method)
     for method in ("get", "post", "put", "patch", "delete")
 }
 
-ENTRY_POINTS = {**DIRECT}
+ENTRY_POINTS = {**LAYERED, **DIRECT}
 
 # An option, a value for it under a request, and what the request shows of it.
 LOWER_OPTIONS: dict[str, dict[str, Any]] = {
@@ -116,6 +146,17 @@ def test_none_with_nothing_under_it_is_the_option_omitted(
     assert _outcome(server, run, {}, {option: None}) == OMITTED
 
 
+@pytest.mark.parametrize("run", LAYERED.values(), ids=LAYERED)
+@pytest.mark.parametrize("option", LOWER_OPTIONS)
+@pytest.mark.parametrize("both", [False, True], ids=["lower", "both"])
+def test_none_under_an_option_is_the_option_omitted(
+    server: Any, run: Merge, option: str, both: bool
+) -> None:
+    """A lower ``None`` is absent too, so the API's own timeout applies."""
+    top = {option: None} if both else {}
+    assert _outcome(server, run, {option: None}, top) == OMITTED
+
+
 def test_a_merge_leaves_out_every_option_that_is_none() -> None:
     """``None`` is absent in either argument, and the result holds none."""
     assert _merge_request_options({"timeout": None}, {}) == {}
@@ -123,6 +164,21 @@ def test_a_merge_leaves_out_every_option_that_is_none() -> None:
     assert _merge_request_options(
         {"timeout": None, "auth": "a"}, {"timeout": None, "cert": None}
     ) == {"auth": "a"}
+
+
+@pytest.mark.parametrize("view", [False, True], ids=["direct", "view"])
+def test_an_unknown_option_set_to_none_refuses_a_write_before_sending(
+    requests_mock: Any, view: bool
+) -> None:
+    """An invalid keyword still reaches requests for its refusal."""
+    url = SBASE + "items/"
+    requests_mock.post(url, status_code=201)
+    client = _view({}) if view else SERVER
+
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        client.post(url, json={"id": 1}, not_a_request_option=None)
+
+    assert not requests_mock.called
 
 
 @pytest.mark.parametrize("run", ENTRY_POINTS.values(), ids=ENTRY_POINTS)
