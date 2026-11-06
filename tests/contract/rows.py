@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import enum
 import json
 import pickle
 from collections.abc import Callable
@@ -49,6 +50,21 @@ class Post(Base):
     title: str
     owner: Optional[User]
     tag: Tag
+
+
+class Level(int, enum.Enum):
+    """An enum that mixes in a plain type."""
+
+    HIGH = 3
+
+
+@json_object(field_map={"level": "Level"})
+class Colored(Base):
+    """A model that takes an integer as a form field."""
+
+    class_url = "/colored/"
+    id: int
+    level: int
 
 
 @json_object
@@ -467,3 +483,13 @@ def each_batch_reads_only_its_own_parents(world: World) -> None:
         assert hook_calls == [{7, 8}, {7}]
     finally:
         PPost.prefetch_batch_size = saved
+
+
+SUBCLASS = "a-plain-field-given-a-subclasss-value"
+
+
+@row(SUBCLASS)
+def a_form_field_holds_the_plain_value(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"id": 9})
+    Colored.create(level=Level.HIGH, files={"f": b"x"})
+    assert b'name="Level"\r\n\r\n3\r\n' in world.mocker.last_request.body

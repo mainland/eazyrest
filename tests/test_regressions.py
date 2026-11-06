@@ -188,6 +188,20 @@ def test_model_writes_refuse_streaming(
     assert doc._pending_updates == {"title": "new"}
 
 
+def test_empty_multipart_list_is_rejected_before_sending(
+    requests_mock: Any,
+) -> None:
+    """An empty list cannot silently disappear from a multipart update."""
+    doc = MockedDoc(json=DOC_JSON)
+    doc.tags = []
+
+    with pytest.raises(TypeError, match="tags"):
+        doc.save(files={"image": ("dummy.txt", b"dummy")})
+
+    assert not requests_mock.called
+    assert doc._pending_updates == {"tags": []}
+
+
 def test_create_rejects_colliding_write_names(requests_mock: Any) -> None:
     """Mapped fields and raw wire names must not overwrite one another."""
     with pytest.raises(TypeError, match="owner_id"):
@@ -267,6 +281,10 @@ def test_read_only_fields_are_omitted_from_full_updates(
         image.image = "/media/other.txt"
     with pytest.raises(AttributeError, match="read-only"):
         Image.create(image="/media/other.txt")
+
+    requests_mock.patch("https://mocked.example/images/1/", status_code=204)
+    image.save(files={"image": ("new.txt", b"upload")})
+    assert b"upload" in requests_mock.last_request.body
 
 
 def test_read_only_value_changed_in_place_is_not_sent(
@@ -424,6 +442,14 @@ def test_full_save_skips_absent_fields_and_retries_unresolved_types(
     monkeypatch.setitem(globals(), "FutureAmount", int)
     obj.save(full=True)
     assert put.last_request.json() == {"id": 1, "title": "new", "amount": 3}
+
+
+def test_file_aliases_cannot_overwrite_each_other(requests_mock: Any) -> None:
+    """File names are checked after write mappings have been applied."""
+    with pytest.raises(TypeError, match="owner_id"):
+        MockedDoc.create(files={"owner": ("a", b"a"), "owner_id": ("b", b"b")})
+
+    assert not requests_mock.called
 
 
 def test_mapped_write_only_field_is_created_under_its_write_key(

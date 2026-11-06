@@ -14,6 +14,7 @@ import gc
 import inspect
 import itertools
 import json
+import math
 import re
 import struct
 import sys
@@ -683,6 +684,44 @@ def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
     return distinct
 
 
+def _check_names_mapping(values: Any, argument: str) -> None:
+    """Refuse an argument that is no mapping of names to values.
+
+    Args:
+        values: What the caller gave for ``argument``.
+        argument: Name of the argument, for the error message.
+
+    Raises:
+        TypeError: If ``values`` is not a mapping, or has a name that is not a
+            string.
+    """
+    if not isinstance(values, Mapping):
+        raise TypeError(
+            f"{argument}= must be a mapping, got {type(values).__name__}"
+        )
+    for name in values:
+        if not isinstance(name, str):
+            raise TypeError(
+                f"A name in {argument}= must be a string, got "
+                f"{type(name).__name__}"
+            )
+
+
+def _check_files(files: Any) -> None:
+    """Refuse ``files=`` that is given and is no mapping of string names.
+
+    Args:
+        files: What the caller gave for ``files=``.
+
+    Raises:
+        TypeError: If ``files`` is neither ``None`` nor a mapping whose names
+            are all strings, as a list of pairs, a string, and a mapping with
+            an integer name are not.
+    """
+    if files is not None:
+        _check_names_mapping(files, "files")
+
+
 def _query_params(
     params: Mapping[str, Any] | None,
     kwargs: Mapping[str, Any],
@@ -805,6 +844,59 @@ def _checked_request_options(
             name: value for name, value in options.items() if name != "stream"
         }
     return dict(options)
+
+
+def _form_value(name: str, value: Any, place: str = "[key]") -> Any:
+    """Return a JSON value as a multipart form field's value.
+
+    Args:
+        name: Name of the form field, for the error message.
+        value: JSON value of the field.
+        place: Where ``value`` is, as a body names it: ``[key]`` for the field
+            and ``[key][2]`` for the third item of a list.
+
+    Returns:
+        A string, or a list of strings for a list of scalars, which requests
+        sends as repeated fields. Booleans become ``true`` and ``false``.
+
+    Raises:
+        TypeError: If the value is ``None``, a mapping, an empty list, or a
+            list that holds anything but scalars, which a form field cannot
+            express.
+        ValueError: If a scalar is a float that is not finite or an integer
+            that Python cannot write as text, in a form field. The message
+            names the value by ``place``, since its name can be a secret.
+    """
+    if isinstance(value, (str, int, float)):
+        plain = _plain_scalar(value)
+        if isinstance(plain, float) and not math.isfinite(plain):
+            raise ValueError(
+                f"The value at {place} is a float that is not finite, "
+                "which JSON cannot write"
+            )
+        if isinstance(plain, int) and not _is_writable_int(plain):
+            raise ValueError(
+                f"The value at {place} is an integer of more than "
+                f"{sys.get_int_max_str_digits()} digits, which Python cannot "
+                "write as JSON"
+            )
+        if isinstance(plain, bool):
+            return "true" if plain else "false"
+        return str(plain)
+    if (
+        isinstance(value, list)
+        and value
+        and all(isinstance(item, (str, int, float)) for item in value)
+    ):
+        return [
+            _form_value(name, item, f"{place}[{index}]")
+            for index, item in enumerate(value)
+        ]
+    raise TypeError(
+        f"Field {name} cannot be sent in a multipart request with files, "
+        f"because its value is {type(value).__name__}, which a form field "
+        "cannot express. Save it in a separate write without files."
+    )
 
 
 _NONE_TYPE = type(None)
@@ -1542,6 +1634,52 @@ def _check_api_attribute(
         )
 
 
+def _is_writable_int(value: int) -> bool:
+    """Return whether Python can write an integer as decimal text.
+
+    Python refuses to convert an integer of more than
+    ``sys.get_int_max_str_digits()`` digits, so ``json.dumps()`` cannot write
+    it.
+
+    Args:
+        value: The integer.
+
+    Returns:
+        Whether ``str(value)`` succeeds.
+    """
+    # An integer has no more digits than bits, so a short one needs no test.
+    if value.bit_length() <= sys.get_int_max_str_digits():
+        return True
+    try:
+        str(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _plain_scalar(value: Any) -> Any:
+    """Return a JSON scalar as the plain value of its base type.
+
+    Args:
+        value: A JSON scalar, possibly of a subclass of ``str``, ``int``, or
+            ``float``, such as a member of an enum that mixes in one.
+
+    Returns:
+        The ``str``, ``int``, or ``float`` that holds the same value, which no
+        ``__str__()`` or ``__int__()`` of the subclass changes. ``None`` and a
+        ``bool`` are returned as they are.
+    """
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, str):
+        return str.__str__(value) if type(value) is not str else value
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    return value
+
+
 def _literal_member(ty: Any, value: Any) -> Any:
     """Match an enum value, then a plain member, then each enum's reading."""
     options = typing.get_args(ty)
@@ -1687,8 +1825,10 @@ def json_object(
             ``create()`` and assigned, and the next write sends it, but it is
             not kept in the object's JSON, and reading it raises
             ``AttributeError``.
-        read_only: Fields supplied by the server. An initial primary key can
-            still identify a lazy object.
+        read_only: Names of fields whose Python values cannot be assigned or
+            passed to ``create()`` and are omitted from full saves. An initial
+            primary key can still identify a lazy object. Files passed in
+            ``files=`` are separate upload values and may name these fields.
 
     A redeclared field inherits its read and write keys unless a mapping
     explicitly replaces them. Omitted ``write_only`` and ``read_only`` options
@@ -2411,6 +2551,8 @@ class JSONObject:
                 assignment immediately.
             **kwargs: Field values, typically including the primary key.
         """
+        if json is not None and not isinstance(json, _OwnedJSON):
+            _check_names_mapping(json, "json")
         # A class's api can be assigned after the class is defined.
         _check_inherited_fields(type(self))
         _check_api_attribute(type(self), UsageError)
@@ -2898,6 +3040,66 @@ class JSONObject:
         return wire
 
     @classmethod
+    def _write_body(
+        cls, payload: Mapping[str, Any], files: Mapping[str, Any] | None
+    ) -> dict[str, Any]:
+        """Return the request arguments that send a write's body.
+
+        Args:
+            payload: JSON members of the write, keyed by read key.
+            files: Files to upload, keyed by field name or form field name,
+                as ``requests`` takes them, or ``None``.
+
+        Returns:
+            ``{"json": ...}`` without files. With files, ``{"data": ...,
+            "files": ...}`` for a multipart request, whose form fields hold
+            the payload.
+
+        Raises:
+            TypeError: If a payload value cannot be a form field, a file is
+                named by the primary key under any of its names, or a file's
+                form field is one that the payload already writes.
+        """
+        wire = cls._to_wire(payload)
+        if not files:
+            return {"json": wire}
+        form = {name: _form_value(name, value) for name, value in wire.items()}
+        key_property: JSONProperty | None = getattr(cls, "_pk", None)
+        key_names = (
+            frozenset()
+            if key_property is None
+            else frozenset(
+                {
+                    "pk",
+                    key_property.field,
+                    key_property.json_field,
+                    key_property.write_field,
+                }
+            )
+        )
+        uploads = {}
+        for name, file in files.items():
+            if name in key_names:
+                raise TypeError(
+                    f"The upload {name!r} names the primary key of "
+                    f"{cls.__name__}, which a request cannot upload. Give "
+                    "the key as a field value, or leave it out."
+                )
+            descriptor = (
+                getattr(cls, name) if name in cls._json_fields else None
+            )
+            key = name if descriptor is None else descriptor.write_field
+            if key in uploads:
+                raise TypeError(f"Multiple files write the form key {key}")
+            if key in form:
+                raise TypeError(
+                    f"The upload {name!r} writes the form key {key}, which "
+                    "a field of the request already writes."
+                )
+            uploads[key] = file
+        return {"data": form, "files": uploads}
+
+    @classmethod
     def _write_only_keys(cls) -> frozenset[str]:
         """Return the JSON keys of this class's write-only fields.
 
@@ -3104,33 +3306,66 @@ class JSONObject:
         self,
         *,
         full: bool = False,
+        files: Mapping[str, Any] | None = None,
         request_options: Mapping[str, Any] | None = None,
     ) -> None:
-        """Send pending changes in a PATCH, or replace the record with a PUT.
+        """Persist all pending lazy field updates.
+
+        In ``"lazy"`` mode, field assignments are accumulated locally and sent
+        in one ``PATCH`` request when ``save()`` is called. In ``"eager"``
+        mode, assignments are patched immediately. Unless ``full`` or
+        ``files`` is supplied, ``save()`` sends nothing when no updates remain.
+
+        A value read from a field and then changed in place, such as a list
+        appended to, is saved too, in either mode. Such a change is detected
+        only when ``save()`` runs, or when an eager assignment sends a
+        ``PATCH``, so ``json`` does not show it before then.
+
+        After a successful ``PATCH``, ``merge_response()`` determines the
+        object's JSON. By default, the object keeps its JSON, which already
+        includes the saved updates, and the object that the response body
+        holds, if any, is merged over it.
+
+        With ``full=True``, ``save()`` sends a ``PUT`` that holds every
+        writable declared field the object's JSON has, with its changes, as an
+        API that replaces the whole object expects, even if nothing changed.
+        It loads an unloaded or partial object first. Each value is encoded as
+        an assignment would encode it, so a related object is sent as its
+        primary key. Pending write-only fields are sent too.
+
+        With ``files``, the write is a multipart request that uploads them,
+        with the other fields as form fields, even if no field changed. A
+        form field cannot hold ``None``, a mapping, an empty list, or a nested
+        list, so such a value raises ``TypeError`` before anything is sent.
 
         Args:
-            full: Send every present writable field and any pending write-only
-                fields, even when nothing changed. A replacement first loads
-                the detail record if the object's JSON is unloaded or partial.
-            request_options: Transport options for the write. The model
-                supplies the request body and consumes the response.
+            full: Whether to send the whole object with ``PUT`` rather than
+                the changes with ``PATCH``. It loads an unloaded or partial
+                object first.
+            files: Optional files to upload, keyed by field name or by the
+                API's field name, as ``requests`` takes them, such as
+                ``{"image": open("a.png", "rb")}``.
+            request_options: Optional keyword arguments for the request, such
+                as ``headers={"If-Match": etag}``, as ``requests`` takes them.
+                They cannot set the body or enable response streaming. They
+                are merged over the options of an enclosing
+                ``write_options()`` block.
         """
+        _check_files(files)
         options = self._write_request_options(request_options)
         self._queue_in_place_changes()
         if full:
             payload = self._full_payload()
-            resp = self._request_api().put(
-                self.url, json=self._to_wire(payload), **options
-            )
+            body = self._write_body(payload, files)
+            resp = self._request_api().put(self.url, **body, **options)
             self._apply_patch_response(resp, payload)
             return
-        if len(self._pending_updates) == 0:
+        if len(self._pending_updates) == 0 and not files:
             return
 
         payload = dict(self._pending_updates)
-        resp = self._request_api().patch(
-            self.url, json=self._to_wire(payload), **options
-        )
+        body = self._write_body(payload, files)
+        resp = self._request_api().patch(self.url, **body, **options)
         self._apply_patch_response(resp, payload)
 
     def _full_payload(self) -> dict[str, Any]:
@@ -3186,11 +3421,7 @@ class JSONObject:
                 it has no fields to merge.
             ValueError: If the payload names a different primary key.
         """
-        given: object = json
-        if not isinstance(given, Mapping) or not all(
-            isinstance(name, str) for name in given
-        ):
-            raise TypeError("json must be a mapping with string keys")
+        _check_names_mapping(json, "json")
         if not hasattr(type(self), "_json_fields"):
             raise TypeError(
                 f"{type(self).__name__} is not decorated, so it has no "
@@ -3502,6 +3733,7 @@ class JSONObject:
         *,
         api: _Client | None = None,
         fields: Mapping[str, Any] | None = None,
+        files: Mapping[str, Any] | None = None,
         request_options: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Self:
@@ -3514,14 +3746,24 @@ class JSONObject:
         loads the object.
 
         Args:
-            api: Optional client for the request and the returned object.
-            request_options: Transport options for the creation request.
-            fields: Field names and values, with any additional JSON members.
-            **kwargs: Declared fields in Python form and extra JSON members.
+            api: Optional API to send the request with, instead of the API
+                registered for the class. The new object keeps it as its API,
+                so its later requests use it too.
+            fields: Optional field values as a mapping, used as the keyword
+                arguments are. A key in it may be anything, including ``api``,
+                ``fields``, ``files``, or ``request_options``.
+            files: Optional files to upload, as for ``save()``. The request is
+                then multipart, with the fields as form fields.
+            request_options: Optional keyword arguments for the request, such
+                as ``headers``, as ``requests`` takes them. They cannot set the
+                body.
+            **kwargs: Field values submitted in Python form for JSON-backed
+                fields, or already-JSON values for unknown extra keys.
 
         Returns:
             Newly created object instance.
         """
+        _check_files(files)
         _check_inherited_fields(cls)
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
@@ -3550,7 +3792,7 @@ class JSONObject:
             if key in json_keys
         }
         resp = query.client.post(
-            cls.class_url, json=cls._to_wire(payload), **options
+            cls.class_url, **cls._write_body(payload, files), **options
         )
         result = reader._merged_response(resp, {}, sent)
         obj = (
