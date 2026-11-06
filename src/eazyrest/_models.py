@@ -4046,12 +4046,13 @@ class JSONObject:
 
         ``filter()`` calls this hook with the response to its request, and
         ``all()`` through it. The default reads the response with
-        ``follow_next_links()``, so it accepts a list or one page in Django
-        REST Framework's shape and raises ``PaginationError`` for a page that
-        links to a next page. If the class overrides ``collection_items()``,
-        the default passes the decoded payload to it instead. Override this
-        hook to read a collection from more than its decoded payload, such as
-        its headers.
+        ``follow_next_links()``, so it accepts a list or a page in Django REST
+        Framework's shape, then reads the pages that the page links to as far
+        as the last. A link to a page already read, or to another origin,
+        raises ``PaginationError``. If the class overrides
+        ``collection_items()``, the default passes the decoded payload to it
+        instead. Override this hook to read a collection from more than its
+        decoded payload, such as its headers.
 
         Args:
             resp: Response to the collection request.
@@ -4064,8 +4065,8 @@ class JSONObject:
 
         Raises:
             ResponseShapeError: If the payload is neither a list nor a page.
-            PaginationError: If the payload is a page that links to a next
-                page.
+            PaginationError: If a next-page link leads to another origin, or to
+                a page that was already read.
         """
         if cls._overrides_hook("collection_items"):
             return cast(
@@ -4077,7 +4078,7 @@ class JSONObject:
                 ),
             )
 
-        return follow_next_links(api, api.json(resp))
+        return follow_next_links(api, api.json(resp), url=resp.url)
 
     @classmethod
     def _collection_object(
@@ -4452,6 +4453,10 @@ class JSONObject:
             ``collection_items_from_response()`` returns has a ``count``
             attribute, as the default's does for a page that reports one, and
             ``None`` otherwise.
+
+        Raises:
+            PaginationError: If a next-page link leads to another origin, or to
+                a page that was already read.
         """
         _check_inherited_fields(cls)
         options = _checked_request_options(request_options, "query")
@@ -4517,6 +4522,10 @@ class JSONObject:
 
         Returns:
             Iterator over all objects, with ``count`` as for ``filter()``.
+
+        Raises:
+            PaginationError: If a next-page link leads to another origin, or to
+                a page that was already read.
         """
         return cls.filter(
             prefetch=prefetch, api=api, request_options=request_options
@@ -4553,6 +4562,8 @@ class JSONObject:
         Raises:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
+            PaginationError: If a next-page link leads to another origin, or to
+                a page that was already read.
         """
         query = _query_params(params, kwargs)
         results = cls.filter(
@@ -4604,6 +4615,8 @@ class JSONObject:
 
         Raises:
             MultipleObjectsReturned: If lookup matches multiple objects.
+            PaginationError: If a next-page link of the lookup leads to another
+                origin, or to a page that was already read.
         """
         # Check the options for both requests before sending either.
         _checked_request_options(request_options, "query")

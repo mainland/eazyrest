@@ -980,15 +980,43 @@ with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
-A collection response may be a list or one page in Django REST Framework's
-shape, a `results` list with a `next` member. `filter()` and `all()` read it
-through `follow_next_links()`, which yields the items of a list, or of a page,
-lazily. A page whose `next` member is null, empty, or absent is the last page.
-A page with a next link raises `PaginationError`, rather than ending the
-collection after its first page. A page that has no `results` list, and a
-payload that is neither a list nor a page, raise `ResponseShapeError`.
-`follow_next_links()` takes other member names as `results_key=` and
-`next_key=`.
+A collection response may be a list or a page in Django REST Framework's shape,
+a `results` list with a `next` member. `filter()` and `all()` read it through
+`follow_next_links()`, which yields the items of a list, or of a page, then
+those of each page that it links to. It requests the next page only when
+iteration reaches it, so `filter()` and `all()` stay lazy. With `prefetch=`,
+`filter()` and `all()` read up to `prefetch_batch_size` objects ahead of
+iteration to fill each batch, so they can request later pages early. A page
+whose `next` member is null, empty, or absent is the last page. A page that has
+no `results` list, and a payload that is neither a list nor a page, raise
+`ResponseShapeError`. `follow_next_links()` takes other member names as
+`results_key=` and `next_key=`.
+
+A next link to a page that was already read raises `PaginationError`, rather
+than reading the same pages forever. The default
+`collection_items_from_response()` passes the URL of the response, so a link
+back to the first page is a repeat. A call of `follow_next_links()` without
+`url=` does not know the first page's URL, and the base URL is not a page, so
+pass the URL of the first page, as the default does.
+
+`follow_next_links()` raises `PaginationError` for a next-page URL whose
+scheme, host, or port differs from `base_url`, because the session would send
+its headers and credentials there too. A server behind a misconfigured reverse
+proxy can send such links, for example `http://` links from a server that does
+not know that TLS ended at the proxy. No other origin is allowed, not even one
+in `redirect_origins`. The error shows the origin of the link alone. A link
+that requests cannot prepare or send raises `PaginationError`, which has no
+`__cause__` or `__context__`, since the error that rejected the link can quote
+it.
+
+A next-page request does not go through `get()`. Pagination sends it itself,
+with the session's headers, authentication, and hooks, and the API's limits,
+and checks the page link's origin as above. An override of `get()` therefore
+sees no page request but a query's first, and cannot rewrite its URL, count it,
+or add a credential to it. Do that in the session's configuration, in its
+authentication handler, or in a session hook, which see a page request as they
+see any other. A next-page request does not use a query's `request_options=`
+either.
 
 Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
 to set headers, a timeout, or other transport options for the query. The
@@ -1165,6 +1193,11 @@ too:
   object. `NotFound` is also a `DoesNotExist`.
 - `PrefetchNotSupported`, for a prefetch of a model without
   `bulk_get_by_pks()`.
+- `RedirectError`, a `requests.HTTPError`, for an unsafe redirect, a redirect
+  that is not followed when requests raises `ValueError` or `UnicodeError`
+  while it prepares the next request, or an unfollowed final 3xx on a model
+  write, a query, or a next-page request. Its `response` is the redirect.
+  Another exception from that preparation comes through unchanged.
 - `ResponseShapeError`, a `TypeError` and a `ValueError`, for a response that
   is not JSON, holds non-finite or unrepresentable numbers, or does not have
   the expected shape. A body is decoded as UTF-8, or as UTF-16 or UTF-32 when
