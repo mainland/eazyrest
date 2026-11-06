@@ -897,6 +897,14 @@ def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
     return distinct
 
 
+# The options of the query methods. Each method reserves those it does not
+# take, so that a later release can give any of them to any method without
+# changing what a call that works now sends. 0.9.0's filter() took url.
+_QUERY_OPTIONS = frozenset(
+    {"api", "prefetch", "defaults", "request_options", "params", "url"}
+)
+
+
 def _refusal(resp: Response | None) -> Callable[[str], Exception]:
     """Return what raises for a result that a hook or a response gave wrong.
 
@@ -972,9 +980,7 @@ def _query_params(
     kwargs: Mapping[str, Any],
     kind: str = "Query parameter",
     argument: str = "params",
-    reserved: AbstractSet[str] = frozenset(
-        {"api", "prefetch", "defaults", "params"}
-    ),
+    reserved: AbstractSet[str] = _QUERY_OPTIONS,
 ) -> dict[str, Any]:
     """Combine two sources of wire arguments, preserving their names."""
     if params is not None:
@@ -984,10 +990,9 @@ def _query_params(
             raise TypeError(f"{argument} must contain only string names")
     clash = sorted(reserved & set(kwargs))
     if clash:
-        name = clash[0]
         raise TypeError(
-            f"{name}= is reserved. Pass a {kind.lower()} named "
-            f"{name} in {argument}={{{name!r}: ...}}"
+            f"{clash[0]}= is reserved. Pass a {kind.lower()} named "
+            f"{clash[0]} in {argument}={{{clash[0]!r}: ...}}"
         )
     if params is None:
         return dict(kwargs)
@@ -4064,7 +4069,9 @@ class JSONObject:
         _check_inherited_fields(cls)
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
-        values = _query_params(fields, kwargs, "Field", "fields", frozenset())
+        values = _query_params(
+            fields, kwargs, "Field", "fields", reserved=frozenset()
+        )
         # Conversion and response merging use the model's instance hooks
         # before the server supplies an identity for the returned object.
         reader = object.__new__(cls)
@@ -4601,7 +4608,6 @@ class JSONObject:
     @classmethod
     def filter(
         cls: type[Self],
-        url: str | None = None,
         *,
         prefetch: PrefetchFields = None,
         api: Client | None = None,
@@ -4614,8 +4620,13 @@ class JSONObject:
         The request is sent when ``filter()`` is called. Objects are created as
         the returned iterator advances.
 
+        The keyword arguments ``api``, ``prefetch``, ``defaults``,
+        ``request_options``, ``params``, and ``url`` of the query methods are
+        not query parameters. ``get_page()`` takes ``url``, and the other
+        methods reserve it, so ``filter(url=...)`` raises ``TypeError``. Pass a
+        parameter with one of these names in ``params``.
+
         Args:
-            url: Optional endpoint override. Defaults to ``class_url``.
             prefetch: Optional related field name or field names to bulk-load
                 explicitly. Prefetched related objects may be shared by
                 identity across parent objects within the same batch.
@@ -4645,49 +4656,32 @@ class JSONObject:
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """
-        _check_inherited_fields(cls)
-        options = _checked_request_options(request_options, "query")
-        parameters = _query_params(params, kwargs)
-        query = _Query.choose(cls, api)
-        prefetch_fields = _normalize_prefetch(prefetch)
-        for field in prefetch_fields:
-            cls._prefetch_info(field)
-        batch_size = (
-            cls._checked_prefetch_batch_size() if prefetch_fields else None
+        context, prefetch_fields, resp = cls._open_query(
+            prefetch, api, request_options, params, kwargs
         )
-        if prefetch_fields:
-            query = dataclasses.replace(query, prefetch_batch_size=batch_size)
-        if url is None:
-            url = _class_url_of(cls)
-        # A refused lookup leaves a single-pass hook unread so a corrected
-        # query can use the same options.
-        query = query.with_options(options)
-        resp = _check_final_response(
-            query.client.get(url, params=parameters),
-            "the query has no collection to read",
-        )
+        client = context.client
         items = _hook_result(
             cls,
             "collection_items_from_response",
-            cls.collection_items_from_response(resp, api=query.client),
+            cls.collection_items_from_response(resp, api=client),
         )
 
         count = _count_of(items)
         # Whichever hook gave the items, they count against max_items before
         # prefetch reads ahead of them.
-        items = _ItemBound(query.client).admit(items)
+        items = _ItemBound(client).admit(items)
         # Treat an empty prefetch list the same as no prefetch at all.
         if len(prefetch_fields) == 0:
             return Results(
                 (
-                    cls._collection_object(index, item, query.api)
+                    cls._collection_object(index, item, context.api)
                     for index, item in enumerate(items)
                 ),
                 count,
             )
 
         return Results(
-            cls._prefetched_filter(items, prefetch_fields, query), count
+            cls._prefetched_filter(items, prefetch_fields, context), count
         )
 
     @classmethod

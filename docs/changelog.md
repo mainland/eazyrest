@@ -30,6 +30,13 @@ the hook. `cls.api` continues to return the registered API.
   `ResponseShapeError`. An error response with such a body has no JSON data.
 - Collection queries raise `RedirectError` on a final 3xx status, including
   when automatic redirects were disabled.
+- `filter(url=...)` is removed, and raises `TypeError`. Override `class_url`,
+  or call the API directly.
+- Each query method refuses the options of the query methods that it does not
+  take, `api`, `prefetch`, `defaults`, `request_options`, `params`, and `url`,
+  as keyword arguments. Pass a query parameter with one of these names in
+  `params=`. `create()` reserves `api`, `fields`, `files`, and
+  `request_options` and takes field values with those names in `fields=`.
 - A raw GET with `allow_redirects=False` returns a redirect unless requests
   fails to prepare its next request with a value error. Then it raises
   `RedirectError` with the response.

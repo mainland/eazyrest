@@ -930,12 +930,10 @@ def test_get_or_create_captures_hooks_after_checking_the_collection_url(
         text: str
 
         @classmethod
-        def filter(
-            cls, url: str | None = None, **kwargs: Any
-        ) -> Results[Self]:
+        def filter(cls, **kwargs: Any) -> Results[Self]:
             """Record the lookup before delegating to the model query."""
             calls.append("filter")
-            return super().filter(url, **kwargs)
+            return super().filter(**kwargs)
 
         @classmethod
         def create(cls, **kwargs: Any) -> Self:

@@ -7,6 +7,7 @@ import decimal
 import email
 import email.message
 import enum
+import inspect
 import json
 import math
 import re
@@ -538,7 +539,7 @@ def test_queries_and_creation(requests_mock: Any) -> None:
     user, created = User.get_or_create(name="Ada")
     assert not created
     assert user.pk == 1
-    assert next(iter(User.filter(URL))).pk == 1
+    assert next(iter(User.filter(name="Ada"))).pk == 1
     requests_mock.get(URL, json=[data, data])
     with pytest.raises(MultipleObjectsReturned):
         User.get()
@@ -4343,6 +4344,44 @@ def test_params_sends_reserved_names(requests_mock: Any) -> None:
         k: [v.lower()] for k, v in {**names, "name": "Ada"}.items()
     }
     assert names["url"] == "u"
+
+
+_QUERY_OPTIONS = (
+    "api",
+    "prefetch",
+    "defaults",
+    "request_options",
+    "params",
+    "url",
+)
+
+
+@pytest.mark.parametrize(
+    ("method", "name"),
+    [
+        (method, name)
+        for method in ("filter", "get", "get_or_create", "get_page")
+        for name in _QUERY_OPTIONS
+        if name not in inspect.signature(getattr(User, method)).parameters
+    ],
+)
+def test_query_methods_reserve_the_options_they_do_not_take(
+    requests_mock: Any, method: str, name: str
+) -> None:
+    """Every query method refuses each option that it does not take.
+
+    In 0.9.0, ``filter(url=...)`` queried another URL. Sending an option as
+    a query parameter would also change what a call sends once a later
+    release gives the option to that method.
+
+    Args:
+        method: Name of the query method.
+        name: Option that the method does not take.
+    """
+    with pytest.raises(TypeError, match=rf"^{name}= is reserved\. .*params="):
+        getattr(User, method)(**{name: "wire"})
+
+    assert requests_mock.call_count == 0
 
 
 @pytest.mark.parametrize("name", ["object_json", "merge_response"])

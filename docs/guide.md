@@ -561,6 +561,23 @@ creating a task with `owner=user` sends the related user's key. An extra key
 and its JSON value pass through to the POST. Two names that map to the same
 JSON key raise `TypeError` before the request.
 
+The keyword arguments `api`, `prefetch`, `defaults`, `request_options`,
+`params`, and `url` of the query methods are their own options, not query
+parameters. Each query method reserves the ones that it does not take, so
+`filter(url=...)` and `filter(defaults=...)` raise `TypeError`. Pass a query
+parameter of any name, including one of these, in the `params=` mapping, which
+`filter()`, `get()`, and `get_or_create()` encode as they encode keyword
+arguments. `create()` likewise takes field values in `fields=`, for a key such
+as `api`, `fields`, or `request_options`, which `create()` reserves for itself:
+
+```python
+todos = Todo.filter(params={"api": "v2"}, completed=False)
+todo = Todo.create(fields={"api": "v2"}, title="Write docs")
+```
+
+Other keywords can accompany either mapping. Giving one name both ways raises
+`TypeError`.
+
 `get()` queries the collection, as `filter()` does, and expects exactly one
 object, so `get()` without parameters requires a collection of one object. To
 load an object by its primary key, construct it, as in `User(id=1)`. `get()`
@@ -1132,13 +1149,6 @@ iterator once and uses its callbacks on each request, including the POST when
 `get_or_create()` creates an object. A lookup using the model's collection
 requires a string `class_url`. A missing or non-string declaration raises
 `UsageError` before the lookup reads the callbacks.
-
-Pass a mapping to `filter(params=...)`, `get(params=...)`, or
-`get_or_create(params=...)` to send a query parameter whose name is also a
-method argument. A name in the mapping goes to the server even when it is
-`prefetch`, `defaults`, or `url`. A positional URL still selects the endpoint
-for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
-can accompany either mapping. Giving one name both ways raises `TypeError`.
 
 Use the client as a context manager to ensure the session is closed:
 
