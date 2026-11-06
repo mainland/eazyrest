@@ -953,3 +953,41 @@ def test_a_surviving_write_block_keeps_its_hooks(server: Any) -> None:
 
     assert server.call_count == 2
     assert RAN == ["outer", "ran", "ran"]
+
+
+# The reads that follow a redirect. Each takes a client and the request's
+# options, and returns the ids that it read.
+READS: dict[str, Callable[[Any, dict[str, Any]], list[int]]] = {
+    "filter()": lambda api, top: [
+        i.id for i in Item.filter(api=api, request_options=top)
+    ],
+    "all()": lambda api, top: [
+        i.id for i in Item.all(api=api, request_options=top)
+    ],
+    "get()": lambda api, top: [
+        Item.get(id=1, api=api, request_options=top).id
+    ],
+    "a request of the API or a view": lambda api, top: [
+        o["id"] for o in api.get(SBASE + "items/", **top).json()
+    ],
+}
+
+
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+@pytest.mark.parametrize("under", [False, True], ids=["alone", "under"])
+def test_none_for_allow_redirects_follows_a_redirect_as_omission_does(
+    requests_mock: Any,
+    read: Callable[[Any, dict[str, Any]], list[int]],
+    under: bool,
+) -> None:
+    """The redirect is followed, as when the option is omitted."""
+    requests_mock.get(
+        SBASE + "items/", status_code=302, headers={"Location": "/v1/final/"}
+    )
+    requests_mock.get(SBASE + "final/", json=[{"id": 1, "text": "a"}])
+    none = {"allow_redirects": None}
+
+    if under:
+        assert read(_view(none), {}) == [1]
+    else:
+        assert read(SERVER, none) == [1]

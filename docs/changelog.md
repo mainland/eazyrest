@@ -10,6 +10,23 @@ client for subsequent requests. Collection hooks receive that client as `api=`.
 Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
+- `API()` and `reset_session()` use the base URL scheme that requests reads
+  when mounting a configured adapter. A base URL that requests cannot prepare
+  raises `MissingSchema` or `InvalidURL`.
+- Collection queries raise `RedirectError` on a final 3xx status, including
+  when automatic redirects were disabled.
+- A raw GET with `allow_redirects=False` returns a redirect unless requests
+  fails to prepare its next request with a value error. Then it raises
+  `RedirectError` with the response.
+- A write or a GET with a body follows no redirect. A returned 3xx raises
+  `RedirectError` even with `allow_redirects=True`. Its message names the
+  initiating request. The response holds the Location header.
+- A GET without a body follows redirects only to the origin of the initiating
+  request or an origin in `API.redirect_origins`. A refused redirect raises
+  `RedirectError` with the response. Its message omits the target URL.
+- Set `API.redirect_origins` to a tuple, list, or frozenset of absolute HTTP or
+  HTTPS URLs. Each request checks the collection before sending. An invalid
+  entry raises `ValueError` and its text is omitted from the message.
 - Catch `APIError` for a failed request and read its JSON body from `data`. A
   404 raises `NotFound`, which also derives from `DoesNotExist`. Override
   `API.raise_for_response()` to translate failures. Model responses that hold

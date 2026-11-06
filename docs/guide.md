@@ -561,6 +561,34 @@ the type cannot be resolved, earlier pending writes remain available to
 `save()`. Saving a change to another field does not require resolving an
 untouched field in the stored JSON or in the response.
 
+## Redirects
+
+A raw GET with `allow_redirects=False` can return a redirect. A model query
+requires a collection. It raises `RedirectError` for any final status from 300
+through 399 before reading the response as a collection. The error holds the
+response.
+
+If requests cannot prepare the next request for an unfollowed redirect, the
+client raises `RedirectError`. The message names the initiating request and
+omits the Location. The response retains the header. A response hook that
+raises its own error passes that error to the caller.
+
+A GET with a body follows no redirect, including a redirect to the same origin.
+A nonempty `data=` or `files=` argument, or any `json=` value other than
+`None`, invokes this rule. After a 3xx the client raises `RedirectError` with
+the response.
+
+A GET without a body can follow a redirect to the origin of its initial
+request. To allow another origin, list it in `redirect_origins`. The scheme,
+host, and port must match. The client checks each redirect after the response
+hooks have run and raises `RedirectError` before sending to an origin outside
+that set.
+
+```python
+api = API("https://api.example.com/")
+api.redirect_origins = ["https://files.example.com"]
+```
+
 ## HTTP errors
 
 The API raises `NotFound` for a 404 and `APIError` for other 4xx or 5xx

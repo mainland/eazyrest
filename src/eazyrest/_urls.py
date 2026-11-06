@@ -3,13 +3,46 @@
 from __future__ import annotations
 
 import enum
+from collections.abc import Collection
 from typing import NamedTuple
-from urllib.parse import unquote_to_bytes, urlparse, urlsplit
+from urllib.parse import (
+    SplitResult,
+    unquote_to_bytes,
+    urljoin,
+    urlparse,
+    urlsplit,
+)
 
 import requests
+from requests.utils import requote_uri
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _Origin = tuple[str, str, int]
+
+
+def _port_of(prepared: SplitResult, sent: str) -> int | None:
+    """Return the port that a URL names, which can be 0.
+
+    ``requests`` drops port 0 when it prepares a URL, but it sends a redirect's
+    destination as it stands, so the adapter connects to port 0. Reading the
+    prepared URL alone takes that port for the scheme's default.
+
+    Args:
+        prepared: The URL after ``requests`` prepared it.
+        sent: The URL as it was before it was prepared.
+
+    Returns:
+        The prepared URL's port, or 0 if it has none and ``sent`` names 0, or
+        ``None`` if neither names a port.
+    """
+    port = prepared.port
+    if port is None:
+        try:
+            if urlsplit(sent).port == 0:
+                return 0
+        except ValueError:
+            pass
+    return port
 
 
 class _ServerURL(NamedTuple):
@@ -20,6 +53,35 @@ class _ServerURL(NamedTuple):
     host: str | None
     port: int | None
     sendable: bool
+
+    @classmethod
+    def from_prepared(
+        cls, url: str, sendable: bool = True, sent: str | None = None
+    ) -> _ServerURL:
+        """Read a URL that requests has prepared.
+
+        Args:
+            url: The prepared URL.
+            sendable: Whether the session has an adapter for the URL.
+            sent: The URL as it was before it was prepared, if it was, so that
+                a port of 0, which preparing drops, is read as 0.
+
+        Returns:
+            The URL with its scheme, host, and port, read as ``_read_url()``
+            reads them.
+
+        Raises:
+            ValueError: If the URL's port is not a number or is out of range.
+        """
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        http = scheme in _DEFAULT_PORTS
+        host = parts.hostname if http else None
+        port = None
+        if http:
+            named = _port_of(parts, url if sent is None else sent)
+            port = _DEFAULT_PORTS[scheme] if named is None else named
+        return cls(url, scheme, host, port, sendable)
 
     @property
     def is_http(self) -> bool:
@@ -74,43 +136,50 @@ is not an HTTP or HTTPS URL, whatever its text."""
 
 
 def _attempt(
-    text: str | bytes,
-    session: requests.Session | None,
+    text: str | bytes, session: requests.Session | None
 ) -> tuple[_ServerURL | None, type[requests.RequestException] | None]:
-    """Prepare the URL and its credentials without sending a request."""
+    """Prepare a URL as requests will, and say how it failed if it did.
+
+    Args:
+        text: The URL.
+        session: Session that would send a request to it, or ``None`` to skip
+            the check for an adapter.
+
+    Returns:
+        The reading and ``None``, or ``None`` and the class of the error that
+        requests raises for the URL, which is one of ``MissingSchema``,
+        ``InvalidSchema``, and ``InvalidURL``.
+    """
+    sent = text.decode("utf-8", "replace") if isinstance(text, bytes) else text
+    failure: type[requests.RequestException]
     request = requests.PreparedRequest()
     try:
         request.prepare_url(text, None)
         request.prepare_headers(None)
         request.prepare_auth(None)
         assert request.url is not None
-        parts = urlsplit(request.url)
-        scheme = parts.scheme.lower()
-        if not scheme:
-            return None, requests.exceptions.MissingSchema
-        host = parts.hostname if scheme in _DEFAULT_PORTS else None
-        port = None
-        if host is not None:
-            port = (
-                parts.port
-                if parts.port is not None
-                else _DEFAULT_PORTS[scheme]
-            )
-        sendable = True
-        if session is not None:
+        prepared = _ServerURL.from_prepared(request.url, sent=sent)
+        if not prepared.scheme:
+            failure = requests.exceptions.MissingSchema
+        elif session is None:
+            return prepared, None
+        else:
             try:
                 session.get_adapter(request.url)
             except requests.exceptions.InvalidSchema:
-                if scheme in _DEFAULT_PORTS:
-                    return None, requests.exceptions.InvalidSchema
-                sendable = False
-        return _ServerURL(request.url, scheme, host, port, sendable), None
+                if prepared.scheme in _DEFAULT_PORTS:
+                    failure = requests.exceptions.InvalidSchema
+                else:
+                    return prepared._replace(sendable=False), None
+            else:
+                return prepared, None
     except requests.exceptions.MissingSchema:
-        return None, requests.exceptions.MissingSchema
+        failure = requests.exceptions.MissingSchema
     except requests.exceptions.InvalidSchema:
-        return None, requests.exceptions.InvalidSchema
+        failure = requests.exceptions.InvalidSchema
     except (ValueError, requests.RequestException):
-        return None, requests.exceptions.InvalidURL
+        failure = requests.exceptions.InvalidURL
+    return None, failure
 
 
 def _read_url(
@@ -288,3 +357,175 @@ def _uri_text(uri: str | bytes) -> str:
     except UnicodeDecodeError:
         pass
     raise requests.exceptions.InvalidURL("The URL is not valid UTF-8")
+
+
+def _base_origins(base_url: str) -> set[_Origin]:
+    """Return the origins that a request to a base URL may reach by itself.
+
+    Args:
+        base_url: Absolute URL of a request, or an API's base URL.
+
+    Returns:
+        A set of the URL's origin, or an empty set if its scheme is not
+        ``http`` or ``https``, since such a URL has no origin to allow.
+
+    Raises:
+        requests.RequestException: If requests cannot prepare the URL, as for
+            ``_origin()``.
+    """
+    origin = _origin(base_url)
+    return set() if origin is None else {origin}
+
+
+def _origin_matches(
+    origin: _Origin | None, allowed: Collection[_Origin]
+) -> bool:
+    """Return whether an origin is one of those allowed.
+
+    This is the one comparison of origins. A URL with no origin matches
+    nothing, not even another URL with none, so that a base URL of another
+    scheme never allows a link or a redirect to another host.
+
+    Args:
+        origin: A reading's origin, which is ``None`` for a URL of a scheme
+            other than ``http`` and ``https``.
+        allowed: The origins that are allowed.
+
+    Returns:
+        Whether ``origin`` is in ``allowed``.
+    """
+    return origin is not None and origin in allowed
+
+
+def _redirect_destination(resp: requests.Response, target: str) -> str:
+    """Return the URL to which requests follows a redirect.
+
+    This repeats the steps of ``requests.Session.resolve_redirects()``.
+    requests sends the resulting string without preparing it again, so an
+    origin check must examine exactly this string, as ``_prepare_redirect()``
+    does. In particular, requests percent-encodes a backslash in an absolute
+    target, which moves the end of its userinfo, so ``urljoin()`` of the raw
+    target can name a different host.
+
+    Args:
+        resp: Redirect response.
+        target: Redirect target, from ``Session.get_redirect_target()``.
+
+    Returns:
+        Absolute URL of the redirected request.
+
+    Raises:
+        ValueError: If the redirect target cannot be parsed or joined.
+    """
+    url = target
+    if url.startswith("//"):
+        url = f"{urlparse(resp.url).scheme}:{url}"
+    parsed = urlparse(url)
+    url = parsed.geturl()
+    if not parsed.netloc:
+        return urljoin(resp.url, requote_uri(url))
+    return requote_uri(url)
+
+
+def _prepare_redirect(
+    session: requests.Session, resp: requests.Response, target: str
+) -> tuple[_ServerURL, _ServerURL] | None:
+    r"""Read the destination of a redirect as requests sends the request.
+
+    A redirect is safe only if every reading of its target names an allowed
+    origin. The destination is read as requests reads it. The target joined
+    onto the request's URL without percent-encoding is read too, since a proxy,
+    or a client that treats a backslash as a slash, as browsers do, may read it
+    differently: ``https://a.test\@b.test/`` names ``a.test`` to a browser but
+    ``b.test`` to ``urlsplit()``.
+
+    Args:
+        session: Session that follows the redirect.
+        resp: Redirect response.
+        target: Redirect target, from ``Session.get_redirect_target()``.
+
+    Returns:
+        The destination and the joined reading, or ``None`` if requests cannot
+        prepare either.
+
+    Raises:
+        ValueError: If the target cannot be joined onto the request's URL.
+    """
+    destination = _read_url(_redirect_destination(resp, target), session)
+    joined = _read_url(urljoin(resp.url, target), session)
+    if destination is None or joined is None:
+        return None
+    return destination, joined
+
+
+def _refusal(entry: str) -> str | None:
+    """Say why an entry of ``API.redirect_origins`` is no origin.
+
+    Args:
+        entry: A string that should be an absolute ``http`` or ``https`` URL.
+
+    Returns:
+        ``None`` if ``entry`` is an ``http`` or ``https`` URL with a host, else
+        a clause that says which check failed, as the message of
+        ``_redirect_origin()`` ends. It quotes nothing of ``entry``.
+    """
+    reading, failure = _attempt(entry, None)
+    if reading is not None and reading.is_http:
+        return None
+    if failure is requests.exceptions.MissingSchema:
+        return "it has no scheme"
+    if reading is not None:
+        if reading.scheme in _DEFAULT_PORTS:
+            return "it has no host"
+        return "its scheme is not http or https"
+    # Requests refuses an HTTP or HTTPS URL with no host as it refuses one with
+    # a bad port, so ask the parser. Record what it says here and decide after
+    # the handler, so that no error is chained.
+    scheme = hostname = None
+    try:
+        parts = urlsplit(entry)
+    except ValueError:
+        pass
+    else:
+        scheme, hostname = parts.scheme.lower(), parts.hostname
+    if scheme in _DEFAULT_PORTS and not hostname:
+        return "it has no host"
+    return "requests cannot parse it"
+
+
+def _redirect_origin(position: int | None, entry: str) -> _Origin:
+    """Return the origin of an entry of ``API.redirect_origins``.
+
+    Args:
+        position: Position of ``entry`` in a tuple or a list, or ``None`` for a
+            frozenset, whose iteration order is no position.
+        entry: A string that should be an absolute ``http`` or ``https`` URL.
+
+    Returns:
+        The scheme, host, and port of ``entry``, as ``_origin()`` gives them.
+
+    Raises:
+        ValueError: If ``entry`` is no ``http`` or ``https`` URL with a host
+            that requests can prepare. The error names the attribute and the
+            position, if any, and says which check failed: that the entry has
+            no scheme, that its scheme is not ``http`` or ``https``, that it
+            has no host, or that requests cannot parse it. It quotes nothing of
+            ``entry``, whose text can read as a user and password, and it has
+            no cause or context.
+    """
+    why = _refusal(entry)
+    if why is not None:
+        where = (
+            "An entry of API.redirect_origins"
+            if position is None
+            else f"API.redirect_origins[{position}]"
+        )
+        raise ValueError(
+            f"{where} must be an absolute http or https URL with a host, "
+            f'such as "https://files.example.com", but {why}'
+        )
+    reading = _read_url(entry)
+    assert reading is not None
+    origin = reading.origin
+    assert origin is not None
+    return origin
