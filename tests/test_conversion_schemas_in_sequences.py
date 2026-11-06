@@ -29,6 +29,9 @@ def unembeddable(sequence: Callable[..., Any]) -> dict[str, dict[str, Any]]:
                 [{"$defs": {"A": {"type": "null"}}}, {"type": "null"}]
             )
         },
+        "a_reference_to_nothing": {
+            "anyOf": sequence([{"$ref": "#/$defs/Missing"}, {"type": "null"}])
+        },
     }
 
 
