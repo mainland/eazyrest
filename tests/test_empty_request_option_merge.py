@@ -46,6 +46,59 @@ def _noop(resp: Any, **kwargs: Any) -> None:
     """Response hook that does nothing."""
 
 
+UNMERGEABLE = {
+    "headers as a list of pairs": ("headers", [("X-Top", "t")]),
+    "headers as an empty list": ("headers", []),
+    "headers as a string": ("headers", "X-Top: t"),
+    "hooks as an empty list": ("hooks", []),
+    "hooks as a list of hooks": ("hooks", [_noop]),
+    "hooks as a callable": ("hooks", _noop),
+}
+
+# Exercise a base with and without the option being merged.
+BASES = {
+    "a base that has the option": {
+        "headers": {"X-Base": "b"},
+        "hooks": {"response": [_noop]},
+    },
+    "a base that has no option": {"timeout": 7},
+}
+
+
+@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
+@pytest.mark.parametrize("base", BASES.values(), ids=BASES)
+@pytest.mark.parametrize(
+    ("name", "value"), UNMERGEABLE.values(), ids=UNMERGEABLE
+)
+def test_a_value_that_cannot_merge_raises_a_type_error_that_names_the_option(
+    requests_mock: Any,
+    merge: Merge,
+    base: dict[str, Any],
+    name: str,
+    value: Any,
+) -> None:
+    """The refusal is the same whether or not the options under it have it."""
+    with pytest.raises(TypeError, match=rf"The {name} request option"):
+        merge(requests_mock, base, {name: value})
+    assert not requests_mock.called
+
+
+@pytest.mark.parametrize("name", ["headers", "hooks"])
+@pytest.mark.parametrize("value", [[], [("X", "y")]], ids=["empty", "pairs"])
+def test_the_base_of_a_merge_is_checked_too(name: str, value: Any) -> None:
+    """A value that cannot merge is refused on either side."""
+    with pytest.raises(TypeError, match=rf"The {name} request option"):
+        _merge_request_options({name: value}, {})
+    with pytest.raises(TypeError, match=rf"The {name} request option"):
+        _merge_request_options({}, {name: value})
+
+
+def test_a_view_refuses_options_that_cannot_merge_when_it_is_made() -> None:
+    """No request is needed to find the option that cannot be merged."""
+    with pytest.raises(TypeError, match=r"The hooks request option"):
+        api._scoped({"hooks": []})
+
+
 # An option and a value under it, so that None over the value can be seen to
 # leave the request as it was.
 ABSENT_OPTIONS: dict[str, dict[str, Any]] = {
@@ -88,6 +141,19 @@ def test_an_option_that_does_not_merge_is_replaced_by_any_value(
     assert _merge_request_options({option: "base"}, {option: None}) == {
         option: "base"
     }
+
+
+@pytest.mark.parametrize("method", ["get", "post", "put", "patch", "delete"])
+@pytest.mark.parametrize(
+    ("name", "value"), UNMERGEABLE.values(), ids=UNMERGEABLE
+)
+def test_a_request_without_a_view_refuses_a_value_that_cannot_merge(
+    requests_mock: Any, method: str, name: str, value: Any
+) -> None:
+    """A client's own request raises the error that a view's does."""
+    with pytest.raises(TypeError, match=rf"The {name} request option"):
+        getattr(api, method)(URL, **{name: value})
+    assert not requests_mock.called
 
 
 # `None` for an option is absent at every entry point, whether or not anything

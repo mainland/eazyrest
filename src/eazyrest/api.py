@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from http.cookiejar import CookieJar
 from types import MappingProxyType
 from typing import Any, Self
@@ -72,6 +72,57 @@ def _response_hooks(hooks: Any) -> list[Callable[..., Any]]:
     return list(hooks)
 
 
+# Request options that are merged by name or by event, so that a value of
+# another type cannot be merged over the options of an open block.
+_MERGED_OPTION_NAMES = ("headers", "hooks")
+
+
+def _check_mergeable_options(options: Mapping[str, Any]) -> None:
+    """Refuse a ``headers`` or ``hooks`` option that cannot be merged.
+
+    This is the one check of which values merge. ``None`` stays allowed, as it
+    means the option is absent. Other values of the options that ``requests``
+    refuses itself, such as a header value of the wrong type or an unknown hook
+    event, are left to it.
+
+    Args:
+        options: Options for a request or a scoped client.
+
+    Raises:
+        TypeError: If ``headers`` or ``hooks`` is set to something other than a
+            mapping or ``None``, a header's name is neither ``str`` nor
+            ``bytes``, or an entry of ``hooks`` is neither ``None``, a
+            callable, nor an iterable.
+    """
+    for name in _MERGED_OPTION_NAMES:
+        value = options.get(name)
+        if value is None:
+            continue
+        if not isinstance(value, Mapping):
+            raise TypeError(
+                f"The {name} request option must be a mapping, got "
+                f"{type(value).__name__}"
+            )
+        if name == "headers":
+            for header in value:
+                if not isinstance(header, str | bytes):
+                    raise TypeError(
+                        "The headers request option must be a mapping from "
+                        "names that are str or bytes, got a name of type "
+                        f"{type(header).__name__}"
+                    )
+        else:
+            for event, entry in value.items():
+                if entry is None or callable(entry):
+                    continue
+                if not isinstance(entry, Iterable):
+                    raise TypeError(
+                        "The hooks request option must map each event to a "
+                        f"callable or an iterable of callables, got "
+                        f"{type(entry).__name__} for {event!r}"
+                    )
+
+
 def _merge_request_options(
     base: Mapping[str, Any], override: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -96,7 +147,14 @@ def _merge_request_options(
     Returns:
         The merged options, as a new dict that holds no request option whose
         value is ``None``.
+
+    Raises:
+        TypeError: If either holds ``headers`` or ``hooks`` that is neither a
+            mapping nor ``None``, so that it cannot be merged, or a header name
+            or hook entry of the wrong type.
     """
+    _check_mergeable_options(base)
+    _check_mergeable_options(override)
     merged = {
         name: value
         for layer in (base, override)
@@ -359,6 +417,10 @@ class API:
 
         Returns:
             Validated HTTP response.
+
+        Raises:
+            TypeError: If ``headers`` or ``hooks`` in ``kwargs`` is no mapping.
+                The request is not sent.
         """
         # The API's own settings stand where a session's would, so a request
         # that passes None for one leaves it in force. The session's verify and
