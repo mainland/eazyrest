@@ -51,7 +51,8 @@ Override a collection, detail, merge, or bulk lookup hook with a method that
 accepts `**kwargs` so future keyword arguments can reach it. Forward them when
 calling the corresponding base hook. The class checks an override when it is
 defined, including one inherited from a mixin. The error names the owner and
-the hook. The bulk lookup hook also receives the query client as `api=`.
+the hook. The collection and bulk lookup hooks also receive the query client as
+`api=`.
 
 A read checks the field's annotation before loading a missing field. If a name
 is undefined, the read raises `NameError`. If a module lacks an attribute named
@@ -497,7 +498,10 @@ across parent objects in the same batch, similar to Django's
 
 Override `collection_items(payload, **kwargs)` to return the items of a
 collection envelope. Override `collection_items_from_response(resp)` when the
-items depend on headers. Each item must be a mapping with string keys.
+items depend on headers. Each item must be a mapping with string keys. Both
+hooks receive the client that sent the request as `api=`. Use it for additional
+requests, including requests made while iterating a generator returned by the
+hook. `cls.api` still refers to the class's registered API.
 
 ## Prefetching related objects
 

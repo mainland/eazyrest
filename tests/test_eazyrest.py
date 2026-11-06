@@ -135,6 +135,44 @@ def test_detail_response_without_primary_key_keeps_identity(
 
 
 @json_object
+class SearchResult(JSONObject):
+    """Model that extracts results from envelope responses."""
+
+    class_url = "/search/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def collection_items(cls, payload: Any, *, api: API, **kwargs: Any) -> Any:
+        """Extract wrapped collection items for this test model.
+
+        Args:
+            payload: Decoded JSON body of a collection response.
+            api: The query's client.
+
+        Returns:
+            The items under the body's ``results`` key.
+        """
+        return payload["results"]
+
+    @classmethod
+    def object_json(cls, payload: Any, **kwargs: Any) -> Any:
+        """Extract a wrapped single object for this test model.
+
+        Args:
+            payload: Decoded JSON body of a single-object response.
+
+        Returns:
+            The object under the body's ``result`` key.
+        """
+        return payload["result"]
+
+
+SearchResult.register_api(API("https://example.com/v1/"))
+
+
+@json_object
 class Team(JSONObject):
     """Model with a lazy collection of related users."""
 
@@ -561,6 +599,26 @@ def test_filter_returns_iterable_and_preserves_base_path_prefix(
     assert built == [1]
     assert [user.id for user in users] == [2]
     assert built == [1, 2]
+
+
+def test_collection_and_object_hooks_support_envelope_responses(
+    requests_mock: Any,
+) -> None:
+    """Models can override extraction hooks for wrapped responses."""
+    requests_mock.get(
+        "https://example.com/v1/search/",
+        json={"results": [{"id": 1, "name": "Ada"}]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/search/1/",
+        json={"result": {"id": 1, "name": "Ada"}},
+    )
+
+    results = list(SearchResult.filter())
+    result = SearchResult(id=1)
+
+    assert [item.name for item in results] == ["Ada"]
+    assert result.name == "Ada"
 
 
 def test_get_or_create_returns_existing_object_without_patch(
@@ -3051,11 +3109,8 @@ def test_decorating_refuses_hook_overrides_without_kwargs(hook: str) -> None:
 
     setattr(Base, hook, classmethod(override))
 
-    takes = (
-        r"api= and \*\*kwargs" if hook == "bulk_get_by_pks" else r"\*\*kwargs"
-    )
     with pytest.raises(
-        TypeError, match=rf"Base\.{hook}\(\) must accept {takes}"
+        TypeError, match=rf"Base\.{hook}\(\) must accept api= and \*\*kwargs"
     ):
 
         @json_object
@@ -3494,6 +3549,68 @@ def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
         URL, headers={"Items": "rows"}, json={"rows": [{"id": 2}]}
     )
     assert [u.pk for u in Wrapped.all()] == [2]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_class_api_is_the_registered_api_inside_a_hook(
+    requests_mock: Any, explicit: bool
+) -> None:
+    """Both collection hooks receive the selected client."""
+    registered = API(ROOT)
+    selected = API("https://tenant.example.com/") if explicit else registered
+    seen: list[tuple[str, API, API]] = []
+
+    class Probe(User):
+        @classmethod
+        def collection_items_from_response(
+            cls, resp: requests.Response, *, api: API, **kwargs: Any
+        ) -> Iterable[Any]:
+            seen.append(("response", cls.api, api))
+            return super().collection_items_from_response(
+                resp, api=api, **kwargs
+            )
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: API, **kwargs: Any
+        ) -> Iterable[Any]:
+            seen.append(("items", cls.api, api))
+            return super().collection_items(payload, api=api, **kwargs)
+
+    Probe.register_api(registered)
+    url = "https://tenant.example.com/users/" if explicit else URL
+    requests_mock.get(url, json=[{"id": 1}])
+    objects = Probe.filter(api=selected) if explicit else Probe.filter()
+    assert [obj.pk for obj in objects] == [1]
+    assert seen == [
+        ("response", registered, selected),
+        ("items", registered, selected),
+    ]
+
+
+def test_class_api_is_the_registered_api_in_a_lazy_hook(
+    requests_mock: Any,
+) -> None:
+    """A generator can use the query's client after the hook returns."""
+    registered = API(ROOT)
+    selected = API("https://tenant.example.com/")
+    seen: list[tuple[API, API]] = []
+
+    class Probe(User):
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: API, **kwargs: Any
+        ) -> Iterable[Any]:
+            for item in payload:
+                seen.append((cls.api, api))
+                yield item
+
+    Probe.register_api(registered)
+    requests_mock.get("https://tenant.example.com/users/", json=[{"id": 1}])
+    objects = Probe.filter(api=selected)
+    assert not seen
+    assert [obj.pk for obj in objects] == [1]
+    assert seen == [(registered, selected)]
 
 
 def test_an_item_after_a_good_one_is_refused_at_its_own_position(

@@ -1174,26 +1174,44 @@ def _check_options(
         )
 
 
+_API_HOOKS = (
+    "bulk_get_by_pks",
+    "collection_items_from_response",
+    "collection_items",
+)
+"""The hooks that take ``api``, and the keywords that later releases add."""
+
+_KWARGS_HOOKS = ("merge_response", "object_json")
+"""The other hooks, which take the keywords that later releases add."""
+
+
 def _check_hook_signatures(cls: type[JSONObject]) -> None:
-    """Check the winning override, including a hook inherited from a mixin."""
-    for name in (
-        "bulk_get_by_pks",
-        "collection_items_from_response",
-        "collection_items",
-        "merge_response",
-        "object_json",
-    ):
-        owner = next(base for base in cls.__mro__ if name in vars(base))
-        if owner is JSONObject or _takes_kwargs(vars(owner)[name]):
+    """Check that the hooks a class overrides accept what eazyrest passes.
+
+    eazyrest passes the hooks that take ``api`` the client as ``api=``, and
+    later 1.x releases may pass more keyword arguments to every hook, so an
+    override must have a ``**kwargs`` parameter. Checking when the class is
+    defined, also for a mixin that is never decorated, reports an override
+    without one at import, rather than when a query first calls it.
+
+    Args:
+        cls: Class being defined.
+
+    Raises:
+        TypeError: If the class overrides one of these hooks with a method
+            that takes no ``**kwargs``.
+    """
+    for name in (*_API_HOOKS, *_KWARGS_HOOKS):
+        if not cls._overrides_hook(name):
             continue
-        takes = (
-            "api= and **kwargs" if name == "bulk_get_by_pks" else "**kwargs"
-        )
-        raise TypeError(
-            f"{owner.__name__}.{name}() must accept {takes}, which "
-            "eazyrest passes to it, and pass them on when it calls "
-            "another hook"
-        )
+        owner = next(base for base in cls.__mro__ if name in vars(base))
+        if not _takes_kwargs(vars(owner)[name]):
+            takes = "api= and **kwargs" if name in _API_HOOKS else "**kwargs"
+            raise TypeError(
+                f"{owner.__name__}.{name}() must accept {takes}, which "
+                "eazyrest passes to it, and pass them on when it calls "
+                "another hook"
+            )
 
 
 def _refuse_unassignable_name(obj: JSONObject, name: str) -> None:
@@ -2801,18 +2819,19 @@ class JSONObject:
 
     @classmethod
     def collection_items_from_response(
-        cls, resp: requests.Response, **kwargs: Any
+        cls, resp: requests.Response, *, api: API, **kwargs: Any
     ) -> Iterable[Any]:
         """Extract items from the response, including its headers when needed.
 
         Args:
             resp: Response to the collection request.
+            api: Client selected for the collection request.
             **kwargs: Context a later release may pass.
 
         Returns:
             The items from the model's decoded-payload hook.
         """
-        return cls.collection_items(resp.json(), **kwargs)
+        return cls.collection_items(resp.json(), api=api, **kwargs)
 
     @classmethod
     def _collection_object(
@@ -2830,11 +2849,14 @@ class JSONObject:
         return cls(json=payload) if api is None else cls(json=payload, api=api)
 
     @classmethod
-    def collection_items(cls, payload: Any, **kwargs: Any) -> Iterable[Any]:
+    def collection_items(
+        cls, payload: Any, *, api: API, **kwargs: Any
+    ) -> Iterable[Any]:
         """Return the items of a decoded collection response.
 
         Args:
             payload: Decoded JSON response.
+            api: Client selected for the collection request.
             **kwargs: Context a later release may pass.
 
         Returns:
@@ -2843,6 +2865,7 @@ class JSONObject:
         Raises:
             TypeError: If the payload is not a list.
         """
+        del kwargs
         if isinstance(payload, list):
             return payload
 
@@ -3150,7 +3173,9 @@ class JSONObject:
         if prefetch_fields:
             query = dataclasses.replace(query, prefetch_batch_size=batch_size)
         resp = query.client.get(url, params=parameters)
-        items: object = cls.collection_items_from_response(resp)
+        items: object = cls.collection_items_from_response(
+            resp, api=query.client
+        )
         if not _is_collection_value(items):
             raise TypeError(
                 f"{cls.__name__} hook must return an iterable of items"
