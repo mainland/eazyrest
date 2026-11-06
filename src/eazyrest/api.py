@@ -567,6 +567,18 @@ class _ScopedAPI:
         """
         return getattr(object.__getattribute__(self, "_api"), name)
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Rebuild the view from its ``API`` and a plain dict of its options.
+
+        Copying, deep-copying, and pickling use this, since the options are
+        held in a read-only mapping that cannot be pickled. A deep copy
+        deep-copies the ``API``, as for any object that holds one.
+
+        Returns:
+            The class and the arguments that build an equal view.
+        """
+        return (_ScopedAPI, (self._api, dict(self._request_options)))
+
     def __repr__(self) -> str:
         """Return the view's API.
 

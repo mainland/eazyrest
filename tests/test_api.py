@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
+from collections.abc import Callable
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -369,6 +372,37 @@ def test_scoped_view_refuses_assignment() -> None:
     with pytest.raises(AttributeError, match="cannot assign 'extra'"):
         scoped.extra = 1
     assert api.timeout != 2
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        copy.copy,
+        copy.deepcopy,
+        lambda view: pickle.loads(pickle.dumps(view)),
+    ],
+    ids=["copy", "deepcopy", "pickle"],
+)
+def test_scoped_view_can_be_copied_and_pickled_with_its_options(
+    duplicate: Callable[[Any], Any], requests_mock: Any
+) -> None:
+    """A duplicate of a view keeps its options and still sends them.
+
+    Args:
+        duplicate: Copies the view, or round-trips it through pickle.
+    """
+    get = requests_mock.get("https://example.com/v1/items/", json=[])
+    view = API("https://example.com/v1/")._scoped(
+        {"headers": {"X-Tenant": "a"}, "timeout": 3}
+    )
+
+    again = duplicate(view)
+
+    assert again is not view
+    assert dict(again._request_options) == dict(view._request_options)
+    again.get("/items/")
+    assert get.last_request.headers["X-Tenant"] == "a"
+    assert get.last_request.timeout == 3
 
 
 def test_scoped_view_without_an_api_raises_attribute_error() -> None:
