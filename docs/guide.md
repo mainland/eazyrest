@@ -724,7 +724,7 @@ some integers differently, key the entry by a `NewType`, such as
 `Cents = NewType("Cents", int)`. Declare `conversions` in the class body,
 because a class merges and checks its table when it is defined, and raises
 `TypeError` for a bad entry. `DEFAULT_CONVERSIONS` holds the default table, so
-an entry can reuse a default's `decode` or `encode`.
+an entry can reuse a default's `decode`, `encode`, or `schema`.
 
 An entry can also convert a class whose structure eazyrest would otherwise
 convert: a dataclass, a `NamedTuple`, or a `TypedDict`. The entry replaces the

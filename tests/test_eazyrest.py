@@ -1481,6 +1481,26 @@ def test_time_field_writes_iso_8601(requests_mock: Any) -> None:
     assert patch.last_request.json() == {"opens": "08:15:00.000500"}
 
 
+def test_json_schema_describes_decimal_and_time_fields() -> None:
+    """A decimal reads a string or a number and writes a string."""
+    written = {"type": "string", "format": "decimal"}
+
+    read = Shop.json_schema()["properties"]
+    write = Shop.json_schema("write")["properties"]
+
+    assert read["price"] == {"anyOf": [written, {"type": "number"}]}
+    assert write["price"] == written
+    assert write["prices"] == {"type": "array", "items": written}
+    assert (
+        read["opens"]
+        == write["opens"]
+        == {
+            "type": "string",
+            "format": "time",
+        }
+    )
+
+
 def test_sequence_field_reads_as_tuple_of_converted_items(
     requests_mock: Any,
 ) -> None:
@@ -3586,10 +3606,12 @@ def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
 
     text = "2024-01-01T00:00:00+00:00"
     when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
-    obj = Noted(json={"id": 1, "dates": [text]})
-    assert obj.dates == [when]
-    obj.dates = [when]
-    assert obj.json["dates"] == [text]
+    assert Noted(json={"id": 1, "dates": [text]}).dates == [when]
+    assert Noted.json_schema(mode="write")["properties"]["dates"] == {
+        "type": "array",
+        "items": {"type": "string", "format": "date-time"},
+    }
+    assert encode_json([when], Annotated[Dates, ListOf]) == [text]
 
 
 def test_get_raises_does_not_exist(requests_mock: Any) -> None:

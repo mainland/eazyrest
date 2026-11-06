@@ -606,6 +606,72 @@ def _encode_enum(value: Any, cls: type[Any]) -> Any:
     return value.value
 
 
+def _string(form: str) -> Mapping[str, Any]:
+    """Return the schema of a string in a JSON schema format.
+
+    Args:
+        form: The format, such as ``"date-time"``.
+
+    Returns:
+        The schema.
+    """
+    return MappingProxyType({"type": "string", "format": form})
+
+
+def _string_or_number(form: str) -> Callable[[type[Any], str], Any]:
+    """Return the schema of a string format that a read also takes as a number.
+
+    A datetime reads a Unix timestamp, and a duration a number of seconds.
+
+    Args:
+        form: The string's format, such as ``"date-time"``.
+
+    Returns:
+        A function of the declared type and mode that gives the schema.
+    """
+
+    def schema(cls: type[Any], mode: str) -> Mapping[str, Any]:
+        del cls
+        written = {"type": "string", "format": form}
+        if mode == "read":
+            return {"anyOf": [written, {"type": "number"}]}
+        return written
+
+    return schema
+
+
+def _decimal_schema(cls: type[Any], mode: str) -> Mapping[str, Any]:
+    """Return a ``Decimal``'s schema, which a read and a write differ in.
+
+    Args:
+        cls: The declared type.
+        mode: ``"read"`` or ``"write"``.
+
+    Returns:
+        A decimal string, or a JSON number too in a read.
+    """
+    del cls
+    written = {"type": "string", "format": "decimal"}
+    if mode == "read":
+        return {"anyOf": [written, {"type": "number"}]}
+    return written
+
+
+def _enum_schema(cls: type[Any], mode: str) -> Mapping[str, Any]:
+    """Return the schema of an enum: the values of its members.
+
+    Args:
+        cls: The declared enum type.
+        mode: ``"read"`` or ``"write"``, which an enum's schema does not
+            depend on.
+
+    Returns:
+        The schema.
+    """
+    del mode
+    return {"enum": [member.value for member in cls]}
+
+
 def _schema_of_entry(entry: Conversion, ty: Any, mode: str) -> dict[str, Any]:
     """Return the schema that a conversion gives a declared type.
 
@@ -633,28 +699,38 @@ DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
         datetime.datetime: Conversion(
             decode=lambda value, _: parse_datetime(value),
             encode=lambda value, _: _encode_datetime(value),
+            schema=_string_or_number("date-time"),
         ),
         datetime.date: Conversion(
             decode=lambda value, _: _decode_date(value),
             encode=lambda value, _: _encode_date(value),
+            schema=_string("date"),
         ),
         uuid.UUID: Conversion(
             decode=lambda value, _: _decode_uuid(value),
             encode=lambda value, _: _uuid_wire_text(value),
+            schema=_string("uuid"),
         ),
         datetime.timedelta: Conversion(
             decode=lambda value, _: parse_duration(value),
             encode=lambda value, _: isodate.duration_isoformat(value),
+            schema=_string_or_number("duration"),
         ),
         datetime.time: Conversion(
             decode=lambda value, _: _decode_time(value),
             encode=lambda value, _: _encode_time(value),
+            schema=_string("time"),
         ),
         decimal.Decimal: Conversion(
             decode=lambda value, _: _decode_decimal(value),
             encode=lambda value, _: _encode_decimal(value),
+            schema=_decimal_schema,
         ),
-        enum.Enum: Conversion(decode=_decode_enum_value, encode=_encode_enum),
+        enum.Enum: Conversion(
+            decode=_decode_enum_value,
+            encode=_encode_enum,
+            schema=_enum_schema,
+        ),
     }
 )
 """eazyrest's conversions, keyed by the type they convert."""

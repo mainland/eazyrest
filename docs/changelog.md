@@ -469,6 +469,9 @@ the hook. `cls.api` continues to return the registered API.
 - Import model classes and decorators from `eazyrest`. The former
   `eazyrest.eazyrest` module has moved to `eazyrest._models`.
 - `eazyrest.__version__` gives the installed package version.
+- `json_schema()` describes fields that it gave as `{}`, such as `Decimal` and
+  `time`, and names its dialect, JSON Schema 2020-12, in `$schema`, so a schema
+  that a client compared with a saved copy changes.
 
 ## New features
 
