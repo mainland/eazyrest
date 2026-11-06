@@ -173,10 +173,13 @@ def _ran(resp: Any, **kwargs: Any) -> None:
 
 @pytest.fixture
 def server(requests_mock: Any) -> Any:
-    """Register the endpoints exercised by the client and its views."""
-    requests_mock.get(SBASE + "items/", json=[])
-    for method in ("get", "put", "patch", "post", "delete"):
-        requests_mock.register_uri(method, SBASE + "items/1/", json={})
+    """Serve the model's collection, object, and writes without a redirect."""
+    item = {"id": 1, "text": "a"}
+    requests_mock.get(SBASE + "items/", json=[item])
+    requests_mock.post(SBASE + "items/", json=item)
+    for method in ("get", "put", "patch", "post"):
+        requests_mock.register_uri(method, SBASE + "items/1/", json=item)
+    requests_mock.delete(SBASE + "items/1/", status_code=204)
     return requests_mock
 
 
