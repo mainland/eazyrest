@@ -18,7 +18,31 @@ URL = BASE + "notes/1/"
 api = API(BASE)
 
 
+@json_object
+class Note(JSONObject):
+    """Model whose writes the tests send."""
+
+    class_url = "/notes/"
+
+    id: int
+    text: str
+
+
+Note.register_api(api)
+
 Merge = Callable[[Any, dict[str, Any], dict[str, Any]], Any]
+
+
+def _call_over_block(
+    requests_mock: Any, base: dict[str, Any], top: dict[str, Any]
+) -> Any:
+    """Save with ``top`` as the call's options inside a block of ``base``."""
+    mocked = requests_mock.patch(URL, json={"id": 1, "text": "b"})
+    note = Note(json={"id": 1, "text": "a"}, write_mode="lazy")
+    note.text = "b"
+    with note.write_options(**base):
+        note.save(request_options=top)
+    return mocked.last_request
 
 
 def _request_over_view(
@@ -40,6 +64,7 @@ def _view_of_a_view(
 
 
 MERGES: dict[str, Merge] = {
+    "a call over a block": _call_over_block,
     "a request over a view": _request_over_view,
     "a view of a view": _view_of_a_view,
 }
@@ -74,10 +99,10 @@ def test_headers_are_merged_when_the_top_options_hold_a_mapping(
 
 @pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
 @pytest.mark.parametrize("top", [{}, None], ids=["empty", "none"])
-def test_if_match_survives_empty_headers(
+def test_if_match_of_a_block_survives_empty_headers(
     requests_mock: Any, merge: Merge, top: dict[str, Any] | None
 ) -> None:
-    """A precondition from a lower layer is still sent."""
+    """A precondition that a block sets is still sent."""
     request = merge(
         requests_mock,
         {"headers": {"If-Match": '"v1"'}},
@@ -264,11 +289,12 @@ RAN: list[str] = []
 
 @json_object
 class Item(JSONObject):
-    """Model whose lookup and creation share their response callbacks."""
+    """Model whose queries and writes the tests send."""
 
     class_url = "/items/"
 
     id: int
+    text: str
 
 
 Item.register_api(SERVER)
@@ -303,9 +329,57 @@ def server(requests_mock: Any) -> Any:
     return requests_mock
 
 
+def _lazy_item() -> Item:
+    """Return an object with a pending change to its text."""
+    item = Item(json={"id": 1, "text": "a"}, write_mode="lazy")
+    item.text = "b"
+    return item
+
+
 def _view(lower: dict[str, Any]) -> Any:
     """Return the API with ``lower`` as the options of a view over it."""
     return SERVER._scoped(lower)
+
+
+def _save(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    item = _lazy_item()
+    with item.write_options(**lower):
+        item.save(request_options=top)
+    return mock.last_request
+
+
+def _delete(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    item = Item(json={"id": 1, "text": "a"})
+    with item.write_options(**lower):
+        item.delete(request_options=top)
+    return mock.last_request
+
+
+def _create(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    Item.create(text="x", api=_view(lower), request_options=top)
+    return mock.last_request
+
+
+def _get_or_create(
+    mock: Any, lower: dict[str, Any], top: dict[str, Any]
+) -> Any:
+    Item.get_or_create(id=1, api=_view(lower), request_options=top)
+    return mock.last_request
+
+
+def _filter(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    list(Item.filter(api=_view(lower), request_options=top))
+    return mock.last_request
+
+
+def _all(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    list(Item.all(api=_view(lower), request_options=top))
+    return mock.last_request
+
+
+def _get(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    Item.get(id=1, api=_view(lower), request_options=top)
+    return mock.last_request
 
 
 def _view_method(method: str) -> Merge:
@@ -334,6 +408,13 @@ def _direct_method(method: str) -> Merge:
 
 # Entry points that send options laid over options under them.
 LAYERED: dict[str, Merge] = {
+    "save()": _save,
+    "delete()": _delete,
+    "create()": _create,
+    "get_or_create()": _get_or_create,
+    "filter()": _filter,
+    "all()": _all,
+    "get()": _get,
     "a view's get()": _view_method("get"),
     "a view's post()": _view_method("post"),
     "a view's put()": _view_method("put"),
@@ -657,7 +738,9 @@ def test_a_false_valued_hooks_mapping_supplies_its_callbacks(
     assert ["ran"] * server.call_count == RAN
 
 
-@pytest.mark.parametrize("entry", ["direct", "query", "create"])
+@pytest.mark.parametrize(
+    "entry", ["direct", "save", "query", "create", "write block"]
+)
 @pytest.mark.parametrize(
     ("make_hooks", "expected"),
     [
@@ -683,6 +766,12 @@ def test_response_hook_selection_uses_the_callbacks(
     options = {"hooks": {"response": make_hooks()}}
     if entry == "direct":
         SERVER.get(SBASE + "items/1/", **options)
+    elif entry == "save":
+        _lazy_item().save(request_options=options)
+    elif entry == "write block":
+        item = _lazy_item()
+        with item.write_options(**options):
+            item.save()
     elif entry == "query":
         list(Item.filter(request_options=options))
     else:
@@ -846,6 +935,16 @@ def test_invalid_collection_leaves_callbacks_available_for_retry(
     methods = ["GET", "POST"] if create_on_miss else ["GET"]
     assert [r.method for r in server.request_history] == methods
     assert ["ran"] * len(methods) == RAN
+
+
+def test_a_write_block_reuses_hooks_from_an_iterator(server: Any) -> None:
+    """Both writes run the hook supplied to the block."""
+    item = _lazy_item()
+    with item.write_options(hooks={"response": iter([_ran])}):
+        item.save()
+        item.delete()
+
+    assert server.call_count == len(RAN) == 2
 
 
 @pytest.mark.parametrize("scoped", [False, True], ids=["direct", "scoped"])

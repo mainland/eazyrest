@@ -36,6 +36,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cached_property
 from threading import local
+from types import MappingProxyType
 from typing import (
     Any,
     ClassVar,
@@ -71,6 +72,7 @@ from .api import (
     _REQUEST_OPTION_NAMES,
     API,
     _check_mergeable_options,
+    _merge_request_options,
     _reusable_response_hooks,
     _ScopedAPI,
 )
@@ -2144,6 +2146,9 @@ class JSONObject:
     _json_is_partial: bool
     """Whether ``_json`` holds only some of the object's fields."""
 
+    _write_options: Mapping[str, Any] = MappingProxyType({})
+    """Request options of the enclosing ``write_options()`` block, if any."""
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Check the API descriptor and the chain of decorated bases."""
         super().__init_subclass__(**kwargs)
@@ -2478,11 +2483,38 @@ class JSONObject:
         """Delete this object from the remote API.
 
         Args:
-            request_options: Transport options for the DELETE, such as
-                headers or query parameters.
+            request_options: Optional keyword arguments for the request, such
+                as ``headers={"If-Match": etag}``, as for ``save()``. They
+                cannot set the body or enable response streaming, and are
+                merged over the options of an enclosing ``write_options()``
+                block.
         """
-        options = _checked_request_options(request_options, "write")
+        options = self._write_request_options(request_options)
         self._request_api().delete(self.url, **options)
+
+    def _write_request_options(
+        self, request_options: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Return the request options of one of this object's writes.
+
+        This is the one place that assembles them, for ``save()`` and
+        ``delete()``. They are the options of the open ``write_options()``
+        block, or the class's when none is open, with the call's over them.
+
+        Args:
+            request_options: The ``request_options`` of the call, if it has
+                any.
+
+        Returns:
+            The merged options.
+
+        Raises:
+            TypeError: If ``request_options`` is not valid for a write.
+        """
+        return _merge_request_options(
+            self._write_options,
+            _checked_request_options(request_options, "write"),
+        )
 
     def _request_api(self) -> _Client:
         """Return the API that this object's own requests go through.
@@ -2512,6 +2544,30 @@ class JSONObject:
                 to persist each assignment immediately.
         """
         self._write_mode = validate_write_mode(mode)
+
+    @contextlib.contextmanager
+    def write_options(self, **options: Any) -> Generator[Self, None, None]:
+        """Send request options with every write of this object in a block.
+
+        Inside the ``with`` block, every ``save()`` and ``delete()`` of this
+        object send ``options``, keyword arguments for the request as
+        ``requests`` takes them, such as ``headers={"If-Match": etag}``.
+        Options that ``save()`` or ``delete()`` receive in ``request_options``
+        are merged over them. Loads and the writes of related objects do not
+        send them.
+
+        Args:
+            **options: Keyword arguments for the requests of the writes.
+
+        Yields:
+            This object.
+        """
+        checked = _reusable_response_hooks(options)
+        self._write_options = checked
+        try:
+            yield self
+        finally:
+            del self._write_options
 
     def _update_json_field(self, name: str, value: Any) -> None:
         """Queue one field or send it with any pending changes."""
@@ -2672,7 +2728,7 @@ class JSONObject:
             request_options: Transport options for the PATCH. The model
                 supplies the request body and consumes the response.
         """
-        options = _checked_request_options(request_options, "write")
+        options = self._write_request_options(request_options)
         self._queue_in_place_changes()
         if self._pending_updates:
             self._patch_fields(dict(self._pending_updates), **options)

@@ -4256,6 +4256,45 @@ def test_a_load_of_a_partial_object_keeps_a_pending_value(
     assert patch.last_request.json() == {"title": "local"}
 
 
+TODO_URL = "https://example.com/v1/todos/1/"
+
+
+def test_write_options_reach_save_and_delete_but_not_loads(
+    requests_mock: Any,
+) -> None:
+    """A lazy object sends the block's options with ``save()``, ``delete()``.
+
+    Loading the object inside the block does not send them.
+    """
+    get = requests_mock.get(
+        TODO_URL,
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+    patch = requests_mock.patch(TODO_URL, status_code=204)
+    delete = requests_mock.delete(TODO_URL, status_code=204)
+    todo = Todo(id=1)
+
+    with todo.write_options(headers={"If-Match": '"v1"'}):
+        todo.title = "b"
+        assert not patch.called
+        todo.save()
+        todo.delete()
+
+    assert "If-Match" not in get.last_request.headers
+    assert patch.last_request.headers["If-Match"] == '"v1"'
+    assert delete.last_request.headers["If-Match"] == '"v1"'
+
+
+def test_write_options_are_restored_when_the_block_raises() -> None:
+    """The block's options end with the block, even when it raises."""
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+
+    with pytest.raises(RuntimeError), todo.write_options(timeout=1):
+        raise RuntimeError
+
+    assert dict(todo._write_options) == {}
+
+
 def test_save_rejects_unknown_request_option(requests_mock: Any) -> None:
     """A name that is not a request option fails before anything is sent."""
     todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})

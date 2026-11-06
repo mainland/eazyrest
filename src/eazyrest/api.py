@@ -146,7 +146,8 @@ def _check_mergeable_options(options: Mapping[str, Any]) -> None:
     event, are left to it.
 
     Args:
-        options: Options for a request or a scoped client.
+        options: Request options given as ``request_options``, to a
+            ``write_options()`` block, or to a view, or laid over them.
 
     Raises:
         TypeError: If ``headers`` or ``hooks`` is set to something other than a
