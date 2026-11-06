@@ -10,6 +10,8 @@ client for subsequent requests. Collection hooks receive that client as `api=`.
 Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
+- Passing `timeout=None` to an API request uses the client's timeout. Set
+  `api.timeout = None` to wait indefinitely.
 - Query methods accept parameters in `params=`, and `create()` accepts fields
   in `fields=`. A name supplied in a mapping goes to the server even when the
   method uses that name for an option.

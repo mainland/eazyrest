@@ -2252,6 +2252,8 @@ class JSONObject:
             api: API that this class, and any subclass that registers none of
                 its own, uses by default.
         """
+        if not isinstance(api, API):
+            raise TypeError("eazyrest sends requests only through an API")
         _api_registry[cls] = api
 
     def _request_api(self) -> API:
