@@ -215,9 +215,8 @@ def test_uri_that_urlparse_rejects_raises_an_error_without_a_chain() -> None:
 
     with pytest.raises(requests.exceptions.InvalidURL) as raised:
         _is_absolute(uri)
-    api = API("https://h.test/")
     with pytest.raises(requests.exceptions.InvalidURL) as configured:
-        api.resolve_url(uri)
+        API(uri)
 
     for error in (raised.value, configured.value):
         assert "SECRET" not in str(error)

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import datetime
+import io
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import pytest
 import requests
+from requests_mock import ANY as requests_mock_ANY
 
 from eazyrest import (
     API,
@@ -202,6 +205,77 @@ def test_empty_multipart_list_is_rejected_before_sending(
 
     assert not requests_mock.called
     assert doc._pending_updates == {"tags": []}
+
+
+@pytest.mark.parametrize("status", [301, 303, 308])
+@pytest.mark.parametrize(
+    "operation", ["create", "save", "full_save", "delete"]
+)
+def test_model_write_answered_with_a_redirect_raises_without_resending(
+    requests_mock: Any, operation: str, status: int
+) -> None:
+    """A model write never follows a redirect, even if asked to.
+
+    Args:
+        operation: The model write to send.
+        status: Redirect status code that the server returns.
+    """
+    method = {
+        "create": "POST",
+        "save": "PATCH",
+        "full_save": "PUT",
+        "delete": "DELETE",
+    }[operation]
+    url = "https://mocked.example/docs/" + (
+        "" if operation == "create" else "1/"
+    )
+    requests_mock.register_uri(
+        method, url, status_code=status, headers={"Location": "/moved/"}
+    )
+    moved = requests_mock.register_uri(
+        requests_mock_ANY, "https://mocked.example/moved/", json=DOC_JSON
+    )
+    options = {"allow_redirects": True}
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+    writes: dict[str, Callable[[], object]] = {
+        "create": lambda: MockedDoc.create(
+            title="new", request_options=options
+        ),
+        "save": lambda: doc.save(request_options=options),
+        "full_save": lambda: doc.save(full=True, request_options=options),
+        "delete": lambda: doc.delete(request_options=options),
+    }
+
+    with pytest.raises(RedirectError, match=f"{method} {url} was answered"):
+        writes[operation]()
+
+    assert requests_mock.call_count == 1
+    assert not moved.called
+
+
+@pytest.mark.parametrize("status", [307, 308])
+def test_multipart_write_answered_with_a_redirect_is_sent_once(
+    requests_mock: Any, status: int
+) -> None:
+    """A redirect does not make a multipart write resend its upload."""
+    requests_mock.post(
+        "https://mocked.example/docs/",
+        status_code=status,
+        headers={"Location": "/created/"},
+    )
+    created = requests_mock.post(
+        "https://mocked.example/created/", json={"id": 1}
+    )
+    upload = io.BytesIO(b"skipHELLO")
+    upload.seek(4)
+
+    with pytest.raises(RedirectError, match=f"status {status}"):
+        MockedDoc.create(title="new", files={"image": ("test.txt", upload)})
+
+    (sent,) = requests_mock.request_history
+    assert b"HELLO" in sent.body
+    assert not created.called
 
 
 def test_create_rejects_colliding_write_names(requests_mock: Any) -> None:
@@ -523,6 +597,71 @@ def test_request_hooks_run_for_model_writes(requests_mock: Any) -> None:
     assert requests_mock.call_count == 2
 
 
+@pytest.mark.parametrize("location", ["/n\x85x", "http://[bad/", "//[::1"])
+def test_write_refuses_an_unparsable_location_that_it_does_not_follow(
+    requests_mock: Any, location: str
+) -> None:
+    """A ``Location`` that cannot be parsed raises the write's error.
+
+    Args:
+        location: The redirect's ``Location`` header.
+    """
+    requests_mock.post(
+        "https://mocked.example/docs/",
+        status_code=302,
+        headers={"Location": location},
+    )
+
+    with pytest.raises(RedirectError, match="answered with status 302"):
+        MockedDoc.create(title="new")
+
+
+@pytest.mark.parametrize(
+    ("location", "setup"),
+    [
+        ("http://127.0.0.1:99999/x", "authorization"),
+        ("http://127.0.0.1:abc/x", "authorization"),
+        ("http://localhost:99999/x", "no_proxy"),
+        ("http://localhost:abc/x", "no_proxy"),
+    ],
+)
+def test_write_refuses_an_unreadable_port_that_it_does_not_follow(
+    redirect_server: Callable[[str], str],
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    setup: str,
+) -> None:
+    """Requests cannot prepare the next request, so the write is refused.
+
+    Args:
+        location: The redirect's ``Location`` header.
+        setup: ``authorization`` for a session that sends credentials, or
+            ``no_proxy`` for an environment that lists hosts to reach directly.
+    """
+    api = API(redirect_server(location))
+    if setup == "authorization":
+        api.session.headers["Authorization"] = "Token dummy"
+    else:
+        monkeypatch.setenv("NO_PROXY", "example.invalid")
+
+    with pytest.raises(RedirectError, match="answered with status 302"):
+        MockedDoc.create(title="new", api=api)
+
+
+def test_unfollowed_redirects_allow_a_completed_write(
+    requests_mock: Any,
+) -> None:
+    """With ``allow_redirects=False``, a 2xx write is still acknowledged."""
+    patch = requests_mock.patch(DOC_URL, status_code=204)
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+
+    doc.save(request_options={"allow_redirects": False})
+
+    assert patch.last_request.json() == {"title": "new"}
+    assert doc._pending_updates == {}
+
+
 @json_object
 class CountingUser(MockedBase):
     """Related resource whose bulk lookup omits one key."""
@@ -617,6 +756,24 @@ def test_api_descriptor_resolves_without_an_owner_class() -> None:
     assert descriptor.__get__(doc, None) is MockedBase.api
     with pytest.raises(UsageError, match="owner class"):
         descriptor.__get__(None, None)
+
+
+def test_redirect_guard_runs_without_session_response_hooks(
+    requests_mock: Any,
+) -> None:
+    """A session whose hooks lack a response entry is still guarded."""
+    api = API("https://mocked.example/")
+    del api.session.hooks["response"]
+    requests_mock.get(
+        "https://mocked.example/a",
+        status_code=302,
+        headers={"Location": "https://evil.example/"},
+    )
+
+    with pytest.raises(RedirectError):
+        api.get("/a")
+
+    assert requests_mock.call_count == 1
 
 
 def test_write_only_save_with_empty_body_leaves_object_unloaded(

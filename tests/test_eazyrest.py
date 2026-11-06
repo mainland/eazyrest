@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
+from requests_mock import ANY as requests_mock_ANY
 
 from eazyrest import (
     API,
@@ -38,6 +39,7 @@ from eazyrest import (
     JSONObject,
     MultipleObjectsReturned,
     PrefetchNotSupported,
+    RedirectError,
     ResponseShapeError,
     UsageError,
     WriteMode,
@@ -3872,6 +3874,53 @@ def test_merge_response_can_be_overridden(requests_mock: Any) -> None:
     assert note.json == {"id": 1, "text": "b"}
 
 
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_redirected_save_keeps_pending_updates(
+    requests_mock: Any, status: int, write_mode: WriteMode
+) -> None:
+    """A PATCH that a redirect answers is not saved.
+
+    The redirect is not followed, as for Django's ``APPEND_SLASH`` redirect of
+    a URL without its trailing slash. A lazy update stays pending, and an eager
+    assignment does not take effect.
+
+    Args:
+        status: Redirect status code that the server returns.
+        write_mode: Write mode of the object.
+    """
+    requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        status_code=status,
+        headers={"Location": "https://example.com/v1/todos/1/moved/"},
+    )
+    moved = requests_mock.register_uri(
+        requests_mock_ANY,
+        "https://example.com/v1/todos/1/moved/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    todo = Todo(
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+        write_mode=write_mode,
+    )
+
+    def update() -> None:
+        todo.title = "new"
+        todo.save()
+
+    with pytest.raises(RedirectError, match=f"answered with status {status}"):
+        update()
+
+    assert not moved.called
+    if write_mode == "lazy":
+        assert todo.title == "new"
+        assert todo._pending_updates == {"title": "new"}
+    else:
+        # A failed eager write leaves the field as the server has it.
+        assert todo.title == "old"
+        assert todo._pending_updates == {}
+
+
 @pytest.mark.parametrize("body", ["null", '"ok"', "3", "[3]"])
 def test_save_rejects_patch_response_without_object(
     requests_mock: Any, body: str
@@ -4277,6 +4326,18 @@ def test_query_accepts_stream_false(requests_mock: Any) -> None:
     (todo,) = Todo.filter(request_options={"stream": False})
 
     assert todo.title == "a"
+
+
+def test_query_with_unfollowed_redirect_raises(requests_mock: Any) -> None:
+    """``allow_redirects=False`` with a redirect leaves no collection."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        status_code=302,
+        headers={"Location": "/v1/elsewhere/"},
+    )
+
+    with pytest.raises(RedirectError, match="status 302"):
+        Todo.filter(request_options={"allow_redirects": False})
 
 
 @pytest.mark.parametrize("options", [None, {"timeout": 5}])
@@ -5097,6 +5158,23 @@ def test_full_save_uploads_a_read_only_file(requests_mock: Any) -> None:
         "image": [("b.png", b"PNG")],
     }
     assert avatar.image == "/b"
+
+
+@pytest.mark.parametrize("status", [300, 304])
+def test_filter_refuses_a_collection_redirect(
+    requests_mock: Any, status: int
+) -> None:
+    """A collection answered with an unfollowed redirect has no items.
+
+    Args:
+        status: Redirect status that requests does not follow.
+    """
+    requests_mock.get(
+        "https://example.com/v1/todos/", status_code=status, json=[{"id": 1}]
+    )
+
+    with pytest.raises(RedirectError, match=f"status {status}"):
+        Todo.filter()
 
 
 TODO_URL = "https://example.com/v1/todos/1/"

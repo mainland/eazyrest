@@ -797,6 +797,72 @@ content, such as Django REST Framework's browsable API, answers with JSON.
 Change `api.session.headers["Accept"]`, or pass a request's own headers, to ask
 for another type.
 
+A write or any request with a body follows no redirect. A request with any
+method but `GET`, from a model's `create()`, `save()`, or `delete()` or from
+`API.post()`, `put()`, `patch()`, or `delete()`, and a request of any method
+with a non-empty `data` or `files` or a `json` that is not `None`, is sent with
+`allow_redirects=False`, whatever the caller passes, and a 3xx response to it
+raises `RedirectError`. The message says that the server redirected the request
+and that it was not resent. It does not quote the `Location`, which is on the
+error's `response`. A lazy update stays pending. The request is not resent
+because requests changes it when it follows a redirect. It sends a `POST`
+answered with a 301 or 302, and any other method answered with a 302 or 303, as
+a `GET`, and it resends a `PATCH`, `PUT`, or `DELETE` answered with a 301
+without its body, so the server would never receive the write, and a `GET`
+would reach the server without its body. A 307 or 308 would resend it, with
+every header, to a URL that the server chose. A redirect of a write happens,
+for example, when `base_url` uses `http://` and the server redirects to HTTPS,
+or when a URL lacks the trailing slash that Django's `APPEND_SLASH` adds, as
+with `trailing_slash = False` against a DRF router. Send the request to the URL
+that the server expects.
+
+A `GET` without a body follows a redirect only to the origin of the URL that
+was asked for, that is, its scheme, host, and port. Requests drops the
+`Authorization` header when a redirect leaves the host, but it sends every
+other header, such as an API key or a CSRF token. A redirect to another origin,
+including one from `http://` to `https://`, raises `RedirectError` before
+anything is sent there. The check reads the target twice. One reading is the
+destination that requests would send, with the target joined onto the request's
+URL and percent-encoded as requests does. The other is the raw target joined by
+`urljoin()`, which another client could read as a different host, as it can for
+a backslash before an `@`. The redirect is refused unless both readings name an
+allowed origin. The error names the request, says that the redirect leads to
+another origin, and quotes no part of the target, since a signed download URL
+carries its credential in the query. The error's `response` holds the whole
+header, so read the origin to allow from it. For an API that redirects to
+another server on purpose, such as a download host, list that origin in
+`redirect_origins`:
+
+```python
+api = API("https://api.example.com/")
+api.redirect_origins = ["https://files.example.com"]
+```
+
+Give a tuple, a list, or a frozenset of absolute URLs. Any other value raises
+`TypeError` naming the attribute and the type that it found, before the
+request. A single string would be read as a collection of its characters, and
+bytes and a `bytearray` as a collection of integers.
+
+An entry must be an absolute `http` or `https` URL with a host, the scheme
+compared without case, since requests follows redirects only to those. A string
+such as `"files.example.com"`, `"//files.example.com"`, `"https://"`,
+`"mailto:a@example.com"`, or `"ftp://files.example.com"` raises `ValueError`
+naming `API.redirect_origins` and the entry's position, before the request. A
+frozenset has no position, so its message says "an entry of
+`API.redirect_origins`". The message names the entry by position and says which
+check failed: that it has no scheme, that its scheme is not `http` or `https`,
+that it has no host, or that requests cannot parse it. It quotes none of the
+entry, whose text can read as a user and password. The error is not a
+`requests.RequestException`, which requests would raise for most of them, so
+code that caught that for a bad entry must catch `ValueError`. A port, a path,
+and an IPv6 host such as `"http://[::1]:8080"` are fine, and the path is
+ignored.
+
+`API` has `get()`, `post()`, `patch()`, `put()`, and `delete()`, and sends no
+`HEAD` request. A `HEAD` sent with `api.session.head()` skips these checks,
+and, if it is told to follow redirects, follows one to another origin with the
+session's headers.
+
 Pass `proxy=` to send requests through a proxy. The proxy takes precedence over
 proxy environment variables such as `HTTPS_PROXY`.
 
@@ -892,10 +958,6 @@ iterator once and uses its callbacks on each request, including the POST when
 requires a string `class_url`. A missing or non-string declaration raises
 `UsageError` before the lookup reads the callbacks.
 
-The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
-returned 3xx raises `RedirectError`, which holds the response. Pending edits
-remain available after a refused save.
-
 Pass a mapping to `filter(params=...)`, `get(params=...)`, or
 `get_or_create(params=...)` to send a query parameter whose name is also a
 method argument. A name in the mapping goes to the server even when it is
@@ -929,6 +991,18 @@ sends requests with different credentials, for example one `API` per user:
 ```python
 todos = Todo.filter(api=user_api, completed=False)
 ```
+
+## Redirects
+
+A raw GET with `allow_redirects=False` can return a redirect. A model query
+requires a collection. It raises `RedirectError` for any final status from 300
+through 399 before reading the response as a collection. The error holds the
+response.
+
+If requests cannot prepare the next request for an unfollowed redirect, the
+client raises `RedirectError`. The message names the initiating request and
+omits the Location. The response retains the header. A response hook that
+raises its own error passes that error to the caller.
 
 ## HTTP errors
 

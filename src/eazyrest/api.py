@@ -12,19 +12,29 @@ from collections.abc import (
 from http.cookiejar import CookieJar
 from types import MappingProxyType
 from typing import Any, Self
-from urllib.parse import urlparse
 
 import requests
 import requests.adapters
 import requests.cookies
 from requests.structures import CaseInsensitiveDict
 
-from ._errors import RedirectError, _api_error, _is_failure
+from ._errors import (
+    RedirectError,
+    _api_error,
+    _is_failure,
+    _is_unfollowed_redirect,
+    _response_name,
+)
 from ._urls import (
     Source,
+    _base_origins,
     _check_uri_type,
     _is_absolute,
+    _Origin,
+    _origin_matches,
+    _prepare_redirect,
     _read_url,
+    _redirect_origin,
     _shown,
     _unreadable_error,
     _uri_text,
@@ -71,12 +81,62 @@ _REQUEST_OPTION_NAMES = frozenset(
 )
 
 
+def _permitted_origins(
+    base_url: str,
+    redirect_origins: tuple[str, ...] | list[str] | frozenset[str],
+) -> set[_Origin]:
+    """Return the origins that a request starting at ``base_url`` may reach.
+
+    Every request reads ``API.redirect_origins`` here and nowhere else.
+
+    Args:
+        base_url: Absolute URL of the request, or an API's base URL.
+        redirect_origins: Further origins that the API allows, as URLs.
+
+    Returns:
+        The origin of ``base_url``, if its scheme is ``http`` or ``https``, and
+        the origins of ``redirect_origins``.
+
+    Raises:
+        TypeError: If ``redirect_origins`` is not a tuple, a list, or a
+            frozenset, or holds anything but strings. A string or bytes would
+            be read as a collection of its characters or its integers, and a
+            type checker takes a string for a collection of strings.
+        ValueError: If a string in ``redirect_origins`` is no absolute ``http``
+            or ``https`` URL with a host.
+    """
+    if not isinstance(redirect_origins, (tuple, list, frozenset)):
+        raise TypeError(
+            "API.redirect_origins must be a collection of origins, a tuple, "
+            "list, or frozenset of URLs such as "
+            '["https://cdn.example.com"], not a '
+            f"{type(redirect_origins).__name__}"
+        )
+    for origin in redirect_origins:
+        if not isinstance(origin, str):
+            raise TypeError(
+                "API.redirect_origins must be a collection of origins, such "
+                f'as "https://cdn.example.com", but it holds a '
+                f"{type(origin).__name__}"
+            )
+    return {
+        *_base_origins(base_url),
+        *(
+            _redirect_origin(
+                None if isinstance(redirect_origins, frozenset) else index,
+                entry,
+            )
+            for index, entry in enumerate(redirect_origins)
+        ),
+    }
+
+
 def _drop_response_hooks(resp: Any, request: Any = None) -> None:
     """Remove the response hooks from the requests of a response.
 
     A sent request's response hooks have run. They can hold objects that
-    cannot be pickled, such as a local function or the
-    thread-local state of ``requests.auth.HTTPDigestAuth``,
+    cannot be pickled, such as eazyrest's redirect guards, which are local
+    functions, and the thread-local state of ``requests.auth.HTTPDigestAuth``,
     so a response that keeps them, or an error that holds such a response or
     request, could not reach another process.
 
@@ -319,6 +379,37 @@ def _merge_request_options(
     return merged
 
 
+def _check_final_response(
+    resp: requests.Response, consequence: str
+) -> requests.Response:
+    """Refuse a final response that is a redirect.
+
+    A request that expects a result, such as a model write or a query, has
+    none when it ends with a redirect that was not followed, as with
+    ``allow_redirects=False``.
+
+    Args:
+        resp: Response that the API accepted.
+        consequence: What the redirect means for the caller, ending the
+            message, such as "the model write was not confirmed".
+
+    Returns:
+        ``resp``, when its status is not a redirect.
+
+    Raises:
+        RedirectError: If the response has a 3xx status. The response is
+            closed first.
+    """
+    if _is_unfollowed_redirect(resp.status_code):
+        resp.close()
+        raise RedirectError(
+            f"{_response_name(resp)} returned status {resp.status_code}, so "
+            f"{consequence}",
+            response=resp,
+        )
+    return resp
+
+
 def _record_asked_request(resp: requests.Response, name: str) -> None:
     """Record the original request on a response and its history.
 
@@ -339,11 +430,141 @@ def _record_asked_request(resp: requests.Response, name: str) -> None:
 _FOLLOWING_METHODS = frozenset({"GET"})
 
 
+def _carries_body(kwargs: dict[str, Any]) -> bool:
+    """Return whether requests sends a body with these request arguments.
+
+    requests sends a body for any ``json`` that is not ``None``, including an
+    empty one, and for ``data`` or ``files`` that is not empty. An empty
+    mapping, string, or list is no body, but a stream is one.
+
+    Args:
+        kwargs: Keyword arguments of the request, after the client's options
+            were merged into them.
+
+    Returns:
+        Whether the request carries a body.
+    """
+    return (
+        kwargs.get("json") is not None
+        or bool(kwargs.get("data"))
+        or bool(kwargs.get("files"))
+    )
+
+
+def _redirected_write(
+    resp: requests.Response, name: str, what: str = "a write"
+) -> RedirectError:
+    """Describe a request that the server answered with a redirect.
+
+    Args:
+        resp: The 3xx response. It is closed, and its requests lose their
+            response hooks, so that the error pickles.
+        name: The request's method and URL, as shown to the caller.
+        what: The kind of request, which the message says does not follow a
+            redirect.
+
+    Returns:
+        The error to raise. The message does not quote the ``Location``, which
+        stays on ``resp``.
+    """
+    _drop_response_hooks(resp)
+    resp.close()
+    return RedirectError(
+        f"{name} was answered with status {resp.status_code}, a redirect, "
+        f"which {what} does not follow, so it was not resent. The response "
+        "of this error holds the Location header. Send the request to the "
+        "URL that the server expects, for example by setting "
+        "API.trailing_slash.",
+        response=resp,
+    )
+
+
+def _unquotable_redirect(
+    resp: requests.Response, problem: str, name: str
+) -> RedirectError:
+    """Describe a redirect whose ``Location`` the message cannot quote.
+
+    The message quotes no part of the header. Where a parser rejects the
+    header, no rule says which of its text is the host and which is a password,
+    so any part of it might be either. The header stays on ``resp``.
+
+    Args:
+        resp: Response that holds the ``Location``.
+        problem: What is wrong with the location, completing "to a location
+            that".
+        name: The request's method and URL, as shown to the caller.
+
+    Returns:
+        The error to raise. ``resp`` is closed first.
+    """
+    resp.close()
+    return RedirectError(
+        f"{name} was redirected with status {resp.status_code} to a location "
+        f"that {problem}, so it was not followed. The response of this error "
+        "holds the Location header.",
+        response=resp,
+    )
+
+
+def _unpreparable_redirect(
+    resp: requests.Response, name: str
+) -> RedirectError:
+    """Describe an unfollowed redirect that requests cannot prepare.
+
+    The message quotes no part of the ``Location``. A target that requests
+    cannot prepare has no URL that the message could quote without naming a
+    password or a host that a reader would take for the destination, whatever a
+    parser makes of its text.
+
+    Args:
+        resp: Final response, a redirect that requests does not follow.
+        name: The request's method and URL, as shown to the caller.
+
+    Returns:
+        The error to raise instead of the one that requests raised while it
+        prepared ``Response.next``. ``resp`` is closed first, and its requests
+        lose their response hooks, so that the error pickles.
+    """
+    _drop_response_hooks(resp)
+    return _unquotable_redirect(resp, "requests cannot prepare", name)
+
+
+class _RedirectState:
+    """Keep the final redirect while requests prepares its next request."""
+
+    unfollowed: requests.Response | None = None
+
+
 class API:
     """HTTP client wrapper for REST APIs.
 
     The class wraps a ``requests.Session`` and automatically joins request
     paths against ``base_url`` while applying a default timeout.
+
+    A write or any request with a body follows no redirect. A request with any
+    method but ``GET``, or with a non-empty ``data`` or ``files`` or a ``json``
+    that is not ``None``, is sent with ``allow_redirects=False``, whatever the
+    caller passes, and a 3xx response to it raises ``RedirectError``, whose
+    ``response`` holds the ``Location``. Django's ``APPEND_SLASH`` answers a
+    URL that lacks its trailing slash with such a redirect.
+
+    A ``GET`` without a body follows a redirect only to the origin of the
+    request it answers, or to an origin in ``redirect_origins``. Requests drops
+    an ``Authorization`` header when a redirect leaves the host, but it sends
+    every other header, such as an API key or a CSRF token. A redirect to
+    another origin raises ``RedirectError`` before anything is sent there.
+    ``RedirectError`` is a ``requests.HTTPError``, whose ``response`` is the
+    redirect. A raw ``GET`` sent with ``allow_redirects=False`` follows
+    nothing, so it returns a redirect as it is, without these checks, unless
+    requests raises ``ValueError`` or ``UnicodeError`` while it prepares
+    ``Response.next`` for it, which raises ``RedirectError``. Any other
+    exception that requests raises there, such as ``TooManyRedirects`` when
+    ``Session.max_redirects`` is 0, comes through unchanged.
+
+    The class has ``get()``, ``post()``, ``patch()``, ``put()``, and
+    ``delete()``, and sends no ``HEAD`` request. A ``HEAD`` that is sent
+    through ``session.head()`` skips these checks, and follows a redirect to
+    another origin with the session's headers if it is told to follow.
     """
 
     base_url: str
@@ -365,6 +586,24 @@ class API:
     Django REST Framework's routers use a trailing slash. Set this to
     ``False``, on an instance or in a subclass, for an API whose object URLs
     have none, as in ``/users/1``.
+    """
+
+    redirect_origins: tuple[str, ...] | list[str] | frozenset[str] = ()
+    """Other origins to which a redirect may lead, as URLs.
+
+    By default, a redirect must lead to the scheme, host, and port of the
+    request it answers, so a redirect from ``http`` to ``https`` is refused
+    too. Add an origin here, such as ``"https://cdn.example.com"``, on an
+    instance or in a subclass, to follow redirects to it. Only the scheme,
+    host, and port of each URL count. Every header and any body of the
+    redirected request is sent to these origins. Give a tuple, a list, or a
+    frozenset of absolute ``http`` or ``https`` URLs, each with a host. Any
+    other value, such as a single string, bytes, a set, or a list that holds
+    anything but strings, raises ``TypeError`` before a request is sent. A
+    string that is no such URL, as ``"files.example.com"``, ``"https://"``, or
+    ``"ftp://files.example.com"``, raises ``ValueError`` naming the attribute
+    and the entry's position, if it is in a tuple or a list, and saying which
+    check failed. The message does not quote the entry.
     """
 
     default_write_mode: WriteMode
@@ -398,6 +637,11 @@ class API:
                 e.g., ``pool_connections`` and ``pool_maxsize``, and retries,
                 with ``max_retries``. To change the request timeout, set the
                 ``timeout`` attribute instead.
+
+        Raises:
+            requests.RequestException: If requests cannot prepare ``url``, as
+                ``MissingSchema`` or ``InvalidURL``. The message quotes none of
+                it.
         """
         self.base_url = url
         self.default_write_mode = validate_write_mode(default_write_mode)
@@ -466,6 +710,9 @@ class API:
                 e.g., ``pool_connections`` and ``pool_maxsize``.
 
         Raises:
+            requests.RequestException: If requests cannot prepare
+                ``base_url``, as ``MissingSchema`` or ``InvalidURL``. The
+                message quotes none of it.
             TypeError: If ``kwargs`` name an argument that ``HTTPAdapter`` does
                 not take.
         """
@@ -484,12 +731,14 @@ class API:
             if verify is not None:
                 session.verify = verify
 
-            # Adapt session for multiple connections
-            if len(kwargs) != 0:
-                url = urlparse(self.base_url)
-
+            reading = _read_url(self.base_url)
+            if reading is None:
+                raise _unreadable_error(self.base_url)
+            if kwargs and reading.scheme in {"http", "https"}:
+                scheme = reading.scheme + "://"
                 adapter = requests.adapters.HTTPAdapter(**kwargs)
-                session.mount(url.scheme + "://", adapter)
+                session.adapters[scheme].close()
+                session.mount(scheme, adapter)
         except BaseException:
             session.close()
             raise
@@ -624,15 +873,26 @@ class API:
             Validated HTTP response.
 
         Raises:
+            RedirectError: If the request is a write or carries a body and the
+                response is a redirect, or a redirect leads to an origin that
+                is not allowed, or the final response is a redirect that is not
+                followed and requests raises ``ValueError`` or ``UnicodeError``
+                while it prepares the next request for it.
             requests.HTTPError: If ``raise_for_response()`` raises it for the
                 response.
+            ValueError: If requests raises it, unless the final response is a
+                redirect that requests does not follow.
             requests.RequestException: A ``MissingSchema``, ``InvalidSchema``,
                 or ``InvalidURL`` if requests cannot prepare the URL or has no
                 adapter for it, so that nothing was sent. Its message quotes
                 none of the URL, and it has no ``__cause__`` or
                 ``__context__``.
-            TypeError: If ``headers`` or ``hooks`` in ``kwargs`` is no mapping.
-                The request is not sent.
+            TypeError: If ``uri`` is neither ``str`` nor ``bytes``, ``headers``
+                or ``hooks`` is no mapping, or ``redirect_origins`` is not a
+                tuple, a list, or a frozenset of strings. The request is not
+                sent.
+            ValueError: If a string in ``redirect_origins`` is no absolute
+                ``http`` or ``https`` URL with a host. The request is not sent.
         """
         # The API's own settings stand where a session's would, so a request
         # that passes None for one leaves it in force. The session's verify and
@@ -657,28 +917,116 @@ class API:
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
-        hooks = kwargs.get("hooks")
-        if hooks is not None:
-            callbacks = _response_hooks(hooks.get("response"))
-            kwargs["hooks"] = {**hooks, "response": callbacks}
         write = method.upper() not in _FOLLOWING_METHODS
-        if write:
+        # requests resends a body only for a 307 or 308, and drops it for a
+        # 301, 302, or 303 even from a GET, so a request that carries one
+        # follows no redirect, as a write does.
+        no_follow = write or _carries_body(kwargs)
+        what = "a write" if write else "a request with a body"
+        if no_follow:
+            # Such a request follows no redirect, whatever the caller passed.
             kwargs["allow_redirects"] = False
+        state = _RedirectState()
+        kwargs["hooks"] = self._guard_redirects(
+            url,
+            kwargs.get("hooks"),
+            bool(kwargs.get("allow_redirects", True)),
+            name,
+            state,
+        )
+        rejected: requests.Response | None = None
         try:
             resp = send(url, *args, **kwargs)
-        except requests.RequestException as err:
-            _drop_response_hooks(err.response, err.request)
-            raise
+        except (requests.RequestException, ValueError) as err:
+            # Session.send() stores the response's cookies, and those of
+            # the responses that a hook put in its history, before it
+            # prepares Response.next. So the error of that preparation
+            # loses no cookie.
+            if isinstance(err, ValueError) and state.unfollowed is not None:
+                rejected = state.unfollowed
+            else:
+                if isinstance(err, requests.RequestException):
+                    _drop_response_hooks(err.response, err.request)
+                raise
+        # The preparation error can quote the raw header. Raise outside its
+        # handler so the header is absent from the exception chain.
+        if rejected is not None:
+            if no_follow:
+                raise _redirected_write(rejected, name, what) from None
+            raise _unpreparable_redirect(rejected, name) from None
         _drop_response_hooks(resp)
         _record_asked_request(resp, name)
-        if write and 300 <= resp.status_code < 400:
-            resp.close()
-            raise RedirectError(
-                f"{method} returned status {resp.status_code}, so the write "
-                "was not confirmed",
-                response=resp,
-            )
+        if no_follow and _is_unfollowed_redirect(resp.status_code):
+            raise _redirected_write(resp, name, what)
         return self._check_response(resp)
+
+    def _guard_redirects(
+        self,
+        url: str,
+        hooks: dict[str, Any] | None,
+        follow: bool,
+        name: str,
+        state: _RedirectState,
+    ) -> dict[str, Any]:
+        """Add a final hook that checks each redirect before following it.
+
+        Args:
+            url: Absolute URL of the request.
+            hooks: Hooks passed with the request, if any.
+            follow: Whether the request follows redirects.
+            name: Method and displayed URL of the initiating request.
+            state: Holds an unfollowed redirect while requests prepares its
+                next request.
+
+        Returns:
+            ``hooks``, or the session's hooks if ``hooks`` has no response
+            hooks, with a final response hook that checks each redirect before
+            requests follows it.
+        """
+        allowed = _permitted_origins(url, self.redirect_origins)
+
+        def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
+            """Refuse a redirect that is not safe to follow."""
+            if not follow:
+                if resp.is_redirect:
+                    state.unfollowed = resp
+                return
+            try:
+                target = self.session.get_redirect_target(resp)
+                if not target:
+                    return
+                prepared = _prepare_redirect(self.session, resp, target)
+            except ValueError:
+                problem = "cannot be parsed"
+            else:
+                if prepared is None:
+                    problem = "requests cannot prepare"
+                elif all(
+                    _origin_matches(item.origin, allowed) for item in prepared
+                ):
+                    return
+                else:
+                    resp.close()
+                    raise RedirectError(
+                        f"{name} was redirected with status "
+                        f"{resp.status_code} to another origin, so it was not "
+                        "followed. The response of this error holds the "
+                        "Location header. Add its origin to "
+                        "API.redirect_origins to follow it.",
+                        response=resp,
+                    )
+            raise _unquotable_redirect(resp, problem, name) from None
+
+        # requests uses a request's response hooks instead of the session's, so
+        # keep the session's when the request has none. Run the guard last,
+        # after any hook that might change the response.
+        merged = {} if hooks is None else dict(hooks)
+        response = _response_hooks(merged.get("response"))
+        if not response:
+            response = _response_hooks(self.session.hooks.get("response"))
+        response.append(check_redirect)
+        merged["response"] = response
+        return merged
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``GET`` request.
@@ -694,8 +1042,18 @@ class API:
         Raises:
             APIError: If the status reports a failure, or ``NotFound`` for a
                 404, as ``raise_for_response()`` raises them.
+            RedirectError: If a redirect leads to an origin that is not
+                allowed, or the final response is a redirect that is not
+                followed and requests raises ``ValueError`` or ``UnicodeError``
+                while it prepares the next request for it.
             requests.RequestException: If the request fails to send, as
                 ``requests.ConnectionError`` does.
+            TypeError: If ``uri`` is neither ``str`` nor ``bytes``, ``headers``
+                or ``hooks`` is no mapping, or ``redirect_origins`` is not a
+                tuple, a list, or a frozenset of strings. The request is not
+                sent.
+            ValueError: If a string in ``redirect_origins`` is no absolute
+                ``http`` or ``https`` URL with a host. The request is not sent.
         """
         return self._send("GET", self.session.get, uri, *args, **kwargs)
 
@@ -712,7 +1070,11 @@ class API:
 
         Raises:
             APIError: As for ``get()``.
+            RedirectError: If the response is a redirect, since the request
+                follows none, and as for ``get()``.
             requests.RequestException: As for ``get()``.
+            TypeError: As for ``get()``.
+            ValueError: As for ``get()``.
         """
         return self._send("POST", self.session.post, uri, *args, **kwargs)
 
@@ -731,7 +1093,11 @@ class API:
 
         Raises:
             APIError: As for ``get()``.
+            RedirectError: If the response is a redirect, since the request
+                follows none, and as for ``get()``.
             requests.RequestException: As for ``get()``.
+            TypeError: As for ``get()``.
+            ValueError: As for ``get()``.
         """
         return self._send("PATCH", self.session.patch, uri, *args, **kwargs)
 
@@ -748,7 +1114,11 @@ class API:
 
         Raises:
             APIError: As for ``get()``.
+            RedirectError: If the response is a redirect, since the request
+                follows none, and as for ``get()``.
             requests.RequestException: As for ``get()``.
+            TypeError: As for ``get()``.
+            ValueError: As for ``get()``.
         """
         return self._send("PUT", self.session.put, uri, *args, **kwargs)
 
@@ -767,7 +1137,11 @@ class API:
 
         Raises:
             APIError: As for ``get()``.
+            RedirectError: If the response is a redirect, since the request
+                follows none, and as for ``get()``.
             requests.RequestException: As for ``get()``.
+            TypeError: As for ``get()``.
+            ValueError: As for ``get()``.
         """
         return self._send("DELETE", self.session.delete, uri, *args, **kwargs)
 
