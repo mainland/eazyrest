@@ -31,6 +31,7 @@ from eazyrest import (
     json_object,
 )
 from eazyrest._errors import _response_json, _response_name
+from eazyrest.api import _check_final_response
 
 
 @pytest.mark.parametrize(
@@ -738,6 +739,24 @@ def test_http_error_after_a_redirect_names_the_url_asked_for(
     _assert_unsigned(raised.value)
     assert raised.value.response is not None
     assert raised.value.response.url == f"https://files.test/o{_SIGNED}"
+
+
+def test_unfollowed_final_redirect_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A final 3xx that a redirect reached is named by the URL asked for."""
+    api = _download_api(requests_mock)
+    requests_mock.get("https://files.test/o", status_code=300)
+    resp = api.get("dl/")
+
+    with pytest.raises(RedirectError) as raised:
+        _check_final_response(resp, "the query has no collection to read")
+
+    assert str(raised.value) == (
+        "GET https://api.test/dl/ returned status 300, so the query has no "
+        "collection to read"
+    )
+    _assert_unsigned(raised.value)
 
 
 def test_shape_error_after_a_redirect_names_the_url_asked_for(

@@ -13,6 +13,8 @@ the hook. `cls.api` continues to return the registered API.
 - `API()` and `reset_session()` use the base URL scheme that requests reads
   when mounting a configured adapter. A base URL that requests cannot prepare
   raises `MissingSchema` or `InvalidURL`.
+- Collection queries raise `RedirectError` on a final 3xx status, including
+  when automatic redirects were disabled.
 - A write or a GET with a body follows no redirect. A returned 3xx raises
   `RedirectError` even with `allow_redirects=True`. Its message names the
   initiating request. The response holds the Location header.

@@ -74,6 +74,7 @@ from ._errors import (
 from .api import (
     _REQUEST_OPTION_NAMES,
     API,
+    _check_final_response,
     _check_mergeable_options,
     _merge_request_options,
     _reusable_response_hooks,
@@ -4248,7 +4249,10 @@ class JSONObject:
         # A refused lookup leaves a single-pass hook unread so a corrected
         # query can use the same options.
         query = query.with_options(options)
-        resp = query.client.get(url, params=parameters)
+        resp = _check_final_response(
+            query.client.get(url, params=parameters),
+            "the query has no collection to read",
+        )
         items: object = cls.collection_items_from_response(
             resp, api=query.client
         )

@@ -992,6 +992,13 @@ sends requests with different credentials, for example one `API` per user:
 todos = Todo.filter(api=user_api, completed=False)
 ```
 
+## Redirects
+
+A raw GET with `allow_redirects=False` can return a redirect. A model query
+requires a collection. It raises `RedirectError` for any final status from 300
+through 399 before reading the response as a collection. The error holds the
+response.
+
 ## HTTP errors
 
 The client decodes JSON as UTF-8 unless the response declares UTF-16 or UTF-32,

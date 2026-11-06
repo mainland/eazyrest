@@ -911,7 +911,7 @@ def test_api_mounts_adapter_with_retries() -> None:
 
 @pytest.mark.parametrize(
     ("status", "error"),
-    [(403, APIError), (200, ResponseShapeError)],
+    [(403, APIError), (200, ResponseShapeError), (302, RedirectError)],
 )
 def test_errors_name_the_original_request_after_response_substitution(
     requests_mock: Any, status: int, error: type[Exception]

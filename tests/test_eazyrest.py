@@ -4328,6 +4328,18 @@ def test_query_accepts_stream_false(requests_mock: Any) -> None:
     assert todo.title == "a"
 
 
+def test_query_with_unfollowed_redirect_raises(requests_mock: Any) -> None:
+    """``allow_redirects=False`` with a redirect leaves no collection."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        status_code=302,
+        headers={"Location": "/v1/elsewhere/"},
+    )
+
+    with pytest.raises(RedirectError, match="status 302"):
+        Todo.filter(request_options={"allow_redirects": False})
+
+
 @pytest.mark.parametrize("options", [None, {"timeout": 5}])
 def test_hook_that_does_not_follow_a_redirect_gets_it_back(
     requests_mock: Any, options: dict[str, Any] | None
@@ -5146,6 +5158,23 @@ def test_full_save_uploads_a_read_only_file(requests_mock: Any) -> None:
         "image": [("b.png", b"PNG")],
     }
     assert avatar.image == "/b"
+
+
+@pytest.mark.parametrize("status", [300, 304])
+def test_filter_refuses_a_collection_redirect(
+    requests_mock: Any, status: int
+) -> None:
+    """A collection answered with an unfollowed redirect has no items.
+
+    Args:
+        status: Redirect status that requests does not follow.
+    """
+    requests_mock.get(
+        "https://example.com/v1/todos/", status_code=status, json=[{"id": 1}]
+    )
+
+    with pytest.raises(RedirectError, match=f"status {status}"):
+        Todo.filter()
 
 
 TODO_URL = "https://example.com/v1/todos/1/"
