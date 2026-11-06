@@ -19,7 +19,15 @@ import pytest
 import requests
 from requests_mock import ANY
 
-from eazyrest import API, APIError, NotFound, follow_next_links
+from eazyrest import (
+    API,
+    APIError,
+    NotFound,
+    follow_link_headers,
+    follow_next_links,
+    link_headers_page,
+    next_links_page,
+)
 from eazyrest.api import _check_final_response
 
 PASSWORD = "PWSENT"
@@ -220,6 +228,20 @@ def _caller_unpreparable(url: str) -> Callable[[Any], object]:
     return run
 
 
+def _caller_page_repr(mock: Any) -> object:
+    """Show a page that the caller's URL named.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The page.
+    """
+    mock.get(ANY, json={"results": [1]})
+    api = _api()
+    return next_links_page(api, api.get(_url("h.test", "CALLERPATH")))
+
+
 def _caller_resolution(mock: Any) -> object:
     """Resolve a URL whose host normalizes to another host.
 
@@ -413,6 +435,7 @@ CALLER_CASES = {
         unreadable=True,
         mocked=False,
     ),
+    "caller-page-repr": Case(_caller_page_repr, shows=("CALLERPATH", "?...")),
     "caller-host-that-normalizes": Case(
         _caller_resolution, hides=(HOST,), unreadable=True, mocked=False
     ),
@@ -462,6 +485,48 @@ def _server_unpreparable_link(
         return _caught(lambda: _walk(_api(), link, allow_other_origins=allow))
 
     return run
+
+
+def _server_link_header_fails(mock: Any) -> object:
+    """Request a link of a ``Link`` header, which fails.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    api = _api()
+    link = _url("h.test", "SERVERPATH", header=True)
+    mock.get(
+        ANY,
+        [
+            {"json": [1], "headers": {"Link": f'<{link}>; rel="next"'}},
+            {"status_code": 500, "reason": "Boom"},
+        ],
+    )
+    first = api.get("https://h.test/items")
+    return _caught(lambda: list(follow_link_headers(api, first)))
+
+
+def _server_link_header_that_normalizes(mock: Any) -> object:
+    """Read a ``Link`` header whose host normalizes to another host.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    link = f"https://{USER}:{PASSWORD}@{HOST}{NORMALIZED}/x"
+    mock.get(
+        "https://h.test/items",
+        json=[1],
+        headers={"Link": f'<{link}>; rel="next"'},
+    )
+    api = _api()
+    resp = api.get("https://h.test/items")
+    return _caught(lambda: link_headers_page(api, resp))
 
 
 def _config_failure(mock: Any) -> object:
@@ -528,6 +593,16 @@ SERVER_CASES = {
         hides=(HOST,),
         unreadable=True,
         mocked=False,
+    ),
+    "server-link-header-fails": Case(
+        _server_link_header_fails,
+        shows=("GET page 2 of https://h.test",),
+        hides=("SERVERPATH",),
+    ),
+    "server-link-header-host-that-normalizes": Case(
+        _server_link_header_that_normalizes,
+        hides=(HOST,),
+        unreadable=True,
     ),
 }
 

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import requests
 
 from ._protocols import Response
-from ._urls import Source, _Origin, _read_url, _shown
+from ._urls import Source, _asked_text, _Origin
 
 if TYPE_CHECKING:
     from .api import _Budget
@@ -249,6 +249,20 @@ def _is_unfollowed_redirect(status_code: int) -> bool:
     return 300 <= status_code < 400
 
 
+def _asked_url(resp: Response) -> str | None:
+    """Return the URL that eazyrest was asked to send for a response.
+
+    Args:
+        resp: Response, which an ``API`` request returned or recorded in its
+            history.
+
+    Returns:
+        What a message shows of that URL, as ``_shown()`` returns it unquoted,
+        or ``None`` if ``resp`` did not come from an ``API`` request.
+    """
+    return cast("str | None", getattr(resp, "_asked_url", None))
+
+
 def _response_name(resp: Response) -> str:
     """Name a response by its method and the URL its source permits."""
     name: object = getattr(resp, "_asked_name", None)
@@ -259,7 +273,7 @@ def _response_name(resp: Response) -> str:
         return budget.request
     method: object = getattr(resp.request, "method", None)
     verb = method if isinstance(method, str) else "HTTP request"
-    return f"{verb} {_shown(_read_url(resp.url), Source.SERVER, quoted=False)}"
+    return f"{verb} {_asked_text(resp.url, None, Source.SERVER)}"
 
 
 def _invalid_json_constant(value: str) -> NoReturn:

@@ -266,6 +266,22 @@ def _request_name(
     return f"{method} {page} of {asked}"
 
 
+def _asked_text(
+    url: str | bytes, session: requests.Session | None, source: Source
+) -> str:
+    """Return what a name shows of a URL, as ``_shown()`` returns it unquoted.
+
+    Args:
+        url: The URL.
+        session: Session that would send a request to it, or ``None``.
+        source: Where the URL came from.
+
+    Returns:
+        The text that follows a method in the name of a request.
+    """
+    return _shown(_read_url(url, session), source, quoted=False)
+
+
 def _origin(text: str) -> _Origin | None:
     """Return the origin of an absolute URL, as requests would send it.
 
