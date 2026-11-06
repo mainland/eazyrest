@@ -218,6 +218,15 @@ the hook. `cls.api` continues to return the registered API.
   the API's `redirect_origins`, as for every request. A link to a page that was
   already read raises `PaginationError`. An override of `collection_items()`
   that only read such pages can go.
+- A class that overrides only `collection_page()` now reads `filter()` and
+  `all()` through it, as it reads `get_page()`. The default
+  `collection_items_from_response()` reads the response with
+  `collection_page()` and the pages that it links to, where `v1.0.0a5` read
+  only Django REST Framework's page shape and a list, and a class for another
+  page shape had to override `collection_items_from_response()` too. A class
+  that overrides `collection_items()` or `collection_items_from_response()` is
+  read through it as before. A page that a hook builds with `Page(...)` and no
+  source ends `filter()` after its items.
 - A request for a next page does not go through `API.get()`, so an override of
   `get()` sees none of them. `v1.0.0a5` sent a next-page request through
   `get()`, so a subclass could count it, rewrite its URL, or add a credential

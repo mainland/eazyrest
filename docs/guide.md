@@ -41,13 +41,6 @@ through 3.13, or when the decorator asks for the annotations on Python 3.14 and
 later. Quote the whole expression, `"datetime.date | None"`, or use
 `datetime.date | None` when the type is already defined.
 
-Override a collection, detail, merge, or bulk lookup hook with a method that
-accepts `**kwargs` so future keyword arguments can reach it. Forward them when
-calling the corresponding base hook. The class checks an override when it is
-defined, including one inherited from a mixin. The error names the owner and
-the hook. The collection and bulk lookup hooks also receive the query client as
-`api=`.
-
 A read checks the field's annotation before loading a missing field. If a name
 is undefined, the read raises `NameError`. If a module lacks an attribute named
 by an ordinary field, the read raises `FieldConversionError` with the
@@ -696,6 +689,16 @@ view raises `AttributeError`. Use it to send requests, not to configure, close,
 or compare the API, and do not check `isinstance(api, API)`, which is false for
 the view. A query without options passes its API itself.
 
+Every hook may receive more keyword arguments in later 1.x releases, to tell it
+more about the query or the write: those that take `api`, which are
+`collection_items()`, `collection_items_from_response()`, `collection_page()`,
+`bulk_get_by_pks()`, and also `object_json()`, `merge_response()`, and
+`API.raise_for_response()`. An override must therefore accept `**kwargs`, and
+pass them on when it calls another hook or `super()`, as the examples here do.
+A class that overrides a hook without `**kwargs`, also an undecorated base
+class, raises `TypeError` when it is defined, rather than when a query first
+calls the hook.
+
 The hooks are typed by two protocols rather than by requests' classes, so that
 a later 1.x release can send requests with another HTTP library without
 changing them. `api` is a `Client`, which has the request methods, `base_url`,
@@ -723,12 +726,82 @@ def object_json(cls, payload, **kwargs):
     return payload["result"]
 ```
 
+### Following pages
+
+When a collection endpoint splits its results into pages linked by a next-page
+URL, as Django REST Framework's paginators do, `filter()` and `all()` read
+every page by default. The default `collection_items_from_response()` reads the
+response with `collection_page()`, the same hook that `get_page()` calls, and
+yields its items, then those of each page that it links to. It requests the
+next page only when iteration reaches it, so `filter()` and `all()` stay lazy.
+A list payload is a single unpaginated page. With `prefetch=`, `filter()` and
+`all()` read up to `prefetch_batch_size` objects ahead of iteration to fill
+each batch, so they can request later pages early.
+
+To read another page shape, override `collection_page()`. `filter()`, `all()`,
+and `get_page()` all read through it. `next_links_page()` reads a page's items
+from `results` and the next page's URL from `next`, as Django REST Framework
+does, and takes other member names as `results_key=` and `next_key=`.
+`link_headers_page()` reads a page that is a JSON list and names the next page
+in a `Link` header with `rel="next"`, as GitHub's API does:
+
+```python
+from eazyrest import JSONObject, link_headers_page
+
+
+class GitHubObject(JSONObject):
+    @classmethod
+    def collection_page(cls, resp, *, api, **kwargs):
+        return link_headers_page(api, resp)
+```
+
 Each item that `collection_items()`, `collection_items_from_response()`, or
 `collection_page()` gives must be a JSON object whose names are all strings. An
 item that is not raises `ResponseShapeError` when the item is read, before any
 object is built from it. A hook that returns a string, bytes, a `bytearray`, a
 `memoryview`, or a mapping, which are iterable and hold no items, raises
 `TypeError` naming the hook.
+
+A page that a hook builds with `Page(...)` cannot read other pages, so
+`filter()` stops after its items. `max_pages` and `max_items` count the pages
+and items of the whole traversal, and the result's `count` is the first page's.
+
+`follow_next_links()` and `follow_link_headers()` are helpers for a class that
+overrides `collection_items_from_response()`, and for code that reads a
+collection itself. `follow_next_links()` also serves an override of
+`collection_items()`, and takes `results_key=` and `next_key=` as
+`next_links_page()` does:
+
+```python
+from eazyrest import JSONObject, follow_next_links
+
+
+class PagedObject(JSONObject):
+    @classmethod
+    def collection_items_from_response(cls, resp, *, api, **kwargs):
+        return follow_next_links(
+            api,
+            api.json(resp),
+            url=resp.url,
+            results_key="items",
+            next_key="next_page",
+        )
+```
+
+A page whose next link is null, empty, or absent is the last page. A next link
+to a page that was already read raises `PaginationError`, rather than reading
+the same pages forever. A page that is not JSON, or whose results are not a
+list, raises `ResponseShapeError`, as does a payload that is neither a list nor
+a page.
+
+A class that overrides `collection_items()` replaces this default: the default
+`collection_items_from_response()` then passes the decoded payload to it, and
+pages only if it does. A class that overrides
+`collection_items_from_response()` is read through it alone. In both cases
+`collection_page()` serves only `get_page()`. The default `collection_items()`
+accepts only a list, so code that reads a collection itself, such as a
+`bulk_get_by_pks()` hook, should call `filter()` rather than
+`collection_items()`.
 
 `max_items` counts the items that `filter()` yields, whatever hook gave them. A
 result with a size, such as a list, that holds more items than `max_items`
@@ -738,6 +811,41 @@ reads are counted whole, so a page that would pass the limit raises before any
 of its items is yielded. `max_pages` counts only the pages that eazyrest
 requests. A `collection_items()` that requests more pages through `api` is not
 bounded by it.
+
+A next-page URL is resolved against the URL of the page that holds it, as a
+browser resolves a link. An absolute URL, which is what Django REST Framework
+sends, is used as is. A path such as `/v1/items/?page=2` is resolved against
+the server's origin, and a query such as `?page=2` against the page's path. A
+call of `follow_next_links()` without `url=` resolves links in the first page
+against `base_url`, so pass the URL of the first page.
+
+`follow_next_links()` raises `PaginationError` for a next-page URL whose
+scheme, host, or port differs from `base_url`, because the session would send
+its headers and credentials there too. A server behind a misconfigured reverse
+proxy can send such links, for example `http://` links from a server that does
+not know that TLS ended at the proxy. Pass `allow_other_origins=True` for an
+API that serves pages from another host. The same origin check applies to every
+redirect from a next-page request, before the redirect is followed, and reads
+the target as the check of any other redirect does. The error names the request
+for the page by its position, shows the origin of the link alone, and says only
+that the redirect leads to a different origin. With `allow_other_origins=True`,
+a redirect is checked as for every other request: it must lead to the origin of
+the page request or to one of the API's `redirect_origins`. A link that
+requests cannot prepare or send raises `PaginationError`, which has no
+`__cause__` or `__context__`, since the error that rejected the link can quote
+it. This holds also with `allow_other_origins=True`.
+
+A next-page request does not go through `get()`. Pagination sends it itself,
+with the session's headers, authentication, and hooks, the query's
+`request_options=`, and the API's limits, and checks the page link's origin and
+every redirect as above. An override of `get()` therefore sees no page request
+but a query's first, and cannot rewrite its URL, count it, or add a credential
+to it. Do that in the session's configuration, in its authentication handler,
+or in a session hook, which see a page request as they see any other.
+
+A class that overrides `collection_items_from_response()` for a `Link` header
+API can return `follow_link_headers()` from it. It resolves links and checks
+origins as `follow_next_links()` does.
 
 ### Pages
 
@@ -766,8 +874,16 @@ false, even when its `next_url` names another page. Loop over pages with
 `previous_url`. The URL must have the origin of the API's base URL, and it
 cannot be combined with query parameters, because a page's URL holds its query.
 
+The `collection_page()` hook reads each page, for `filter()` and `all()` too,
+as "Following pages" describes. By default it returns
+`next_links_page(api, resp)`, which reads Django REST Framework's `results`,
+`next`, `previous`, and `count` members. Pass other member names to
+`next_links_page()`, or return `link_headers_page(api, resp)` for an API that
+links its pages in `Link` headers with `next` and `prev` relations.
+
 Links are checked as `follow_next_links()` checks them. A link to another
-origin raises `PaginationError`. A link back to a page already read in the same
+origin raises `PaginationError` unless the helper was given
+`allow_other_origins=True`. A link back to a page already read in the same
 direction raises `PaginationError`, and reading more than `max_pages` pages in
 one direction raises `LimitExceeded`, while going forward and back again is
 allowed. A page with more items than `max_items` raises `LimitExceeded`. A page
@@ -1089,58 +1205,6 @@ Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
-
-A collection response may be a list or a page in Django REST Framework's shape,
-a `results` list with a `next` member. `filter()` and `all()` read it through
-`follow_next_links()`, which yields the items of a list, or of a page, then
-those of each page that it links to. It requests the next page only when
-iteration reaches it, so `filter()` and `all()` stay lazy. With `prefetch=`,
-`filter()` and `all()` read up to `prefetch_batch_size` objects ahead of
-iteration to fill each batch, so they can request later pages early. A page
-whose `next` member is null, empty, or absent is the last page. A page that has
-no `results` list, a `next` member that is not a string, and a payload that is
-neither a list nor a page raise `ResponseShapeError`. `follow_next_links()`
-takes other member names as `results_key=` and `next_key=`.
-
-A next-page URL is resolved against the URL of the page that holds it, as a
-browser resolves a link. An absolute URL, which is what Django REST Framework
-sends, is used as is. A path such as `/v1/items/?page=2` is resolved against
-the server's origin, and a query such as `?page=2` against the page's path. A
-call of `follow_next_links()` without `url=` resolves links in the first page
-against `base_url`, so pass the URL of the first page, as the default does. A
-next link to a page that was already read raises `PaginationError`, rather than
-reading the same pages forever. The default `collection_items_from_response()`
-passes the URL of the response, so a link back to the first page is a repeat.
-Without `url=`, the first page's URL is unknown, and the base URL is not a
-page.
-
-`follow_next_links()` raises `PaginationError` for a next-page URL whose
-scheme, host, or port differs from `base_url`, because the session would send
-its headers and credentials there too. A server behind a misconfigured reverse
-proxy can send such links, for example `http://` links from a server that does
-not know that TLS ended at the proxy. Pass `allow_other_origins=True` for an
-API that serves pages from another host. The same origin check applies to every
-redirect from a next-page request, before the redirect is followed, and reads
-the target as the check of any other redirect does. The error names the request
-for the page by its position, shows the origin of the link alone, and says only
-that the redirect leads to a different origin. With `allow_other_origins=True`,
-a redirect is checked as for every other request: it must lead to the origin of
-the page request or to one of the API's `redirect_origins`. A link that
-requests cannot prepare or send raises `PaginationError`, which has no
-`__cause__` or `__context__`, since the error that rejected the link can quote
-it. This holds also with `allow_other_origins=True`.
-
-A next-page request does not go through `get()`. Pagination sends it itself,
-with the session's headers, authentication, and hooks, the query's
-`request_options=`, and the API's limits, and checks the page link's origin and
-every redirect as above. An override of `get()` therefore sees no page request
-but a query's first, and cannot rewrite its URL, count it, or add a credential
-to it. Do that in the session's configuration, in its authentication handler,
-or in a session hook, which see a page request as they see any other.
-
-A class that overrides `collection_items_from_response()` for a `Link` header
-API can return `follow_link_headers()` from it. It resolves links and checks
-origins as `follow_next_links()` does.
 
 Supply response callbacks in `hooks={"response": callbacks}`. A request that
 supplies callbacks runs them in place of the session's response hooks. An empty

@@ -19,6 +19,21 @@ api = API("https://link.example/")
 
 
 @json_object
+class Paged(JSONObject):
+    """A model whose page hook reads the Link header."""
+
+    class_url = "/paged/"
+    id: int
+
+    @classmethod
+    def collection_page(  # type: ignore[no-untyped-def]
+        cls, resp, *, api, **kwargs
+    ):
+        """Read the page and its Link header."""
+        return link_headers_page(api, resp)
+
+
+@json_object
 class Followed(JSONObject):
     """A model whose items hook follows the Link header."""
 
@@ -33,6 +48,7 @@ class Followed(JSONObject):
         return follow_link_headers(api, resp)
 
 
+Paged.register_api(api)
 Followed.register_api(api)
 
 BASE = "https://link.example"
@@ -111,7 +127,9 @@ def run(model: type[Any], collection: str, call: str, form: str) -> list[int]:
 
 @pytest.mark.parametrize("form", FORMS)
 @pytest.mark.parametrize("call", ["filter", "all"])
-@pytest.mark.parametrize(("model", "collection"), [(Followed, "followed")])
+@pytest.mark.parametrize(
+    ("model", "collection"), [(Paged, "paged"), (Followed, "followed")]
+)
 def test_the_next_page_is_read_in_every_form(
     model: type[Any], collection: str, call: str, form: str
 ) -> None:

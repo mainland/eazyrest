@@ -87,10 +87,10 @@ from .api import (
 )
 from .pagination import (
     Page,
+    _follow_pages,
     _ItemBound,
     _PageSource,
     _request_page,
-    follow_next_links,
     next_links_page,
 )
 from .write_mode import WriteMode, validate_write_mode
@@ -4162,27 +4162,29 @@ class JSONObject:
 
         ``filter()`` calls this hook with the response to its request, and
         ``all()`` through it. The default reads the response with
-        ``follow_next_links()``, so it accepts a list or a page in Django REST
-        Framework's shape, then reads the pages that the page links to as far
-        as the last. A link to a page already read, or to another origin,
-        raises ``PaginationError``. If the class overrides
+        ``collection_page()``, then the pages that it links to, so a class that
+        overrides only ``collection_page()`` reads ``filter()`` and
+        ``get_page()`` alike. A page without a way to read others ends the
+        traversal after its items. ``max_pages`` and ``max_items`` count the
+        whole traversal, and a link to a page already read, or to another
+        origin, raises ``PaginationError``. If the class overrides
         ``collection_items()``, the default passes the decoded payload to it
-        instead. Override this hook to read a collection from more than its
-        decoded payload, such as its headers.
+        instead. Override this hook to read a collection in a way that
+        ``collection_page()`` cannot express, such as items that depend on more
+        than one response.
 
         Args:
             resp: Response to the collection request.
-            api: Client selected for the collection request.
-            **kwargs: Context a later release may pass. The default passes it
-                on to ``collection_items()``.
+            api: The query's client, as for ``collection_items()``.
+            **kwargs: Context that later 1.x releases may pass, as for
+                ``collection_items()``. The default passes it on.
 
         Returns:
             Iterable of JSON objects used to construct model instances.
 
         Raises:
             ResponseShapeError: If the payload is neither a list nor a page.
-            PaginationError: If a next-page link leads to another origin, or to
-                a page that was already read.
+            TypeError: If ``collection_page()`` does not return a ``Page``.
         """
         if cls._overrides_hook("collection_items"):
             return cast(
@@ -4194,7 +4196,17 @@ class JSONObject:
                 ),
             )
 
-        return follow_next_links(api, api.json(resp), url=resp.url)
+        def read_page(page_resp: Response) -> Page[Any]:
+            return cast(
+                "Page[Any]",
+                _hook_result(
+                    cls,
+                    "collection_page",
+                    cls.collection_page(page_resp, api=api, **kwargs),
+                ),
+            )
+
+        return _follow_pages(api, read_page(resp), read_page)
 
     @classmethod
     def _collection_object(
@@ -4221,18 +4233,44 @@ class JSONObject:
     def collection_items(
         cls, payload: Any, *, api: Client, **kwargs: Any
     ) -> Iterable[Any]:
-        """Return the items of a decoded collection response.
+        """Iterate JSON objects for a collection query.
+
+        The default accepts only a list, and does not follow pages. A class
+        that overrides this hook replaces the default reading of
+        ``collection_items_from_response()``, which then passes it the decoded
+        payload, so ``filter()`` and ``all()`` call it and ``get_page()`` does
+        not. Override it to unwrap envelope responses, or to follow pagination
+        links by issuing additional requests through ``api``, the query's
+        client. ``max_pages`` does not bound the pages that such a hook
+        requests, since it counts the pages that eazyrest requests, but
+        ``max_items`` bounds the items that ``filter()`` yields. Code that
+        reads a collection itself should call ``filter()``, or
+        ``follow_next_links()`` with ``url=``, rather than this hook.
+
+        ``api`` is the API that the query passed as ``api=``, or the class's
+        registered API. With ``request_options=`` it is a view of that API, not
+        an ``API``. It sends the query's options with every request, through
+        the API's own request methods, so use it to send requests, not to
+        configure, close, or compare the API, or to check ``isinstance(api,
+        API)``. ``cls.api`` is always the class's registered API, so a hook
+        sends its requests through ``api``.
+
+        This hook receives only the decoded payload. To read the response's
+        headers or URL, override ``collection_items_from_response()``.
 
         Args:
-            payload: Decoded JSON response.
-            api: Client selected for the collection request.
-            **kwargs: Context a later release may pass.
+            payload: Decoded JSON payload returned by a collection request.
+            api: The query's client, for requests for later pages.
+            **kwargs: Context that later 1.x releases may pass, to tell the
+                hook more about the query. An override must accept it, and
+                pass it on when it calls another hook or ``super()``.
 
         Returns:
-            Items to read as model objects.
+            Iterable of JSON objects used to construct model instances.
 
         Raises:
-            TypeError: If the payload is not a list.
+            ResponseShapeError: If the payload is not a supported collection
+                response.
         """
         del kwargs
         if isinstance(payload, list):
