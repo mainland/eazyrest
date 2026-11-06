@@ -33,6 +33,11 @@ Note.register_api(API(BASE))
 Call = Callable[[dict[str, Any]], object]
 
 
+def _note() -> Note:
+    """Return a note that can be written."""
+    return Note(json={"id": 1, "text": "a"})
+
+
 QUERIES: dict[str, Call] = {
     "filter": lambda options: Note.filter(request_options=options),
     "all": lambda options: Note.all(request_options=options),
@@ -43,8 +48,21 @@ QUERIES: dict[str, Call] = {
 }
 
 WRITES: dict[str, Call] = {
+    "save": lambda options: _changed().save(request_options=options),
+    "delete": lambda options: _note().delete(request_options=options),
     "create": lambda options: Note.create(id=2, request_options=options),
+    "write_options": lambda options: (
+        _note().write_options(**options).__enter__()
+    ),
 }
+
+
+def _changed() -> Note:
+    """Return a note with a pending change."""
+    note = _note()
+    note.set_write_mode("lazy")
+    note.text = "b"
+    return note
 
 
 @pytest.mark.parametrize("call", QUERIES.values(), ids=QUERIES)

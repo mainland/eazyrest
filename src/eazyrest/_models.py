@@ -36,6 +36,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cached_property
 from threading import local
+from types import MappingProxyType
 from typing import (
     Any,
     ClassVar,
@@ -71,6 +72,7 @@ from .api import (
     _REQUEST_OPTION_NAMES,
     API,
     _check_mergeable_options,
+    _merge_request_options,
     _reusable_response_hooks,
     _ScopedAPI,
 )
@@ -2144,6 +2146,9 @@ class JSONObject:
     _json_is_partial: bool
     """Whether ``_json`` holds only some of the object's fields."""
 
+    _write_options: Mapping[str, Any] = MappingProxyType({})
+    """Request options of the enclosing ``write_options()`` block, if any."""
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Check the API descriptor and the chain of decorated bases."""
         super().__init_subclass__(**kwargs)
@@ -2472,14 +2477,45 @@ class JSONObject:
             self._field_snapshots.pop(field, None)
             self._prefetched_related.pop(field, None)
 
-    def delete(self, *args: Any, **kwargs: Any) -> None:
+    def delete(
+        self, *, request_options: Mapping[str, Any] | None = None
+    ) -> None:
         """Delete this object from the remote API.
 
         Args:
-            *args: Positional arguments forwarded to ``API.delete``.
-            **kwargs: Keyword arguments forwarded to ``API.delete``.
+            request_options: Optional keyword arguments for the request, such
+                as ``headers={"If-Match": etag}``, as for ``save()``. They
+                cannot set the body or enable response streaming, and are
+                merged over the options of an enclosing ``write_options()``
+                block.
         """
-        self._request_api().delete(self.url, *args, **kwargs)
+        options = self._write_request_options(request_options)
+        self._request_api().delete(self.url, **options)
+
+    def _write_request_options(
+        self, request_options: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Return the request options of one of this object's writes.
+
+        This is the one place that assembles them, for ``save()``,
+        ``delete()``, and an assignment that writes at once. They are the
+        options of the open ``write_options()`` blocks and the class's, with
+        the call's over them.
+
+        Args:
+            request_options: The ``request_options`` of the call, if it has
+                any.
+
+        Returns:
+            The merged options.
+
+        Raises:
+            TypeError: If ``request_options`` is not valid for a write.
+        """
+        return _merge_request_options(
+            self._write_options,
+            _checked_request_options(request_options, "write"),
+        )
 
     def _request_api(self) -> _Client:
         """Return the API that this object's own requests go through.
@@ -2510,11 +2546,104 @@ class JSONObject:
         """
         self._write_mode = validate_write_mode(mode)
 
+    @contextlib.contextmanager
+    def write_options(self, **options: Any) -> Generator[Self, None, None]:
+        """Send request options with every write of this object in a block.
+
+        Inside the ``with`` block, the ``PATCH`` of each eager assignment and
+        every ``save()`` and ``delete()`` of this object send ``options``,
+        keyword arguments for the request as ``requests`` takes them, such as
+        ``headers={"If-Match": etag}``. Options that ``save()`` or
+        ``delete()`` receive in ``request_options`` are merged over them. A
+        nested block merges its options over the outer block's, and the outer
+        block's options apply again when it ends. Loads and the writes of
+        related objects do not send them. A block copies the entries of
+        ``headers`` and ``hooks`` when it begins, so a later change to either
+        mapping does not reach it.
+
+        Args:
+            **options: Keyword arguments for the requests of the writes. They
+                cannot set the body or enable response streaming.
+
+        Yields:
+            This object.
+
+        Raises:
+            TypeError: If ``options`` set the body, enable streaming, name an
+                argument that is not a request option, set ``headers`` or
+                ``hooks`` to a value that is not a mapping, or cannot be merged
+                over the options of the open blocks. Nothing has changed then.
+            UsageError: When a block ends while a block of the same object that
+                began later is still open, as two generators that each hold a
+                block open can end in the order they began. The ended block's
+                options are gone from the object by then, and the other block's
+                own keep applying until it ends, and then no options remain.
+        """
+        checked = _reusable_response_hooks(
+            _checked_request_options(options, "write")
+        )
+        # The open blocks' options are merged again whenever a block ends, so
+        # keep the headers and hooks as they were when this block began. A
+        # change to the caller's mapping could otherwise make that merge fail
+        # and leave the ended block's options in force.
+        for name in ("headers", "hooks"):
+            if checked.get(name) is not None:
+                checked[name] = dict(checked[name])
+        # Each block keeps its own options, and the object's are the merge of
+        # the open blocks' in the order that they began. A block that ends out
+        # of order then takes only its own options with it. An object that has
+        # no options of its own reads the class's, so the last block must leave
+        # it without any, as it found it. The merge comes before the block is
+        # registered, so that options that cannot be merged leave the object as
+        # it was.
+        blocks: list[Mapping[str, Any]] = vars(self).get("_write_blocks", [])
+        merged = self._merged_write_blocks([*blocks, checked])
+        blocks = vars(self).setdefault("_write_blocks", blocks)
+        blocks.append(checked)
+        self._write_options = merged
+        try:
+            yield self
+        finally:
+            out_of_order = blocks[-1] is not checked
+            del blocks[[block is checked for block in blocks].index(True)]
+            if blocks:
+                self._write_options = self._merged_write_blocks(blocks)
+            else:
+                del self._write_options
+                del vars(self)["_write_blocks"]
+            if out_of_order:
+                raise UsageError(
+                    f"A write_options() block of this {type(self).__name__} "
+                    "ended while a block that began later is still open. End "
+                    "blocks in the reverse of the order that they began, as "
+                    "nested with statements do"
+                )
+
+    def _merged_write_blocks(
+        self, blocks: Sequence[Mapping[str, Any]]
+    ) -> Mapping[str, Any]:
+        """Return the request options that the open blocks give together.
+
+        Args:
+            blocks: The options of each open ``write_options()`` block, in the
+                order that the blocks began.
+
+        Returns:
+            The class's options with each block's merged over them in turn.
+        """
+        merged = type(self)._write_options
+        for block in blocks:
+            merged = _merge_request_options(merged, block)
+        return merged
+
     def _update_json_field(self, name: str, value: Any) -> None:
         """Queue one field or send it with any pending changes."""
         if self.write_mode == "eager":
             self._queue_in_place_changes(replacing=name)
-            self._patch_fields({**self._pending_updates, name: value})
+            self._patch_fields(
+                {**self._pending_updates, name: value},
+                **self._write_request_options(),
+            )
         else:
             self._queue_update(name, value)
 
@@ -2537,9 +2666,9 @@ class JSONObject:
             and type(self).create_related is JSONObject.create_related
         )
 
-    def _patch_fields(self, changes: dict[str, Any]) -> None:
+    def _patch_fields(self, changes: dict[str, Any], **options: Any) -> None:
         """Replace the local state after a successful update."""
-        resp = self._request_api().patch(self.url, json=changes)
+        resp = self._request_api().patch(self.url, json=changes, **options)
         current = {
             name: _copy_json(value, collection_root=True)
             for name, value in self.json.items()
@@ -2660,11 +2789,19 @@ class JSONObject:
 
         return json
 
-    def save(self) -> None:
-        """Send assignments and in-place edits together in one PATCH."""
+    def save(
+        self, *, request_options: Mapping[str, Any] | None = None
+    ) -> None:
+        """Send assignments and in-place edits together in one PATCH.
+
+        Args:
+            request_options: Transport options for the PATCH. The model
+                supplies the request body and consumes the response.
+        """
+        options = self._write_request_options(request_options)
         self._queue_in_place_changes()
         if self._pending_updates:
-            self._patch_fields(dict(self._pending_updates))
+            self._patch_fields(dict(self._pending_updates), **options)
 
     def update_from_json(self, json: Mapping[str, Any]) -> None:
         """Merge a full or partial server payload without making a request.

@@ -596,8 +596,58 @@ todo = Todo(id=1, write_mode="eager")
 todo.completed = True
 ```
 
-Set `API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to
-send changes as fields are assigned.
+### Request options
+
+`save()`, `create()`, and `delete()` take `request_options=`, keyword arguments
+for the request as requests takes them, such as `headers` or `params`. The
+names are those of the HTTP library that the client sends requests with,
+requests for `API`, so a client for another library, which a later release may
+add, can take other names. They cannot set the body, which the write builds, or
+enable `stream=True`, because model writes consume their responses. Options
+that are not a mapping raise `TypeError`, as they do for a query, and so do
+`headers` and `hooks` that are not mappings, a header whose name is neither
+`str` nor `bytes`, and a hook event whose entry is neither a callable nor an
+iterable. `None` for any option means that it is absent, so the options under
+it, those of a `write_options()` block or a view, apply. Header names match
+without regard to case across ASCII text and bytes. A `None` value inside
+`headers` removes that header, including a header set on the session. A 3xx
+response raises `RedirectError`, whatever `allow_redirects` says, and pending
+updates remain pending. A server that supports optimistic concurrency, for
+example, refuses a write whose `If-Match` header no longer names the object's
+current version:
+
+```python
+todo.title = "new"
+todo.save(request_options={"headers": {"If-Match": etag}})
+```
+
+An assignment in eager mode sends its `PATCH` at once, so there is no call to
+pass options to. Make the assignment inside a `write_options()` block instead.
+Every write of the object inside the block sends the block's options: each
+eager `PATCH`, and every `save()` and `delete()`, whose own `request_options`
+are merged over them. Loads, and the writes of related objects, do not send
+them. A nested block merges its options over the outer block's:
+
+```python
+todo.set_write_mode("eager")
+with todo.write_options(headers={"If-Match": etag}):
+    todo.title = "new"
+```
+
+A block copies the entries of its headers and hooks mappings when it opens.
+Adding, replacing, or removing an entry in either caller mapping afterward
+leaves the block's options as they were.
+
+Blocks of one object must end in the reverse of the order that they began, as
+nested `with` statements do. A block that ends while a block that began later
+is still open, as two generators that each hold a block open can, raises
+`UsageError`. The ended block's options are gone by then, and the other block's
+stay until it ends.
+
+A `write_options()` block that raises `TypeError` when it opens, because an
+option is refused or cannot be merged over the options of the open blocks,
+leaves the object as it was: the blocks that are open stay open with their own
+options, and none of the refused block's options remain.
 
 ### Write responses
 
@@ -721,10 +771,6 @@ those options because the creation fields go in the JSON body. Pass a wire
 field named `request_options` in `fields=`. The creation hook and the new
 object keep the original API.
 
-Header names match without regard to case across ASCII text and bytes. A
-request header replaces the same header from a view or the session. Set its
-value to `None` to remove it from that request.
-
 Supply response callbacks in `hooks={"response": callbacks}`. A request that
 supplies callbacks runs them in place of the session's response hooks. An empty
 iterable leaves the session hooks in effect. A query reads a response hook
@@ -732,6 +778,10 @@ iterator once and uses its callbacks on each request, including the POST when
 `get_or_create()` creates an object. A lookup using the model's collection
 requires a string `class_url`. A missing or non-string declaration raises
 `UsageError` before the lookup reads the callbacks.
+
+The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
+returned 3xx raises `RedirectError`, which holds the response. Pending edits
+remain available after a refused save.
 
 Pass a mapping to `filter(params=...)`, `get(params=...)`, or
 `get_or_create(params=...)` to send a query parameter whose name is also a

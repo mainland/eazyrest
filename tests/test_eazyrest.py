@@ -2900,6 +2900,17 @@ def test_refused_field_write_preserves_the_value(
     assert requests_mock.call_count == 0
 
 
+def test_delete_sends_delete_request(requests_mock: Any) -> None:
+    """``delete()`` should send ``DELETE`` to the object URL."""
+    delete = requests_mock.delete(
+        "https://example.com/v1/todos/1/", status_code=204
+    )
+
+    Todo(id=1).delete()
+
+    assert delete.called
+
+
 @pytest.mark.parametrize(
     ("duration", "encoded"),
     [
@@ -4046,6 +4057,25 @@ def test_prefetch_skips_missing_null_and_malformed_relations(
     assert len(teams) == 2
 
 
+def test_save_sends_request_options(requests_mock: Any) -> None:
+    """``save(request_options=...)`` adds headers and a query to the PATCH."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/", json={"id": 1, "title": "new"}
+    )
+    todo = Todo(
+        json={"id": 1, "userId": 2, "title": "old", "completed": False}
+    )
+
+    todo.title = "new"
+    todo.save(
+        request_options={"headers": {"If-Match": '"v1"'}, "params": {"x": "1"}}
+    )
+
+    assert patch.last_request.headers["If-Match"] == '"v1"'
+    assert patch.last_request.qs == {"x": ["1"]}
+    assert patch.last_request.json() == {"title": "new"}
+
+
 def test_create_sends_request_options(requests_mock: Any) -> None:
     """``create(request_options=...)`` adds headers to the POST."""
     post = requests_mock.post(
@@ -4058,6 +4088,87 @@ def test_create_sends_request_options(requests_mock: Any) -> None:
 
     assert post.last_request.headers["Idempotency-Key"] == "k"
     assert post.last_request.json() == {"title": "a"}
+
+
+@pytest.mark.parametrize("name", ["json", "data", "files"])
+def test_request_options_cannot_set_the_body(
+    requests_mock: Any, name: str
+) -> None:
+    """The body belongs to the write, so options cannot replace it.
+
+    Args:
+        name: Request argument that would set the body.
+    """
+    todo = Todo(
+        json={"id": 1, "userId": 2, "title": "old", "completed": False}
+    )
+    todo.title = "new"
+
+    with pytest.raises(TypeError, match=f"cannot set {name}"):
+        todo.save(request_options={name: {}})
+    with pytest.raises(TypeError, match=f"cannot set {name}"):
+        Todo.create(title="a", request_options={name: {}})
+
+    assert requests_mock.call_count == 0
+    assert todo._pending_updates == {"title": "new"}
+
+
+def test_writes_refuse_request_options_that_are_not_a_mapping(
+    requests_mock: Any,
+) -> None:
+    """Writes check ``request_options`` as queries do.
+
+    A sequence of pairs is not a mapping, so it raises ``TypeError`` before
+    anything is sent, where a failed attribute lookup would otherwise surface.
+    """
+    todo = Todo(
+        json={"id": 1, "userId": 2, "title": "old", "completed": False}
+    )
+    todo.title = "new"
+    options: Any = [("headers", {"If-Match": "x"})]
+
+    with pytest.raises(TypeError, match="must be a mapping, got list"):
+        todo.save(request_options=options)
+    with pytest.raises(TypeError, match="must be a mapping, got list"):
+        todo.delete(request_options=options)
+    with pytest.raises(TypeError, match="must be a mapping, got list"):
+        Todo.create(title="a", request_options=options)
+
+    assert requests_mock.call_count == 0
+    assert todo._pending_updates == {"title": "new"}
+
+
+def test_delete_sends_request_options(requests_mock: Any) -> None:
+    """``delete()`` passes its request options to the request."""
+    deleted = requests_mock.delete(
+        "https://example.com/v1/todos/1/", status_code=204
+    )
+
+    Todo(id=1).delete(request_options={"headers": {"If-Match": '"v2"'}})
+
+    assert deleted.last_request.headers["If-Match"] == '"v2"'
+
+
+@pytest.mark.parametrize("name", ["json", "data", "files"])
+def test_delete_rejects_body_options(requests_mock: Any, name: str) -> None:
+    """``delete()`` rejects request options that set a body, as writes do.
+
+    Args:
+        name: Request option that sets the body.
+    """
+    with pytest.raises(TypeError, match=f"cannot set {name}"):
+        Todo(id=1).delete(request_options={name: {}})
+
+    assert requests_mock.call_count == 0
+
+
+def test_delete_takes_request_options_by_keyword_only() -> None:
+    """``delete()`` takes neither positional nor bare request arguments."""
+    todo = Todo(id=1)
+    with pytest.raises(TypeError):
+        todo.delete({"headers": {}})  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        todo.delete(headers={})  # type: ignore[call-arg]
 
 
 def test_json_shows_a_pending_value_over_the_servers() -> None:
@@ -4143,6 +4254,126 @@ def test_a_load_of_a_partial_object_keeps_a_pending_value(
     assert todo._json["title"] == "server"
     todo.save()
     assert patch.last_request.json() == {"title": "local"}
+
+
+TODO_URL = "https://example.com/v1/todos/1/"
+
+
+def test_write_options_reach_eager_assignments(requests_mock: Any) -> None:
+    """Each eager ``PATCH`` in the block sends the block's options."""
+    patch = requests_mock.patch(TODO_URL, status_code=204)
+    todo = Todo(
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+        write_mode="eager",
+    )
+
+    with todo.write_options(headers={"If-Match": '"v1"'}) as same:
+        assert same is todo
+        todo.title = "b"
+
+    assert patch.last_request.headers["If-Match"] == '"v1"'
+
+    todo.title = "c"
+
+    assert "If-Match" not in patch.last_request.headers
+
+
+def test_write_options_reach_save_and_delete_but_not_loads(
+    requests_mock: Any,
+) -> None:
+    """A lazy object sends the block's options with ``save()``, ``delete()``.
+
+    Loading the object inside the block does not send them.
+    """
+    get = requests_mock.get(
+        TODO_URL,
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+    patch = requests_mock.patch(TODO_URL, status_code=204)
+    delete = requests_mock.delete(TODO_URL, status_code=204)
+    todo = Todo(id=1)
+
+    with todo.write_options(headers={"If-Match": '"v1"'}):
+        todo.title = "b"
+        assert not patch.called
+        todo.save()
+        todo.delete()
+
+    assert "If-Match" not in get.last_request.headers
+    assert patch.last_request.headers["If-Match"] == '"v1"'
+    assert delete.last_request.headers["If-Match"] == '"v1"'
+
+
+def test_write_options_nest_and_yield_to_request_options(
+    requests_mock: Any,
+) -> None:
+    """Inner blocks and a call's ``request_options`` merge over outer ones."""
+    patch = requests_mock.patch(TODO_URL, status_code=204)
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+
+    with todo.write_options(headers={"X-Outer": "o", "X-Shared": "outer"}):
+        with todo.write_options(headers={"X-Shared": "inner"}, timeout=7):
+            todo.title = "b"
+            todo.save(request_options={"headers": {"X-Call": "c"}})
+            inner = patch.last_request
+        todo.title = "c"
+        todo.save()
+        outer = patch.last_request
+
+    assert inner.headers["X-Outer"] == "o"
+    assert inner.headers["X-Shared"] == "inner"
+    assert inner.headers["X-Call"] == "c"
+    assert inner.timeout == 7
+    assert outer.headers["X-Shared"] == "outer"
+    assert outer.timeout != 7
+    assert dict(todo._write_options) == {}
+
+
+def test_write_options_are_restored_when_the_block_raises() -> None:
+    """The block's options end with the block, even when it raises."""
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+
+    with pytest.raises(RuntimeError), todo.write_options(timeout=1):
+        raise RuntimeError
+
+    assert dict(todo._write_options) == {}
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"json": {}}, "cannot set json"),
+        ({"stream": True}, "stream"),
+        ({"method": "PUT"}, "cannot set method"),
+    ],
+)
+def test_write_options_reject_invalid_options(
+    options: dict[str, Any], match: str
+) -> None:
+    """Options that a write cannot send raise at the ``with`` statement.
+
+    Args:
+        options: Options that a write rejects.
+        match: Pattern that the ``TypeError`` message should match.
+    """
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+
+    with pytest.raises(TypeError, match=match), todo.write_options(**options):
+        pass
+
+    assert dict(todo._write_options) == {}
+
+
+def test_save_rejects_unknown_request_option(requests_mock: Any) -> None:
+    """A name that is not a request option fails before anything is sent."""
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    todo.title = "b"
+
+    with pytest.raises(TypeError, match="cannot set method"):
+        todo.save(request_options={"method": "PUT"})
+
+    assert requests_mock.call_count == 0
+    assert todo._pending_updates == {"title": "b"}
 
 
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(

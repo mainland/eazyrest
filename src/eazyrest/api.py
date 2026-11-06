@@ -19,6 +19,7 @@ import requests.adapters
 import requests.cookies
 from requests.structures import CaseInsensitiveDict
 
+from ._errors import RedirectError
 from ._urls import _check_uri_type, _uri_text
 from .write_mode import WriteMode, validate_write_mode
 
@@ -145,7 +146,8 @@ def _check_mergeable_options(options: Mapping[str, Any]) -> None:
     event, are left to it.
 
     Args:
-        options: Options for a request or a scoped client.
+        options: Request options given as ``request_options``, to a
+            ``write_options()`` block, or to a view, or laid over them.
 
     Raises:
         TypeError: If ``headers`` or ``hooks`` is set to something other than a
@@ -285,6 +287,12 @@ def _merge_request_options(
             for event in {*base["hooks"], *override["hooks"]}
         }
     return merged
+
+
+# The methods whose requests follow redirects. A redirect answers any other
+# method without the effect that the request asked for, or with an effect that
+# the server performed elsewhere, so a write never follows one.
+_FOLLOWING_METHODS = frozenset({"GET"})
 
 
 class API:
@@ -521,6 +529,7 @@ class API:
 
     def _send(
         self,
+        method: str,
         send: Callable[..., requests.Response],
         uri: str,
         /,
@@ -530,7 +539,8 @@ class API:
         """Send a request with this client's defaults and check the response.
 
         Args:
-            send: Session method that sends the request.
+            method: The request's method, as ``"GET"``, which an error names.
+            send: Session method that sends the request with that method.
             uri: Relative or absolute request URI.
             *args: Positional arguments forwarded to ``send``.
             **kwargs: Keyword arguments forwarded to ``send``. An option that
@@ -564,7 +574,17 @@ class API:
         if hooks is not None:
             callbacks = _response_hooks(hooks.get("response"))
             kwargs["hooks"] = {**hooks, "response": callbacks}
+        write = method.upper() not in _FOLLOWING_METHODS
+        if write:
+            kwargs["allow_redirects"] = False
         resp = send(url, *args, **kwargs)
+        if write and 300 <= resp.status_code < 400:
+            resp.close()
+            raise RedirectError(
+                f"{method} returned status {resp.status_code}, so the write "
+                "was not confirmed",
+                response=resp,
+            )
         return self._check_response(resp)
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
@@ -582,7 +602,7 @@ class API:
             requests.RequestException: If the request fails to send, as
                 ``requests.ConnectionError`` does.
         """
-        return self._send(self.session.get, uri, *args, **kwargs)
+        return self._send("GET", self.session.get, uri, *args, **kwargs)
 
     def post(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``POST`` request.
@@ -598,7 +618,7 @@ class API:
         Raises:
             requests.RequestException: As for ``get()``.
         """
-        return self._send(self.session.post, uri, *args, **kwargs)
+        return self._send("POST", self.session.post, uri, *args, **kwargs)
 
     def patch(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``PATCH`` request.
@@ -616,7 +636,7 @@ class API:
         Raises:
             requests.RequestException: As for ``get()``.
         """
-        return self._send(self.session.patch, uri, *args, **kwargs)
+        return self._send("PATCH", self.session.patch, uri, *args, **kwargs)
 
     def put(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``PUT`` request.
@@ -632,7 +652,7 @@ class API:
         Raises:
             requests.RequestException: As for ``get()``.
         """
-        return self._send(self.session.put, uri, *args, **kwargs)
+        return self._send("PUT", self.session.put, uri, *args, **kwargs)
 
     def delete(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``DELETE`` request.
@@ -650,7 +670,7 @@ class API:
         Raises:
             requests.RequestException: As for ``get()``.
         """
-        return self._send(self.session.delete, uri, *args, **kwargs)
+        return self._send("DELETE", self.session.delete, uri, *args, **kwargs)
 
 
 class _ScopedAPI:
