@@ -192,6 +192,55 @@ def test_next_page_is_not_requested_through_get(requests_mock: Any) -> None:
     assert calls == []
 
 
+@pytest.mark.parametrize("allow_other_origins", [False, True])
+def test_unparsable_next_link_raises_pagination_error(
+    requests_mock: Any, allow_other_origins: bool
+) -> None:
+    """A next link that cannot be parsed raises ``PaginationError``.
+
+    Args:
+        allow_other_origins: Whether links to other origins are followed.
+    """
+    api = API("https://example.com/v1/")
+    first_page = {"next": "http://[::1/items/", "results": [{"id": 1}]}
+
+    with pytest.raises(PaginationError, match="cannot be parsed"):
+        list(
+            follow_next_links(
+                api, first_page, allow_other_origins=allow_other_origins
+            )
+        )
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("allow_other_origins", [False, True])
+def test_unrequestable_next_link_raises_pagination_error(
+    requests_mock: Any, allow_other_origins: bool
+) -> None:
+    """A link that requests cannot send raises ``PaginationError``.
+
+    Its port is out of range, which the origin check finds, and requests,
+    when links to other origins are followed.
+
+    Args:
+        allow_other_origins: Whether links to other origins are followed.
+    """
+    api = API("https://example.com/v1/")
+    first_page = {"next": "https://example.com:99999/x", "results": []}
+
+    with pytest.raises(PaginationError, match="cannot be") as raised:
+        list(
+            follow_next_links(
+                api, first_page, allow_other_origins=allow_other_origins
+            )
+        )
+
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert requests_mock.call_count == 0
+
+
 PARSED = "A page URL cannot be parsed, so nothing was sent."
 REQUESTED = "A page URL cannot be requested, so nothing was sent."
 
@@ -514,6 +563,33 @@ def test_unfollowed_page_redirect_raises_redirect_error(
                 api._scoped({"allow_redirects": False}),
                 first_page,
                 allow_other_origins=allow_other_origins,
+            )
+        )
+
+
+@pytest.mark.parametrize("allow_other_origins", [False, True])
+def test_unparsable_page_redirect_raises_redirect_error(
+    requests_mock: Any, allow_other_origins: bool
+) -> None:
+    """A page redirected to a location that cannot be parsed raises.
+
+    The API's own guard refuses it, as for any request.
+
+    Args:
+        allow_other_origins: Whether links to other origins are followed.
+    """
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/2",
+        status_code=302,
+        headers={"Location": "http://[::1/x"},
+    )
+    first_page = {"next": "https://example.com/v1/items/2", "results": []}
+
+    with pytest.raises(RedirectError, match="cannot be parsed"):
+        list(
+            follow_next_links(
+                api, first_page, allow_other_origins=allow_other_origins
             )
         )
 

@@ -23,6 +23,7 @@ from eazyrest import (
     API,
     APIError,
     NotFound,
+    follow_link_headers,
     follow_next_links,
 )
 from eazyrest.api import _check_final_response
@@ -475,6 +476,28 @@ def _server_unpreparable_link(
     return run
 
 
+def _server_link_header_fails(mock: Any) -> object:
+    """Request a link of a ``Link`` header, which fails.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    api = _api()
+    link = _url("h.test", "SERVERPATH", header=True)
+    mock.get(
+        ANY,
+        [
+            {"json": [1], "headers": {"Link": f'<{link}>; rel="next"'}},
+            {"status_code": 500, "reason": "Boom"},
+        ],
+    )
+    first = api.get("https://h.test/items")
+    return _caught(lambda: list(follow_link_headers(api, first)))
+
+
 SERVER_CASES = {
     "server-link-with-scheme-without-adapter": Case(
         _server_unpreparable_link(
@@ -497,6 +520,11 @@ SERVER_CASES = {
         hides=(HOST,),
         unreadable=True,
         mocked=False,
+    ),
+    "server-link-header-fails": Case(
+        _server_link_header_fails,
+        shows=("GET page 2 of https://h.test",),
+        hides=("SERVERPATH",),
     ),
 }
 
