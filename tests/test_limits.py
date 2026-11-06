@@ -516,6 +516,73 @@ def test_retry_after_cannot_outlast_the_request_budget(
     assert attempts == ["/retry"]
 
 
+@pytest.mark.parametrize("compress", [False, True])
+@pytest.mark.parametrize("declared", [False, True])
+def test_retried_response_body_obeys_the_size_limit(
+    local_server: Callable[[Any], str], compress: bool, declared: bool
+) -> None:
+    """An intermediate failure is bounded before urllib3 drains its body.
+
+    Args:
+        compress: Whether the body is gzip-compressed.
+        declared: Whether the response declares its encoded length.
+    """
+    attempts = []
+
+    def unavailable(handler: Any) -> None:
+        attempts.append(handler.path)
+        body = gzip.compress(b"x" * 200) if compress else b"x" * 200
+        handler.send_response(503)
+        if declared:
+            handler.send_header("Content-Length", str(len(body)))
+        if compress:
+            handler.send_header("Content-Encoding", "gzip")
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    api = API(
+        local_server(unavailable),
+        max_retries=Retry(total=1, status_forcelist=[503]),
+    )
+    api.max_response_bytes = 100
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/retry")
+
+    assert attempts == ["/retry"]
+
+
+def test_discarded_retry_bodies_do_not_count_against_the_size_limit(
+    local_server: Callable[[Any], str],
+) -> None:
+    """The bodies of attempts that a retry discards are not held.
+
+    Two failed attempts and the final response each have a body of 80 bytes,
+    which total more than the limit of 100, but the request holds only the
+    final body.
+    """
+    attempts = []
+
+    def handle(handler: Any) -> None:
+        attempts.append(handler.path)
+        handler.send_response(503 if len(attempts) < 3 else 200)
+        handler.send_header("Content-Length", "80")
+        handler.end_headers()
+        handler.wfile.write(b"x" * 80)
+
+    api = API(
+        local_server(handle),
+        max_retries=Retry(total=3, status_forcelist=[503]),
+    )
+    api.max_response_bytes = 100
+
+    resp = api.get("/retry")
+
+    assert resp.status_code == 200
+    assert resp.content == b"x" * 80
+    assert len(attempts) == 3
+
+
 @pytest.mark.parametrize(
     ("method", "status"), [("GET", 204), ("GET", 304), ("HEAD", 200)]
 )
@@ -588,6 +655,32 @@ def test_a_head_that_a_session_hook_sends_may_declare_a_length_over_the_limit(
 
     assert api.get("/item").status_code == 200
     assert sizes == ["1000"]
+
+
+def test_exhausted_retry_can_return_its_error_body(
+    local_server: Callable[[Any], str],
+) -> None:
+    """Disabling retry exhaustion errors preserves the final API error data."""
+    from eazyrest import APIError
+
+    def unavailable(handler: Any) -> None:
+        body = b'{"detail":"try later"}'
+        handler.send_response(503)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    api = API(
+        local_server(unavailable),
+        max_retries=Retry(
+            total=1, status_forcelist=[503], raise_on_status=False
+        ),
+    )
+
+    with pytest.raises(APIError) as info:
+        api.get("/retry")
+
+    assert info.value.data == {"detail": "try later"}
 
 
 def test_truncated_response_keeps_requests_exception_type(
@@ -811,6 +904,23 @@ def test_session_used_directly_still_retries(
     assert attempts == ["/retry", "/retry"]
 
 
+def test_exhausted_retry_body_obeys_the_size_limit(
+    local_server: Callable[[Any], str],
+) -> None:
+    """The body of the attempt that exhausts the retries is bounded too."""
+    attempts: list[str] = []
+    api = API(
+        local_server(_unavailable_once(attempts, b"x" * 200)),
+        max_retries=Retry(total=0, status_forcelist=[503]),
+    )
+    api.max_response_bytes = 100
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/retry")
+
+    assert attempts == ["/retry"]
+
+
 def test_connection_retries_keep_requests_exception_type() -> None:
     """A retried connection failure, which has no response, is not a limit."""
     with socket.socket() as unused:
@@ -1008,6 +1118,46 @@ def test_retried_response_past_the_deadline_names_the_request(
         api.get("/retry?q=1")
 
     assert f"GET {base}retry?... took at least 5.0 seconds" in str(
+        raised.value
+    )
+
+
+def test_retried_response_body_past_the_deadline_names_the_request(
+    monkeypatch: pytest.MonkeyPatch, local_server: Callable[[Any], str]
+) -> None:
+    """A 503 body that is read after the deadline is named by its full URL."""
+    clock = _FakeClock()
+    monkeypatch.setattr("eazyrest.api.time", clock)
+    read_body = _Budget.read_body
+
+    def expire_then_read(
+        budget: _Budget, resp: requests.Response, held: bool = True
+    ) -> None:
+        clock.now = 100.0
+        read_body(budget, resp, held)
+
+    monkeypatch.setattr(_Budget, "read_body", expire_then_read)
+    api, base = _retried_response_api(local_server, b"x" * 10)
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.get("/retry?q=1")
+
+    assert f"GET {base}retry?... took at least 5.0 seconds" in str(
+        raised.value
+    )
+
+
+def test_retried_response_over_the_size_limit_names_the_request(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A 503 body that is too large is named by its full URL."""
+    api, base = _retried_response_api(local_server, b"x" * 200)
+    api.max_response_bytes = 100
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as raised:
+        api.get("/retry?q=1")
+
+    assert f"The response to GET {base}retry?... is larger" in str(
         raised.value
     )
 

@@ -923,7 +923,9 @@ api.timeout = 30
 
 By default, urllib3 retries a failure to connect for every method. It resends a
 request that may have reached the server only if its method is idempotent, so
-it does not resend a `POST` then. `reset_session()` keeps the session's
+it does not resend a `POST` then. With the adapters that `API` creates, retry
+delays and intermediate response bodies obey the same total-time and body-size
+budgets as the final response. `reset_session()` keeps the session's
 configuration but not its adapters, so pass the adapter arguments again when
 you call it. If the base URL or adapter arguments prevent the reset, the
 existing session keeps its mounted adapters.

@@ -20,6 +20,7 @@ import requests.cookies
 from requests.structures import CaseInsensitiveDict
 from urllib3.exceptions import (
     DecodeError,
+    MaxRetryError,
     ProtocolError,
     ReadTimeoutError,
     SSLError,
@@ -677,7 +678,7 @@ class _Budget:
                 f"{where} took at least {self.total_timeout} seconds",
             )
 
-    def read_body(self, resp: requests.Response) -> None:
+    def read_body(self, resp: requests.Response, held: bool = True) -> None:
         """Read a streamed response's body within the budget.
 
         The body is read into the response, so ``resp.content`` and
@@ -693,6 +694,9 @@ class _Budget:
 
         Args:
             resp: Response sent with ``stream=True``, whose body is unread.
+            held: Whether the request keeps the body, so that it counts against
+                the size limit of the bodies the request holds. A response that
+                a retry discards does not.
 
         Raises:
             LimitExceeded: If the body, with the bodies read before it, is
@@ -704,7 +708,9 @@ class _Budget:
             return
 
         allowed = (
-            None if self.max_bytes is None else self.max_bytes - self.held
+            None
+            if self.max_bytes is None
+            else self.max_bytes - (self.held if held else 0)
         )
         # A response without a body, by its status or its request, may still
         # declare the length of the entity that it describes, as a 304 does.
@@ -732,7 +738,7 @@ class _Budget:
         ):
             digits = declared.lstrip("0") or "0"
             if len(digits) > len(str(allowed)) or int(digits) > allowed:
-                self._too_large(resp)
+                self._too_large(resp, held)
 
         raw = resp.raw
         read = getattr(raw, "read1", None) or raw.read
@@ -746,7 +752,7 @@ class _Budget:
                     break
                 size += len(chunk)
                 if allowed is not None and size > allowed:
-                    self._too_large(resp)
+                    self._too_large(resp, held)
                 chunks.append(chunk)
         except (ProtocolError, DecodeError, ReadTimeoutError, SSLError) as err:
             if isinstance(err, ReadTimeoutError):
@@ -766,25 +772,28 @@ class _Budget:
             raise error_type(err, request=resp.request, response=resp) from err
         self.check_time(resp)
 
-        self.held += size
+        if held:
+            self.held += size
         resp._content = b"".join(chunks)
         resp._content_consumed = True  # type: ignore[attr-defined]
         release = getattr(raw, "release_conn", None)
         if release is not None:
             release()
 
-    def _too_large(self, resp: requests.Response) -> None:
+    def _too_large(self, resp: requests.Response, held: bool) -> None:
         """Close a response whose body is too large, and raise.
 
         Args:
             resp: Response whose body exceeds the limit.
+            held: Whether the request keeps the body, so that the bodies read
+                before it count.
 
         Raises:
             LimitExceeded: Always.
         """
         resp.close()
         where = self._name(resp)
-        if self.held:
+        if held and self.held:
             raise LimitExceeded(
                 "max_response_bytes",
                 f"The response to {where}, with the {self.held} bytes of "
@@ -869,9 +878,23 @@ class _BudgetRetry(Retry):
                 wrapped.request.method = method
             budget.check_time(wrapped)
 
-        return super().increment(
-            method, url, response, error, _pool, _stacktrace
-        )
+        try:
+            retry = super().increment(
+                method, url, response, error, _pool, _stacktrace
+            )
+        except MaxRetryError:
+            # With raise_on_status=False, urllib3 returns the unread response
+            # to Requests, and the adapter reads it under the same budget.
+            if (
+                budget is not None
+                and wrapped is not None
+                and self.raise_on_status
+            ):
+                budget.read_body(wrapped, held=False)
+            raise
+        if budget is not None and wrapped is not None:
+            budget.read_body(wrapped, held=False)
+        return retry
 
     def sleep(self, response: BaseHTTPResponse | None = None) -> None:
         """Wait between attempts without sleeping past the request deadline.
