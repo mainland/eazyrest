@@ -202,10 +202,23 @@ the hook. `cls.api` continues to return the registered API.
 - `filter()` and `all()` return a `Results` iterator. Its `count` is the size
   of the whole collection when the iterable that the collection hooks return
   has an integer `count` attribute that is not negative, and `None` otherwise.
-- `filter()` reads a Django REST Framework page, a `results` list with a `next`
-  link, by default, where `v1.0.0a5` raised `ResponseShapeError`. A page whose
-  `next` link is not null or empty raises `PaginationError`. An override of
-  `collection_items()` that only read a list or one page can go.
+- `filter()` follows the next links of a Django REST Framework page, a
+  `results` list with a `next` link, by default, where `v1.0.0a5` raised
+  `ResponseShapeError`. It requests the next page only when iteration reaches
+  it. A next link must be an absolute URL, and must have the origin of the
+  API's base URL, as must every redirect of a page request, so that the
+  session's headers and credentials do not reach another server. A link to a
+  page that was already read raises `PaginationError`. An override of
+  `collection_items()` that only read such pages can go.
+- A request for a next page does not go through `API.get()`, so an override of
+  `get()` sees none of them. `v1.0.0a5` sent a next-page request through
+  `get()`, so a subclass could count it, rewrite its URL, or add a credential
+  there. Pagination now sends the request itself, with the session's headers,
+  authentication, and hooks and the API's limits, and checks the page's origin
+  and each redirect. Move what such an override did to the session's
+  configuration, its authentication handler, or a session hook. A subclass that
+  sent a next-page request through the session directly now has the redirects
+  of that request checked, and its session response hooks run.
 - A hook that returns the wrong kind of result raises an error that names the
   hook and what it must return. A collection hook must return a collection of
   items, not a mapping, a string, or bytes, and `bulk_get_by_pks()` a mapping,

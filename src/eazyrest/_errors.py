@@ -7,13 +7,14 @@ import json
 import math
 import re
 import string
-from collections.abc import Iterator
+from collections.abc import Callable, Collection, Iterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import requests
 
 from ._protocols import Response
-from ._urls import Source, _read_url, _shown
+from ._urls import Source, _Origin, _read_url, _shown
 
 if TYPE_CHECKING:
     from .api import _Budget
@@ -21,6 +22,16 @@ if TYPE_CHECKING:
 _request_budget: contextvars.ContextVar[_Budget | None] = (
     contextvars.ContextVar("_request_budget", default=None)
 )
+
+
+@dataclass(frozen=True)
+class _PageLimit:
+    """The origins that the redirects of one page request may reach."""
+
+    origins: Collection[_Origin]
+    """The origins that a redirect of that request may reach."""
+    refusal: Callable[[], Exception]
+    """Return the error to raise for a redirect outside ``origins``."""
 
 
 def _printable(text: object) -> str:

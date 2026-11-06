@@ -142,15 +142,48 @@ Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
 
-A collection response may be a list or one page in Django REST Framework's
-shape, a `results` list with a `next` member. `filter()` and `all()` read it
-through `follow_next_links()`, which yields the items of a list, or of a page,
-lazily. A page whose `next` member is null, empty, or absent is the last page.
-A page with a next link raises `PaginationError`, rather than ending the
-collection after its first page. A page that has no `results` list, and a
-payload that is neither a list nor a page, raise `ResponseShapeError`.
-`follow_next_links()` takes other member names as `results_key=` and
-`next_key=`.
+A collection response may be a list or a page in Django REST Framework's shape,
+a `results` list with a `next` member. `filter()` and `all()` read it through
+`follow_next_links()`, which yields the items of a list, or of a page, then
+those of each page that it links to. It requests the next page only when
+iteration reaches it, so `filter()` and `all()` stay lazy. With `prefetch=`,
+`filter()` and `all()` read up to `prefetch_batch_size` objects ahead of
+iteration to fill each batch, so they can request later pages early. A page
+whose `next` member is null, empty, or absent is the last page. A page that has
+no `results` list, a `next` member that is not a string, and a payload that is
+neither a list nor a page raise `ResponseShapeError`. `follow_next_links()`
+takes other member names as `results_key=` and `next_key=`.
+
+A next link must be an absolute URL, with a scheme, as Django REST Framework
+sends it. A path such as `/v1/items/?page=2`, a query such as `?page=2`, and a
+network-path reference such as `//host/items/` raise `PaginationError`, which
+does not quote the link. A next link to a page that was already read raises
+`PaginationError`, rather than reading the same pages forever. The default
+`collection_items_from_response()` passes the URL of the response, so a link
+back to the first page is a repeat. A call of `follow_next_links()` without
+`url=` does not know the first page's URL, and the base URL is not a page, so
+pass the URL of the first page, as the default does.
+
+`follow_next_links()` raises `PaginationError` for a next-page URL whose
+scheme, host, or port differs from `base_url`, because the session would send
+its headers and credentials there too. A server behind a misconfigured reverse
+proxy can send such links, for example `http://` links from a server that does
+not know that TLS ended at the proxy. No other origin is allowed, not even one
+in `redirect_origins`. The same check applies to every redirect from a
+next-page request, before the redirect is followed, and reads the target as the
+check of any other redirect does. The error names the request for the page by
+its position, shows the origin of the link alone, and says only that the
+redirect leads to a different origin. A link that requests cannot prepare or
+send raises `PaginationError`, which has no `__cause__` or `__context__`, since
+the error that rejected the link can quote it.
+
+A next-page request does not go through `get()`. Pagination sends it itself,
+with the session's headers, authentication, and hooks, and the API's limits,
+and checks the page link's origin and every redirect as above. An override of
+`get()` therefore sees no page request but a query's first, and cannot rewrite
+its URL, count it, or add a credential to it. Do that in the session's
+configuration, in its authentication handler, or in a session hook, which see a
+page request as they see any other.
 
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend

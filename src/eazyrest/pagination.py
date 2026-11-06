@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterator, Mapping
 from typing import Any
+from urllib.parse import urlparse
+
+import requests
 
 from ._errors import PaginationError, ResponseShapeError
 from ._protocols import Client
 from ._results import Results, _valid_count
+from .api import (
+    _as_api,
+    _check_final_response,
+    _page_url_subject,
+)
 
 __all__ = ["follow_next_links"]
 
@@ -48,6 +57,149 @@ def _page_results(page: Any, results_key: str) -> list[Any] | None:
     return results
 
 
+def _page_link(page: Mapping[str, Any], key: str) -> str | None:
+    """Return the absolute URL of a page's link to another page.
+
+    Args:
+        page: Decoded JSON page.
+        key: Member of the page that holds the link.
+
+    Returns:
+        The link, or ``None`` if the member is absent, null, or empty. Some
+        APIs mark the last page with an empty link.
+
+    Raises:
+        ResponseShapeError: If the member holds something other than a string.
+        PaginationError: If the link has no scheme, as a path, a query, and a
+            network-path reference such as ``//host/path`` have none. The
+            message names the member and quotes none of the link, which the
+            server chose.
+    """
+    link = page.get(key)
+    if link is None or link == "":
+        return None
+    if not isinstance(link, str):
+        raise ResponseShapeError(
+            f"The {key!r} member of a collection page must be a URL, got "
+            f"{type(link).__name__}"
+        )
+    scheme = ""
+    # The raise comes after the handler, so that no error is attached.
+    with contextlib.suppress(ValueError):
+        scheme = urlparse(link).scheme
+    if not scheme:
+        raise PaginationError(
+            f"The {key!r} member of a collection page is not an absolute "
+            "URL, so its next page was not requested"
+        )
+    return link
+
+
+def _request_page(api: Client, url: str, page: str) -> requests.Response:
+    """Request the page at ``url``, checking its origin and redirects.
+
+    The request goes to the API's private sender and not to ``get()``. The page
+    and its redirects may reach the API's origin alone.
+
+    Args:
+        api: Client that sends the request.
+        url: Absolute URL of the page.
+        page: Which page the link names, as ``"page 3"``.
+
+    Returns:
+        Response for the page.
+
+    Raises:
+        PaginationError: If ``url`` or a redirect has another origin, or if
+            requests cannot prepare ``url`` or has no adapter to send it, so
+            that nothing was sent. The message of the last quotes none of the
+            link, and no error is attached.
+        RedirectError: If a redirect is refused, as for any request, or the
+            response is a redirect that was not followed.
+        requests.RequestException: If the request fails, as for any request.
+    """
+    resp = _as_api(api)._send_page(url, page)
+    return _check_final_response(resp, "the page has no response to read")
+
+
+class _Trail:
+    """The pages read from a first page."""
+
+    def __init__(self, urls: frozenset[str], pages: int) -> None:
+        """Record the pages read.
+
+        Args:
+            urls: URLs of the pages, as requested and after redirects.
+            pages: Number of pages, counting the first.
+        """
+        self.urls = urls
+        self.pages = pages
+
+
+def _follow_link(
+    api: Client, trail: _Trail, url: str, page: str
+) -> tuple[requests.Response, _Trail]:
+    """Request the page that a link names, as every traversal does.
+
+    This is the one place that follows a link. It refuses a link to a page
+    already read, then sends the request, which refuses a link whose origin is
+    not the API's base URL's. It then records the URL that the link named and
+    the URL that the response came from, which is the response's own.
+
+    Args:
+        api: Client that requests the page.
+        trail: The pages read so far.
+        url: Absolute URL of the page.
+        page: Which page the link names, as ``"page 3"``, for a message.
+
+    Returns:
+        The response for the page, and the trail with the page added.
+
+    Raises:
+        PaginationError: If ``url`` names a page already read, or if it or a
+            redirect has another origin.
+    """
+    if url in trail.urls:
+        subject = _page_url_subject(_as_api(api)._read_server_url(url), page)
+        raise PaginationError(
+            f"{subject} names a page that was already read, so following it "
+            "would never end"
+        )
+    resp = _request_page(api, url, page)
+    return resp, _Trail(trail.urls | {url, resp.url}, trail.pages + 1)
+
+
+class _PageReader:
+    """Request the next pages of one traversal."""
+
+    def __init__(self, api: Client, first: frozenset[str]) -> None:
+        """Prepare to read pages through ``api``.
+
+        Args:
+            api: Client used to request the next pages.
+            first: The URLs of the first page, which a link must not name.
+        """
+        self.api = api
+        self.trail = _Trail(first, 1)
+
+    def read(self, url: str) -> requests.Response:
+        """Request the page that the last page read links to.
+
+        Args:
+            url: Absolute URL of the page.
+
+        Returns:
+            Response for the page.
+
+        Raises:
+            PaginationError: As for ``_follow_link()``.
+        """
+        resp, self.trail = _follow_link(
+            self.api, self.trail, url, f"page {self.trail.pages + 1}"
+        )
+        return resp
+
+
 def _count_of(payload: Any, count_key: str) -> int | None:
     """Return the collection size that a page reports.
 
@@ -68,66 +220,94 @@ def follow_next_links(
     api: Client,
     payload: Any,
     *,
+    url: str | None = None,
     results_key: str = "results",
     next_key: str = "next",
 ) -> Results[Any]:
-    """Iterate the items of a collection response that is one page.
+    """Iterate the items of a collection response, following next-page links.
 
     A list payload is an unpaginated collection, so its items are yielded
     directly. A mapping payload is one page. Its ``results_key`` member holds
     the page's items, and its ``next_key`` member holds the URL of the next
     page. On the last page, that member is ``None``, an empty string, or
-    absent. A page that links to a next page raises ``PaginationError`` before
-    it yields an item, since this function reads only the page it is given and
-    would otherwise end the collection silently after the first page.
+    absent. The next page is requested only after the items of the current page
+    have been consumed. A next-page URL that names a page already read raises
+    ``PaginationError``, because following it would never end.
+
+    A next-page URL must be absolute, with a scheme. A path such as
+    ``/v1/items/?page=2``, a query such as ``?page=2``, and a network-path
+    reference such as ``//host/items/`` raise ``PaginationError``.
+
+    A next-page URL and every redirect destination must have the same scheme,
+    host, and port as the API's base URL, and no other origin is allowed, not
+    even one in the API's ``redirect_origins``. The session sends its headers
+    and credentials with every request, so following a link to another origin
+    could send them to another server, or over plain HTTP. A server behind a
+    misconfigured reverse proxy can produce such links by naming its internal
+    address or the wrong scheme.
 
     The defaults match the responses of Django REST Framework's
     ``PageNumberPagination``, ``LimitOffsetPagination``, and
     ``CursorPagination``. Return the iterator from ``collection_items()`` to
-    read a collection that has one page.
+    read every page of a collection.
 
-    The returned iterator's ``count`` is the page's ``count`` member, the
+    The returned iterator's ``count`` is the first page's ``count`` member, the
     number of items in the whole collection that ``PageNumberPagination`` and
     ``LimitOffsetPagination`` report, or ``None`` if the page has none or an
     invalid one. ``filter()`` passes it on.
 
     Args:
-        api: Client of the query that the payload answers.
-        payload: Decoded JSON payload of the response.
+        api: Client used to request the next pages.
+        payload: Decoded JSON payload of the first response.
+        url: URL of the first response, resolved against the API's base URL. A
+            next-page URL that names it is a page already read. If omitted, the
+            first page's URL is unknown, and the base URL is not a page.
         results_key: Member of a page that holds the page's items.
         next_key: Member of a page that holds the next page's URL.
 
     Returns:
-        Iterator over the JSON items of the page, in order.
+        Iterator over the JSON items of every page, in order.
 
     Raises:
-        ResponseShapeError: If the payload is neither a list nor a mapping, or
-            its ``results_key`` member is missing or is not a list.
-        PaginationError: If the page's ``next_key`` member holds a link. The
-            message does not quote it, since the server chose it.
+        ResponseShapeError: If a page is not JSON, if a payload is neither a
+            list nor a mapping, if a page's ``results_key`` member is missing
+            or is not a list, or if its ``next_key`` member is not a string.
+        PaginationError: If a next-page URL has no scheme or cannot be parsed,
+            if it names a page already read, or if it or a redirect that the
+            request follows has an origin other than the API's base URL's. The
+            message quotes none of a link that the server chose.
+        RedirectError: If a redirect from a page request is refused, as for any
+            request, or if the request does not follow redirects and a page
+            request is redirected.
     """
-    del api
     count = _count_of(payload, "count")
 
     def items() -> Iterator[Any]:
-        """Yield the items of the page.
+        """Yield the items of every page.
 
         Yields:
-            JSON items from the page, in order.
-
-        Raises:
-            PaginationError: If the page links to a next page.
+            JSON items from every page, in order.
         """
-        results = _page_results(payload, results_key)
-        if results is None:
-            yield from payload
-            return
-        link = payload.get(next_key)
-        if link is not None and link != "":
-            raise PaginationError(
-                f"The {next_key!r} member of a collection page links to a "
-                "next page, which is not read"
-            )
-        yield from results
+        page = payload
+        # Without url=, the first page's URL is unknown, and the base URL is
+        # not a page.
+        reader = _PageReader(
+            api,
+            frozenset() if url is None else frozenset({api.resolve_url(url)}),
+        )
+
+        while True:
+            results = _page_results(page, results_key)
+            if results is None:
+                yield from page
+                return
+            yield from results
+
+            next_url = _page_link(page, next_key)
+            if next_url is None:
+                return
+
+            resp = reader.read(next_url)
+            page = api.json(resp)
 
     return Results(items(), count)
