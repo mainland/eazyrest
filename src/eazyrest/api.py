@@ -1,6 +1,6 @@
 """HTTP API client primitives for eazyrest."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from http.cookiejar import CookieJar
 from typing import Any, Self
 from urllib.parse import urlparse
@@ -30,6 +30,56 @@ _SESSION_SETTINGS = (
     "trust_env",
     "max_redirects",
 )
+
+# Instrumentation can replace Session.request with a forwarding wrapper.
+_REQUEST_OPTION_NAMES = frozenset(
+    {
+        "allow_redirects",
+        "auth",
+        "cert",
+        "cookies",
+        "data",
+        "files",
+        "headers",
+        "hooks",
+        "json",
+        "params",
+        "proxies",
+        "stream",
+        "timeout",
+        "verify",
+    }
+)
+
+
+def _merge_request_options(
+    base: Mapping[str, Any], override: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Return request options with ``override`` applied over ``base``.
+
+    Options of ``override`` win over those of ``base``. A value of ``None``
+    means the option is absent, whichever option it is, so ``override``'s
+    ``None`` keeps ``base``'s value, as requests does with the options of a
+    session. For any other option, ``override``'s value wins. An option whose
+    merged value is ``None`` is left out, whether or not ``base`` holds a value
+    for it. Requests would treat ``allow_redirects=None`` as false and
+    ``timeout=None`` as unlimited. Unknown options pass through to requests.
+
+    Args:
+        base: Options that apply unless ``override`` sets them.
+        override: Options that take precedence.
+
+    Returns:
+        The merged options, as a new dict that holds no request option whose
+        value is ``None``.
+    """
+    merged = {
+        name: value
+        for layer in (base, override)
+        for name, value in layer.items()
+        if value is not None or name not in _REQUEST_OPTION_NAMES
+    }
+    return merged
 
 
 class API:
@@ -261,24 +311,25 @@ class API:
             send: Session method that sends the request.
             uri: Relative or absolute request URI.
             *args: Positional arguments forwarded to ``send``.
-            **kwargs: Keyword arguments forwarded to ``send``.
+            **kwargs: Keyword arguments forwarded to ``send``. An option that
+                is ``None`` is absent, so the API's own ``timeout``,
+                ``verify``, and ``proxies`` apply, then requests' defaults.
 
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault("timeout", self.timeout)
+        # The API's own settings stand where a session's would, so a request
+        # that passes None for one leaves it in force. The session's verify and
+        # proxies go with the request because requests lets the environment
+        # (REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE, and proxy variables) override a
+        # session's setting but not a request's. requests adds environment
+        # proxies to the dict it receives, so pass a copy.
+        defaults: dict[str, Any] = {"timeout": self.timeout}
         if self.session.verify is not True:
-            # With trust_env, requests replaces a verify setting of True with
-            # the CA bundle that REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE names,
-            # and then prefers it over the session's setting. Only a setting
-            # passed with the request is kept.
-            kwargs.setdefault("verify", self.session.verify)
+            defaults["verify"] = self.session.verify
         if self.session.proxies:
-            # requests lets proxy environment variables override session
-            # proxies, but not proxies passed with the request. requests adds
-            # environment proxies to the dict it receives, so pass a copy.
-            kwargs.setdefault("proxies", dict(self.session.proxies))
-
+            defaults["proxies"] = dict(self.session.proxies)
+        kwargs = _merge_request_options(defaults, kwargs)
         resp = send(self.resolve_url(uri), *args, **kwargs)
         return self._check_response(resp)
 
