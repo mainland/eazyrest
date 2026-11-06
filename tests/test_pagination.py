@@ -1763,6 +1763,27 @@ def test_collection_items_from_response_override_still_replaces_the_default(
     assert [item.id for item in Custom.filter()] == [1]
 
 
+def test_collection_page_hook_must_return_a_page(requests_mock: Any) -> None:
+    """A hook that returns something other than a page fails clearly."""
+
+    @json_object
+    class Wrong(PagedBase):
+        class_url = "/wrong/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Any:
+            return api.json(resp)
+
+    requests_mock.get("https://example.com/v1/wrong/", json=[{"id": 1}])
+
+    with pytest.raises(TypeError, match="must return a Page"):
+        Wrong.get_page()
+
+
 def test_page_request_redirected_twice_is_named_by_its_position(
     requests_mock: Any,
 ) -> None:

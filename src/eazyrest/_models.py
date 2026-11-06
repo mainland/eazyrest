@@ -351,9 +351,14 @@ class _ModelPageSource(_PageSource[Any]):
         Returns:
             The page of objects, which can read the pages it links to when
             the model's ``collection_page()`` returned a page that can.
+
+        Raises:
+            TypeError: If ``collection_page()`` does not return a ``Page``.
         """
         model = self._model
-        raw = model.collection_page(resp, api=self.api)
+        raw = _hook_result(
+            model, "collection_page", model.collection_page(resp, api=self.api)
+        )
         _ItemBound(self.api).admit(raw.items)
         if self._prefetch:
             objects: list[JSONObject] = list(
@@ -743,6 +748,7 @@ _MEMBER_RESULTS: dict[str, _MemberResult] = {
     "collection_items_from_response": _MemberResult(
         Iterable, "an iterable of JSON objects", items=True
     ),
+    "collection_page": _MemberResult(Page, "a Page"),
     "merge_response": _MemberResult(Mapping, "a JSON object", names=True),
     "object_json": _MemberResult(Mapping, "a JSON object", names=True),
     "url": _MemberResult(str, "a str", call=False),
@@ -1755,6 +1761,7 @@ def _check_options(
 
 _API_HOOKS = (
     "bulk_get_by_pks",
+    "collection_page",
     "collection_items_from_response",
     "collection_items",
 )
@@ -4764,7 +4771,8 @@ class JSONObject:
                 is given both as a keyword argument and in ``params``,
                 ``request_options`` is not valid for a query, including
                 ``headers`` or ``hooks`` that cannot be merged, ``prefetch`` is
-                neither a ``str`` nor a sequence of ``str``. Also if
+                neither a ``str`` nor a sequence of ``str``, or
+                ``collection_page()`` does not return a ``Page``. Also if
                 ``prefetch_batch_size`` is neither an ``int`` nor ``None`` and
                 ``prefetch`` is given.
             UsageError: If the model declares no ``class_url``, so it has no

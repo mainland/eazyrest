@@ -3618,6 +3618,7 @@ def test_default_hooks_accept_and_pass_on_keyword_arguments(
     "hook",
     [
         "bulk_get_by_pks",
+        "collection_page",
         "collection_items_from_response",
         "collection_items",
     ],
