@@ -28,6 +28,7 @@ from .pagination import (
     Page,
     follow_link_headers,
     follow_next_links,
+    link_headers_page,
     next_links_page,
 )
 from .write_mode import WriteMode
@@ -62,6 +63,7 @@ __all__ = [
     "follow_link_headers",
     "follow_next_links",
     "json_object",
+    "link_headers_page",
     "next_links_page",
     "parse_datetime",
     "parse_duration",

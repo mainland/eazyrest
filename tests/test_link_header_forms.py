@@ -12,6 +12,7 @@ from eazyrest import (
     JSONObject,
     follow_link_headers,
     json_object,
+    link_headers_page,
 )
 
 api = API("https://link.example/")
@@ -148,3 +149,18 @@ def test_the_first_next_link_in_the_header_is_followed(header: str) -> None:
         mocker.get(url + "?page=2", json=[{"id": 2}])
         mocker.get(url + "?page=3", json=[{"id": 3}])
         assert [item.id for item in Followed.filter()] == [1, 2]
+
+
+@pytest.mark.parametrize("rel", ["previous", "prev", "Previous", "PREV"])
+def test_the_previous_page_is_read_from_either_relation_type(rel: str) -> None:
+    """``previous`` and ``prev`` both name the page before."""
+    url = f"{BASE}/paged/"
+    with requests_mock.Mocker() as mocker:
+        mocker.get(
+            url,
+            json=[{"id": 1}],
+            headers={"Link": f'<{url}?page=1>; rel="{rel}"'},
+        )
+        page = link_headers_page(api, api.get("/paged/"))
+    assert page.previous_url == f"{url}?page=1"
+    assert page.next_url is None

@@ -25,6 +25,7 @@ from eazyrest import (
     NotFound,
     follow_link_headers,
     follow_next_links,
+    link_headers_page,
 )
 from eazyrest.api import _check_final_response
 
@@ -498,6 +499,26 @@ def _server_link_header_fails(mock: Any) -> object:
     return _caught(lambda: list(follow_link_headers(api, first)))
 
 
+def _server_link_header_that_normalizes(mock: Any) -> object:
+    """Read a ``Link`` header whose host normalizes to another host.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    link = f"https://{USER}:{PASSWORD}@{HOST}{NORMALIZED}/x"
+    mock.get(
+        "https://h.test/items",
+        json=[1],
+        headers={"Link": f'<{link}>; rel="next"'},
+    )
+    api = _api()
+    resp = api.get("https://h.test/items")
+    return _caught(lambda: link_headers_page(api, resp))
+
+
 SERVER_CASES = {
     "server-link-with-scheme-without-adapter": Case(
         _server_unpreparable_link(
@@ -525,6 +546,11 @@ SERVER_CASES = {
         _server_link_header_fails,
         shows=("GET page 2 of https://h.test",),
         hides=("SERVERPATH",),
+    ),
+    "server-link-header-host-that-normalizes": Case(
+        _server_link_header_that_normalizes,
+        hides=(HOST,),
+        unreadable=True,
     ),
 }
 

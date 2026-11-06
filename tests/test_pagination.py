@@ -1,4 +1,4 @@
-"""Tests for reading a collection response and the pages it links to."""
+"""Tests for collection pagination helpers."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from eazyrest import (
     follow_link_headers,
     follow_next_links,
     json_object,
+    link_headers_page,
     next_links_page,
     pagination,
 )
@@ -1584,6 +1585,15 @@ def test_page_larger_than_max_items_is_refused(requests_mock: Any) -> None:
             "https://example.com/v1/items/",
             results=[{"id": 1}, {"id": 2}],
         )
+
+
+def test_link_headers_page_must_be_a_list(requests_mock: Any) -> None:
+    """A Link-header page whose body is not a JSON list is misshapen."""
+    api = API("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/items/", json={"results": []})
+
+    with pytest.raises(ResponseShapeError, match="JSON lists"):
+        link_headers_page(api, api.get("/items/"))
 
 
 def test_default_page_hook_reads_pages_lazily_and_reports_the_count(

@@ -28,6 +28,7 @@ __all__ = [
     "Page",
     "follow_link_headers",
     "follow_next_links",
+    "link_headers_page",
     "next_links_page",
 ]
 
@@ -68,7 +69,9 @@ def _parse_links(header: str) -> list[tuple[str, str]]:
     followed by parameters. A parameter is a name, written in any case, and
     perhaps ``=`` and a token or a quoted string, which may hold ``;``, ``,``,
     and ``=``. A parameter without a value is allowed. Only the first ``rel``
-    of a link counts, as RFC 8288 section 3.4.1 says.
+    of a link counts. An ``anchor`` changes the link context. Since pagination
+    uses the page URL as context, an anchored link is skipped, as RFC 8288
+    section 3.2 permits.
 
     Args:
         header: The value of a Link header.
@@ -89,6 +92,7 @@ def _parse_links(header: str) -> list[tuple[str, str]]:
             break
         url = header[start + 1 : end].strip()
         position = end + 1
+        anchored = False
         rel: str | None = None
         while position < size:
             position = _skip_blanks(header, position)
@@ -112,7 +116,10 @@ def _parse_links(header: str) -> list[tuple[str, str]]:
                 )
             if name == "rel" and rel is None:
                 rel = value
-        links.append((url, rel or ""))
+            elif name == "anchor":
+                anchored = True
+        if not anchored:
+            links.append((url, rel or ""))
     return links
 
 
@@ -600,6 +607,34 @@ def follow_next_links(
     return Results(items(), count)
 
 
+def _link_header_page(
+    api: Client, resp: Response
+) -> tuple[list[Any], str | None]:
+    """Read the items of a page whose pages link in ``Link`` headers.
+
+    This is the one place that reads such a page, for ``follow_link_headers()``
+    and ``link_headers_page()``.
+
+    Args:
+        api: Client that decodes the response.
+        resp: Response for the page.
+
+    Returns:
+        The page's JSON items, and its ``next`` link as the header gives it,
+        which is ``None`` if the header has none.
+
+    Raises:
+        ResponseShapeError: If the page's body is not a JSON list.
+    """
+    payload = api.json(resp)
+    if not isinstance(payload, list):
+        raise ResponseShapeError(
+            "Pages linked by Link headers must be JSON lists, "
+            f"got {type(payload).__name__}"
+        )
+    return payload, _link(resp, frozenset({"next"}))
+
+
 def follow_link_headers(
     api: Client,
     resp: Response,
@@ -615,10 +650,11 @@ def follow_link_headers(
     the items of the current page have been consumed. A link to a page already
     read raises ``PaginationError``, because following it would never end.
 
-    A link is resolved against the URL of the page that holds it. As in
-    ``follow_next_links()``, a next-page URL and every redirect destination
-    must have the same scheme, host, and port as the API's base URL, because
-    the session sends its headers and credentials with every request.
+    Links with an ``anchor`` parameter are skipped. Other links are resolved
+    against the URL of the page that holds them. As in ``follow_next_links()``,
+    a next-page URL and every redirect destination must have the same scheme,
+    host, and port as the API's base URL, because the session sends its headers
+    and credentials with every request.
 
     Return the iterator from ``collection_items_from_response()`` to read every
     page of a collection.
@@ -657,16 +693,10 @@ def follow_link_headers(
         reader = _PageReader(api, frozenset({page.url}))
 
         while True:
-            payload = api.json(page)
-            if not isinstance(payload, list):
-                raise ResponseShapeError(
-                    "Pages linked by Link headers must be JSON lists, "
-                    f"got {type(payload).__name__}"
-                )
+            payload, next_url = _link_header_page(api, page)
 
             yield from reader.bound.admit(payload)
 
-            next_url = _link(page, frozenset({"next"}))
             if not next_url:
                 return
 
@@ -731,8 +761,9 @@ class Page(Generic[T]):
     ) -> None:
         """Create a page.
 
-        A page that a collection hook builds this way cannot read other pages.
-        Build one with ``next_links_page()`` to navigate.
+        A page that a collection hook builds this way cannot read other
+        pages. Build one with ``next_links_page()`` or ``link_headers_page()``
+        to navigate.
 
         Args:
             items: The page's items.
@@ -844,7 +875,7 @@ class Page(Generic[T]):
         if self._source is None:
             raise UsageError(
                 "This page cannot read other pages. Build it with "
-                "next_links_page()."
+                "next_links_page() or link_headers_page()."
             )
         trail = self._forward if forward else self._backward
         resp, extended = _follow_link(
@@ -964,6 +995,58 @@ def next_links_page(
             count=_count_of(payload, count_key),
             next_url=_page_link(payload, next_key, resp.url),
             previous_url=_page_link(payload, previous_key, resp.url),
+        )
+
+    return _JSONPageSource(api, parse, allow_other_origins).page(resp)
+
+
+def link_headers_page(
+    api: Client,
+    resp: Response,
+    *,
+    allow_other_origins: bool = False,
+) -> Page[Any]:
+    """Read one page of a collection whose pages link in Link headers.
+
+    The page's body is a JSON list of its items, and its ``Link`` header names
+    the next page with a ``next`` relation and the previous page with ``prev``
+    or ``previous``, as RFC 8288 defines and as APIs such as GitHub's send.
+
+    As for ``follow_link_headers()``, links with an ``anchor`` parameter are
+    skipped. Other links are resolved against the page's URL and checked when
+    followed. ``count`` is ``None``.
+
+    Args:
+        api: Client that requests the other pages.
+        resp: Response for the page.
+        allow_other_origins: Whether linked pages, and redirects from their
+            requests, may have an origin other than the API's base URL.
+
+    Returns:
+        The page of JSON items.
+
+    Raises:
+        ResponseShapeError: If the page's body is not a JSON list.
+        LimitExceeded: If the page has more items than the API's
+            ``max_items``, or exceeds another of its limits.
+    """
+
+    def parse(resp: Response) -> Page[Any]:
+        """Read a page from its response.
+
+        Args:
+            resp: Response for the page.
+
+        Returns:
+            The page.
+        """
+        payload, link = _link_header_page(api, resp)
+        previous = _link(resp, frozenset({"prev", "previous"}))
+        return Page(
+            payload,
+            url=resp.url,
+            next_url=_resolve(resp.url, link) if link else None,
+            previous_url=_resolve(resp.url, previous) if previous else None,
         )
 
     return _JSONPageSource(api, parse, allow_other_origins).page(resp)
