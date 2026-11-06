@@ -1,0 +1,74 @@
+"""A conversion's schema is copied into plain dictionaries and lists once.
+
+A model's schema holds the copy, so that a read-only mapping of a default
+conversion's schema is written as a plain dictionary. A schema that is no
+mapping is refused when the conversion is made.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+from collections.abc import Mapping
+from typing import Any, ClassVar, Literal
+
+import pytest
+
+from eazyrest import (
+    DEFAULT_CONVERSIONS,
+    Conversion,
+    JSONObject,
+    json_object,
+)
+
+
+class Span:
+    """A value whose conversion reuses a default's schema."""
+
+
+def conversion(schema: Any) -> Conversion:
+    """Return a conversion of a value that has the given schema."""
+    return Conversion(
+        decode=lambda value, cls: cls(),
+        encode=lambda value, cls: [],
+        schema=schema,
+    )
+
+
+DATE = DEFAULT_CONVERSIONS[datetime.date].schema
+
+
+@pytest.mark.parametrize("mode", ["read", "write"])
+def test_a_default_schema_reused_inside_another_is_written(
+    mode: Literal["read", "write"],
+) -> None:
+    """The read-only mapping of a default becomes a plain dictionary."""
+
+    @json_object
+    class Booking(JSONObject):
+        """A model whose conversion holds the default date schema."""
+
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            Span: conversion(
+                {"type": "array", "items": DATE, "anyOf": (DATE,)}
+            )
+        }
+        class_url = "/bookings/"
+        id: int
+        stay: Span
+
+    stay = Booking.json_schema(mode)["properties"]["stay"]
+    assert stay["items"] == {"type": "string", "format": "date"}
+    assert stay["anyOf"] == [{"type": "string", "format": "date"}]
+    assert json.loads(json.dumps(stay)) == stay
+
+
+@pytest.mark.parametrize(
+    "schema", [True, False, "string", 7, None, [{"type": "string"}]]
+)
+def test_a_schema_that_is_no_mapping_is_refused_when_it_is_made(
+    schema: Any,
+) -> None:
+    """The conversion raises ``TypeError`` that says what is wrong."""
+    with pytest.raises(TypeError, match="schema must be a mapping"):
+        conversion(schema)

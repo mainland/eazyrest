@@ -66,6 +66,7 @@ def declared_literal(value: Any) -> type[Any]:
         id: int
         member: Literal[value]  # type: ignore[valid-type]
 
+    Holder.json_schema()
     return Holder
 
 
@@ -81,6 +82,7 @@ def declared_enum(value: Any) -> type[Any]:
         id: int
         member: Choice
 
+    Holder.json_schema()
     return Holder
 
 

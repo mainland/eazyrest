@@ -792,10 +792,10 @@ conversions, and what a field's type may be depends on the conversions of the
 model that owns it, so decorating the subclass checks them against its own. An
 undecorated subclass that sets `conversions`, or inherits from one that does,
 raises `TypeError` the first time it is used, naming the class and saying to
-decorate it. Making an instance, a query, and `create()` all use it. The error
-cannot come when the class is defined, because the decorator runs after the
-class exists. A base class that sets `conversions` and has no decorated
-ancestor, as a model's own base class usually does, is not refused.
+decorate it. Making an instance, a query, `create()`, and `json_schema()` all
+use it. The error cannot come when the class is defined, because the decorator
+runs after the class exists. A base class that sets `conversions` and has no
+decorated ancestor, as a model's own base class usually does, is not refused.
 
 An inherited field must still be visible on the subclass. A property, method,
 plain value, or `None` under its name raises `TypeError` naming the class and
@@ -1014,13 +1014,16 @@ class Host(APIObject):
 ```
 
 `decode` reads a JSON value as the declared type, and `encode` writes a value
-of the declared type as JSON. Both receive the declared type, so one conversion
-can serve a family of types, as the default one for enums does. The conversion
-applies wherever its type appears, so `Host.allowed` converts each item. `null`
-reads as `None` and `None` writes as `null` without a conversion, and `encode`
-is called only for instances of the type that the entry is keyed by: any other
-value, such as a string assigned to `Host.address`, is written as it is.
-`decode` and `encode` report a value that they cannot convert by raising
+of the declared type as JSON. `schema`, which is optional, is the JSON schema
+of the JSON form, for [`json_schema()`](#json-schemas), or a function of the
+declared type and the mode, `"read"` or `"write"`, that returns it. Without
+one, the type's schema allows any value. Both receive the declared type, so one
+conversion can serve a family of types, as the default one for enums does. The
+conversion applies wherever its type appears, so `Host.allowed` converts each
+item. `null` reads as `None` and `None` writes as `null` without a conversion,
+and `encode` is called only for instances of the type that the entry is keyed
+by: any other value, such as a string assigned to `Host.address`, is written as
+it is. `decode` and `encode` report a value that they cannot convert by raising
 `TypeError` or `ValueError`, which reaches the caller as a
 `FieldConversionError` that names the field, with the error as its cause. Their
 messages should not quote the value, which may be a secret. Any other exception
@@ -1044,7 +1047,7 @@ some integers differently, key the entry by a `NewType`, such as
 `Cents = NewType("Cents", int)`. Declare `conversions` in the class body,
 because a class merges and checks its table when it is defined, and raises
 `TypeError` for a bad entry. `DEFAULT_CONVERSIONS` holds the default table, so
-an entry can reuse a default's `decode` or `encode`.
+an entry can reuse a default's `decode`, `encode`, or `schema`.
 
 An entry can also convert a class whose structure eazyrest would otherwise
 convert: a dataclass, a `NamedTuple`, or a `TypedDict`. The entry replaces the
@@ -1055,6 +1058,82 @@ converts by its own entry, else by the class's. An entry for a `TypedDict`
 converts exactly that `TypedDict`, because a `TypedDict` that extends it does
 not have it in its MRO, and its `encode` is called for any mapping, because a
 `TypedDict` has no instances.
+
+## JSON schemas
+
+`json_schema()` returns a JSON schema of the objects that a class reads, or
+with `mode="write"`, of what its writes send, so a client can check its models
+against a server's OpenAPI schema:
+
+```python
+schema = Todo.json_schema()
+assert schema["properties"]["userId"] == {
+    "anyOf": [
+        {"type": "integer"},
+        {
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "integer"}},
+        },
+    ]
+}
+```
+
+The read schema's properties are the JSON keys after `field_map`, without
+write-only fields. The write schema's are the keys after `write_map`, without
+read-only fields and with write-only ones. A type with a conversion has the
+conversion's schema, so a built-in one gives its JSON form, such as a string
+with `format` `date-time` for `datetime.datetime` and an enum the values of its
+members, and a `Literal` gives its members' JSON values. A read schema also
+allows a number for `datetime.datetime` and `datetime.timedelta`, which read a
+Unix timestamp and a number of seconds, and for `decimal.Decimal`. `T | None`
+also allows `null`, and a collection is an array, whose items are unique for a
+set. A primary key has the type that its builder sends, in reads and writes
+alike: an integer, a string, or a string with `format` `uuid`, never `null`,
+even when its annotation is optional. A relation is the related model's primary
+key, and a read also accepts the related object embedded as JSON, which must
+hold the related model's key. The definitions of a conversion's schema move
+into the schema's `$defs`, renamed with the references to them when two share a
+name. A type whose JSON form `eazyrest` does not check, such as `Any`, allows
+any value.
+
+A read schema requires the primary key's JSON name, because every object that
+is read holds its key, and the key of a related object that a read embeds. A
+write schema requires nothing, because the server may assign the key. No other
+field is required, and every field reads `null` as `None`, but the schema
+allows `null` only where the annotation does, so that it describes the declared
+types, as a server's schema does. It allows properties that the class does not
+declare, which a server may send. JSON Schema's `integer` takes `7.0`, which
+the key's builder refuses with `FieldConversionError`, so validating a payload
+with the schema is not the same as reading it.
+
+The schema is in the JSON Schema 2020-12 dialect, which its `$schema` names.
+OpenAPI 3.1 uses the same dialect, but OpenAPI 3.0, which Django REST
+Framework's schema generator writes, uses an older one, which has no
+`prefixItems`, the keyword of a fixed-length tuple's items, and no `$defs`.
+Compare such a schema property by property, rather than validating with it.
+
+### Finding fields that the server never sends
+
+A declared field that the server does not send raises `AttributeError` only
+when it is read, so a misspelled or removed field can go unnoticed. To find
+such fields, read many objects and report the read keys that none of them
+holds. A key missing from only some objects is a field that the server leaves
+out of some, not drift, so it is not reported:
+
+```python
+def fields_never_sent(model, objects):
+    """Return the read keys of model that no object's JSON holds."""
+    keys = set(model.json_schema()["properties"])
+    for obj in objects:
+        keys -= obj.json.keys()
+    return keys
+```
+
+For example, `fields_never_sent(Machine, Machine.filter())` in a deployment
+test compares every machine that the list endpoint returns. A list endpoint
+whose serializer leaves out fields that the detail endpoint sends reports those
+fields too, so compare objects loaded from the detail endpoint for such an API.
 
 ## Response size
 

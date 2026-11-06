@@ -160,6 +160,7 @@ def test_a_class_that_a_conversion_reads_is_admitted() -> None:
     entry = Conversion(
         decode=lambda value, _: tuple(value),
         encode=lambda value, _: list(value),
+        schema={"type": "array"},
     )
     declare(set[Mutable], conversions={Mutable: entry})
 

@@ -483,6 +483,7 @@ class ClassBase(JSONObject):
         Money: Conversion(
             decode=_money,
             encode=lambda value, cls: f"{value.amount} {value.currency}",
+            schema={"type": "string", "pattern": "^[0-9]+ [A-Z]{3}$"},
         ),
         Point: Conversion(
             decode=lambda value, cls: cls(*map(int, value.split(","))),
@@ -798,6 +799,7 @@ def test_a_new_type_of_a_typed_dict_converts_by_its_entry() -> None:
             _CountId: Conversion(
                 decode=lambda value, cls: {"n": int(value)},
                 encode=lambda value, cls: str(value["n"]),
+                schema={"type": "string"},
             )
         }
 
@@ -827,3 +829,67 @@ def test_a_new_type_of_a_typed_dict_converts_by_its_entry() -> None:
 
 
 ClassBase.register_api(API("https://classes.example.com/"))
+
+
+Ends = NewType("Ends", tuple)  # type: ignore[type-arg]
+Ids = NewType("Ids", list[int])
+
+ENDS = Conversion(
+    decode=lambda value, cls: tuple(int(part) for part in value.split(",")),
+    encode=lambda value, cls: ",".join(str(part) for part in value),
+    schema={"type": "string"},
+)
+
+
+class EndsBase(JSONObject):
+    """Base whose table converts a ``NewType`` of ``tuple``."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {Ends: ENDS}
+
+
+EndsBase.register_api(API("https://ends.example.com/"))
+
+
+@json_object
+class Segment(EndsBase):
+    """Model with ``NewType`` fields over collections."""
+
+    class_url = "/segments/"
+
+    id: int
+    ends: Ends
+    more: list[Ends | None]
+    ids: Ids
+
+
+def test_a_new_type_of_a_collection_converts_by_its_own_entry() -> None:
+    """A ``NewType`` of a tuple converts by its entry, wherever it appears."""
+    segment = Segment(
+        json={"id": 1, "ends": "1,2", "more": ["3,4", None], "ids": [5, 6]}
+    )
+
+    assert segment.ends == (1, 2)
+    assert segment.more == [(3, 4), None]
+    assert encode_json(Ends((7, 8)), Ends, model=Segment) == "7,8"
+    assert encode_json(
+        [Ends((7, 8)), None], list[Ends | None], model=Segment
+    ) == ["7,8", None]
+    for mode in ("read", "write"):
+        properties = Segment.json_schema(mode)["properties"]
+        assert properties["ends"] == {"type": "string"}
+        assert properties["more"]["items"] == {
+            "anyOf": [{"type": "string"}, {"type": "null"}]
+        }
+
+
+def test_a_new_type_of_a_collection_without_an_entry_is_its_supertype() -> (
+    None
+):
+    """Without an entry, a ``NewType`` of a list converts as the list."""
+    segment = Segment(json={"id": 1, "ends": "1,2", "more": [], "ids": [5]})
+
+    assert segment.ids == [5]
+    assert Segment.json_schema()["properties"]["ids"] == {
+        "type": "array",
+        "items": {"type": "integer"},
+    }

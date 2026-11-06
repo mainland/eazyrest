@@ -78,6 +78,7 @@ class ValueBase(JSONObject):
         ipaddress.IPv4Address: Conversion(
             decode=_decode_address,
             encode=lambda value, cls: str(value),
+            schema={"type": "string", "format": "ipv4"},
         )
     }
 

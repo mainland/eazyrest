@@ -226,7 +226,7 @@ def test_json_scalar_values_are_admitted_in_a_literal_or_an_enum(
     Args:
         hint: Annotation of the field.
     """
-    assert _model(hint) is not None
+    assert "value" in _model(hint).json_schema()["properties"]
 
 
 def test_the_bare_typing_alias_is_refused_as_the_class_is() -> None:

@@ -77,6 +77,7 @@ UNDECORATED: dict[str, Callable[[type[Person]], Any]] = {
     "get_page": lambda cls: cls.get_page(),
     "get": lambda cls: cls.get(id=1),
     "get_or_create": lambda cls: cls.get_or_create(id=1),
+    "json_schema": lambda cls: cls.json_schema(),
 }
 
 

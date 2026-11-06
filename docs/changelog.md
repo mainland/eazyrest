@@ -472,18 +472,23 @@ the hook. `cls.api` continues to return the registered API.
 - Import model classes and decorators from `eazyrest`. The former
   `eazyrest.eazyrest` module has moved to `eazyrest._models`.
 - `eazyrest.__version__` gives the installed package version.
+- `json_schema()` describes fields that it gave as `{}`, such as `Decimal` and
+  `time`, and names its dialect, JSON Schema 2020-12, in `$schema`, so a schema
+  that a client compared with a saved copy changes.
 
 ## New features
 
 - Named type aliases, including `typing_extensions.TypeAliasType` and the
   `type` statement.
+- `json_schema()`, the JSON schema of what a model reads or writes.
 - Conversion tables: a model's `conversions` maps a type to a `Conversion` that
-  reads and writes its JSON form, merged over its bases' and the default table,
-  so a shared base model can convert a type of its own, such as `IPv4Address`,
-  or replace a default, such as writing datetimes as timestamps.
-  `DEFAULT_CONVERSIONS` holds the default table. A class checks its table when
-  it is defined, and refuses a key that is a model or a type that eazyrest
-  converts itself, such as `int`, whose entry would also convert `bool`.
+  reads and writes its JSON form, and gives its JSON schema, merged over its
+  bases' and the default table, so a shared base model can convert a type of
+  its own, such as `IPv4Address`, or replace a default, such as writing
+  datetimes as timestamps. `DEFAULT_CONVERSIONS` holds the default table. A
+  class checks its table when it is defined, and refuses a key that is a model
+  or a type that eazyrest converts itself, such as `int`, whose entry would
+  also convert `bool`.
 - `encode_json(value, annotation, *, model=None)`, which encodes a request body
   or a query parameter as a field annotated `annotation` writes it, by the
   default conversion table or by `model`'s, for `API.post(json=...)` and the
