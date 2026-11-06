@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Callable
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -43,11 +44,31 @@ def item() -> Item:
     return Item(json={"id": 1, "title": "t", "owner": {"id": 7, "name": "a"}})
 
 
+def test_a_block_leaves_no_write_options_on_the_object() -> None:
+    """An object that had none has none again."""
+    obj = item()
+    with obj.write_options(headers=HEADERS):
+        with obj.write_options(params={"x": "1"}):
+            assert vars(obj)["_write_options"]
+        assert vars(obj)["_write_options"] == {"headers": HEADERS}
+    assert "_write_options" not in vars(obj)
+
+
 def test_a_block_that_raises_leaves_no_write_options_on_the_object() -> None:
     """The options go also when the block fails."""
     obj = item()
     with pytest.raises(RuntimeError), obj.write_options(headers=HEADERS):
         raise RuntimeError
+    assert "_write_options" not in vars(obj)
+
+
+def test_blocks_that_end_in_the_reverse_order_are_not_refused() -> None:
+    """Nested blocks end in reverse order and restore each level."""
+    obj = item()
+    with obj.write_options(headers={"X-Outer": "1"}):
+        with obj.write_options(headers={"X-Inner": "2"}):
+            pass
+        assert vars(obj)["_write_options"] == {"headers": {"X-Outer": "1"}}
     assert "_write_options" not in vars(obj)
 
 
@@ -188,6 +209,14 @@ def test_a_block_that_enables_streaming_leaves_the_object_as_it_was() -> None:
     assert state(obj) == (None, None)
 
 
+def test_headers_and_hooks_of_none_are_absent() -> None:
+    """None for an option is no option, so a block of them holds none."""
+    obj = item()
+    with obj.write_options(headers=None, hooks=None):
+        assert vars(obj)["_write_options"] == {}
+    assert state(obj) == (None, None)
+
+
 def write_by_save(obj: Item, options: Any) -> None:
     """Save a change with ``request_options``."""
     obj.title = "changed"
@@ -294,6 +323,45 @@ def test_options_that_requests_judges_are_not_refused_when_a_block_opens(
     with obj.write_options(**options):
         assert vars(obj)["_write_options"] == options
     assert state(obj) == (None, None)
+
+
+class Unreadable:
+    """A hooks entry that is iterable and fails when it is read."""
+
+    def __iter__(self) -> Any:
+        """Fail as an iterator that cannot be read does."""
+        raise RuntimeError("unreadable")
+
+
+@json_object
+class Preset(Item):
+    """A model whose class already holds hooks."""
+
+    class_url = "/presets/"
+    _write_options = MappingProxyType({"hooks": {"response": [hook]}})
+
+
+@pytest.mark.parametrize("opened_first", [False, True])
+def test_a_block_whose_merge_fails_leaves_no_state_on_the_object(
+    opened_first: bool,
+) -> None:
+    """The merge of the options comes before anything is registered."""
+    obj = Preset(json={"id": 1, "title": "t", "owner": {"id": 7, "name": "a"}})
+    bad = {"hooks": {"response": Unreadable()}}
+    if opened_first:
+        outer = obj.write_options(hooks={"response": [hook]})
+        outer.__enter__()
+    before = state(obj)
+    with (
+        pytest.raises(RuntimeError, match="unreadable"),
+        obj.write_options(**bad),
+    ):
+        pytest.fail("the block was entered")
+    assert state(obj) == before
+    if opened_first:
+        outer.__exit__(None, None, None)
+    assert "_write_blocks" not in vars(obj)
+    assert "_write_options" not in vars(obj)
 
 
 def test_a_header_name_of_the_wrong_type_is_named_in_the_refusal() -> None:

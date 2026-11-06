@@ -1,4 +1,12 @@
-"""Check how direct requests and scoped clients combine request options."""
+"""Request options laid over others keep them unless they say otherwise.
+
+``headers`` and ``hooks`` merge whenever the options laid on top hold a
+mapping, an empty one included. ``None`` means the option is absent, so the
+options under it apply, as they do for requests. Every place that lays options
+over others merges them the same way: a write's ``request_options`` over the
+open ``write_options()`` blocks, nested blocks, a request through a view over
+the view's options, and a view of a view.
+"""
 
 from __future__ import annotations
 
@@ -45,6 +53,18 @@ def _call_over_block(
     return mocked.last_request
 
 
+def _nested_blocks(
+    requests_mock: Any, base: dict[str, Any], top: dict[str, Any]
+) -> Any:
+    """Save inside a block of ``top`` that is inside a block of ``base``."""
+    mocked = requests_mock.patch(URL, json={"id": 1, "text": "b"})
+    note = Note(json={"id": 1, "text": "a"}, write_mode="lazy")
+    note.text = "b"
+    with note.write_options(**base), note.write_options(**top):
+        note.save()
+    return mocked.last_request
+
+
 def _request_over_view(
     requests_mock: Any, base: dict[str, Any], top: dict[str, Any]
 ) -> Any:
@@ -65,6 +85,7 @@ def _view_of_a_view(
 
 MERGES: dict[str, Merge] = {
     "a call over a block": _call_over_block,
+    "nested blocks": _nested_blocks,
     "a request over a view": _request_over_view,
     "a view of a view": _view_of_a_view,
 }
@@ -176,7 +197,8 @@ UNMERGEABLE = {
     "hooks as a callable": ("hooks", _noop),
 }
 
-# Exercise a base with and without the option being merged.
+# What the base holds, so that a view or block has options of that name or has
+# none of them.
 BASES = {
     "a base that has the option": {
         "headers": {"X-Base": "b"},
@@ -348,6 +370,13 @@ def _save(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
     return mock.last_request
 
 
+def _assign(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    item = Item(json={"id": 1, "text": "a"}, write_mode="eager")
+    with item.write_options(**lower), item.write_options(**top):
+        item.text = "b"
+    return mock.last_request
+
+
 def _delete(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
     item = Item(json={"id": 1, "text": "a"})
     with item.write_options(**lower):
@@ -409,6 +438,7 @@ def _direct_method(method: str) -> Merge:
 # Entry points that send options laid over options under them.
 LAYERED: dict[str, Merge] = {
     "save()": _save,
+    "an assignment that writes": _assign,
     "delete()": _delete,
     "create()": _create,
     "get_or_create()": _get_or_create,

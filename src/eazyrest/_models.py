@@ -2499,8 +2499,8 @@ class JSONObject:
 
         This is the one place that assembles them, for ``save()``,
         ``delete()``, and an assignment that writes at once. They are the
-        options of the open ``write_options()`` block, or the class's when none
-        is open, with the call's over them.
+        options of the open ``write_options()`` blocks and the class's, with
+        the call's over them.
 
         Args:
             request_options: The ``request_options`` of the call, if it has
@@ -2553,9 +2553,11 @@ class JSONObject:
         Inside the ``with`` block, the ``PATCH`` of each eager assignment and
         every ``save()`` and ``delete()`` of this object send ``options``,
         keyword arguments for the request as ``requests`` takes them, such as
-        ``headers={"If-Match": etag}``. Options that ``save()`` or ``delete()``
-        receive in ``request_options`` are merged over them. Loads and the
-        writes of related objects do not send them.
+        ``headers={"If-Match": etag}``. Options that ``save()`` or
+        ``delete()`` receive in ``request_options`` are merged over them. A
+        nested block merges its options over the outer block's, and the outer
+        block's options apply again when it ends. Loads and the writes of
+        related objects do not send them.
 
         Args:
             **options: Keyword arguments for the requests of the writes. They
@@ -2566,17 +2568,50 @@ class JSONObject:
 
         Raises:
             TypeError: If ``options`` set the body, enable streaming, name an
-                argument that is not a request option, or set ``headers`` or
-                ``hooks`` to a value that is not a mapping.
+                argument that is not a request option, set ``headers`` or
+                ``hooks`` to a value that is not a mapping, or cannot be merged
+                over the options of the open blocks. Nothing has changed then.
         """
         checked = _reusable_response_hooks(
             _checked_request_options(options, "write")
         )
-        self._write_options = checked
+        # Each block keeps its own options, and the object's are the merge of
+        # the open blocks' in the order that they began. An object that has no
+        # options of its own reads the class's, so the last block must leave it
+        # without any, as it found it. The merge comes before the block is
+        # registered, so that options that cannot be merged leave the object as
+        # it was.
+        blocks: list[Mapping[str, Any]] = vars(self).get("_write_blocks", [])
+        merged = self._merged_write_blocks([*blocks, checked])
+        blocks = vars(self).setdefault("_write_blocks", blocks)
+        blocks.append(checked)
+        self._write_options = merged
         try:
             yield self
         finally:
-            del self._write_options
+            del blocks[[block is checked for block in blocks].index(True)]
+            if blocks:
+                self._write_options = self._merged_write_blocks(blocks)
+            else:
+                del self._write_options
+                del vars(self)["_write_blocks"]
+
+    def _merged_write_blocks(
+        self, blocks: Sequence[Mapping[str, Any]]
+    ) -> Mapping[str, Any]:
+        """Return the request options that the open blocks give together.
+
+        Args:
+            blocks: The options of each open ``write_options()`` block, in the
+                order that the blocks began.
+
+        Returns:
+            The class's options with each block's merged over them in turn.
+        """
+        merged = type(self)._write_options
+        for block in blocks:
+            merged = _merge_request_options(merged, block)
+        return merged
 
     def _update_json_field(self, name: str, value: Any) -> None:
         """Queue one field or send it with any pending changes."""

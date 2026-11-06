@@ -599,6 +599,31 @@ todo.completed = True
 Set `API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to
 send changes as fields are assigned.
 
+### Request options
+
+`save()`, `create()`, and `delete()` take `request_options=`, keyword arguments
+for the request as requests takes them, such as `headers` or `params`. The
+names are those of the HTTP library that the client sends requests with,
+requests for `API`, so a client for another library, which a later release may
+add, can take other names. They cannot set the body, which the write builds, or
+enable `stream=True`, because model writes consume their responses. Options
+that are not a mapping raise `TypeError`, as they do for a query, and so do
+`headers` and `hooks` that are not mappings, a header whose name is neither
+`str` nor `bytes`, and a hook event whose entry is neither a callable nor an
+iterable. `None` for any option means that it is absent, so the options under
+it, those of a `write_options()` block or a view, apply. Header names match
+without regard to case across ASCII text and bytes. A `None` value inside
+`headers` removes that header, including a header set on the session. A 3xx
+response raises `RedirectError`, whatever `allow_redirects` says, and pending
+updates remain pending. A server that supports optimistic concurrency, for
+example, refuses a write whose `If-Match` header no longer names the object's
+current version:
+
+```python
+todo.title = "new"
+todo.save(request_options={"headers": {"If-Match": etag}})
+```
+
 ### Write responses
 
 After a successful write, the object's JSON holds the fields that were sent,
@@ -721,10 +746,6 @@ those options because the creation fields go in the JSON body. Pass a wire
 field named `request_options` in `fields=`. The creation hook and the new
 object keep the original API.
 
-Header names match without regard to case across ASCII text and bytes. A
-request header replaces the same header from a view or the session. Set its
-value to `None` to remove it from that request.
-
 Supply response callbacks in `hooks={"response": callbacks}`. A request that
 supplies callbacks runs them in place of the session's response hooks. An empty
 iterable leaves the session hooks in effect. A query reads a response hook
@@ -733,25 +754,23 @@ iterator once and uses its callbacks on each request, including the POST when
 requires a string `class_url`. A missing or non-string declaration raises
 `UsageError` before the lookup reads the callbacks.
 
-Pass transport options to `save()` and `delete()` in `request_options=`. For
-example, `obj.save(request_options={"headers": {"If-Match": etag}})` sends the
-precondition with the PATCH. A write accepts query parameters in `params`,
-supplies its own body, and reads its response. Invalid options raise
-`TypeError` before the request, even when a save has nothing to send.
-
 An assignment in eager mode sends its `PATCH` at once, so there is no call to
 pass options to. Make the assignment inside a `write_options()` block instead.
 Every write of the object inside the block sends the block's options: each
 eager `PATCH`, and every `save()` and `delete()`, whose own `request_options`
 are merged over them. Loads, and the writes of related objects, do not send
-them. Do not nest blocks of one object, because the end of the inner block also
-ends the outer one's options.
+them. A nested block merges its options over the outer block's:
 
 ```python
 todo.set_write_mode("eager")
 with todo.write_options(headers={"If-Match": etag}):
     todo.title = "new"
 ```
+
+A `write_options()` block that raises `TypeError` when it opens, because an
+option is refused or cannot be merged over the options of the open blocks,
+leaves the object as it was: the blocks that are open stay open with their own
+options, and none of the refused block's options remain.
 
 The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
 returned 3xx raises `RedirectError`, which holds the response. Pending edits

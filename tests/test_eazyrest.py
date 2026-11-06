@@ -4304,6 +4304,31 @@ def test_write_options_reach_save_and_delete_but_not_loads(
     assert delete.last_request.headers["If-Match"] == '"v1"'
 
 
+def test_write_options_nest_and_yield_to_request_options(
+    requests_mock: Any,
+) -> None:
+    """Inner blocks and a call's ``request_options`` merge over outer ones."""
+    patch = requests_mock.patch(TODO_URL, status_code=204)
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+
+    with todo.write_options(headers={"X-Outer": "o", "X-Shared": "outer"}):
+        with todo.write_options(headers={"X-Shared": "inner"}, timeout=7):
+            todo.title = "b"
+            todo.save(request_options={"headers": {"X-Call": "c"}})
+            inner = patch.last_request
+        todo.title = "c"
+        todo.save()
+        outer = patch.last_request
+
+    assert inner.headers["X-Outer"] == "o"
+    assert inner.headers["X-Shared"] == "inner"
+    assert inner.headers["X-Call"] == "c"
+    assert inner.timeout == 7
+    assert outer.headers["X-Shared"] == "outer"
+    assert outer.timeout != 7
+    assert dict(todo._write_options) == {}
+
+
 def test_write_options_are_restored_when_the_block_raises() -> None:
     """The block's options end with the block, even when it raises."""
     todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
