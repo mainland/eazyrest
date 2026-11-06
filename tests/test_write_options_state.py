@@ -435,3 +435,54 @@ def test_a_header_name_of_the_wrong_type_is_named_in_the_refusal() -> None:
     """The message gives the type of the name."""
     with pytest.raises(TypeError, match="got a name of type int"):
         item().write_options(headers={5: "x"}).__enter__()
+
+
+@pytest.mark.parametrize("name", ["headers", "hooks"])
+@pytest.mark.parametrize("out_of_order", [False, True])
+def test_ending_a_block_restores_the_admitted_outer_options(
+    name: str, out_of_order: bool
+) -> None:
+    """Changes to a caller's mapping cannot leave an ended timeout in use."""
+    obj = item()
+    entries: dict[Any, Any] = {}
+    with obj.write_options(**{name: entries}, timeout=5):
+        first = obj.write_options(timeout=10)
+        first.__enter__()
+        if out_of_order:
+            last = obj.write_options(params={"page": "2"})
+            last.__enter__()
+        if name == "headers":
+            entries[1] = "changed"
+        else:
+            entries["response"] = 1
+        if out_of_order:
+            with pytest.raises(UsageError, match="block that began later"):
+                first.__exit__(None, None, None)
+        else:
+            first.__exit__(None, None, None)
+        with requests_mock.Mocker() as mock:
+            mock.delete("https://options.example/items/1/", status_code=204)
+            obj.delete()
+            assert mock.last_request.timeout == 5
+            assert mock.last_request.qs == (
+                {"page": ["2"]} if out_of_order else {}
+            )
+        if out_of_order:
+            last.__exit__(None, None, None)
+    assert state(obj) == (None, None)
+
+
+def test_nested_blocks_keep_the_header_values_admitted_on_entry() -> None:
+    """Opening and closing an inner block keeps the outer header value."""
+    obj = item()
+    headers = {"X-Label": "outer"}
+    with requests_mock.Mocker() as mock, obj.write_options(headers=headers):
+        mock.delete("https://options.example/items/1/", status_code=204)
+        headers["X-Label"] = "changed"
+        with obj.write_options(timeout=10):
+            obj.delete()
+        obj.delete()
+        assert [r.headers["X-Label"] for r in mock.request_history] == [
+            "outer",
+            "outer",
+        ]

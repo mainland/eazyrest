@@ -2557,7 +2557,9 @@ class JSONObject:
         ``delete()`` receive in ``request_options`` are merged over them. A
         nested block merges its options over the outer block's, and the outer
         block's options apply again when it ends. Loads and the writes of
-        related objects do not send them.
+        related objects do not send them. A block copies the entries of
+        ``headers`` and ``hooks`` when it begins, so a later change to either
+        mapping does not reach it.
 
         Args:
             **options: Keyword arguments for the requests of the writes. They
@@ -2580,6 +2582,13 @@ class JSONObject:
         checked = _reusable_response_hooks(
             _checked_request_options(options, "write")
         )
+        # The open blocks' options are merged again whenever a block ends, so
+        # keep the headers and hooks as they were when this block began. A
+        # change to the caller's mapping could otherwise make that merge fail
+        # and leave the ended block's options in force.
+        for name in ("headers", "hooks"):
+            if checked.get(name) is not None:
+                checked[name] = dict(checked[name])
         # Each block keeps its own options, and the object's are the merge of
         # the open blocks' in the order that they began. A block that ends out
         # of order then takes only its own options with it. An object that has
