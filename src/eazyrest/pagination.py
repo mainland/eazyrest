@@ -96,10 +96,10 @@ def _page_results(page: Any, results_key: str) -> list[Any] | None:
 
 
 def _request_page(api: Client, url: str, page: str) -> requests.Response:
-    """Request the page at ``url``, checking its origin.
+    """Request the page at ``url``, checking its origin and redirects.
 
     The request goes to the API's private sender and not to ``get()``. The page
-    may reach the API's origin alone.
+    and its redirects may reach the API's origin alone.
 
     Args:
         api: Client that sends the request.
@@ -110,10 +110,10 @@ def _request_page(api: Client, url: str, page: str) -> requests.Response:
         Response for the page.
 
     Raises:
-        PaginationError: If ``url`` has another origin, or if requests cannot
-            prepare ``url`` or has no adapter to send it, so that nothing was
-            sent. The message of the last quotes none of the link, and no error
-            is attached.
+        PaginationError: If ``url`` or a redirect has another origin, or if
+            requests cannot prepare ``url`` or has no adapter to send it, so
+            that nothing was sent. The message of the last quotes none of the
+            link, and no error is attached.
         RedirectError: If a redirect is refused, as for any request, or the
             response is a redirect that was not followed.
         requests.RequestException: If the request fails, as for any request.
@@ -156,8 +156,8 @@ def _follow_link(
         The response for the page, and the trail with the page added.
 
     Raises:
-        PaginationError: If ``url`` names a page already read, or if it has
-            another origin.
+        PaginationError: If ``url`` names a page already read, or if it or a
+            redirect has another origin.
     """
     if url in trail.urls:
         subject = _page_url_subject(_as_api(api)._read_server_url(url), page)
@@ -238,13 +238,13 @@ def follow_next_links(
     ``/v1/items/?page=2``, a query such as ``?page=2``, and a network-path
     reference such as ``//host/items/`` raise ``PaginationError``.
 
-    A next-page URL must have the same scheme, host, and port as the API's base
-    URL, and no other origin is allowed, not even one in the API's
-    ``redirect_origins``. The session sends its headers and credentials with
-    every request, so following a link to another origin could send them to
-    another server, or over plain HTTP. A server behind a misconfigured reverse
-    proxy can produce such links by naming its internal address or the wrong
-    scheme.
+    A next-page URL and every redirect destination must have the same scheme,
+    host, and port as the API's base URL, and no other origin is allowed, not
+    even one in the API's ``redirect_origins``. The session sends its headers
+    and credentials with every request, so following a link to another origin
+    could send them to another server, or over plain HTTP. A server behind a
+    misconfigured reverse proxy can produce such links by naming its internal
+    address or the wrong scheme.
 
     The defaults match the responses of Django REST Framework's
     ``PageNumberPagination``, ``LimitOffsetPagination``, and
@@ -273,9 +273,9 @@ def follow_next_links(
             list nor a mapping, if a page's ``results_key`` member is missing
             or is not a list, or if its ``next_key`` member is not a string.
         PaginationError: If a next-page URL has no scheme or cannot be parsed,
-            if it names a page already read, or if it has an origin other than
-            the API's base URL's. The message quotes none of a link that the
-            server chose.
+            if it names a page already read, or if it or a redirect that the
+            request follows has an origin other than the API's base URL's. The
+            message quotes none of a link that the server chose.
         RedirectError: If a redirect from a page request is refused, as for any
             request, or if the request does not follow redirects and a page
             request is redirected.

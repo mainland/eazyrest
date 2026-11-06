@@ -1698,6 +1698,36 @@ def test_redirect_refused_after_a_hook_resent_the_given_url_shows_its_marker(
     )
 
 
+def test_page_link_refused_after_a_hook_resent_it_is_named_by_position(
+    requests_mock: Any,
+) -> None:
+    """A page link is named by its position after a resend."""
+    api = API("https://api.test/")
+    api.session.hooks["response"] = [_resend_with_a_new_token]
+    requests_mock.get(
+        "https://api.test/p",
+        [
+            {"status_code": 401},
+            {
+                "status_code": 302,
+                "headers": {"Location": "https://evil.test/z"},
+            },
+        ],
+    )
+
+    with pytest.raises(PaginationError) as raised:
+        list(
+            follow_next_links(
+                api, {"next": "https://api.test/p?cursor=KEPT", "results": []}
+            )
+        )
+
+    assert str(raised.value).startswith(
+        "The request for page 2 of 'https://api.test' was redirected to "
+        "a different origin"
+    )
+
+
 def _assert_no_signature(error: BaseException) -> None:
     """Check that nothing printed from an error holds the signed query.
 

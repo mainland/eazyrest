@@ -38,6 +38,7 @@ from ._errors import (
     _api_error,
     _is_failure,
     _is_unfollowed_redirect,
+    _PageLimit,
     _request_budget,
     _response_json,
     _response_name,
@@ -1531,7 +1532,7 @@ class API:
             ValueError: If a string in ``redirect_origins`` is no absolute
                 ``http`` or ``https`` URL with a host. The request is not sent.
         """
-        return self._transmit(method, send, uri, args, kwargs)
+        return self._transmit(method, send, uri, args, kwargs, None)
 
     def _send_page(self, url: str, page: str) -> requests.Response:
         """Send the request for a page that a response linked to.
@@ -1539,9 +1540,9 @@ class API:
         Pagination calls this instead of ``get()``, so an override of ``get()``
         does not see a page request. The request goes through the session, and
         the session's hooks, its authentication, and this client's limits apply
-        to it as to any request. The page may reach the origin of this client's
-        base URL and no other. Its redirects are checked as those of any other
-        request are.
+        to it as to any request. The page and each redirect of its request may
+        reach the origin of this client's base URL and no other, not even an
+        origin in ``redirect_origins``.
 
         Args:
             url: Absolute URL of the page.
@@ -1551,10 +1552,10 @@ class API:
             The page's response.
 
         Raises:
-            PaginationError: If the URL's origin is not the base URL's, or
-                requests cannot prepare the URL or has no adapter to send it,
-                so that nothing was sent. The message of the last quotes none
-                of the link.
+            PaginationError: If the URL's origin is not the base URL's, or a
+                redirect leaves it, or requests cannot prepare the URL or has
+                no adapter to send it, so that nothing was sent. The message of
+                the last quotes none of the link.
             RedirectError: If a redirect is refused, as for any request, or the
                 response is a redirect that was not followed.
             requests.RequestException: If the request fails, as for any
@@ -1568,8 +1569,30 @@ class API:
         # an error that requests raises for the link, which can quote it, is
         # not the request's. An error from the request itself, or from a
         # session hook, keeps its own type.
-        self._check_page_destination(url, page)
-        return self._transmit("GET", self.session.get, url, (), {})
+        prepared = self._check_page_destination(url, page)
+        subject = _page_url_subject(prepared, page)
+
+        def refusal() -> Exception:
+            """Return the error for a redirect to another origin.
+
+            Returns:
+                An error whose message names the page request and quotes no
+                part of the redirect's target.
+            """
+            return PaginationError(
+                f"{subject} was redirected to a different origin "
+                f"from the API's base URL {self._config_url(self.base_url)}"
+            )
+
+        limit = _PageLimit(_base_origins(self.base_url), refusal)
+        return self._transmit(
+            "GET",
+            self.session.get,
+            url,
+            (),
+            {},
+            limit,
+        )
 
     def _config_url(self, url: str) -> str:
         """Return what a message quotes of a configured URL.
@@ -1619,6 +1642,7 @@ class API:
         uri: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
+        limit: _PageLimit | None,
     ) -> requests.Response:
         """Send a request, checking its redirects, and check the response.
 
@@ -1630,6 +1654,8 @@ class API:
             kwargs: Keyword arguments forwarded to ``send``. An option that is
                 ``None`` is absent, so the API's own ``timeout``, ``verify``,
                 and ``proxies`` apply, then requests' defaults.
+            limit: The limit of a page request on the origins of its redirects,
+                or ``None`` for the rule of any other request.
 
         Returns:
             Validated HTTP response.
@@ -1695,6 +1721,7 @@ class API:
             bool(kwargs.get("allow_redirects", True)),
             name,
             budget,
+            limit,
         )
         token = _request_budget.set(budget)
         rejected: requests.Response | None = None
@@ -1739,6 +1766,7 @@ class API:
         follow: bool = True,
         name: str | None = None,
         state: _Budget | None = None,
+        limit: _PageLimit | None = None,
     ) -> dict[str, Any]:
         """Add a final hook that checks each redirect before following it.
 
@@ -1748,13 +1776,19 @@ class API:
             follow: Whether the request follows redirects.
             name: Method and displayed URL of the initiating request.
             state: Deadline, initiating request name, and unfollowed redirect.
+            limit: The limit of a page request, which replaces the allowed
+                origins and supplies the error for a redirect outside them.
 
         Returns:
             ``hooks``, or the session's hooks if ``hooks`` has no response
             hooks, with a final response hook that checks each redirect before
             requests follows it.
         """
-        allowed = _permitted_origins(url, self.redirect_origins)
+        # Every request reads the attribute, also one that a page request's own
+        # limit replaces, so that a value that is refused is refused whatever
+        # the request.
+        permitted = _permitted_origins(url, self.redirect_origins)
+        allowed = permitted if limit is None else set(limit.origins)
 
         def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
             """Refuse a redirect that is not safe to follow."""
@@ -1785,6 +1819,8 @@ class API:
                     return
                 else:
                     resp.close()
+                    if limit is not None:
+                        raise limit.refusal()
                     raise RedirectError(
                         f"{request_name} was redirected with status "
                         f"{resp.status_code} to another origin, so it was not "

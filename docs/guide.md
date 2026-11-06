@@ -1007,19 +1007,22 @@ scheme, host, or port differs from `base_url`, because the session would send
 its headers and credentials there too. A server behind a misconfigured reverse
 proxy can send such links, for example `http://` links from a server that does
 not know that TLS ended at the proxy. No other origin is allowed, not even one
-in `redirect_origins`. The error shows the origin of the link alone. A link
-that requests cannot prepare or send raises `PaginationError`, which has no
+in `redirect_origins`. The same check applies to every redirect from a
+next-page request, before the redirect is followed, and reads the target as the
+check of any other redirect does. The error shows the origin of the link alone,
+and says only that the redirect leads to a different origin. A link that
+requests cannot prepare or send raises `PaginationError`, which has no
 `__cause__` or `__context__`, since the error that rejected the link can quote
 it.
 
 A next-page request does not go through `get()`. Pagination sends it itself,
 with the session's headers, authentication, and hooks, and the API's limits,
-and checks the page link's origin as above. An override of `get()` therefore
-sees no page request but a query's first, and cannot rewrite its URL, count it,
-or add a credential to it. Do that in the session's configuration, in its
-authentication handler, or in a session hook, which see a page request as they
-see any other. A next-page request does not use a query's `request_options=`
-either.
+and checks the page link's origin and every redirect as above. An override of
+`get()` therefore sees no page request but a query's first, and cannot rewrite
+its URL, count it, or add a credential to it. Do that in the session's
+configuration, in its authentication handler, or in a session hook, which see a
+page request as they see any other. A next-page request does not use a query's
+`request_options=` either.
 
 Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
 to set headers, a timeout, or other transport options for the query. The

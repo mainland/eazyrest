@@ -278,6 +278,31 @@ def test_next_link_without_a_scheme_is_refused_without_quoting_it(
     assert requests_mock.call_count == 0
 
 
+def test_page_redirect_to_a_redirect_origin_is_refused(
+    requests_mock: Any,
+) -> None:
+    """A page request's redirect may reach the base URL's origin alone."""
+    api = API("https://example.com/v1/")
+    api.redirect_origins = ["https://cdn.test"]
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        status_code=302,
+        headers={"Location": "https://cdn.test/items/?page=2"},
+    )
+    cdn = requests_mock.get(
+        "https://cdn.test/items/?page=2", json={"results": [{"id": 2}]}
+    )
+    first_page = {
+        "next": "https://example.com/v1/items/?page=2",
+        "results": [],
+    }
+
+    with pytest.raises(PaginationError, match="redirected to a different"):
+        list(follow_next_links(api, first_page))
+
+    assert not cdn.called
+
+
 def _printed_by(error: BaseException) -> list[str]:
     """Return every text that logging an error prints from it.
 
