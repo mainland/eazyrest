@@ -381,12 +381,26 @@ _request_budget: contextvars.ContextVar[_Budget | None] = (
 
 
 def _response_name(resp: requests.Response) -> str:
-    """Name a response by its method and the URL its source permits."""
+    """Return the request that a message names for a response.
+
+    The name is the method and what a message shows of the URL that eazyrest
+    was asked to send, never the URL that a redirect or a response hook chose,
+    since a server decides those, and a signed download URL carries its
+    credential in the query.
+
+    Args:
+        resp: Response whose request the message names.
+
+    Returns:
+        The method and URL. A response that did not come from an ``API``
+        request, and that no request is in flight to name, is named by its own
+        URL, as a server's.
+    """
     name = cast("str | None", getattr(resp, "_asked_name", None))
     if name is not None:
         return name
     budget = _request_budget.get()
-    if budget is not None:
+    if budget is not None and budget.request is not None:
         return budget.request
     method: object = getattr(resp.request, "method", None)
     verb = method if isinstance(method, str) else "HTTP request"

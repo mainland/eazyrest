@@ -469,7 +469,7 @@ def _redirected_write(
     Args:
         resp: The 3xx response. It is closed, and its requests lose their
             response hooks, so that the error pickles.
-        name: The request's method and URL, as shown to the caller.
+        name: The request's method and URL, as for ``_Budget.request``.
         what: The kind of request, which the message says does not follow a
             redirect.
 
@@ -508,7 +508,7 @@ def _unquotable_redirect(
         resp: Response that holds the ``Location``.
         problem: What is wrong with the location, completing "to a location
             that".
-        name: The request's method and URL, as shown to the caller.
+        name: The request's method and URL, as for ``_Budget.request``.
 
     Returns:
         The error to raise. ``resp`` is closed first.
@@ -534,7 +534,7 @@ def _unpreparable_redirect(
 
     Args:
         resp: Final response, a redirect that requests does not follow.
-        name: The request's method and URL, as shown to the caller.
+        name: The request's method and URL, as for ``_Budget.request``.
 
     Returns:
         The error to raise instead of the one that requests raised while it
@@ -546,32 +546,43 @@ def _unpreparable_redirect(
 
 
 class _Budget:
-    """Keep the deadline and initiating request for one API call."""
+    """The limits of one request: its body bytes and its total time."""
 
     def __init__(
         self,
         max_bytes: int | None,
         total_timeout: float | None,
-        request: str = "The request",
         streamed: bool = False,
+        request: str | None = None,
     ) -> None:
-        """Start the deadline for the initiating request.
+        """Start the budget of a request.
 
         Args:
-            max_bytes: Greatest decoded size of the bodies held by the request.
-            total_timeout: Seconds available, or ``None`` for no deadline.
-            request: Display name for errors raised while sending the request.
-            streamed: Whether the caller reads the final response body.
+            max_bytes: Greatest decoded size of all the bodies that the request
+                keeps, those of its redirects, of the challenges that an
+                authentication handler answers, and of its final response, or
+                ``None`` for no limit.
+            total_timeout: Seconds that the request may take, including
+                redirects and reading bodies, or ``None`` for no limit.
+            streamed: Whether the caller reads the body of a successful final
+                response, so that the adapter leaves it unread.
+            request: Name of the request, as ``"GET http://host/path?..."``,
+                for the URL as the caller gave it, resolved against the base
+                URL, and shown as ``_shown()`` shows a caller's URL. An error
+                names the request by it, and never by a URL that a response
+                supplied. ``None`` if unknown.
         """
         self.max_bytes = max_bytes
+        self.request = request
         self.held = 0
+        """Bytes of the bodies that the request holds so far."""
         self.total_timeout = total_timeout
+        self.streamed = streamed
+        self.unfollowed: requests.Response | None = None
+        """Final response that is a redirect that requests does not follow."""
         self.deadline = (
             None if total_timeout is None else time.monotonic() + total_timeout
         )
-        self.request = request
-        self.streamed = streamed
-        self.unfollowed: requests.Response | None = None
 
     def remaining(self) -> float | None:
         """Return the time that remains of the request.
@@ -629,6 +640,20 @@ class _Budget:
             )
         return min(timeout, remaining)
 
+    def _name(self, resp: requests.Response) -> str:
+        """Return the method and URL that an error names for a response.
+
+        Args:
+            resp: Response being handled.
+
+        Returns:
+            The request's method and URL, as for ``request``, or, for a budget
+            without one, what ``_response_name()`` gives for ``resp``.
+        """
+        if self.request is not None:
+            return self.request
+        return _response_name(resp)
+
     def check_time(self, resp: requests.Response | None = None) -> None:
         """Raise if the request has run out of time.
 
@@ -642,9 +667,10 @@ class _Budget:
         """
         remaining = self.remaining()
         if remaining is not None and remaining <= 0:
-            where = self.request
+            where = self.request or "The request"
             if resp is not None:
                 resp.close()
+                where = self._name(resp)
             raise LimitExceeded(
                 "total_timeout",
                 f"{where} took at least {self.total_timeout} seconds",
@@ -756,7 +782,7 @@ class _Budget:
             LimitExceeded: Always.
         """
         resp.close()
-        where = self.request
+        where = self._name(resp)
         if self.held:
             raise LimitExceeded(
                 "max_response_bytes",
@@ -1238,7 +1264,7 @@ class API:
             raise _unreadable_error(url, self.session)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         budget = _Budget(
-            self.max_response_bytes, self.total_timeout, name, streamed
+            self.max_response_bytes, self.total_timeout, streamed, name
         )
         kwargs["stream"] = True
         kwargs["timeout"] = budget.timeout(kwargs.get("timeout"))
