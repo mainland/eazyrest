@@ -46,6 +46,7 @@ from ._errors import (
 from ._protocols import Client, Response
 from ._urls import (
     Source,
+    _asked_text,
     _base_origins,
     _check_uri_type,
     _is_absolute,
@@ -498,7 +499,9 @@ def _check_final_response(
     return resp
 
 
-def _record_asked_request(resp: requests.Response, name: str) -> None:
+def _record_asked_request(
+    resp: requests.Response, asked: str, name: str
+) -> None:
     """Record the original request on a response and its history.
 
     Messages then name its method and URL even after a redirect or hook has
@@ -506,9 +509,12 @@ def _record_asked_request(resp: requests.Response, name: str) -> None:
 
     Args:
         resp: The response that a request returned.
+        asked: What a message shows of the URL that the request was asked to
+            send, as ``_shown()`` returns it unquoted.
         name: Display name of the request, with its method and URL.
     """
     for hop in (*resp.history, resp):
+        hop._asked_url = asked  # type: ignore[attr-defined]
         hop._asked_name = name  # type: ignore[attr-defined]
 
 
@@ -1155,11 +1161,12 @@ class API:
     max_pages: int | None = 1000
     """Greatest number of pages that one pagination traversal reads.
 
-    ``filter()``, ``all()``, and ``follow_next_links()`` count the first page
-    too, and raise ``LimitExceeded`` rather than read more, so a server that
-    links new pages without end cannot keep a client reading. It counts the
-    pages that eazyrest requests. A hook that requests its own pages is not
-    bounded by it. ``None`` removes the limit.
+    ``filter()``, ``all()``, ``follow_next_links()``, and
+    ``follow_link_headers()`` count the first page too, and raise
+    ``LimitExceeded`` rather than read more, so a server that links new pages
+    without end cannot keep a client reading. It counts the pages that
+    eazyrest requests. A hook that requests its own pages is not bounded by
+    it. ``None`` removes the limit.
     """
 
     max_items: int | None = 100_000
@@ -1853,7 +1860,7 @@ class API:
                     raise _redirected_write(rejected, name, what) from None
                 raise _unpreparable_redirect(rejected, name) from None
             _drop_response_hooks(resp)
-            _record_asked_request(resp, name)
+            _record_asked_request(resp, asked, name)
             if no_follow and _is_unfollowed_redirect(resp.status_code):
                 raise _redirected_write(resp, name, what)
             budget.check_time(resp)
@@ -1907,7 +1914,7 @@ class API:
         permitted = _permitted_origins(url, self.redirect_origins)
         allowed = permitted if limit is None else set(limit.origins)
 
-        asked = _shown(_read_url(url, self.session), source, quoted=False)
+        asked = _asked_text(url, self.session, source)
 
         def name(resp: requests.Response) -> str:
             """Return the request that a message names.
@@ -1945,6 +1952,7 @@ class API:
                 return
             try:
                 target = self.session.get_redirect_target(resp)
+                # requests follows no redirect to an empty target.
                 if not target:
                     return
                 prepared = _prepare_redirect(self.session, resp, target)
