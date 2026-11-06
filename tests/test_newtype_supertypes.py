@@ -122,11 +122,16 @@ Warm = NewType("Warm", Literal[Color.RED])  # type: ignore[valid-newtype]
 Word = NewType("Word", Literal["a", "b"])  # type: ignore[valid-newtype]
 
 
-def test_a_newtype_of_a_literal_reads_its_values() -> None:
+def test_a_newtype_of_a_literal_reads_and_describes_its_values() -> None:
     """A ``NewType`` of a ``Literal`` is the ``Literal`` for the field."""
     model = declare(Warm)
     assert model(json={"id": 1, "day": "red"}).day is Color.RED
-    assert declare(Word)(json={"id": 1, "day": "a"}).day == "a"
+    for mode in ("read", "write"):
+        schema = model.json_schema(mode)
+        assert schema["properties"]["day"] == {"enum": ["red"]}
+    assert declare(Word).json_schema()["properties"]["day"] == {
+        "enum": ["a", "b"]
+    }
     obj = model(json={"id": 1, "day": "red"})
     obj.day = Color.RED
     assert obj._pending_updates == {}

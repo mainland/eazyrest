@@ -474,6 +474,7 @@ the hook. `cls.api` continues to return the registered API.
 
 - Named type aliases, including `typing_extensions.TypeAliasType` and the
   `type` statement.
+- `json_schema()`, the JSON schema of what a model reads or writes.
 - Conversion tables: a model's `conversions` maps a type to a `Conversion` that
   reads and writes its JSON form, merged over its bases' and the default table,
   so a shared base model can convert a type of its own, such as `IPv4Address`,

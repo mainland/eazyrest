@@ -4292,6 +4292,89 @@ def json_object(
     return wrap(cls)
 
 
+def _base_schema(
+    ty: Any, mode: str, table: Mapping[Any, Conversion]
+) -> dict[str, Any]:
+    """Return the JSON schema of a leaf type.
+
+    A JSON scalar has its JSON type, and a ``Literal`` its values.
+
+    Args:
+        ty: Declared type of a ``BaseType``.
+        mode: ``"read"`` or ``"write"``.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        The schema of the JSON value that the type reads and writes, or an
+        empty schema, which allows any value, for a type whose JSON form
+        eazyrest does not check, such as ``Any``.
+    """
+    ty = _final_supertype(ty)
+    if typing.get_origin(ty) is Literal:
+        return {
+            "enum": [
+                _literal_json(member, table) for member in typing.get_args(ty)
+            ]
+        }
+    if not isinstance(ty, type):
+        return {}
+    # A bool is an int too, so it comes first.
+    formats: list[tuple[type, dict[str, Any]]] = [
+        (bool, {"type": "boolean"}),
+        (int, {"type": "integer"}),
+        (float, {"type": "number"}),
+        (str, {"type": "string"}),
+        (type(None), {"type": "null"}),
+    ]
+    for base, schema in formats:
+        if issubclass(ty, base):
+            return dict(schema)
+    return {}
+
+
+def _json_schema_of(
+    analyzed: AnalyzedType,
+    mode: str,
+    defs: dict[str, Any],
+    table: Mapping[Any, Conversion],
+) -> Any:
+    """Return the JSON schema of a field's analyzed type.
+
+    Args:
+        analyzed: Analyzed type of the field.
+        mode: ``"read"`` or ``"write"``.
+        defs: Definitions shared by the model's schema, updated in place.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        The schema of the JSON value that the field reads or writes.
+
+    Raises:
+        TypeError: If the type has no schema, as a relation has none.
+    """
+    match analyzed:
+        case NewTypeType(_, inner):
+            return _json_schema_of(inner, mode, defs, table)
+        case OptionalType(inner):
+            return {
+                "anyOf": [
+                    _json_schema_of(inner, mode, defs, table),
+                    {"type": "null"},
+                ]
+            }
+        case CollectionType(collection_type, item_type):
+            schema: dict[str, Any] = {
+                "type": "array",
+                "items": _json_schema_of(item_type, mode, defs, table),
+            }
+            if _READ_AS[collection_type] in (set, frozenset):
+                schema["uniqueItems"] = True
+            return schema
+        case BaseType(base_type):
+            return _base_schema(base_type, mode, table)
+    raise TypeError(f"Unsupported analyzed type {type(analyzed).__name__}")
+
+
 @contextlib.contextmanager
 def _at_key(where: str) -> Generator[None, None, None]:
     """Name the key of a ``TypedDict`` or mapping in a conversion error.
@@ -6910,6 +6993,76 @@ class JSONObject:
             f"{cls.__name__}.collection_items() expected a list response, "
             f"got {type(payload).__name__}"
         )
+
+    @classmethod
+    def json_schema(
+        cls, mode: Literal["read", "write"] = "read"
+    ) -> dict[str, Any]:
+        """Return a JSON schema of the objects that this class reads or writes.
+
+        In ``"read"`` mode, the properties are the JSON keys that the class
+        reads, after ``field_map``, without write-only fields. In
+        ``"write"`` mode, they are the keys that writes send, after
+        ``write_map``, without read-only fields and with write-only ones.
+        Properties follow the declaration order, base classes first.
+
+        Args:
+            mode: ``"read"`` or ``"write"``.
+
+        Returns:
+            The JSON schema, as a dict.
+
+        Raises:
+            ValueError: If ``mode`` is neither ``"read"`` nor ``"write"``.
+            NameError: If a field's annotation names a type that cannot be
+                resolved, as when the field is read.
+            FieldConversionError: If a field's type cannot be converted, as
+                when the field is read.
+            TypeError: If the class is not decorated, has a decorated ancestor,
+                and sets ``conversions`` itself or inherits them from a class
+                that is not an ancestor of that decorated class, such as a
+                mixin.
+        """
+        _require_decorated(cls)
+        if mode not in ("read", "write"):
+            raise ValueError(f"mode must be 'read' or 'write', got {mode!r}")
+
+        # Declaration order, base classes first. A redeclared field keeps its
+        # first position. The annotations give the order, because a class's
+        # namespace holds a field with a default where the class declares it
+        # but gains a field without one only when json_object() adds it.
+        json_fields = getattr(cls, "_json_fields", ())
+        fields: dict[str, None] = {}
+        for base in reversed(cls.__mro__):
+            for name in _annotations(base):
+                if name in json_fields:
+                    fields.setdefault(name)
+
+        defs: dict[str, Any] = {}
+        properties: dict[str, Any] = {}
+        for field in fields:
+            descriptor: JSONProperty = getattr(cls, field)
+            if mode == "read":
+                if descriptor.write_only:
+                    continue
+                key = descriptor.json_field
+            else:
+                if descriptor.read_only:
+                    continue
+                key = descriptor.write_field
+            with _converting(cls, field):
+                properties[key] = _json_schema_of(
+                    descriptor.analyzed_type, mode, defs, _table_of(cls)
+                )
+
+        schema: dict[str, Any] = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": cls.__name__,
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": True,
+        }
+        return schema
 
     @classmethod
     def object_json(cls, payload: Any, **kwargs: Any) -> Any:

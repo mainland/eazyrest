@@ -190,6 +190,7 @@ _USES: dict[str, Callable[[Any], Any]] = {
     "get-page": lambda model: model.get_page(value=1),
     "get-or-create": lambda model: model.get_or_create(id=1),
     "create": lambda model: model.create(id=1, value=None),
+    "json-schema": lambda model: model.json_schema(),
 }
 
 
@@ -197,7 +198,7 @@ _USES: dict[str, Callable[[Any], Any]] = {
 def test_an_undecorated_subclass_that_sets_conversions_refuses_every_use(
     use: str, requests_mock: Any
 ) -> None:
-    """Making an instance, a query, and a write raise TypeError.
+    """Making an instance, a query, a write, and a schema raise TypeError.
 
     Whatever the value, null included, and before any request is sent.
 
@@ -211,7 +212,7 @@ def test_an_undecorated_subclass_that_sets_conversions_refuses_every_use(
     assert not requests_mock.called
 
 
-@pytest.mark.parametrize("use", ["init", "filter"])
+@pytest.mark.parametrize("use", ["init", "filter", "json-schema"])
 def test_a_subclass_of_an_undecorated_one_that_sets_conversions_is_refused(
     use: str,
 ) -> None:
@@ -251,7 +252,7 @@ class _BeforePlain(_PlainMixin, _Coded):  # type: ignore[misc]
 
 
 @pytest.mark.parametrize("model", [_AfterPlain, _AfterModel, _BeforePlain])
-@pytest.mark.parametrize("use", ["init", "filter"])
+@pytest.mark.parametrize("use", ["init", "filter", "json-schema"])
 def test_an_undecorated_class_with_a_conversions_mixin_is_refused(
     model: Any, use: str
 ) -> None:

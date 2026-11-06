@@ -5713,6 +5713,105 @@ def test_save_rejects_unknown_request_option(requests_mock: Any) -> None:
     assert todo._pending_updates == {"title": "b"}
 
 
+class Shade(enum.Enum):
+    """Enum whose JSON values are strings."""
+
+    LIGHT = "light"
+    DARK = "dark"
+
+
+@json_object(
+    field_map={"kind": "type"},
+    write_map={"owner": "owner_id"},
+    write_only={"secret"},
+    read_only={"created"},
+)
+class Specimen(ModelBase):
+    """Model whose fields cover each kind of JSON schema."""
+
+    class_url = "/specimens/"
+
+    id: int
+    name: str
+    score: float
+    flag: bool
+    when: datetime.datetime
+    day: datetime.date
+    token: uuid.UUID
+    length: datetime.timedelta
+    shade: Shade
+    kind: typing.Literal["a", "b"]
+    tags: list[str]
+    labels: set[str]
+    note: str | None
+    owner: User
+    secret: str
+    created: datetime.datetime
+
+
+def test_json_schema_follows_declaration_order() -> None:
+    """Properties follow declaration order, a redeclared field staying put."""
+
+    @json_object
+    class Base(ModelBase):
+        class_url = "/ordered/"
+
+        id: int
+        a: str
+        b: int
+
+    @json_object
+    class Ordered(Base):
+        c: str
+        d: str
+        a: str
+
+    assert list(Ordered.json_schema()["properties"]) == [
+        "id",
+        "a",
+        "b",
+        "c",
+        "d",
+    ]
+
+
+@json_object
+class Odd(ModelBase):
+    """Model with a field that keeps any JSON."""
+
+    class_url = "/odd/"
+
+    id: int
+    address: Any
+
+
+def test_json_schema_allows_any_value_of_an_any_field() -> None:
+    """A field annotated ``Any`` accepts any value, which its schema says."""
+    properties = Odd.json_schema("write")["properties"]
+
+    assert properties["address"] == {}
+
+
+def test_json_schema_rejects_an_unknown_mode() -> None:
+    """Only the read and write modes exist."""
+    with pytest.raises(ValueError, match="mode must be"):
+        Specimen.json_schema("both")  # type: ignore[arg-type]
+
+
+def test_json_schema_reports_an_unresolvable_annotation() -> None:
+    """A field whose annotation does not resolve fails as a read does."""
+
+    @json_object
+    class Broken(ModelBase):
+        class_url = "/broken/"
+
+        id: int
+        missing: NoSuchType  # type: ignore[name-defined]  # noqa: F821
+
+    with pytest.raises(NameError, match="NoSuchType"):
+        Broken.json_schema()
+
+
 def test_alpha_conversion_overrides_are_refused() -> None:
     """An override of ``from_json()`` or ``to_json()`` with an old signature.
 

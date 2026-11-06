@@ -731,6 +731,10 @@ def test_literals_read_and_write_their_enum_members() -> None:
     named.shade = Shade.DARK
     assert shaded.json["shade"] == "dark"
     assert named.json["shade"] == "DARK"
+    assert Shaded.json_schema()["properties"]["shade"] == {
+        "enum": ["dark", "none"]
+    }
+    assert Named.json_schema()["properties"]["shade"] == {"enum": ["DARK"]}
 
 
 def test_collection_errors_name_the_item() -> None:
