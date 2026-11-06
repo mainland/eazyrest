@@ -246,6 +246,72 @@ def test_api_refuses_a_redirect_of_a_write_to_another_origin(
     assert not other.called
 
 
+UNPARSABLE_LOCATIONS = ["/n\x85x", "http://[bad/", "//[::1"]
+
+
+@pytest.mark.parametrize("location", UNPARSABLE_LOCATIONS)
+def test_unfollowed_unparsable_redirect_raises_redirect_error(
+    requests_mock: Any, location: str
+) -> None:
+    """A ``Location`` that cannot be parsed raises, though nothing follows it.
+
+    Requests parses the ``Location`` of an unfollowed redirect too, and raises
+    ``UnicodeDecodeError`` or ``ValueError`` out of ``send()``, where no caller
+    expects either.
+
+    Args:
+        location: The redirect's ``Location`` header.
+    """
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/r",
+        status_code=302,
+        headers={"Location": location},
+    )
+
+    with pytest.raises(RedirectError, match="cannot prepare"):
+        api.get("/r", allow_redirects=False)
+    with pytest.raises(RedirectError, match="cannot prepare"):
+        api._scoped({"allow_redirects": False}).get("/r")
+
+
+# A port that urlsplit() accepts until it is read. requests reads it when it
+# compares the redirect's host with the request's to decide whether to strip
+# credentials, or to decide whether the host bypasses proxies.
+UNREADABLE_PORT_CASES = [
+    ("http://127.0.0.1:99999/x", "authorization"),
+    ("http://127.0.0.1:abc/x", "authorization"),
+    ("http://localhost:99999/x", "no_proxy"),
+    ("http://localhost:abc/x", "no_proxy"),
+]
+
+
+@pytest.mark.parametrize(("location", "setup"), UNREADABLE_PORT_CASES)
+def test_unfollowed_redirect_with_an_unreadable_port_raises_redirect_error(
+    redirect_server: Callable[[str], str],
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    setup: str,
+) -> None:
+    """Requests cannot prepare the next request, so the redirect is refused.
+
+    Args:
+        location: The redirect's ``Location`` header.
+        setup: ``authorization`` for a session that sends credentials, or
+            ``no_proxy`` for an environment that lists hosts to reach directly.
+    """
+    api = API(redirect_server(location))
+    if setup == "authorization":
+        api.session.headers["Authorization"] = "Token dummy"
+    else:
+        monkeypatch.setenv("NO_PROXY", "example.invalid")
+
+    with pytest.raises(RedirectError, match="cannot prepare"):
+        api.get("/r", allow_redirects=False)
+    with pytest.raises(RedirectError, match="cannot prepare"):
+        api._scoped({"allow_redirects": False}).get("/r")
+
+
 def test_unfollowed_redirect_passes_on_the_other_failures_of_requests(
     requests_mock: Any,
 ) -> None:
@@ -342,6 +408,47 @@ def test_unfollowed_redirect_to_another_host_with_a_bad_port_is_returned(
     api.session.headers["Authorization"] = "Token dummy"
 
     assert api.get("/r", allow_redirects=False).status_code == 302
+
+
+def test_unfollowed_redirect_uses_the_no_proxy_list_of_the_request(
+    redirect_server: Callable[[str], str],
+) -> None:
+    """The request's own ``proxies`` reach requests, which reads the port."""
+    api = API(redirect_server("http://localhost:99999/x"))
+    options: dict[str, Any] = {
+        "allow_redirects": False,
+        "proxies": {"no_proxy": "example.invalid"},
+    }
+
+    with pytest.raises(RedirectError, match="cannot prepare") as raised:
+        api.get("/r", **options)
+    with pytest.raises(RedirectError, match="cannot prepare"):
+        api._scoped(options).get("/r")
+
+    message = str(raised.value)
+    assert "GET http://127.0.0.1:" in message
+    assert "status 302" in message
+    assert "localhost" not in message
+    assert "99999" not in message
+
+
+def test_unfollowed_redirect_error_leaves_out_a_control_character() -> None:
+    """The message has no control character of the ``Location``."""
+    api = API("https://example.com/")
+    with Mocker() as mock:
+        mock.get(
+            "https://example.com/r",
+            status_code=302,
+            headers={"Location": "http://[bad/\x85"},
+        )
+        with pytest.raises(RedirectError) as raised:
+            api.get("/r", allow_redirects=False)
+
+    assert "bad" not in str(raised.value)
+    assert "\x85" not in str(raised.value)
+    assert "%C2%85" not in str(raised.value)
+    assert raised.value.response is not None
+    assert raised.value.response.headers["Location"] == "http://[bad/\x85"
 
 
 @pytest.mark.parametrize("status", [200, 302])

@@ -999,6 +999,11 @@ requires a collection. It raises `RedirectError` for any final status from 300
 through 399 before reading the response as a collection. The error holds the
 response.
 
+If requests cannot prepare the next request for an unfollowed redirect, the
+client raises `RedirectError`. The message names the initiating request and
+omits the Location. The response retains the header. A response hook that
+raises its own error passes that error to the caller.
+
 ## HTTP errors
 
 The client decodes JSON as UTF-8 unless the response declares UTF-16 or UTF-32,

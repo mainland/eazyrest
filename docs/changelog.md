@@ -15,6 +15,9 @@ the hook. `cls.api` continues to return the registered API.
   raises `MissingSchema` or `InvalidURL`.
 - Collection queries raise `RedirectError` on a final 3xx status, including
   when automatic redirects were disabled.
+- A raw GET with `allow_redirects=False` returns a redirect unless requests
+  fails to prepare its next request with a value error. Then it raises
+  `RedirectError` with the response.
 - A write or a GET with a body follows no redirect. A returned 3xx raises
   `RedirectError` even with `allow_redirects=True`. Its message names the
   initiating request. The response holds the Location header.

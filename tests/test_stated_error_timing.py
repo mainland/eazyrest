@@ -40,6 +40,12 @@ def test_assigning_a_field_that_the_json_lacks_raises_attribute_error() -> (
         assert mocker.call_count == 1
 
 
+def test_the_api_sends_no_head_request() -> None:
+    """There is no method for one, so the redirect policy names only a GET."""
+    assert not hasattr(API, "head")
+    assert not hasattr(API, "request")
+
+
 def test_a_response_shape_error_may_have_no_response() -> None:
     """An error from decoded JSON in a hook holds none."""
     assert ResponseShapeError("not one object").response is None
