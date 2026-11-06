@@ -102,5 +102,6 @@ def test_an_item_that_a_conversion_reads_is_admitted() -> None:
     entry = Conversion(
         decode=lambda value, _: tuple(value),
         encode=lambda value, _: list(value),
+        schema={"type": "array"},
     )
     declare(set[Point], conversions={Point: entry})

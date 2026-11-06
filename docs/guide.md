@@ -126,10 +126,10 @@ conversions, and what a field's type may be depends on the conversions of the
 model that owns it, so decorating the subclass checks them against its own. An
 undecorated subclass that sets `conversions`, or inherits from one that does,
 raises `TypeError` the first time it is used, naming the class and saying to
-decorate it. Making an instance, a query, and `create()` all use it. The error
-cannot come when the class is defined, because the decorator runs after the
-class exists. A base class that sets `conversions` and has no decorated
-ancestor, as a model's own base class usually does, is not refused.
+decorate it. Making an instance, a query, `create()`, and `json_schema()` all
+use it. The error cannot come when the class is defined, because the decorator
+runs after the class exists. A base class that sets `conversions` and has no
+decorated ancestor, as a model's own base class usually does, is not refused.
 
 A class attribute of a subclass that has the name of an inherited field, such
 as a property, a method, a plain value, or `None`, hides the field's
@@ -689,13 +689,16 @@ class Host(APIObject):
 ```
 
 `decode` reads a JSON value as the declared type, and `encode` writes a value
-of the declared type as JSON. Both receive the declared type, so one conversion
-can serve a family of types, as the default one for enums does. The conversion
-applies wherever its type appears, so `Host.allowed` converts each item. `null`
-reads as `None` and `None` writes as `null` without a conversion, and `encode`
-is called only for instances of the type that the entry is keyed by: any other
-value, such as a string assigned to `Host.address`, is written as it is.
-`decode` and `encode` report a value that they cannot convert by raising
+of the declared type as JSON. `schema`, which is optional, is the JSON schema
+of the JSON form, for a model's `json_schema()` method, or a function of the
+declared type and the mode, `"read"` or `"write"`, that returns it. Without
+one, the type's schema allows any value. Both receive the declared type, so one
+conversion can serve a family of types, as the default one for enums does. The
+conversion applies wherever its type appears, so `Host.allowed` converts each
+item. `null` reads as `None` and `None` writes as `null` without a conversion,
+and `encode` is called only for instances of the type that the entry is keyed
+by: any other value, such as a string assigned to `Host.address`, is written as
+it is. `decode` and `encode` report a value that they cannot convert by raising
 `TypeError` or `ValueError`, which reaches the caller as a
 `FieldConversionError` that names the field, with the error as its cause. Their
 messages should not quote the value, which may be a secret. Any other exception

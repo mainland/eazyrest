@@ -1,9 +1,9 @@
 """Conversions between Python values and their JSON forms.
 
 A conversion describes one Python type's JSON form: how to read the type
-from JSON, and how to write it. The default table holds eazyrest's conversions
-for ``datetime``, ``date``, ``time``, ``timedelta``, ``UUID``, ``Decimal``, and
-enums. JSON scalars need none.
+from JSON, how to write it, and its JSON schema. The default table holds
+eazyrest's conversions for ``datetime``, ``date``, ``time``, ``timedelta``,
+``UUID``, ``Decimal``, and enums. JSON scalars need none.
 """
 
 from __future__ import annotations
@@ -29,9 +29,9 @@ from collections.abc import (
     Sequence,
 )
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, Any, Literal, NamedTuple, cast
 
 import isodate
 
@@ -79,6 +79,69 @@ class Conversion:
     writes back. Any other value, such as a string assigned to a
     ``datetime`` field, is written as it is. The result, like a value written
     as it is, must be JSON, or the write raises ``FieldConversionError``."""
+
+    schema: (
+        Mapping[str, Any]
+        | Callable[[type[Any], Literal["read", "write"]], Mapping[str, Any]]
+    ) = field(default_factory=lambda: MappingProxyType({}))
+    """The JSON schema of the JSON form, for ``json_schema()``, or a function
+    of the declared type and the mode, ``"read"`` or ``"write"``, that
+    returns it. The schema is a mapping, such as the schema of a default
+    conversion, which may hold other mappings and tuples, and ``json_schema()``
+    copies it into dictionaries and lists. The default, an empty schema, allows
+    any value."""
+
+    def __post_init__(self) -> None:
+        """Check a schema given as a mapping.
+
+        Raises:
+            TypeError: If the schema is no mapping.
+        """
+        if not callable(self.schema):
+            _plain_schema(self.schema)
+
+
+def _plain_schema(schema: Any) -> dict[str, Any]:
+    """Copy a schema into plain dictionaries and lists.
+
+    A schema may be any mapping, and may hold other mappings, such as the
+    read-only mapping of a default conversion's schema, and tuples. The copy
+    has dictionaries and lists only, which is the form that every later step
+    reads, so that the copy a model's schema embeds and the renaming of
+    definitions see one form. It shares no container with the schema.
+
+    Args:
+        schema: A conversion's schema, or what its function returned.
+
+    Returns:
+        The copy.
+
+    Raises:
+        TypeError: If ``schema`` is no mapping.
+    """
+    if not isinstance(schema, Mapping):
+        raise TypeError(
+            "A conversion's schema must be a mapping, such as "
+            f'{{"type": "string"}}, not {type(schema).__name__}'
+        )
+    return cast("dict[str, Any]", _plain(schema))
+
+
+def _plain(value: Any) -> Any:
+    """Copy a part of a schema into plain dictionaries and lists.
+
+    Args:
+        value: The part.
+
+    Returns:
+        A dictionary for a mapping, a list for a list or a tuple, and any other
+        value as it is.
+    """
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
 
 
 _UUID_TEXT = re.compile(
@@ -541,6 +604,28 @@ def _encode_enum(value: Any, cls: type[Any]) -> Any:
     """
     del cls
     return value.value
+
+
+def _schema_of_entry(entry: Conversion, ty: Any, mode: str) -> dict[str, Any]:
+    """Return the schema that a conversion gives a declared type.
+
+    Args:
+        entry: The conversion.
+        ty: The type to pass to it.
+        mode: ``"read"`` or ``"write"``.
+
+    Returns:
+        A copy of the schema in plain dictionaries and lists, which the caller
+        may change.
+
+    Raises:
+        TypeError: If a function that makes the schema returns no mapping.
+    """
+    if callable(entry.schema):
+        return _plain_schema(
+            entry.schema(ty, cast(Literal["read", "write"], mode))
+        )
+    return _plain_schema(entry.schema)
 
 
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(

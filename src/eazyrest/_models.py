@@ -73,6 +73,7 @@ from ._conversion import (
     _is_typed_dict,
     _keeps_members,
     _names_member_value,
+    _schema_of_entry,
     _supertype,
     _table_of,
 )
@@ -4297,11 +4298,13 @@ def _base_schema(
 ) -> dict[str, Any]:
     """Return the JSON schema of a leaf type.
 
-    A JSON scalar has its JSON type, and a ``Literal`` its values.
+    A type with a conversion has its conversion's schema. A JSON scalar has
+    its JSON type, and a ``Literal`` its values.
 
     Args:
         ty: Declared type of a ``BaseType``.
-        mode: ``"read"`` or ``"write"``.
+        mode: ``"read"`` or ``"write"``, which a conversion's schema may
+            depend on, as a ``Decimal``'s does.
         table: Conversion table of the model whose field it is.
 
     Returns:
@@ -4309,6 +4312,9 @@ def _base_schema(
         empty schema, which allows any value, for a type whose JSON form
         eazyrest does not check, such as ``Any``.
     """
+    found = _conversion_of(ty, table)
+    if found is not None:
+        return _schema_of_entry(found.entry, found.declared, mode)
     ty = _final_supertype(ty)
     if typing.get_origin(ty) is Literal:
         return {
@@ -4350,8 +4356,11 @@ def _json_schema_of(
         The schema of the JSON value that the field reads or writes.
 
     Raises:
-        TypeError: If the type has no schema, as a relation has none.
+        TypeError: If a conversion fails.
     """
+    found = _class_entry(analyzed, table)
+    if found is not None:
+        return _schema_of_entry(found.entry, found.declared, mode)
     match analyzed:
         case NewTypeType(_, inner):
             return _json_schema_of(inner, mode, defs, table)
