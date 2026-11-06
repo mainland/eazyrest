@@ -33,6 +33,69 @@ Note.register_api(API(BASE))
 Call = Callable[[dict[str, Any]], object]
 
 
+QUERIES: dict[str, Call] = {
+    "filter": lambda options: Note.filter(request_options=options),
+    "all": lambda options: Note.all(request_options=options),
+    "get": lambda options: Note.get(request_options=options),
+    "get_or_create": lambda options: Note.get_or_create(
+        id=1, request_options=options
+    ),
+}
+
+WRITES: dict[str, Call] = {
+    "create": lambda options: Note.create(id=2, request_options=options),
+}
+
+
+@pytest.mark.parametrize("call", QUERIES.values(), ids=QUERIES)
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"json": {}}, "cannot set json, because a query sends no body"),
+        ({"data": "x"}, "cannot set data, because a query sends no body"),
+        ({"files": {}}, "cannot set files, because a query sends no body"),
+        ({"params": {"a": 1}}, "cannot set params"),
+        ({"stream": True}, "Queries read their responses"),
+        ({"stream": True, "json": {}}, "cannot set json"),
+        ({"stream": True, "params": {}}, "cannot set params"),
+        ({"method": "POST"}, "cannot set method"),
+        ([("headers", {})], "must be a mapping"),
+        ({"headers": []}, "headers request option must be a mapping"),
+    ],
+)
+def test_a_query_refuses_what_it_cannot_send(
+    requests_mock: Any, call: Call, options: Any, match: str
+) -> None:
+    """The error is raised before any request is sent."""
+    with pytest.raises(TypeError, match=match):
+        call(options)
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("call", WRITES.values(), ids=WRITES)
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"json": {}}, "cannot set json, because the write builds"),
+        ({"data": "x"}, "cannot set data, because the write builds"),
+        ({"files": {}}, "cannot set files, because the write builds"),
+        ({"stream": True}, "Model writes cannot stream"),
+        ({"stream": True, "json": {}}, "cannot set json"),
+        ({"method": "POST"}, "cannot set method"),
+        ({"headers": []}, "headers request option must be a mapping"),
+    ],
+)
+def test_a_write_refuses_what_it_cannot_send(
+    requests_mock: Any, call: Call, options: Any, match: str
+) -> None:
+    """The error is raised before any request is sent."""
+    with pytest.raises(TypeError, match=match):
+        call(options)
+
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize("kind", ["query", "write"])
 @pytest.mark.parametrize(
     "options",
@@ -49,6 +112,15 @@ def test_both_kinds_take_the_options_that_requests_takes(
     """A copy of the options comes back."""
     assert _checked_request_options(options, kind) == options
     assert _checked_request_options(options, kind) is not options
+
+
+def test_only_a_write_takes_params() -> None:
+    """A query builds its own parameters."""
+    assert _checked_request_options({"params": {"a": 1}}, "write") == {
+        "params": {"a": 1}
+    }
+    with pytest.raises(TypeError, match="cannot set params"):
+        _checked_request_options({"params": {"a": 1}}, "query")
 
 
 def test_a_false_stream_is_dropped_by_a_query_and_kept_by_a_write() -> None:

@@ -75,6 +75,29 @@ DOC_JSON = {
 }
 
 
+@pytest.mark.parametrize("operation", ["create"])
+def test_model_writes_refuse_streaming(
+    requests_mock: Any, operation: str
+) -> None:
+    """Model operations consume responses themselves and must keep limits.
+
+    Args:
+        operation: Model write to perform.
+    """
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+
+    def write() -> None:
+        """Perform the requested operation."""
+        MockedDoc.create(title="new", request_options={"stream": True})
+
+    with pytest.raises(TypeError, match="stream"):
+        write()
+
+    assert not requests_mock.called
+    assert doc._pending_updates == {"title": "new"}
+
+
 def test_prefetch_refuses_an_unhashable_key_naming_the_field(
     requests_mock: Any,
 ) -> None:

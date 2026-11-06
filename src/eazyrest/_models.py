@@ -714,23 +714,80 @@ def _check_options_mapping(options: Mapping[str, Any]) -> None:
         )
 
 
+# Request arguments that eazyrest sets itself for a write.
+_WRITE_BODY_ARGUMENTS = frozenset({"json", "data", "files"})
+
+_BODY_REFUSALS = {
+    "query": "because a query sends no body",
+    "write": "because the write builds the request body itself",
+}
+
+_STREAM_REFUSALS = {
+    "query": (
+        "Queries read their responses, so request_options cannot enable stream"
+    ),
+    "write": (
+        "Model writes cannot stream their responses. Use an API method "
+        "directly to read a streamed response."
+    ),
+}
+
+
 def _checked_request_options(
     options: Mapping[str, Any] | None, kind: Literal["query", "write"]
 ) -> dict[str, Any]:
-    """Check the transport options for a model query or write."""
+    """Return the request options of a query or a write, checked.
+
+    This is the one rule for which request options a caller may set. A caller
+    may set the options that ``requests`` takes, but not a body or streaming,
+    and not the query parameters of a query, which it builds itself. A write
+    takes ``params``. The checks run in one order, so options that break two
+    rules are refused for the first.
+
+    Args:
+        options: Keyword arguments for the requests, such as ``headers``, as
+            ``requests.Session.request()`` takes them.
+        kind: ``"query"`` for the requests of a query, and ``"write"`` for
+            those of a model write.
+
+    Returns:
+        A copy of ``options``, or an empty dict. A query's copy leaves out
+        ``stream=False``, which asks for what a query does anyway.
+
+    Raises:
+        TypeError: If ``options`` is not a mapping, sets a body or, for a
+            query, the query parameters, enables streaming, names an argument
+            that is not a request option, or sets headers or hooks to a value
+            that is not a mapping.
+    """
     if options is None:
         return {}
     _check_options_mapping(options)
     _check_mergeable_options(options)
+    body = sorted(_WRITE_BODY_ARGUMENTS.intersection(options))
+    if body:
+        raise TypeError(
+            f"request_options cannot set {', '.join(body)}, "
+            f"{_BODY_REFUSALS[kind]}"
+        )
+    if kind == "query" and "params" in options:
+        raise TypeError(
+            "request_options cannot set params. Pass query parameters as "
+            "keyword arguments or in params."
+        )
+    if options.get("stream"):
+        raise TypeError(_STREAM_REFUSALS[kind])
     unknown = sorted(set(options) - _REQUEST_OPTION_NAMES)
     if unknown:
         raise TypeError(
             f"request_options cannot set {', '.join(unknown)}, which are not "
             "request options"
         )
-    if kind == "write":
-        return dict(options)
-    return {name: value for name, value in options.items() if name != "stream"}
+    if kind == "query":
+        return {
+            name: value for name, value in options.items() if name != "stream"
+        }
+    return dict(options)
 
 
 _NONE_TYPE = type(None)
@@ -2821,14 +2878,16 @@ class JSONObject:
     def create(
         cls: type[Self],
         *,
-        api: API | None = None,
+        api: _Client | None = None,
         fields: Mapping[str, Any] | None = None,
+        request_options: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Self:
         """Create and return a new remote object.
 
         Args:
             api: Optional client for the request and the returned object.
+            request_options: Transport options for the creation request.
             fields: Fields supplied as a mapping of wire names to values.
             **kwargs: Fields submitted as JSON in the ``POST`` request.
 
@@ -2836,6 +2895,7 @@ class JSONObject:
             Newly created object instance.
         """
         _check_inherited_fields(cls)
+        options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
         payload = _query_params(fields, kwargs, "Field", "fields", frozenset())
         names = {getattr(cls, field).json_field for field in cls._json_fields}
@@ -2844,7 +2904,7 @@ class JSONObject:
             for name, value in payload.items()
             if name in names
         }
-        resp = query.client.post(cls.class_url, json=payload)
+        resp = query.client.post(cls.class_url, json=payload, **options)
         # The response identifies the new object. Run the hook before calling
         # its constructor with the returned identity.
         reader = object.__new__(cls)
@@ -3203,7 +3263,10 @@ class JSONObject:
             api: Optional API to send the request with, instead of the API
                 registered for the class. Returned objects keep it as their
                 API, so their later requests use it too.
-            request_options: Transport options for each request of this query.
+            request_options: Optional keyword arguments for the query's
+                requests, such as ``headers`` or ``timeout``, as ``requests``
+                takes them. They cannot set a body or ``params``, or enable
+                response streaming.
             params: Optional query parameters as a mapping, encoded as the
                 keyword arguments are. A name in it may be anything, including
                 ``api``, ``prefetch``, ``defaults``, ``request_options``, or
@@ -3214,13 +3277,12 @@ class JSONObject:
             Iterable of objects built from the response payload.
         """
         _check_inherited_fields(cls)
+        options = _checked_request_options(request_options, "query")
         parameters = _query_params(params, kwargs)
         if url is None:
             url = cls.class_url
 
-        query = _Query.choose(
-            cls, api, _checked_request_options(request_options, "query")
-        )
+        query = _Query.choose(cls, api, options)
         prefetch_fields = _normalize_prefetch(prefetch)
         for field in prefetch_fields:
             cls._prefetch_info(field)
@@ -3326,7 +3388,8 @@ class JSONObject:
         cls: type[Self],
         defaults: Mapping[str, Any] | None = None,
         *,
-        api: API | None = None,
+        api: _Client | None = None,
+        request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> tuple[Self, bool]:
@@ -3339,9 +3402,17 @@ class JSONObject:
         constraint on the server must prevent that.
 
         Args:
-            defaults: Values applied only to the creation payload.
-            api: Optional client for the lookup, creation, and returned object.
-            params: Lookup parameters supplied as a mapping of wire names.
+            defaults: Optional fields applied only when creating a new object.
+            api: Optional API to send the lookup and any creation with, instead
+                of the API registered for the class. The returned object keeps
+                it as its API, so its later requests use it too.
+            request_options: Optional keyword arguments for the lookup's
+                requests, as for ``filter()``, and for any creation, as for
+                ``create()``.
+            params: Optional fields and lookups as a mapping, used as the
+                keyword arguments are. A name in it may be anything, including
+                one that the query methods take for themselves, such as
+                ``api``.
             **kwargs: Fields used both for lookup and creation.
 
         Returns:
@@ -3352,7 +3423,11 @@ class JSONObject:
             MultipleObjectsReturned: If lookup matches multiple objects.
         """
         query = _query_params(params, kwargs)
-        results = iter(cls.filter(api=api, params=query))
+        options = _checked_request_options(request_options, "query")
+        lookup: dict[str, Any] = {"api": api, "params": query}
+        if options:
+            lookup["request_options"] = options
+        results = iter(cls.filter(**lookup))
         obj = next(results, None)
         if obj is not None:
             if next(results, None) is not None:
@@ -3362,5 +3437,8 @@ class JSONObject:
         creation = dict(query)
         if defaults is not None:
             creation.update(defaults)
-        obj = cls.create(api=api, fields=creation)
-        return obj, True
+        if request_options is not None:
+            return cls.create(
+                api=api, fields=creation, request_options=request_options
+            ), True
+        return cls.create(api=api, fields=creation), True

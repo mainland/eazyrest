@@ -707,6 +707,20 @@ with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
+Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
+to set headers, a timeout, or other transport options for the query. The
+collection request, requests sent by collection and bulk hooks through their
+`api`, and the POST after an empty lookup use these options. Returned objects
+use their original API on subsequent requests. The hooks' `api` is a view of
+the original API that adds these options. A query builds its own parameters and
+reads its response, so its options cannot supply a body or parameters, or
+enable streaming.
+
+Direct creation accepts `request_options=` for its POST. It accepts `params` in
+those options because the creation fields go in the JSON body. Pass a wire
+field named `request_options` in `fields=`. The creation hook and the new
+object keep the original API.
+
 Pass a mapping to `filter(params=...)`, `get(params=...)`, or
 `get_or_create(params=...)` to send a query parameter whose name is also a
 method argument. A name in the mapping goes to the server even when it is

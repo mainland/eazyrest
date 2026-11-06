@@ -3860,6 +3860,39 @@ def test_query_request_options_reach_the_query_and_bulk_lookup(
     assert "X-Trace" not in detail.last_request.headers
 
 
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"json": {}}, "cannot set json"),
+        ({"data": "x"}, "cannot set data"),
+        ({"files": {}}, "cannot set files"),
+        ({"params": {"a": 1}}, "cannot set params"),
+        ({"stream": True}, "stream"),
+        ({"method": "POST"}, "cannot set method"),
+        ([("headers", {})], "must be a mapping"),
+    ],
+)
+def test_query_rejects_invalid_request_options(
+    requests_mock: Any, options: Any, match: str
+) -> None:
+    """Options that a query cannot send raise before any request.
+
+    Args:
+        options: Request options that a query rejects.
+        match: Pattern that the ``TypeError`` message should match.
+    """
+    for call in (
+        lambda: Todo.filter(request_options=options),
+        lambda: Todo.all(request_options=options),
+        lambda: Todo.get(request_options=options),
+        lambda: Todo.get_or_create(title="a", request_options=options),
+    ):
+        with pytest.raises(TypeError, match=match):
+            call()
+
+    assert requests_mock.call_count == 0
+
+
 def test_query_accepts_stream_false(requests_mock: Any) -> None:
     """``stream=False`` asks for what a query does anyway, so it is allowed."""
     requests_mock.get(
@@ -3870,6 +3903,25 @@ def test_query_accepts_stream_false(requests_mock: Any) -> None:
     (todo,) = Todo.filter(request_options={"stream": False})
 
     assert todo.title == "a"
+
+
+def test_get_or_create_sends_request_options_to_both_requests(
+    requests_mock: Any,
+) -> None:
+    """``get_or_create()`` sends its options with the lookup and creation."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+    post = requests_mock.post(
+        "https://example.com/v1/todos/", json={"id": 3, "title": "a"}
+    )
+
+    todo, created = Todo.get_or_create(
+        title="a", request_options={"headers": {"X-Trace": "t2"}}
+    )
+
+    assert created
+    assert todo.id == 3
+    assert lookup.last_request.headers["X-Trace"] == "t2"
+    assert post.last_request.headers["X-Trace"] == "t2"
 
 
 def test_params_sends_request_options_parameter(requests_mock: Any) -> None:
@@ -3953,6 +4005,20 @@ def test_prefetch_skips_missing_null_and_malformed_relations(
     assert todos[2].user.name == "Eve"
     assert users.call_count == 1
     assert len(teams) == 2
+
+
+def test_create_sends_request_options(requests_mock: Any) -> None:
+    """``create(request_options=...)`` adds headers to the POST."""
+    post = requests_mock.post(
+        "https://example.com/v1/todos/", json={"id": 3, "title": "a"}
+    )
+
+    Todo.create(
+        title="a", request_options={"headers": {"Idempotency-Key": "k"}}
+    )
+
+    assert post.last_request.headers["Idempotency-Key"] == "k"
+    assert post.last_request.json() == {"title": "a"}
 
 
 def test_json_shows_a_pending_value_over_the_servers() -> None:
