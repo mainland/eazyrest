@@ -460,6 +460,68 @@ def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
     assert [u.pk for u in Wrapped.all()] == [2]
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_class_api_is_the_registered_api_inside_a_hook(
+    requests_mock: Any, explicit: bool
+) -> None:
+    """Both collection hooks receive the selected client."""
+    registered = API(ROOT)
+    selected = API("https://tenant.example.com/") if explicit else registered
+    seen: list[tuple[str, API, API]] = []
+
+    class Probe(User):
+        @classmethod
+        def collection_items_from_response(
+            cls, resp: requests.Response, *, api: API, **kwargs: Any
+        ) -> Iterable[Any]:
+            seen.append(("response", cls.api, api))
+            return super().collection_items_from_response(
+                resp, api=api, **kwargs
+            )
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: API, **kwargs: Any
+        ) -> Iterable[Any]:
+            seen.append(("items", cls.api, api))
+            return super().collection_items(payload, api=api, **kwargs)
+
+    Probe.register_api(registered)
+    url = "https://tenant.example.com/users/" if explicit else URL
+    requests_mock.get(url, json=[{"id": 1}])
+    objects = Probe.filter(api=selected) if explicit else Probe.filter()
+    assert [obj.pk for obj in objects] == [1]
+    assert seen == [
+        ("response", registered, selected),
+        ("items", registered, selected),
+    ]
+
+
+def test_class_api_is_the_registered_api_in_a_lazy_hook(
+    requests_mock: Any,
+) -> None:
+    """A generator can use the query's client after the hook returns."""
+    registered = API(ROOT)
+    selected = API("https://tenant.example.com/")
+    seen: list[tuple[API, API]] = []
+
+    class Probe(User):
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: API, **kwargs: Any
+        ) -> Iterable[Any]:
+            for item in payload:
+                seen.append((cls.api, api))
+                yield item
+
+    Probe.register_api(registered)
+    requests_mock.get("https://tenant.example.com/users/", json=[{"id": 1}])
+    objects = Probe.filter(api=selected)
+    assert not seen
+    assert [obj.pk for obj in objects] == [1]
+    assert seen == [(registered, selected)]
+
+
 def test_an_item_after_a_good_one_is_refused_at_its_own_position(
     requests_mock: Any,
 ) -> None:
@@ -1960,11 +2022,8 @@ def test_decorating_refuses_hook_overrides_without_kwargs(hook: str) -> None:
 
     setattr(Base, hook, classmethod(override))
 
-    takes = (
-        r"api= and \*\*kwargs" if hook == "bulk_get_by_pks" else r"\*\*kwargs"
-    )
     with pytest.raises(
-        TypeError, match=rf"Base\.{hook}\(\) must accept {takes}"
+        TypeError, match=rf"Base\.{hook}\(\) must accept api= and \*\*kwargs"
     ):
 
         @json_object

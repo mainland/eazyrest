@@ -122,7 +122,10 @@ For example, return `payload["item"]` for a response of the form
 
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
-on headers. Each item must be a mapping with string keys.
+on headers. Each item must be a mapping with string keys. Both hooks receive
+the client that sent the request as `api=`. Use it for additional requests,
+including requests made while iterating a generator returned by the hook.
+`cls.api` still refers to the class's registered API.
 
 A field assignment converts the value before it loads a missing record. A
 conversion error leaves the object unloaded. A valid value assigned to a field
@@ -397,7 +400,8 @@ Override a collection, detail, merge, or bulk lookup hook with a method that
 accepts `**kwargs` so future keyword arguments can reach it. Forward them when
 calling the corresponding base hook. The class checks an override when it is
 defined, including one inherited from a mixin. The error names the owner and
-the hook. The bulk lookup hook also receives the query client as `api=`.
+the hook. The collection and bulk lookup hooks also receive the query client as
+`api=`.
 
 A model field may name the model itself, including a model declared inside a
 function. In a string annotation, other names resolve in the model's module and

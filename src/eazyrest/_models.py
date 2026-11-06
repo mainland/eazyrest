@@ -160,19 +160,16 @@ def _takes_kwargs(method: Any) -> bool:
 
 def _check_hook_signatures(cls: type[JSONObject]) -> None:
     """Check the winning override, including a hook inherited from a mixin."""
-    for name in (
+    api_hooks = (
         "bulk_get_by_pks",
         "collection_items_from_response",
         "collection_items",
-        "merge_response",
-        "object_json",
-    ):
+    )
+    for name in (*api_hooks, "merge_response", "object_json"):
         owner = next(base for base in cls.__mro__ if name in vars(base))
         if owner is JSONObject or _takes_kwargs(vars(owner)[name]):
             continue
-        takes = (
-            "api= and **kwargs" if name == "bulk_get_by_pks" else "**kwargs"
-        )
+        takes = "api= and **kwargs" if name in api_hooks else "**kwargs"
         raise TypeError(
             f"{owner.__name__}.{name}() must accept {takes}, which "
             "eazyrest passes to it, and pass them on when it calls "
@@ -2526,11 +2523,14 @@ class JSONObject:
         return obj
 
     @classmethod
-    def collection_items(cls, payload: Any, **kwargs: Any) -> Iterable[Any]:
+    def collection_items(
+        cls, payload: Any, *, api: API, **kwargs: Any
+    ) -> Iterable[Any]:
         """Return the items of a decoded collection response.
 
         Args:
             payload: Decoded JSON response.
+            api: Client selected for the collection request.
             **kwargs: Context a later release may pass.
 
         Returns:
@@ -2547,18 +2547,19 @@ class JSONObject:
 
     @classmethod
     def collection_items_from_response(
-        cls, resp: requests.Response, **kwargs: Any
+        cls, resp: requests.Response, *, api: API, **kwargs: Any
     ) -> Iterable[Any]:
         """Extract items from the response, including its headers when needed.
 
         Args:
             resp: Response to the collection request.
+            api: Client selected for the collection request.
             **kwargs: Context a later release may pass.
 
         Returns:
             The items from the model's decoded-payload hook.
         """
-        return cls.collection_items(resp.json(), **kwargs)
+        return cls.collection_items(resp.json(), api=api, **kwargs)
 
     @classmethod
     def _collection_objects(
@@ -2740,7 +2741,7 @@ class JSONObject:
         if fields:
             query = dataclasses.replace(query, prefetch_batch_size=batch_size)
         resp = query.client.get(url, params=parameters)
-        items = cls.collection_items_from_response(resp)
+        items = cls.collection_items_from_response(resp, api=query.client)
         objects = cls._collection_objects(items, query.api)
         return (
             cls._prefetch_objects(objects, fields, query)

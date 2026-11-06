@@ -6,7 +6,9 @@ newer.
 ## Migrating from 0.9.0
 
 Queries and creation accept an explicit `api=`. Returned objects use that
-client for subsequent requests.
+client for subsequent requests. Collection hooks receive that client as `api=`.
+Forward it when calling the base hook, and use it for additional requests from
+the hook. `cls.api` continues to return the registered API.
 
 - Query methods accept parameters in `params=`, and `create()` accepts fields
   in `fields=`. A name supplied in a mapping goes to the server even when the
