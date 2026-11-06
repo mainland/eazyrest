@@ -1185,6 +1185,32 @@ def test_scoped_view_cannot_be_registered_as_an_api() -> None:
         Registered.register_api(scoped)  # type: ignore[arg-type]
 
 
+def test_scoped_client_runs_option_hooks_before_its_guard(
+    requests_mock: Any,
+) -> None:
+    """Option hooks run first, then the call's, then the redirect guard."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/",
+        status_code=302,
+        headers={"Location": "https://other.example/items/"},
+    )
+    other = requests_mock.get("https://other.example/items/", json=[])
+    seen: list[str] = []
+    scoped = api._scoped(
+        {"hooks": {"response": [lambda resp, **_: seen.append("option")]}}
+    )
+
+    with pytest.raises(RedirectError, match="origin"):
+        scoped.get(
+            "/items/",
+            hooks={"response": [lambda resp, **_: seen.append("call")]},
+        )
+
+    assert seen == ["option", "call"]
+    assert not other.called
+
+
 @pytest.mark.parametrize("status", [300, 302, 304, 307])
 def test_scoped_client_returns_a_redirect_that_it_does_not_follow(
     requests_mock: Any, status: int
@@ -1208,6 +1234,47 @@ def test_scoped_client_returns_a_redirect_that_it_does_not_follow(
 
     assert scoped.status_code == status
     assert api.get("/items/", allow_redirects=False).status_code == status
+
+
+@pytest.mark.parametrize(
+    ("method", "status", "location"),
+    [
+        ("get", 302, "https://elsewhere.example.net/"),
+        ("get", 303, "/elsewhere/"),
+        ("get", 301, "/elsewhere/"),
+    ],
+)
+def test_unfollowed_redirect_of_a_raw_request_is_returned(
+    requests_mock: Any, method: str, status: int, location: str
+) -> None:
+    """A raw request that follows nothing returns any redirect as it is.
+
+    The redirect guard refuses a redirect to another origin, but with
+    ``allow_redirects=False`` it follows none. A request-scoped client returns
+    the same redirect.
+
+    Args:
+        method: Request method.
+        status: Redirect status.
+        location: Redirect target.
+    """
+    api = API("https://example.com/v1/")
+    requests_mock.register_uri(
+        method.upper(),
+        "https://example.com/v1/items/",
+        status_code=status,
+        headers={"Location": location},
+    )
+
+    resp = getattr(api, method)("/items/", allow_redirects=False)
+
+    assert resp.status_code == status
+    assert resp.headers["Location"] == location
+    scoped = getattr(api._scoped({"allow_redirects": False}), method)(
+        "/items/"
+    )
+    assert scoped.status_code == status
+    assert scoped.headers["Location"] == location
 
 
 def test_redirect_error_of_a_write_leaves_out_the_location() -> None:

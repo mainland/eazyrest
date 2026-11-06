@@ -597,6 +597,20 @@ def test_request_hooks_run_for_model_writes(requests_mock: Any) -> None:
     assert requests_mock.call_count == 2
 
 
+def test_unfollowed_redirects_allow_a_completed_write(
+    requests_mock: Any,
+) -> None:
+    """With ``allow_redirects=False``, a 2xx write is still acknowledged."""
+    patch = requests_mock.patch(DOC_URL, status_code=204)
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+
+    doc.save(request_options={"allow_redirects": False})
+
+    assert patch.last_request.json() == {"title": "new"}
+    assert doc._pending_updates == {}
+
+
 @json_object
 class CountingUser(MockedBase):
     """Related resource whose bulk lookup omits one key."""
