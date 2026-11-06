@@ -122,10 +122,6 @@ when it is defined. Put shared fields on one decorated base class instead.
 Undecorated base classes, which declare no fields, can be mixed in freely, for
 example to share hooks such as `collection_items()`.
 
-Use `read_only=` for returned values that ordinary writes must omit, such as
-computed values. These fields remain readable, but assigning them or passing
-them to `create()` raises `AttributeError`.
-
 A class attribute of a subclass that has the name of an inherited field, such
 as a property, a method, a plain value, or `None`, hides the field's
 descriptor, which the library reads. A decorated subclass raises `TypeError`
@@ -133,6 +129,14 @@ naming the class and the field when it is defined. An undecorated one raises it
 the first time it is used, by making an instance, a query, or `create()`,
 before any request. Declare the field again in the subclass with an annotation
 to replace it, or rename the attribute.
+
+Use `read_only=` for returned values that ordinary writes must omit, such as
+computed values and file URLs. These fields remain readable and usable in
+queries, but assigning them or passing their ordinary values to `create()`
+raises `AttributeError`. A change made in place to a read-only value, such as
+appending to a list, is not tracked or sent. A read-only primary key can still
+identify a lazy object, as in `User(id=1)`. Explicit `files=` uploads are
+separate from the returned value and may name a read-only file field.
 
 Reading a field resolves its own annotation. A type imported only for type
 checking can remain undefined until a field annotated with it is read or
@@ -663,6 +667,35 @@ primary key, and a field that `write_map` names under its write key. It loads
 an unloaded or partial object first, preserving pending changes. Read-only
 fields are omitted.
 
+### Uploading files
+
+`create()` and `save()` take `files=`, files to upload as requests takes them,
+keyed by field name or by the API's field name. The write is then a multipart
+request, with the other fields as form fields, and `save(files=...)` sends it
+even if no field changed. Declare a file field as `str`, since an API such as
+Django REST Framework returns the file's URL, and list it in `read_only=` so a
+full save omits the URL. Explicit uploads still use `files=`:
+
+```python
+avatar = Avatar.create(name="me", files={"image": open("me.png", "rb")})
+avatar.save(files={"image": ("new.png", data, "image/png")})
+print(avatar.image)  # the URL that the response holds
+```
+
+An upload cannot name the primary key, under its field name, `pk`, or its JSON
+or write key, and cannot use a form key that a field of the request already
+writes. Either raises `TypeError` before the request.
+
+A form field holds text, so booleans are sent as `true` and `false` and numbers
+as strings, and a list of scalars is sent as repeated fields. A field whose
+value is `None`, a mapping, an empty list, or a nested list cannot be sent this
+way and raises `TypeError` before the request. Save such a field in a separate
+write without files.
+
+Requests reads a file object from its current position. Before retrying an
+upload after a failure, reopen or rewind each file. A write follows no
+redirect, so a redirect never resends the multipart body.
+
 ### Request options
 
 `save()`, `create()`, and `delete()` take `request_options=`, keyword arguments
@@ -849,19 +882,6 @@ requires a string `class_url`. A missing or non-string declaration raises
 The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
 returned 3xx raises `RedirectError`, which holds the response. Pending edits
 remain available after a refused save.
-
-Pass `files=` to `create()` to upload a file alongside the model fields.
-
-```python
-with open("me.png", "rb") as image:
-    avatar = Avatar.create(name="me", files={"image": image})
-```
-
-The POST sends booleans as `true` or `false`, numbers as text, and a nonempty
-list of scalars as repeated form fields. A file under a field's Python name
-uses its write key. To supply a primary key, pass it as an ordinary field. A
-file and a field cannot use the same form name. An empty `files` mapping sends
-a JSON body.
 
 Pass a mapping to `filter(params=...)`, `get(params=...)`, or
 `get_or_create(params=...)` to send a query parameter whose name is also a

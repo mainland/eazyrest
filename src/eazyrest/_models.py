@@ -3306,33 +3306,66 @@ class JSONObject:
         self,
         *,
         full: bool = False,
+        files: Mapping[str, Any] | None = None,
         request_options: Mapping[str, Any] | None = None,
     ) -> None:
-        """Send pending changes in a PATCH, or replace the record with a PUT.
+        """Persist all pending lazy field updates.
+
+        In ``"lazy"`` mode, field assignments are accumulated locally and sent
+        in one ``PATCH`` request when ``save()`` is called. In ``"eager"``
+        mode, assignments are patched immediately. Unless ``full`` or
+        ``files`` is supplied, ``save()`` sends nothing when no updates remain.
+
+        A value read from a field and then changed in place, such as a list
+        appended to, is saved too, in either mode. Such a change is detected
+        only when ``save()`` runs, or when an eager assignment sends a
+        ``PATCH``, so ``json`` does not show it before then.
+
+        After a successful ``PATCH``, ``merge_response()`` determines the
+        object's JSON. By default, the object keeps its JSON, which already
+        includes the saved updates, and the object that the response body
+        holds, if any, is merged over it.
+
+        With ``full=True``, ``save()`` sends a ``PUT`` that holds every
+        writable declared field the object's JSON has, with its changes, as an
+        API that replaces the whole object expects, even if nothing changed.
+        It loads an unloaded or partial object first. Each value is encoded as
+        an assignment would encode it, so a related object is sent as its
+        primary key. Pending write-only fields are sent too.
+
+        With ``files``, the write is a multipart request that uploads them,
+        with the other fields as form fields, even if no field changed. A
+        form field cannot hold ``None``, a mapping, an empty list, or a nested
+        list, so such a value raises ``TypeError`` before anything is sent.
 
         Args:
-            full: Send every present writable field and any pending write-only
-                fields, even when nothing changed. A replacement first loads
-                the detail record if the object's JSON is unloaded or partial.
-            request_options: Transport options for the write. The model
-                supplies the request body and consumes the response.
+            full: Whether to send the whole object with ``PUT`` rather than
+                the changes with ``PATCH``. It loads an unloaded or partial
+                object first.
+            files: Optional files to upload, keyed by field name or by the
+                API's field name, as ``requests`` takes them, such as
+                ``{"image": open("a.png", "rb")}``.
+            request_options: Optional keyword arguments for the request, such
+                as ``headers={"If-Match": etag}``, as ``requests`` takes them.
+                They cannot set the body or enable response streaming. They
+                are merged over the options of an enclosing
+                ``write_options()`` block.
         """
+        _check_files(files)
         options = self._write_request_options(request_options)
         self._queue_in_place_changes()
         if full:
             payload = self._full_payload()
-            resp = self._request_api().put(
-                self.url, json=self._to_wire(payload), **options
-            )
+            body = self._write_body(payload, files)
+            resp = self._request_api().put(self.url, **body, **options)
             self._apply_patch_response(resp, payload)
             return
-        if len(self._pending_updates) == 0:
+        if len(self._pending_updates) == 0 and not files:
             return
 
         payload = dict(self._pending_updates)
-        resp = self._request_api().patch(
-            self.url, json=self._to_wire(payload), **options
-        )
+        body = self._write_body(payload, files)
+        resp = self._request_api().patch(self.url, **body, **options)
         self._apply_patch_response(resp, payload)
 
     def _full_payload(self) -> dict[str, Any]:

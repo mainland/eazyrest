@@ -44,6 +44,8 @@ def loaded() -> Doc:
 
 FILES: dict[str, Callable[[Any], Any]] = {
     "create": lambda value: Doc.create(name="a", files=value),
+    "save": lambda value: change(loaded(), value, full=False),
+    "save(full=True)": lambda value: change(loaded(), value, full=True),
 }
 JSON: dict[str, Callable[[Any], Any]] = {
     "constructor": lambda value: Doc(json=value),
@@ -63,6 +65,12 @@ BAD_NAMES: dict[str, Any] = {
     "an int name": {7: b"x"},
     "a tuple name": {("a", "b"): b"x"},
 }
+
+
+def change(obj: Doc, files: Any, *, full: bool) -> None:
+    """Change a field and save it with files."""
+    obj.name = "b"
+    obj.save(full=full, files=files)
 
 
 @pytest.mark.parametrize("value", [*NO_MAPPING.values(), *BAD_NAMES.values()])
