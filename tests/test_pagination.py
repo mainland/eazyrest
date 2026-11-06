@@ -1626,6 +1626,49 @@ def test_link_headers_page_must_be_a_list(requests_mock: Any) -> None:
         link_headers_page(api, api.get("/items/"))
 
 
+def _serve_two_pages(requests_mock: Any, path: str) -> None:
+    """Serve a two-page DRF collection at ``path``.
+
+    Args:
+        requests_mock: Mocker that serves the pages.
+        path: Path of the collection under the API's base URL.
+    """
+    base = f"https://example.com/v1{path}"
+    requests_mock.get(
+        base,
+        json={
+            "count": 3,
+            "results": [{"id": 1, "owner": 7}, {"id": 2, "owner": 8}],
+            "next": f"{base}?page=2",
+            "previous": None,
+        },
+    )
+    requests_mock.get(
+        f"{base}?page=2",
+        json={
+            "count": 3,
+            "results": [{"id": 3, "owner": 7}],
+            "next": None,
+            "previous": base,
+        },
+    )
+
+
+def test_get_page_fetches_a_page_url(requests_mock: Any) -> None:
+    """A saved page URL fetches that page, but not with query parameters."""
+    _serve_two_pages(requests_mock, "/items/")
+    other = requests_mock.get("https://other.example/items/", json=[])
+
+    page = Item.get_page(url="/items/?page=2")
+
+    assert [item.id for item in page] == [3]
+    with pytest.raises(TypeError, match="not both"):
+        Item.get_page(url="/items/?page=2", id=3)
+    with pytest.raises(PaginationError, match="different origin"):
+        Item.get_page(url="https://other.example/items/")
+    assert not other.called
+
+
 def test_default_page_hook_reads_pages_lazily_and_reports_the_count(
     requests_mock: Any,
 ) -> None:

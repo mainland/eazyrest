@@ -89,6 +89,7 @@ from .pagination import (
     Page,
     _ItemBound,
     _PageSource,
+    _request_page,
     follow_next_links,
     next_links_page,
 )
@@ -4315,11 +4316,12 @@ class JSONObject:
     @classmethod
     def _open_query(
         cls,
-        prefetch: str | Sequence[str] | None,
+        prefetch: PrefetchFields,
         api: Client | None,
         request_options: Mapping[str, Any] | None,
         params: Mapping[str, Any] | None,
         kwargs: Mapping[str, Any],
+        url: str | None = None,
     ) -> tuple[_Query, Sequence[str], Response]:
         """Check a query for a collection and send its first request.
 
@@ -4329,22 +4331,29 @@ class JSONObject:
             request_options: The query's ``request_options=``.
             params: The query's ``params=``.
             kwargs: The query's keyword arguments, which are parameters.
+            url: The URL of a page to read, or ``None`` to read the collection.
 
         Returns:
             The query, its prefetch fields, and the response of its first
             request.
 
         Raises:
-            TypeError: If an argument is refused as ``filter()`` refuses it.
+            TypeError: If ``url`` is given with parameters, or an argument is
+                refused as ``filter()`` refuses it.
             ValueError: As for ``filter()``.
             UsageError: As for ``filter()``.
             PrefetchNotSupported: As for ``filter()``.
             RedirectError: If the response is a redirect that was not followed.
+            PaginationError: If ``url`` has another origin.
         """
         _check_inherited_fields(cls)
         options = _checked_request_options(request_options, "query")
-        parameters = _query_params(params, kwargs)
-        query = _Query.choose(cls, api)
+        query = _query_params(params, kwargs)
+        if url is not None and query:
+            raise TypeError(
+                "get_page() takes url= or query parameters, not both, because "
+                "a page's URL holds its query"
+            )
         prefetch_fields = _normalize_prefetch(prefetch)
         # Check the fields before the request, so a misspelled field or a model
         # without bulk lookup fails even when the query matches nothing.
@@ -4353,17 +4362,32 @@ class JSONObject:
         batch_size = (
             cls._checked_prefetch_batch_size() if prefetch_fields else None
         )
+
+        context = _Query.choose(cls, api)
         if prefetch_fields:
-            query = dataclasses.replace(query, prefetch_batch_size=batch_size)
+            context = dataclasses.replace(
+                context, prefetch_batch_size=batch_size
+            )
+        client = context.client
+        # The collection's URL is read whether or not a page's own URL is
+        # given, so that a class that cannot name its collection sends nothing.
         collection = _class_url_of(cls)
+        if url is not None:
+            url = client.resolve_url(url)
         # A refused lookup leaves a single-pass hook unread so a corrected
         # query can use the same options.
-        query = query.with_options(options)
-        resp = _check_final_response(
-            query.client.get(collection, params=parameters),
-            "the query has no collection to read",
-        )
-        return query, prefetch_fields, resp
+        context = context.with_options(options)
+        client = context.client
+        if url is None:
+            resp = _check_final_response(
+                client.get(collection, params=query),
+                "the query has no collection to read",
+            )
+        else:
+            resp = _request_page(
+                client, url, allow_other_origins=False, page="a page"
+            )
+        return context, prefetch_fields, resp
 
     @classmethod
     def _prefetch_info(
@@ -4696,7 +4720,8 @@ class JSONObject:
     def get_page(
         cls: type[Self],
         *,
-        prefetch: str | Sequence[str] | None = None,
+        url: str | None = None,
+        prefetch: PrefetchFields = None,
         api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
@@ -4704,14 +4729,19 @@ class JSONObject:
     ) -> Page[Self]:
         """Fetch one page of objects matching query parameters.
 
-        This sends the query as ``filter()`` does and returns the collection's
-        first page. ``collection_page()`` reads each page.
+        Without ``url``, this sends the query as ``filter()`` does and returns
+        the collection's first page. With ``url``, it requests that page, such
+        as a page URL saved from ``next_url``, which must have the origin of
+        the API's base URL. ``collection_page()`` reads each page.
 
         The page's ``next_page()`` and ``previous_page()`` request the pages
         around it with the same API, request options, and prefetch, and
         return pages of objects too.
 
         Args:
+            url: Optional URL of the page to fetch, absolute or relative to the
+                API's base URL. A page's URL holds its query, so ``url`` cannot
+                be combined with query parameters.
             prefetch: Optional related field name or field names to bulk-load
                 explicitly, for each page, as for ``filter()``.
             api: Optional API to send the requests with, as for ``filter()``.
@@ -4730,28 +4760,33 @@ class JSONObject:
                 ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
             ResponseShapeError: If an item of the page is not a JSON object.
                 The message names the item's position.
-            TypeError: If a parameter is given both as a keyword argument and
-                in ``params``, ``request_options`` is not valid for a query,
-                including ``headers`` or ``hooks`` that cannot be merged,
-                ``prefetch`` is neither a ``str`` nor a sequence of ``str``.
-                Also if ``prefetch_batch_size`` is neither an ``int`` nor
-                ``None`` and ``prefetch`` is given.
+            TypeError: If ``url`` is given with query parameters, a parameter
+                is given both as a keyword argument and in ``params``,
+                ``request_options`` is not valid for a query, including
+                ``headers`` or ``hooks`` that cannot be merged, ``prefetch`` is
+                neither a ``str`` nor a sequence of ``str``. Also if
+                ``prefetch_batch_size`` is neither an ``int`` nor ``None`` and
+                ``prefetch`` is given.
             UsageError: If the model declares no ``class_url``, so it has no
                 collection to read, or no API is registered for it and no
                 ``api=`` is given, or a class had ``api`` assigned. No request
                 is sent.
             PrefetchNotSupported: If the related model of a ``prefetch`` field
                 does not implement its bulk lookup.
+            PaginationError: If ``url`` has another origin, or is a URL that
+                cannot be parsed, such as one whose port is out of range or
+                whose bracketed host is invalid. The message quotes none of it,
+                and no error is attached.
             RedirectError: If the response is a redirect that was not
                 followed, such as a 304.
             APIError: If the server returns an HTTP error status, as
                 ``NotFound`` for a 404.
             LimitExceeded: If a request exceeds a limit of the API.
         """
-        query, fields, resp = cls._open_query(
-            prefetch, api, request_options, params, kwargs
+        context, prefetch_fields, resp = cls._open_query(
+            prefetch, api, request_options, params, kwargs, url
         )
-        source = _ModelPageSource(cls, query, fields)
+        source = _ModelPageSource(cls, context, prefetch_fields)
         return cast("Page[Self]", source.page(resp))
 
     @classmethod
