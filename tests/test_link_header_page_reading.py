@@ -9,7 +9,10 @@ from typing import Any
 import pytest
 import requests_mock
 
-from eazyrest import API, follow_link_headers
+from eazyrest import (
+    API,
+    follow_link_headers,
+)
 
 BASE = "https://link-pages.example/v1/"
 URL = BASE + "items/"

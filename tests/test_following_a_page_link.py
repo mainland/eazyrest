@@ -1,8 +1,8 @@
 """Every traversal follows a page link by the same checks.
 
-``filter()``, ``all()``, and ``follow_next_links()`` refuse a link to a page
-already read, then a link to another origin unless the call allows it, then a
-page past ``max_pages``, and record the URL that the response came from.
+``filter()``, ``all()``, and the two ``follow_*`` helpers refuse a link to a
+page already read, then a link to another origin unless the call allows it,
+then a page past ``max_pages``, and record the URL that the response came from.
 """
 
 from __future__ import annotations

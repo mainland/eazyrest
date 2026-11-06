@@ -7,7 +7,12 @@ from typing import Any
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, follow_link_headers, json_object
+from eazyrest import (
+    API,
+    JSONObject,
+    follow_link_headers,
+    json_object,
+)
 
 api = API("https://link.example/")
 

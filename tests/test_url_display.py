@@ -19,7 +19,12 @@ import pytest
 import requests
 from requests_mock import ANY
 
-from eazyrest import API, APIError, NotFound, follow_next_links
+from eazyrest import (
+    API,
+    APIError,
+    NotFound,
+    follow_next_links,
+)
 from eazyrest.api import _check_final_response
 
 PASSWORD = "PWSENT"
