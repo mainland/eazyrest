@@ -522,8 +522,10 @@ def _unpreparable_redirect(
 
     Returns:
         The error to raise instead of the one that requests raised while it
-        prepared ``Response.next``. ``resp`` is closed first.
+        prepared ``Response.next``. ``resp`` is closed first, and its requests
+        lose their response hooks, so that the error pickles.
     """
+    _drop_response_hooks(resp)
     return _unquotable_redirect(resp, "requests cannot prepare", name)
 
 
