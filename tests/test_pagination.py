@@ -7,6 +7,7 @@ import traceback
 from typing import Any
 
 import pytest
+import requests
 
 from eazyrest import (
     API,
@@ -669,3 +670,19 @@ def test_collection_items_from_response_override_still_replaces_the_default(
     )
 
     assert [item.id for item in Custom.filter()] == [1]
+
+
+def test_page_link_that_fails_is_named_by_its_position(
+    requests_mock: Any,
+) -> None:
+    """The error for a page link that no redirect reached names its page."""
+    api = API("https://api.test/")
+    requests_mock.get("https://api.test/p", status_code=500)
+    first_page = {"next": "https://api.test/p?cursor=KEPT", "results": []}
+
+    with pytest.raises(requests.HTTPError) as raised:
+        list(follow_next_links(api, first_page))
+
+    assert str(raised.value) == (
+        "500 Server Error: None for GET page 2 of https://api.test"
+    )

@@ -54,6 +54,7 @@ from ._urls import (
     _prepare_redirect,
     _read_url,
     _redirect_origin,
+    _request_name,
     _ServerURL,
     _shown,
     _unreadable_error,
@@ -1592,6 +1593,8 @@ class API:
             (),
             {},
             limit,
+            source=Source.SERVER,
+            page=page,
         )
 
     def _config_url(self, url: str) -> str:
@@ -1643,6 +1646,9 @@ class API:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
         limit: _PageLimit | None,
+        *,
+        source: Source = Source.CALLER,
+        page: str | None = None,
     ) -> requests.Response:
         """Send a request, checking its redirects, and check the response.
 
@@ -1656,6 +1662,10 @@ class API:
                 and ``proxies`` apply, then requests' defaults.
             limit: The limit of a page request on the origins of its redirects,
                 or ``None`` for the rule of any other request.
+            source: Where the URL came from. A request for a link that a server
+                supplied is ``Source.SERVER``.
+            page: Which page of a collection a link names, as ``"page 3"``, or
+                ``None``.
 
         Returns:
             Validated HTTP response.
@@ -1699,7 +1709,8 @@ class API:
         reading = _read_url(url, self.session)
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
-        name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
+        asked = _shown(reading, source, quoted=False)
+        name = _request_name(method, asked, page)
         budget = _Budget(
             self.max_response_bytes, self.total_timeout, streamed, name
         )
@@ -1718,10 +1729,11 @@ class API:
         kwargs["hooks"] = self._guard_redirects(
             url,
             kwargs.get("hooks"),
-            bool(kwargs.get("allow_redirects", True)),
-            name,
             budget,
-            limit,
+            follow=bool(kwargs.get("allow_redirects", True)),
+            limit=limit,
+            source=source,
+            page=page,
         )
         token = _request_budget.set(budget)
         rejected: requests.Response | None = None
@@ -1763,73 +1775,105 @@ class API:
         self,
         url: str,
         hooks: dict[str, Any] | None,
+        budget: _Budget | None = None,
         follow: bool = True,
-        name: str | None = None,
-        state: _Budget | None = None,
         limit: _PageLimit | None = None,
+        source: Source = Source.CALLER,
+        page: str | None = None,
     ) -> dict[str, Any]:
-        """Add a final hook that checks each redirect before following it.
+        """Return request hooks that refuse unsafe redirects.
+
+        The hook checks every redirect once, against the request's origin and
+        ``redirect_origins``, or against ``limit``'s origins if a page request
+        passes one.
 
         Args:
             url: Absolute URL of the request.
             hooks: Hooks passed with the request, if any.
-            follow: Whether the request follows redirects.
-            name: Method and displayed URL of the initiating request.
-            state: Deadline, initiating request name, and unfollowed redirect.
+            budget: Limits of the request, which each redirect's body and the
+                time to reach it must respect.
+            follow: Whether requests follows redirects. If not, the hook
+                refuses nothing, because no redirect is followed, and a caller
+                that cannot accept an unfollowed redirect refuses it itself. It
+                records a final redirect on ``budget``, so that ``_send()`` can
+                tell a ``ValueError`` that requests raises while it prepares
+                ``Response.next`` for the redirect from any other.
             limit: The limit of a page request, which replaces the allowed
                 origins and supplies the error for a redirect outside them.
+            source: Where ``url`` came from.
+            page: Which page of a collection a link names, as ``"page 3"``, or
+                ``None``.
 
         Returns:
             ``hooks``, or the session's hooks if ``hooks`` has no response
             hooks, with a final response hook that checks each redirect before
             requests follows it.
         """
-        # Every request reads the attribute, also one that a page request's own
-        # limit replaces, so that a value that is refused is refused whatever
-        # the request.
+        # Every request checks the attribute, also one that a page request's
+        # own limit replaces, so that a value that is refused is refused
+        # whatever the request.
         permitted = _permitted_origins(url, self.redirect_origins)
         allowed = permitted if limit is None else set(limit.origins)
+
+        asked = _shown(_read_url(url, self.session), source, quoted=False)
+
+        def name(resp: requests.Response) -> str:
+            """Return the request that a message names.
+
+            Args:
+                resp: Response, which supplies the method for an unnamed
+                    request.
+
+            Returns:
+                The name of the original request.
+            """
+            if budget is not None and budget.request is not None:
+                return budget.request
+            return _request_name(resp.request.method, asked, page)
 
         def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
             """Refuse a redirect that is not safe to follow."""
             if not follow:
-                if resp.is_redirect and state is not None:
-                    state.unfollowed = resp
+                if resp.is_redirect and budget is not None:
+                    budget.unfollowed = resp
                 return
-            request_name = name
-            if request_name is None:
-                asked = _shown(
-                    _read_url(url, self.session), Source.CALLER, quoted=False
-                )
-                request_name = f"{resp.request.method} {asked}"
             try:
                 target = self.session.get_redirect_target(resp)
                 if not target:
                     return
                 prepared = _prepare_redirect(self.session, resp, target)
             except ValueError:
-                problem = "cannot be parsed"
+                pass
             else:
                 if prepared is None:
-                    problem = "requests cannot prepare"
-                elif not _leaves_allowed_origins(prepared, allowed):
-                    if state is not None:
-                        state.check_time(resp)
-                        state.read_body(resp)
-                    return
-                else:
-                    resp.close()
-                    if limit is not None:
-                        raise limit.refusal()
-                    raise RedirectError(
-                        f"{request_name} was redirected with status "
-                        f"{resp.status_code} to another origin, so it was not "
-                        "followed. The response of this error holds the "
-                        "Location header. Add its origin to "
-                        "API.redirect_origins to follow it.",
-                        response=resp,
+                    # requests cannot prepare the target, as for a port that is
+                    # not a number.
+                    raise _unquotable_redirect(
+                        resp, "requests cannot prepare", name(resp)
                     )
-            raise _unquotable_redirect(resp, problem, request_name) from None
+                if not _leaves_allowed_origins(prepared, allowed):
+                    if budget is not None:
+                        # requests reads a redirect's body before following it.
+                        budget.check_time(resp)
+                        budget.read_body(resp)
+                    return
+
+                resp.close()
+                if limit is not None:
+                    raise limit.refusal()
+                raise RedirectError(
+                    f"{name(resp)} was redirected with status "
+                    f"{resp.status_code} to another origin, so it was not "
+                    "followed. The response of this error holds the Location "
+                    "header. Add its origin to API.redirect_origins to "
+                    "follow it.",
+                    response=resp,
+                )
+            # The error that rejected the header can quote it, so none is
+            # attached.
+            raise _unquotable_redirect(
+                resp, "cannot be parsed", name(resp)
+            ) from None
 
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,

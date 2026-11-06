@@ -1009,11 +1009,11 @@ proxy can send such links, for example `http://` links from a server that does
 not know that TLS ended at the proxy. No other origin is allowed, not even one
 in `redirect_origins`. The same check applies to every redirect from a
 next-page request, before the redirect is followed, and reads the target as the
-check of any other redirect does. The error shows the origin of the link alone,
-and says only that the redirect leads to a different origin. A link that
-requests cannot prepare or send raises `PaginationError`, which has no
-`__cause__` or `__context__`, since the error that rejected the link can quote
-it.
+check of any other redirect does. The error names the request for the page by
+its position, shows the origin of the link alone, and says only that the
+redirect leads to a different origin. A link that requests cannot prepare or
+send raises `PaginationError`, which has no `__cause__` or `__context__`, since
+the error that rejected the link can quote it.
 
 A next-page request does not go through `get()`. Pagination sends it itself,
 with the session's headers, authentication, and hooks, and the API's limits,

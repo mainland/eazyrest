@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import requests
 
 from ._protocols import Response
-from ._urls import Source, _Origin, _read_url, _shown
+from ._urls import Source, _Origin, _read_url, _request_name, _shown
 
 if TYPE_CHECKING:
     from .api import _Budget
@@ -490,9 +490,10 @@ def _response_name(resp: Response) -> str:
     budget = _request_budget.get()
     if budget is not None and budget.request is not None:
         return budget.request
-    method: object = getattr(resp.request, "method", None)
-    verb = method if isinstance(method, str) else "HTTP request"
-    return f"{verb} {_shown(_read_url(resp.url), Source.SERVER, quoted=False)}"
+    return _request_name(
+        resp.request.method,
+        _shown(_read_url(resp.url), Source.SERVER, quoted=False),
+    )
 
 
 def _printable(text: object) -> str:
