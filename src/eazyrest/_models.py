@@ -56,7 +56,7 @@ from typing import (
     cast,
     overload,
 )
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 import requests
 
@@ -70,6 +70,7 @@ from ._conversion import (
     Conversion,
     _conversion_of,
     _decode_enum,
+    _definition_reference,
     _final_supertype,
     _Found,
     _is_instance,
@@ -4204,14 +4205,7 @@ def _hoist_defs(schema: dict[str, Any], defs: dict[str, Any]) -> Any:
         names under which its definitions were added.
     """
     own = dict(schema.pop("$defs", {}))
-    renamed: dict[str, str] = {}
-    for name, definition in own.items():
-        new = name
-        suffix = 2
-        while new in defs and defs[new] != definition:
-            new = f"{name}_{suffix}"
-            suffix += 1
-        renamed[name] = new
+    renamed = {name: name for name in own}
 
     def reference(item: Any) -> Any:
         """Return a reference into a definition, renamed.
@@ -4226,14 +4220,47 @@ def _hoist_defs(schema: dict[str, Any], defs: dict[str, Any]) -> Any:
             The reference with the definition's new name, or ``item`` if it
             does not name one of the schema's definitions.
         """
-        if not isinstance(item, str) or not item.startswith("#/$defs/"):
+        parsed = _definition_reference(item)
+        if parsed is None:
             return item
-        token, slash, rest = item[8:].partition("/")
-        name = unquote(token).replace("~1", "/").replace("~0", "~")
+        name, token, rest = parsed
         if name not in renamed:
             return item
-        # A new name only adds a suffix, which needs no escaping.
-        return f"#/$defs/{token}{renamed[name][len(name) :]}{slash}{rest}"
+        suffix = renamed[name][len(name) :]
+        if not suffix and item.startswith("#/"):
+            return item
+        pointer = f"/$defs/{token}{suffix}{rest}"
+        return "#" + quote(pointer, safe="/?!$&'()*+,;=:@")
+
+    def fits(name: str) -> bool:
+        """Return whether a definition can be added under its new name.
+
+        Args:
+            name: Name of one of the schema's own definitions.
+
+        Returns:
+            Whether no other definition takes the new name, or a shared one
+            with the same content after renaming does.
+        """
+        new = renamed[name]
+        if new in defs:
+            return _json_equal(
+                defs[new], _renamed_references(own[name], reference)
+            )
+        return all(renamed[other] != new for other in own if other != name)
+
+    # Renaming a definition changes the definitions that refer to it, which
+    # may then collide in turn, so rename until every definition fits. Each
+    # rename takes a higher suffix, so this ends.
+    suffixes = dict.fromkeys(own, 1)
+    changed = True
+    while changed:
+        changed = False
+        for name in own:
+            while not fits(name):
+                suffixes[name] += 1
+                renamed[name] = f"{name}_{suffixes[name]}"
+                changed = True
 
     for name, definition in own.items():
         defs[renamed[name]] = _renamed_references(definition, reference)

@@ -486,6 +486,14 @@ the hook. `cls.api` continues to return the registered API.
   `dict()`, in words that differ between Python versions, or embedded the
   `$schema` below the root of the model's schema, which JSON Schema 2020-12
   forbids.
+- A value of the form `#/$defs/Name` in the `mapping` of a `discriminator` in a
+  conversion's schema must name a definition in the schema's own `$defs`, as a
+  `$ref` must, or the conversion raises `TypeError` when it is made, or when
+  `json_schema()` calls the function that returns the schema. `v1.0.0a5`
+  accepted a name that the schema lacked, and a model's schema then named a
+  definition of another conversion that had the same name. A value of another
+  form, such as a bare schema name, is left as it is. A tag in a `mapping` that
+  is named like a keyword, such as `"$id"`, is a tag and no longer raises.
 
 ## New features
 

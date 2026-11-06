@@ -33,6 +33,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Annotated, Any, Literal, NamedTuple, cast
+from urllib.parse import unquote
 
 import isodate
 
@@ -91,15 +92,15 @@ class Conversion:
     ``json_schema()`` embeds the schema in a model's, and moves its ``$defs``
     into the model's, so its references may name only its own definitions, as
     ``#/$defs/Name`` or a pointer into one. A schema with another reference,
-    such as ``#`` for a schema that refers to itself, or with ``$id``,
-    ``$schema``, an anchor, or ``$defs`` below its root, or ``$defs`` at its
-    root that is no mapping, raises ``TypeError``, when the conversion is made
-    or, for a function, when ``json_schema()`` calls it. So does a schema that
-    is no mapping, as ``True`` or ``"string"`` are. Put such a schema in
-    ``$defs`` and refer to it there. Only the keywords that JSON Schema defines
-    to hold schemas are read as schemas. The value of any other keyword, such
-    as ``example``, ``dependentRequired``, or an extension's, is data, and is
-    not checked."""
+    such as ``#`` for a schema that refers to itself, or one to a definition
+    that its ``$defs`` lacks, or with ``$id``, ``$schema``, an anchor, or
+    ``$defs`` below its root, or ``$defs`` at its root that is no mapping,
+    raises ``TypeError``, when the conversion is made or, for a function, when
+    ``json_schema()`` calls it. So does a schema that is no mapping, as
+    ``True`` or ``"string"`` are. Put such a schema in ``$defs`` and refer to
+    it there. Only the keywords that JSON Schema defines to hold schemas are
+    read as schemas. The value of any other keyword, such as ``example``,
+    ``dependentRequired``, or an extension's, is data, and is not checked."""
 
     def __post_init__(self) -> None:
         """Check a schema given as a mapping.
@@ -203,6 +204,28 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_plain(item) for item in value]
     return value
+
+
+def _definition_reference(reference: Any) -> tuple[str, str, str] | None:
+    """Read a URI fragment pointing into the schema's ``$defs``.
+
+    Args:
+        reference: Value of a ``$ref`` or discriminator mapping.
+
+    Returns:
+        The definition's name, its escaped JSON Pointer token, and the rest of
+        the pointer including its leading slash. ``None`` if the value does not
+        point into local definitions.
+    """
+    if not isinstance(reference, str) or not reference.startswith("#"):
+        return None
+    fragment = unquote(reference[1:])
+    prefix = "/$defs/"
+    if not fragment.startswith(prefix):
+        return None
+    token, slash, rest = fragment[len(prefix) :].partition("/")
+    name = token.replace("~1", "/").replace("~0", "~")
+    return name, token, slash + rest
 
 
 class _SchemaPart(NamedTuple):
@@ -309,8 +332,11 @@ def _check_embeddable(schema: Any) -> None:
 
     Raises:
         TypeError: If the schema has ``$id``, ``$schema``, an anchor, ``$defs``
-            below its root or at it that is no mapping, or a ``$ref`` other
-            than to one of its own definitions.
+            below its root or at it that is no mapping, or a reference, in
+            ``$ref`` or in the ``mapping`` of a ``discriminator``, other than
+            to a definition that it has. A value in a ``mapping`` that is no
+            reference into ``$defs``, such as a bare schema name, is not
+            checked.
     """
     own = schema.get("$defs") if isinstance(schema, Mapping) else None
     if (
@@ -322,6 +348,7 @@ def _check_embeddable(schema: Any) -> None:
             "A conversion's schema may have $defs only as a mapping of "
             f"definitions, not {type(own).__name__}"
         )
+    defs = own if isinstance(own, Mapping) else ()
     for part in _schema_parts(schema):
         if part.kind == "schema":
             for key in part.value:
@@ -334,12 +361,18 @@ def _check_embeddable(schema: Any) -> None:
                     raise TypeError(
                         "A conversion's schema may have $defs only at its root"
                     )
-        elif part.kind == "$ref" and not (
-            isinstance(part.value, str) and part.value.startswith("#/$defs/")
-        ):
+            continue
+        value = part.value
+        reference = _definition_reference(value)
+        if part.kind == "$ref" and reference is None:
             raise TypeError(
                 f"A conversion's schema may refer only to its own $defs, as "
-                f"#/$defs/Name, not to {part.value!r}"
+                f"#/$defs/Name, not to {value!r}"
+            )
+        if reference is not None and reference[0] not in defs:
+            raise TypeError(
+                f"A conversion's schema refers to {value!r}, which names "
+                "a definition that its $defs lacks"
             )
 
 
