@@ -70,12 +70,17 @@ from ._conversion import (
     Conversion,
     _conversion_of,
     _decode_enum,
+    _definition_reference,
     _final_supertype,
     _Found,
     _is_instance,
     _is_typed_dict,
     _keeps_members,
     _names_member_value,
+    _plain,
+    _renamed_references,
+    _schema_of_entry,
+    _schema_parts,
     _supertype,
     _table_of,
 )
@@ -4142,6 +4147,329 @@ def _mapping_name(conversion: TypedDictType | MappingType) -> str:
     return "Mapping"
 
 
+def _base_schema(
+    ty: Any, mode: str, table: Mapping[Any, Conversion]
+) -> dict[str, Any]:
+    """Return the JSON schema of a leaf type.
+
+    A type with a conversion has its conversion's schema. A JSON scalar has
+    its JSON type, and a ``Literal`` its values.
+
+    Args:
+        ty: Declared type of a ``BaseType``.
+        mode: ``"read"`` or ``"write"``, which a conversion's schema may
+            depend on, as a ``Decimal``'s does.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        The schema of the JSON value that the type reads and writes, or an
+        empty schema, which allows any value, for a type whose JSON form
+        eazyrest does not check, such as ``Any``.
+    """
+    found = _conversion_of(ty, table)
+    if found is not None:
+        return _schema_of_entry(found.entry, found.declared, mode)
+    ty = _final_supertype(ty)
+    if typing.get_origin(ty) is Literal:
+        return {
+            "enum": [
+                member.value if isinstance(member, enum.Enum) else member
+                for member in typing.get_args(ty)
+            ]
+        }
+    if not isinstance(ty, type):
+        return {}
+    # A bool is an int too, so it comes first.
+    formats: list[tuple[type, dict[str, Any]]] = [
+        (bool, {"type": "boolean"}),
+        (int, {"type": "integer"}),
+        (float, {"type": "number"}),
+        (str, {"type": "string"}),
+        (type(None), {"type": "null"}),
+    ]
+    for base, schema in formats:
+        if issubclass(ty, base):
+            return dict(schema)
+    return {}
+
+
+def _hoist_defs(schema: dict[str, Any], defs: dict[str, Any]) -> Any:
+    """Move a schema's definitions into shared ones, renaming on collision.
+
+    Args:
+        schema: A conversion's JSON schema, which may hold ``$defs``.
+        defs: Definitions shared by the model's schema, updated in place.
+
+    Returns:
+        ``schema`` without ``$defs``, with its references rewritten to the
+        names under which its definitions were added.
+    """
+    own = dict(schema.pop("$defs", {}))
+    renamed = {name: name for name in own}
+
+    def reference(item: Any) -> Any:
+        """Return a reference into a definition, renamed.
+
+        Args:
+            item: A reference, such as ``#/$defs/Cat`` or
+                ``#/$defs/Cat/properties/name``, whose first token after
+                ``$defs`` names the definition, escaped as a JSON Pointer
+                in a URI fragment.
+
+        Returns:
+            The reference with the definition's new name, or ``item`` if it
+            does not name one of the schema's definitions.
+        """
+        parsed = _definition_reference(item)
+        if parsed is None:
+            return item
+        name, token, rest = parsed
+        if name not in renamed:
+            return item
+        suffix = renamed[name][len(name) :]
+        if not suffix and item.startswith("#/"):
+            return item
+        pointer = f"/$defs/{token}{suffix}{rest}"
+        return "#" + quote(pointer, safe="/?!$&'()*+,;=:@")
+
+    def fits(name: str) -> bool:
+        """Return whether a definition can be added under its new name.
+
+        Args:
+            name: Name of one of the schema's own definitions.
+
+        Returns:
+            Whether no other definition takes the new name, or a shared one
+            with the same content after renaming does.
+        """
+        new = renamed[name]
+        if new in defs:
+            return _json_equal(
+                defs[new], _renamed_references(own[name], reference)
+            )
+        return all(renamed[other] != new for other in own if other != name)
+
+    # Renaming a definition changes the definitions that refer to it, which
+    # may then collide in turn, so rename until every definition fits. Each
+    # rename takes a higher suffix, so this ends.
+    suffixes = dict.fromkeys(own, 1)
+    changed = True
+    while changed:
+        changed = False
+        for name in own:
+            while not fits(name):
+                suffixes[name] += 1
+                renamed[name] = f"{name}_{suffixes[name]}"
+                changed = True
+
+    for name, definition in own.items():
+        defs[renamed[name]] = _renamed_references(definition, reference)
+    return _renamed_references(schema, reference)
+
+
+def _hoist_nested_defs(value: Any, defs: dict[str, Any]) -> Any:
+    """Move the definitions of schemas embedded in a schema into shared ones.
+
+    A conversion's schema is a standalone schema, whose local references,
+    such as ``#/$defs/Part``, name its own ``$defs``. Embedded in a model's
+    schema, its definitions move into the model's ``$defs``, renamed on
+    collision, and only its own references are rewritten.
+
+    Args:
+        value: Part of a schema, after the model's own definitions have been
+            hoisted.
+        defs: Definitions shared by the model's schema, updated in place.
+
+    Returns:
+        A copy of ``value`` with no ``$defs`` below it, and its references
+        rewritten.
+    """
+    result = _plain(value)
+    for part in _schema_parts(result):
+        if part.kind == "schema" and "$defs" in part.value:
+            # The walk reads the subschema's members after this, so it sees the
+            # subschema without its definitions.
+            hoisted = _hoist_defs(dict(part.value), defs)
+            part.value.clear()
+            part.value.update(hoisted)
+    return result
+
+
+def _array_schema(items: list[Any]) -> dict[str, Any]:
+    """Return the schema of an array whose items are fixed by position.
+
+    Args:
+        items: Each position's schema.
+
+    Returns:
+        The schema, in the JSON Schema 2020-12 vocabulary, which does not allow
+        ``prefixItems`` to be empty, so an array of no items has none.
+    """
+    schema: dict[str, Any] = {"type": "array"}
+    if items:
+        schema["prefixItems"] = items
+    schema.update(
+        {"items": False, "minItems": len(items), "maxItems": len(items)}
+    )
+    return schema
+
+
+def _key_schema(cls: type[JSONObject], mode: str) -> dict[str, Any]:
+    """Return the JSON schema of a model's primary key.
+
+    A key is built from the value as given, before any field conversion, and a
+    model has no conversion of its key's type, so the schema is that of the
+    type under the default conversions.
+
+    Args:
+        cls: Model that has a key field.
+        mode: ``"read"`` or ``"write"``.
+
+    Returns:
+        The schema of the key's type, such as ``integer`` for an ``int`` key,
+        in reads and writes alike. A key is never ``null``, even if its
+        annotation is optional.
+    """
+    analyzed = cls._pk.analyzed_type
+    if isinstance(analyzed, OptionalType):
+        analyzed = analyzed.inner_type
+    if isinstance(analyzed, BaseType):
+        return _base_schema(analyzed.base_type, mode, DEFAULT_CONVERSIONS)
+    return {}
+
+
+def _json_schema_of(
+    analyzed: AnalyzedType,
+    mode: str,
+    defs: dict[str, Any],
+    seen: frozenset[type],
+    table: Mapping[Any, Conversion],
+) -> Any:
+    """Return the JSON schema of a field's analyzed type.
+
+    Args:
+        analyzed: Analyzed type of the field.
+        mode: ``"read"`` or ``"write"``.
+        defs: Definitions shared by the model's schema, updated in place.
+        seen: Models whose key schema is being built, and structures whose
+            schema is, to stop a cycle of related primary keys or of a
+            structure inside itself.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        The schema of the JSON value that the field reads or writes.
+
+    Raises:
+        TypeError: If a conversion fails.
+    """
+    found = _class_entry(analyzed, table)
+    if found is not None:
+        return _schema_of_entry(found.entry, found.declared, mode)
+    match analyzed:
+        case NewTypeType(_, inner):
+            return _json_schema_of(inner, mode, defs, seen, table)
+        case OptionalType(inner):
+            return {
+                "anyOf": [
+                    _json_schema_of(inner, mode, defs, seen, table),
+                    {"type": "null"},
+                ]
+            }
+        case CollectionType(collection_type, item_type):
+            schema: dict[str, Any] = {
+                "type": "array",
+                "items": _json_schema_of(item_type, mode, defs, seen, table),
+            }
+            if _READ_AS[collection_type] in (set, frozenset):
+                schema["uniqueItems"] = True
+            return schema
+        case RelatedType(model_type):
+            pk = model_type._pk
+            key = _key_schema(model_type, mode)
+            # A read also accepts the related object embedded as JSON, which
+            # names its key, as every object of the model has one.
+            if mode == "read":
+                return {
+                    "anyOf": [
+                        key,
+                        {
+                            "type": "object",
+                            "required": [pk.json_field],
+                            "properties": {pk.json_field: key},
+                        },
+                    ]
+                }
+            return key
+        case TypedDictType(typed_dict):
+            if typed_dict in seen:
+                # A TypedDict inside itself allows any object there.
+                return {"type": "object"}
+            return {
+                "type": "object",
+                "properties": {
+                    key: _json_schema_of(
+                        key_type, mode, defs, seen | {typed_dict}, table
+                    )
+                    for key, key_type in analyzed.keys.items()
+                },
+                "additionalProperties": True,
+            }
+        case MappingType(value_type):
+            return {
+                "type": "object",
+                "additionalProperties": _json_schema_of(
+                    value_type, mode, defs, seen, table
+                ),
+            }
+        case FixedTupleType(item_types):
+            return _array_schema(
+                [
+                    _json_schema_of(item_type, mode, defs, seen, table)
+                    for item_type in item_types
+                ]
+            )
+        case NamedTupleType(named_tuple):
+            if named_tuple in seen:
+                # A NamedTuple inside itself allows any array there.
+                return {"type": "array"}
+            return _array_schema(
+                [
+                    _json_schema_of(
+                        item_type, mode, defs, seen | {named_tuple}, table
+                    )
+                    for _, item_type in analyzed.fields
+                ]
+            )
+        case DataclassType(dataclass_type):
+            if dataclass_type in seen:
+                # A dataclass inside itself allows any object there.
+                return {"type": "object"}
+            fields = analyzed.fields
+            inside = seen | {dataclass_type}
+            schema = {
+                "type": "object",
+                "properties": {
+                    name: _json_schema_of(item_type, mode, defs, inside, table)
+                    for name, item_type, _ in fields
+                },
+                "additionalProperties": False,
+            }
+            required = [name for name, _, needed in fields if needed]
+            if required:
+                schema["required"] = required
+            return schema
+        case UnionType(members):
+            return {
+                "anyOf": [
+                    _base_schema(member.base_type, mode, table)
+                    for member in members
+                ]
+            }
+        case BaseType(base_type):
+            return _base_schema(base_type, mode, table)
+    raise TypeError(f"Unsupported analyzed type {type(analyzed).__name__}")
+
+
 class JSONProperty:
     """Descriptor that maps a typed class attribute to a JSON field."""
 
@@ -4210,6 +4538,17 @@ class JSONProperty:
         """
         # A model without a key field has none.
         return getattr(type(obj), "_pk", None) is self
+
+    def _is_key_of_class(self, cls: type[JSONObject]) -> bool:
+        """Return whether this property is the primary key of a class.
+
+        Args:
+            cls: The class that owns this property, or a subclass.
+
+        Returns:
+            Whether this property is ``cls``'s key.
+        """
+        return getattr(cls, "_pk", None) is self
 
     def _resolve_type(self, *, include_extras: bool = True) -> Any:
         """Resolve this field, with each named type alias expanded.
@@ -5755,6 +6094,125 @@ class JSONObject:
         self._json_is_partial = False
         if hasattr(self, "_pk_value"):
             del self._pk_value
+
+    @classmethod
+    def json_schema(
+        cls, mode: Literal["read", "write"] = "read"
+    ) -> dict[str, Any]:
+        """Return a JSON schema of the objects that this class reads or writes.
+
+        In ``"read"`` mode, the properties are the JSON keys that the class
+        reads, after ``field_map``, without write-only fields. In
+        ``"write"`` mode, they are the keys that writes send, after
+        ``write_map``, without read-only fields and with write-only ones.
+        Properties follow the declaration order, base classes first.
+
+        A built-in conversion gives its JSON form, such as a string with
+        ``format`` ``date-time`` for ``datetime.datetime``. ``T | None`` allows
+        ``null``, a collection is an array, and a relation is the related
+        model's primary key, which a read also accepts as an embedded object.
+        The definitions of a conversion's schema move into the schema's
+        ``$defs``, renamed with the references to them when two share a name. A
+        ``TypedDict`` or ``dict[str, T]`` is an object. A type whose JSON form
+        eazyrest does not check, such as ``Any``, allows any value.
+
+        A read schema requires the primary key's JSON name, because every
+        object that is read holds its key, and a write schema requires nothing,
+        because the server may assign the key. Both allow other properties,
+        which a server may send. A key's ``integer`` is JSON Schema's, which
+        takes ``7.0``, but the key's builder refuses a float, so a key that the
+        schema accepts as ``7.0`` still raises ``FieldConversionError``. The
+        schema is a JSON Schema 2020-12 schema, as its ``$schema`` says, which
+        differs from the dialect of OpenAPI 3.0, as in its ``prefixItems`` for
+        a fixed-length tuple.
+
+        Args:
+            mode: ``"read"`` or ``"write"``.
+
+        Returns:
+            The JSON schema, as a dict.
+
+        Raises:
+            ValueError: If ``mode`` is neither ``"read"`` nor ``"write"``.
+            NameError: If a field's annotation names a type that cannot be
+                resolved, as when the field is read.
+            FieldConversionError: If a field's type cannot be converted, as
+                when the field is read, such as a member of a ``TypedDict``
+                that refers to itself through a type alias.
+            TypeError: If the class is not decorated, has a decorated ancestor,
+                and sets ``conversions`` itself or inherits them from a class
+                that is not an ancestor of that decorated class, such as a
+                mixin.
+        """
+        _require_decorated(cls)
+        if mode not in ("read", "write"):
+            raise ValueError(f"mode must be 'read' or 'write', got {mode!r}")
+
+        # Declaration order, base classes first. A redeclared field keeps its
+        # first position. The annotations give the order, because a class's
+        # namespace holds a field with a default where the class declares it
+        # but gains a field without one only when json_object() adds it.
+        json_fields = getattr(cls, "_json_fields", ())
+        fields: dict[str, None] = {}
+        for base in reversed(cls.__mro__):
+            for name in _annotations(base):
+                if name in json_fields:
+                    fields.setdefault(name)
+
+        defs: dict[str, Any] = {}
+        properties: dict[str, Any] = {}
+        for field in fields:
+            descriptor: JSONProperty = getattr(cls, field)
+            if mode == "read":
+                if descriptor.write_only:
+                    continue
+                key = descriptor.json_field
+            else:
+                if descriptor.read_only:
+                    continue
+                key = descriptor.write_field
+            with _converting(cls, field):
+                properties[key] = (
+                    _key_schema(cls, mode)
+                    if descriptor._is_key_of_class(cls)
+                    else _json_schema_of(
+                        descriptor.analyzed_type,
+                        mode,
+                        defs,
+                        frozenset(),
+                        _table_of(cls),
+                    )
+                )
+
+        # A conversion's schema may hold definitions of its own, also inside
+        # a definition, which move into the shared ones until none remain.
+        properties = {
+            key: _hoist_nested_defs(value, defs)
+            for key, value in properties.items()
+        }
+        done: set[str] = set()
+        while todo := [name for name in defs if name not in done]:
+            for name in todo:
+                defs[name] = _hoist_nested_defs(defs[name], defs)
+                done.add(name)
+
+        schema: dict[str, Any] = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": cls.__name__,
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": True,
+        }
+        key_property = getattr(cls, "_pk", None)
+        if (
+            mode == "read"
+            and key_property is not None
+            and key_property.json_field in properties
+        ):
+            schema["required"] = [key_property.json_field]
+        if defs:
+            schema["$defs"] = defs
+        return schema
 
     @classmethod
     def object_json(cls, payload: Any, **kwargs: Any) -> Any:

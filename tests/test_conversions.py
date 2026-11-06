@@ -30,6 +30,7 @@ from typing import (
     TypedDict,
 )
 
+import jsonschema
 import pytest
 import requests_mock
 
@@ -395,6 +396,395 @@ def test_subclasses_and_new_types_of_own_types_can_be_keys() -> None:
     assert price.id == 1
 
 
+class SchemaBase(JSONObject):
+    """Base whose conversions give schemas, as a mapping and a function."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        ipaddress.IPv4Address: Conversion(
+            decode=lambda value, cls: cls(value),
+            encode=lambda value, cls: str(value),
+            schema={"type": "string", "format": "ipv4"},
+        ),
+        Stamp: Conversion(
+            decode=lambda value, cls: value,
+            encode=lambda value, cls: value,
+            schema=lambda cls, mode: {"title": f"{cls.__name__} {mode}"},
+        ),
+    }
+
+
+@json_object
+class Schemas(SchemaBase):
+    """Model whose fields' schemas come from conversions."""
+
+    class_url = "/schemas/"
+
+    id: int
+    address: ipaddress.IPv4Address
+    addresses: list[ipaddress.IPv4Address]
+    stamp: Stamp
+    when: datetime.datetime
+    user: UserId
+    start: Start
+    plain: uuid.UUID
+
+
+def test_schemas_come_from_conversions() -> None:
+    """A conversion's schema, a mapping or a function of type and mode.
+
+    A ``NewType`` without an entry has its supertype's schema, and a type
+    with no schema in its conversion allows any value.
+    """
+    read = Schemas.json_schema()["properties"]
+    write = Schemas.json_schema("write")["properties"]
+
+    assert read["address"] == {"type": "string", "format": "ipv4"}
+    assert read["addresses"] == {
+        "type": "array",
+        "items": {"type": "string", "format": "ipv4"},
+    }
+    assert read["stamp"] == {"title": "Stamp read"}
+    assert write["stamp"] == {"title": "Stamp write"}
+    assert read["when"] == {
+        "anyOf": [
+            {"type": "string", "format": "date-time"},
+            {"type": "number"},
+        ]
+    }
+    assert read["user"] == {"type": "integer"}
+    assert read["start"] == {
+        "anyOf": [
+            {"type": "string", "format": "date-time"},
+            {"type": "number"},
+        ]
+    }
+    assert read["plain"] == {"type": "string", "format": "uuid"}
+    # The base's address conversion gives no schema.
+    assert Host.json_schema()["properties"]["address"] == {}
+
+
+class Token:
+    """A value whose conversion's schema has a definition of its own."""
+
+    def __init__(self, part: int) -> None:
+        """Make a token.
+
+        Args:
+            part: Its part.
+        """
+        self.part = part
+
+
+class Chain:
+    """A value whose conversion's schema defines a recursive ``Part``."""
+
+    def __init__(self, links: list[Any]) -> None:
+        """Make a chain.
+
+        Args:
+            links: Its links, as JSON.
+        """
+        self.links = links
+
+
+@json_object
+class Defined(JSONObject):
+    """Model whose conversions' schemas define the same name differently."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Token: Conversion(
+            decode=lambda value, cls: cls(value["part"]),
+            encode=lambda value, cls: {"part": value.part},
+            schema={
+                "type": "object",
+                "properties": {"part": {"$ref": "#/$defs/Part"}},
+                "$defs": {"Part": {"type": "integer"}},
+            },
+        ),
+        Chain: Conversion(
+            decode=lambda value, cls: cls(value),
+            encode=lambda value, cls: value.links,
+            schema={
+                "$ref": "#/$defs/Part",
+                "$defs": {
+                    "Part": {
+                        "type": "array",
+                        "items": {"$ref": "#/$defs/Part"},
+                    }
+                },
+            },
+        ),
+    }
+
+    id: int
+    token: Token
+    tokens: list[Token]
+    chain: Chain | None
+
+
+@pytest.mark.parametrize("mode", ["read", "write"])
+def test_conversion_schemas_keep_their_definitions(
+    mode: Literal["read", "write"],
+) -> None:
+    """A conversion's own ``$defs`` move into the model's, renamed apart.
+
+    Its references keep naming its own definitions, also when another
+    conversion defines the same name, or a definition refers to itself.
+
+    Args:
+        mode: Schema mode.
+    """
+    schema = Defined.json_schema(mode)
+    properties = schema["properties"]
+
+    assert sorted(schema["$defs"]) == ["Part", "Part_2"]
+    assert properties["token"]["properties"]["part"] == {
+        "$ref": "#/$defs/Part"
+    }
+    assert properties["tokens"]["items"] == properties["token"]
+    assert properties["chain"]["anyOf"][0] == {"$ref": "#/$defs/Part_2"}
+    assert schema["$defs"]["Part_2"]["items"] == {"$ref": "#/$defs/Part_2"}
+
+    good = {"id": 1, "token": {"part": 1}, "tokens": [], "chain": [[], [[]]]}
+    jsonschema.validate(good, schema)
+    for bad in ({"token": {"part": "x"}}, {"chain": [1]}):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate({**good, **bad}, schema)
+
+
+class FirstCode(str):
+    """String whose conversion's schema defines a name."""
+
+
+class SecondCode(str):
+    """String whose conversion's schema defines the same name differently."""
+
+
+@pytest.mark.parametrize("mode", ["read", "write"])
+@pytest.mark.parametrize(
+    ("first", "second", "value", "renamed"),
+    [
+        (
+            {"$defs": {"Part": {"type": "integer"}}, "$ref": "#/$defs/Part"},
+            {
+                "$defs": {
+                    "Part": {"properties": {"value": {"type": "string"}}}
+                },
+                "$ref": "#/$defs/Part/properties/value",
+            },
+            "ok",
+            {"$ref": "#/$defs/Part_2/properties/value"},
+        ),
+        (
+            {"$defs": {"a/b": {"type": "integer"}}, "$ref": "#/$defs/a~1b"},
+            {"$defs": {"a/b": {"type": "string"}}, "$ref": "#/$defs/a~1b"},
+            "ok",
+            {"$ref": "#/$defs/a~1b_2"},
+        ),
+        (
+            {"$defs": {"Part": {"type": "integer"}}, "$ref": "#/$defs/Part"},
+            {
+                "$defs": {"Part": {"type": "string"}},
+                "const": {"$ref": "#/$defs/Part"},
+            },
+            {"$ref": "#/$defs/Part"},
+            {"const": {"$ref": "#/$defs/Part"}},
+        ),
+        (
+            {"$defs": {"Part": {"type": "integer"}}, "$ref": "#/$defs/Part"},
+            {
+                "$defs": {"Part": {"type": "string"}},
+                "type": "object",
+                "properties": {"$ref": {"$ref": "#/$defs/Part"}},
+            },
+            {"$ref": "x"},
+            {
+                "type": "object",
+                "properties": {"$ref": {"$ref": "#/$defs/Part_2"}},
+            },
+        ),
+    ],
+    ids=["pointer", "escaped", "const", "property"],
+)
+def test_renamed_definitions_keep_what_their_schemas_mean(
+    first: dict[str, Any],
+    second: dict[str, Any],
+    value: Any,
+    renamed: dict[str, Any],
+    mode: Literal["read", "write"],
+) -> None:
+    """A model's schema accepts what each conversion's own schema accepts.
+
+    Renaming a definition renames it in a reference into the definition and
+    in one escaped as a JSON Pointer, and leaves alone a ``const``, which is
+    data, and a property named ``$ref``.
+
+    Args:
+        first: Schema of ``FirstCode``, which accepts 1.
+        second: Schema of ``SecondCode``, which defines a name that
+            ``first`` does, and accepts ``value``.
+        value: JSON of a ``SecondCode``.
+        renamed: Schema of ``SecondCode`` in the model's schema, where its
+            definition is renamed.
+        mode: Schema mode.
+    """
+    assert jsonschema.Draft202012Validator(first).is_valid(1)
+    assert jsonschema.Draft202012Validator(second).is_valid(value)
+    model: Any = json_object(
+        type(
+            "Codes",
+            (JSONObject,),
+            {
+                "__annotations__": {"a": FirstCode, "b": SecondCode},
+                "conversions": {
+                    FirstCode: Conversion(
+                        decode=lambda value, cls: value,
+                        encode=lambda value, cls: value,
+                        schema=first,
+                    ),
+                    SecondCode: Conversion(
+                        decode=lambda value, cls: value,
+                        encode=lambda value, cls: value,
+                        schema=second,
+                    ),
+                },
+            },
+        )
+    )
+
+    schema = model.json_schema(mode)
+
+    assert schema["properties"]["b"] == renamed
+    validator = jsonschema.Draft202012Validator(schema)
+    assert validator.is_valid({"a": 1, "b": value})
+    assert not validator.is_valid({"a": "x", "b": value})
+
+
+def _pet_schema(required: str, mapping_target: str) -> dict[str, Any]:
+    """Return a conversion's schema of a pet that a discriminator tells apart.
+
+    Args:
+        required: Name of the property that its ``Cat`` requires, which tells
+            the schema of one conversion from another's.
+        mapping_target: What the discriminator's mapping gives for ``cat``, as
+            a reference or a bare definition name.
+
+    Returns:
+        The schema.
+    """
+    return {
+        "oneOf": [{"$ref": "#/$defs/Cat"}, {"$ref": "#/$defs/Dog"}],
+        "discriminator": {
+            "propertyName": "kind",
+            "mapping": {"cat": mapping_target, "dog": "#/$defs/Dog"},
+        },
+        "$defs": {
+            "Cat": {"type": "object", "required": [required]},
+            "Dog": {"type": "object", "required": ["kind"]},
+        },
+    }
+
+
+def _codes_model(first: dict[str, Any], second: dict[str, Any]) -> Any:
+    """Return a model with a field of each of two classes and their schemas.
+
+    Args:
+        first: Schema of ``FirstCode``.
+        second: Schema of ``SecondCode``.
+
+    Returns:
+        The model, whose fields are ``a`` and ``b``.
+    """
+
+    def conversion(schema: dict[str, Any]) -> Conversion:
+        return Conversion(
+            decode=lambda value, cls: value,
+            encode=lambda value, cls: value,
+            schema=schema,
+        )
+
+    return json_object(
+        type(
+            "Codes",
+            (JSONObject,),
+            {
+                "__annotations__": {"a": FirstCode, "b": SecondCode},
+                "conversions": {
+                    FirstCode: conversion(first),
+                    SecondCode: conversion(second),
+                },
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize("mode", ["read", "write"])
+def test_renamed_definitions_rename_the_targets_of_a_discriminator(
+    mode: Literal["read", "write"],
+) -> None:
+    """A discriminator's mapping names the definition as it was renamed.
+
+    Args:
+        mode: Schema mode.
+    """
+    model = _codes_model(
+        _pet_schema("a", "#/$defs/Cat"), _pet_schema("b", "#/$defs/Cat")
+    )
+
+    schema = model.json_schema(mode)
+
+    assert schema["properties"]["a"]["discriminator"]["mapping"] == {
+        "cat": "#/$defs/Cat",
+        "dog": "#/$defs/Dog",
+    }
+    assert schema["properties"]["b"]["oneOf"][0] == {"$ref": "#/$defs/Cat_2"}
+    assert schema["properties"]["b"]["discriminator"]["mapping"] == {
+        "cat": "#/$defs/Cat_2",
+        "dog": "#/$defs/Dog",
+    }
+    assert schema["$defs"]["Cat_2"]["required"] == ["b"]
+
+
+def test_a_discriminator_mapping_keeps_a_bare_definition_name() -> None:
+    """A mapping value that is a bare name is not a reference to rewrite."""
+    model = _codes_model(_pet_schema("a", "Cat"), _pet_schema("b", "Cat"))
+
+    schema = model.json_schema()
+
+    assert schema["properties"]["b"]["discriminator"]["mapping"]["cat"] == (
+        "Cat"
+    )
+
+
+def test_definitions_that_refer_to_renamed_ones_are_renamed() -> None:
+    """A definition whose dependency is renamed is renamed too.
+
+    Two conversions each define ``Tree``, which refers to a ``Leaf`` of their
+    own. Renaming one ``Leaf`` changes its ``Tree``, which then collides in
+    turn, so both of the second conversion's definitions are renamed.
+    """
+
+    def tree(leaf: str) -> dict[str, Any]:
+        return {
+            "$ref": "#/$defs/Tree",
+            "$defs": {
+                "Tree": {
+                    "type": "object",
+                    "properties": {"leaf": {"$ref": "#/$defs/Leaf"}},
+                },
+                "Leaf": {"type": leaf},
+            },
+        }
+
+    model = _codes_model(tree("integer"), tree("string"))
+
+    validator = jsonschema.Draft202012Validator(model.json_schema())
+
+    assert validator.is_valid({"a": {"leaf": 1}, "b": {"leaf": "x"}})
+    assert not validator.is_valid({"a": {"leaf": "x"}, "b": {"leaf": "x"}})
+    assert not validator.is_valid({"a": {"leaf": 1}, "b": {"leaf": 1}})
+
+
 def test_encode_json_converts_by_a_models_table() -> None:
     """``encode_json(model=)`` writes a value as that model's fields do."""
     address = ipaddress.IPv4Address("10.0.0.9")
@@ -483,6 +873,7 @@ class ClassBase(JSONObject):
         Money: Conversion(
             decode=_money,
             encode=lambda value, cls: f"{value.amount} {value.currency}",
+            schema={"type": "string", "pattern": "^[0-9]+ [A-Z]{3}$"},
         ),
         Point: Conversion(
             decode=lambda value, cls: cls(*map(int, value.split(","))),
@@ -798,6 +1189,7 @@ def test_a_new_type_of_a_typed_dict_converts_by_its_entry() -> None:
             _CountId: Conversion(
                 decode=lambda value, cls: {"n": int(value)},
                 encode=lambda value, cls: str(value["n"]),
+                schema={"type": "string"},
             )
         }
 
@@ -827,3 +1219,184 @@ def test_a_new_type_of_a_typed_dict_converts_by_its_entry() -> None:
 
 
 ClassBase.register_api(API("https://classes.example.com/"))
+
+
+Ends = NewType("Ends", tuple)  # type: ignore[type-arg]
+Ids = NewType("Ids", list[int])
+
+ENDS = Conversion(
+    decode=lambda value, cls: tuple(int(part) for part in value.split(",")),
+    encode=lambda value, cls: ",".join(str(part) for part in value),
+    schema={"type": "string"},
+)
+
+
+class EndsBase(JSONObject):
+    """Base whose table converts a ``NewType`` of ``tuple``."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {Ends: ENDS}
+
+
+EndsBase.register_api(API("https://ends.example.com/"))
+
+
+@json_object
+class Segment(EndsBase):
+    """Model with ``NewType`` fields over collections."""
+
+    class_url = "/segments/"
+
+    id: int
+    ends: Ends
+    more: list[Ends | None]
+    ids: Ids
+
+
+def test_a_new_type_of_a_collection_converts_by_its_own_entry() -> None:
+    """A ``NewType`` of a tuple converts by its entry, wherever it appears."""
+    segment = Segment(
+        json={"id": 1, "ends": "1,2", "more": ["3,4", None], "ids": [5, 6]}
+    )
+
+    assert segment.ends == (1, 2)
+    assert segment.more == [(3, 4), None]
+    assert encode_json(Ends((7, 8)), Ends, model=Segment) == "7,8"
+    assert encode_json(
+        [Ends((7, 8)), None], list[Ends | None], model=Segment
+    ) == ["7,8", None]
+    for mode in ("read", "write"):
+        properties = Segment.json_schema(mode)["properties"]
+        assert properties["ends"] == {"type": "string"}
+        assert properties["more"]["items"] == {
+            "anyOf": [{"type": "string"}, {"type": "null"}]
+        }
+
+
+def test_a_new_type_of_a_collection_without_an_entry_is_its_supertype() -> (
+    None
+):
+    """Without an entry, a ``NewType`` of a list converts as the list."""
+    segment = Segment(json={"id": 1, "ends": "1,2", "more": [], "ids": [5]})
+
+    assert segment.ids == [5]
+    assert Segment.json_schema()["properties"]["ids"] == {
+        "type": "array",
+        "items": {"type": "integer"},
+    }
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "array", "items": {"$ref": "#"}},
+        {"$id": "https://example.com/tree", "type": "object"},
+        {"$anchor": "node", "type": "object"},
+        {"$defs": {"A": {"$defs": {"B": {}}}}, "$ref": "#/$defs/A"},
+        {"$ref": "other.json"},
+        {"items": {"$dynamicRef": "#node"}},
+    ],
+    ids=["root", "id", "anchor", "nested-defs", "external", "dynamic"],
+)
+def test_schemas_that_cannot_be_embedded_are_refused(
+    schema: dict[str, Any],
+) -> None:
+    """A conversion's schema may refer only to its own ``$defs``.
+
+    ``json_schema()`` moves its definitions into the model's, so any other
+    reference would name the model's root or nothing.
+
+    Args:
+        schema: A schema that could not be embedded.
+    """
+    with pytest.raises(TypeError, match="conversion's schema"):
+        Conversion(decode=lambda v, c: v, encode=lambda v, c: v, schema=schema)
+
+    @json_object
+    class Late(JSONObject):
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            Token: Conversion(
+                decode=lambda v, c: v,
+                encode=lambda v, c: v,
+                schema=lambda cls, mode: schema,
+            )
+        }
+        id: int
+        token: Token
+
+    with pytest.raises(TypeError, match="conversion's schema"):
+        Late.json_schema()
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"$ref": "#/$defs/Point"},
+        {"$ref": "#/$defs/Point/properties/x"},
+        {"items": {"$ref": "#/$defs/Point"}, "$defs": {"Other": {}}},
+        {
+            "$defs": {"Other": {"$ref": "#/$defs/Point"}},
+            "$ref": "#/$defs/Other",
+        },
+        {"$defs": {"a/b": {}}, "$ref": "#/$defs/a~0b"},
+    ],
+    ids=["root", "pointer", "other-definition", "in-definition", "escaped"],
+)
+def test_a_reference_to_a_definition_the_schema_lacks_is_refused(
+    schema: dict[str, Any],
+) -> None:
+    """A reference may name only a definition of the schema itself.
+
+    Otherwise, once embedded, it would resolve to what another conversion
+    defines under that name.
+
+    Args:
+        schema: A schema with a reference to a definition that it lacks.
+    """
+    with pytest.raises(TypeError, match=r"Point|a~0b"):
+        Conversion(decode=lambda v, c: v, encode=lambda v, c: v, schema=schema)
+
+    @json_object
+    class Late(JSONObject):
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            Token: Conversion(
+                decode=lambda v, c: v,
+                encode=lambda v, c: v,
+                schema=lambda cls, mode: schema,
+            )
+        }
+        id: int
+        token: Token
+
+    with pytest.raises(TypeError, match=r"Point|a~0b"):
+        Late.json_schema()
+
+
+def test_a_reference_to_a_definition_of_the_schema_is_allowed() -> None:
+    """A reference, also into a definition or escaped, names one it has."""
+    Conversion(
+        decode=lambda v, c: v,
+        encode=lambda v, c: v,
+        schema={
+            "$defs": {
+                "Point": {"properties": {"x": {"$ref": "#/$defs/a~1b"}}},
+                "a/b": {"type": "integer"},
+            },
+            "properties": {
+                "p": {"$ref": "#/$defs/Point"},
+                "x": {"$ref": "#/$defs/Point/properties/x"},
+            },
+        },
+    )
+
+
+def test_data_that_looks_like_a_reference_is_allowed() -> None:
+    """A ``const`` or a property named ``$id`` is not a reference."""
+    Conversion(
+        decode=lambda v, c: v,
+        encode=lambda v, c: v,
+        schema={
+            "type": "object",
+            "properties": {"$id": {"type": "string"}},
+            "const": {"$ref": "#"},
+        },
+    )

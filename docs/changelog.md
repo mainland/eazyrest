@@ -472,18 +472,42 @@ the hook. `cls.api` continues to return the registered API.
 - Import model classes and decorators from `eazyrest`. The former
   `eazyrest.eazyrest` module has moved to `eazyrest._models`.
 - `eazyrest.__version__` gives the installed package version.
+- `json_schema()` describes fields that it gave as `{}`, such as `Decimal`,
+  `time`, `int | str`, `dict[str, Any]`, and tuples, and names its dialect,
+  JSON Schema 2020-12, in `$schema`, so a schema that a client compared with a
+  saved copy changes.
+- The schema of a `Flag` or `IntFlag` field is `{"type": "integer"}`, because
+  the field reads and writes the combinations of its members, such as `3` for
+  `READ | WRITE`, which a list of the single members would reject.
+- A conversion's schema with `$schema`, or with a `$defs` at its root that is
+  no mapping, raises `TypeError` when the conversion is made, or when
+  `json_schema()` calls the function that returns it, as one with `$id` does.
+  `v1.0.0a5` accepted both, and `json_schema()` then raised the bare error of
+  `dict()`, in words that differ between Python versions, or embedded the
+  `$schema` below the root of the model's schema, which JSON Schema 2020-12
+  forbids.
+- A value of the form `#/$defs/Name` in the `mapping` of a `discriminator` in a
+  conversion's schema must name a definition in the schema's own `$defs`, as a
+  `$ref` must, or the conversion raises `TypeError` when it is made, or when
+  `json_schema()` calls the function that returns the schema. `v1.0.0a5`
+  accepted a name that the schema lacked, and a model's schema then named a
+  definition of another conversion that had the same name. A value of another
+  form, such as a bare schema name, is left as it is. A tag in a `mapping` that
+  is named like a keyword, such as `"$id"`, is a tag and no longer raises.
 
 ## New features
 
 - Named type aliases, including `typing_extensions.TypeAliasType` and the
   `type` statement.
+- `json_schema()`, the JSON schema of what a model reads or writes.
 - Conversion tables: a model's `conversions` maps a type to a `Conversion` that
-  reads and writes its JSON form, merged over its bases' and the default table,
-  so a shared base model can convert a type of its own, such as `IPv4Address`,
-  or replace a default, such as writing datetimes as timestamps.
-  `DEFAULT_CONVERSIONS` holds the default table. A class checks its table when
-  it is defined, and refuses a key that is a model or a type that eazyrest
-  converts itself, such as `int`, whose entry would also convert `bool`.
+  reads and writes its JSON form, and gives its JSON schema, merged over its
+  bases' and the default table, so a shared base model can convert a type of
+  its own, such as `IPv4Address`, or replace a default, such as writing
+  datetimes as timestamps. `DEFAULT_CONVERSIONS` holds the default table. A
+  class checks its table when it is defined, and refuses a key that is a model
+  or a type that eazyrest converts itself, such as `int`, whose entry would
+  also convert `bool`.
 - `encode_json(value, annotation, *, model=None)`, which encodes a request body
   or a query parameter as a field annotated `annotation` writes it, by the
   default conversion table or by `model`'s, for `API.post(json=...)` and the

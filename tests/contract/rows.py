@@ -565,3 +565,12 @@ def a_load_answered_with_a_list_is_a_shape_error(world: World) -> None:
             assert world.count == before + 1
             assert error.response is not None
             assert error.response.json() == body
+
+
+SCHEMA = "keys-in-the-json-schema"
+
+
+@row(SCHEMA)
+def the_write_schema_requires_nothing(world: World) -> None:
+    for model in (User, Tag, Post):
+        assert "required" not in model.json_schema("write")

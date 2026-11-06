@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from eazyrest import API, APIError, DoesNotExist, json_object
+from eazyrest import API, APIError, DoesNotExist, JSONObject, json_object
 
 GUIDE = Path(__file__).resolve().parents[1] / "docs/guide.md"
 _PYTHON_BLOCK_RE = re.compile(
@@ -160,3 +160,25 @@ def test_request_body_example_encodes_its_body(requests_mock: Any) -> None:
 
     assert example["body"] == {"duration": "PT2H"}
     assert requests_mock.last_request.json() == {"duration": "PT2H"}
+
+
+def test_fields_never_sent_reports_only_fields_that_no_object_has() -> None:
+    """The drift recipe reports a field only when every object lacks it."""
+    fields_never_sent = run_guide_example("def fields_never_sent")[
+        "fields_never_sent"
+    ]
+
+    @json_object
+    class Machine(JSONObject):
+        class_url = "/machines/"
+
+        id: int
+        state: str
+        deployed: bool
+
+    objects = [
+        Machine(json={"id": 1, "state": "ready"}),
+        Machine(json={"id": 2}),
+    ]
+
+    assert fields_never_sent(Machine, objects) == {"deployed"}

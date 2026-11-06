@@ -1,9 +1,9 @@
 """Conversions between Python values and their JSON forms.
 
 A conversion describes one Python type's JSON form: how to read the type
-from JSON, and how to write it. The default table holds eazyrest's
-conversions for dates, datetimes, times, timedeltas, decimals, UUIDs, and
-enums. JSON scalars need none.
+from JSON, how to write it, and its JSON schema. The default table holds
+eazyrest's conversions for dates, datetimes, times, timedeltas, decimals,
+UUIDs, and enums. JSON scalars need none.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from collections.abc import (
     Callable,
     Collection,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     MutableSequence,
@@ -29,9 +30,10 @@ from collections.abc import (
     Sequence,
 )
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Annotated, Any, NamedTuple
+from typing import Annotated, Any, Literal, NamedTuple, cast
+from urllib.parse import unquote
 
 import isodate
 
@@ -75,6 +77,303 @@ class Conversion:
     ``datetime`` read from a field declared as a subclass of ``datetime``
     writes back. Any other value, such as a string assigned to a
     ``datetime`` field, is written as it is."""
+
+    schema: (
+        Mapping[str, Any]
+        | Callable[[type[Any], Literal["read", "write"]], Mapping[str, Any]]
+    ) = field(default_factory=lambda: MappingProxyType({}))
+    """The JSON schema of the JSON form, for ``json_schema()``, or a function
+    of the declared type and the mode, ``"read"`` or ``"write"``, that
+    returns it. The schema is a mapping, such as the schema of a default
+    conversion, which may hold other mappings and tuples, and ``json_schema()``
+    copies it into dictionaries and lists. The default, an empty schema, allows
+    any value.
+
+    ``json_schema()`` embeds the schema in a model's, and moves its ``$defs``
+    into the model's, so its references may name only its own definitions, as
+    ``#/$defs/Name`` or a pointer into one. A schema with another reference,
+    such as ``#`` for a schema that refers to itself, or one to a definition
+    that its ``$defs`` lacks, or with ``$id``, ``$schema``, an anchor, or
+    ``$defs`` below its root, or ``$defs`` at its root that is no mapping,
+    raises ``TypeError``, when the conversion is made or, for a function, when
+    ``json_schema()`` calls it. So does a schema that is no mapping, as
+    ``True`` or ``"string"`` are. Put such a schema in ``$defs`` and refer to
+    it there. Only the keywords that JSON Schema defines to hold schemas are
+    read as schemas. The value of any other keyword, such as ``example``,
+    ``dependentRequired``, or an extension's, is data, and is not checked."""
+
+    def __post_init__(self) -> None:
+        """Check a schema given as a mapping.
+
+        Raises:
+            TypeError: If the schema is no mapping, or could not be embedded in
+                a model's.
+        """
+        if not callable(self.schema):
+            _check_embeddable(_plain_schema(self.schema))
+
+
+# Keywords whose values are schemas or lists of them, and keywords whose values
+# map names to schemas. The value of any other keyword, such as ``const``,
+# ``enum``, ``example``, an extension's, or a vocabulary's that is not listed,
+# is JSON data.
+_SCHEMA_KEYWORDS = frozenset(
+    {
+        "additionalItems",
+        "additionalProperties",
+        "allOf",
+        "anyOf",
+        "contains",
+        "contentSchema",
+        "else",
+        "if",
+        "items",
+        "not",
+        "oneOf",
+        "prefixItems",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+_SCHEMA_MAPS = frozenset(
+    {
+        "$defs",
+        "definitions",
+        "dependencies",
+        "dependentSchemas",
+        "patternProperties",
+        "properties",
+    }
+)
+# Keywords that a schema embedded in a model's cannot keep, since they name its
+# root or its resource.
+_UNEMBEDDABLE = frozenset(
+    {
+        "$id",
+        "$schema",
+        "$anchor",
+        "$dynamicAnchor",
+        "$dynamicRef",
+        "$recursiveAnchor",
+        "$recursiveRef",
+    }
+)
+
+
+def _plain_schema(schema: Any) -> dict[str, Any]:
+    """Copy a schema into plain dictionaries and lists.
+
+    A schema may be any mapping, and may hold other mappings, such as the
+    read-only mapping of a default conversion's schema, and tuples. The copy
+    has dictionaries and lists only, which is the form that every later step
+    reads, so that the check, the copy a model's schema embeds, and the
+    renaming of definitions all see one form. It shares no container with the
+    schema.
+
+    Args:
+        schema: A conversion's schema, or what its function returned.
+
+    Returns:
+        The copy.
+
+    Raises:
+        TypeError: If ``schema`` is no mapping.
+    """
+    if not isinstance(schema, Mapping):
+        raise TypeError(
+            "A conversion's schema must be a mapping, such as "
+            f'{{"type": "string"}}, not {type(schema).__name__}'
+        )
+    return cast("dict[str, Any]", _plain(schema))
+
+
+def _plain(value: Any) -> Any:
+    """Copy a part of a schema into plain dictionaries and lists.
+
+    Args:
+        value: The part.
+
+    Returns:
+        A dictionary for a mapping, a list for a list or a tuple, and any other
+        value as it is.
+    """
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
+
+
+def _definition_reference(reference: Any) -> tuple[str, str, str] | None:
+    """Read a URI fragment pointing into the schema's ``$defs``.
+
+    Args:
+        reference: Value of a ``$ref`` or discriminator mapping.
+
+    Returns:
+        The definition's name, its escaped JSON Pointer token, and the rest of
+        the pointer including its leading slash. ``None`` if the value does not
+        point into local definitions.
+    """
+    if not isinstance(reference, str) or not reference.startswith("#"):
+        return None
+    fragment = unquote(reference[1:])
+    prefix = "/$defs/"
+    if not fragment.startswith(prefix):
+        return None
+    token, slash, rest = fragment[len(prefix) :].partition("/")
+    name = token.replace("~1", "/").replace("~0", "~")
+    return name, token, slash + rest
+
+
+class _SchemaPart(NamedTuple):
+    """A subschema of a schema, or a reference in it, with its place.
+
+    Attributes:
+        kind: ``"schema"`` for a subschema, ``"$ref"`` for the value of a
+            ``$ref``, and ``"mapping"`` for a value in the ``mapping`` of a
+            ``discriminator``.
+        holder: The dictionary or list that holds the part.
+        key: The part's key or index in ``holder``.
+        value: The part, which is ``holder[key]``.
+    """
+
+    kind: Literal["schema", "$ref", "mapping"]
+    holder: Any
+    key: Any
+    value: Any
+
+
+def _schema_parts(schema: Any) -> Iterator[_SchemaPart]:
+    """Yield each subschema of a schema and each reference in it.
+
+    This is the one place that decides which values of a schema are schemas,
+    which are JSON data, and which are references. A keyword that is not listed
+    as holding schemas, such as ``const`` or ``enum``, holds JSON, so nothing
+    in it is yielded. The keywords that map names to schemas yield the schemas
+    and not the names, so a property named ``"$id"`` is no keyword. A
+    ``discriminator`` yields the values of its ``mapping`` as references, and
+    nothing else of it.
+
+    The schema must hold dictionaries and lists only, as ``_plain()`` gives. A
+    consumer may change a subschema where it is yielded, since the walk reads
+    the subschema's members after it yields it. A subschema is yielded before
+    the subschemas in it.
+
+    Args:
+        schema: A schema.
+
+    Yields:
+        Each part, the schema itself first.
+    """
+    yield from _schema_parts_at([schema], 0)
+
+
+def _schema_parts_at(holder: Any, key: Any) -> Iterator[_SchemaPart]:
+    """Yield the subschemas and references of a part of a schema.
+
+    Args:
+        holder: The dictionary or list that holds the part.
+        key: The part's key or index in ``holder``.
+
+    Yields:
+        Each part, as ``_schema_parts()`` does.
+    """
+    value = holder[key]
+    if isinstance(value, list):
+        for index in range(len(value)):
+            yield from _schema_parts_at(value, index)
+        return
+    if not isinstance(value, dict):
+        return
+    yield _SchemaPart("schema", holder, key, value)
+    for name, item in list(value.items()):
+        if name == "$ref":
+            yield _SchemaPart("$ref", value, name, item)
+        elif name == "discriminator" and isinstance(item, dict):
+            mapping = item.get("mapping")
+            if isinstance(mapping, dict):
+                for tag, target in list(mapping.items()):
+                    yield _SchemaPart("mapping", mapping, tag, target)
+        elif name in _SCHEMA_MAPS:
+            if isinstance(item, dict):
+                for member in list(item):
+                    yield from _schema_parts_at(item, member)
+        elif name in _SCHEMA_KEYWORDS:
+            yield from _schema_parts_at(value, name)
+
+
+def _renamed_references(schema: Any, rename: Callable[[Any], Any]) -> Any:
+    """Return a copy of a schema with each reference replaced.
+
+    Args:
+        schema: A schema.
+        rename: Function that takes the value of a ``$ref`` or of a
+            ``discriminator``'s ``mapping`` and returns its replacement.
+
+    Returns:
+        A copy of ``schema`` in dictionaries and lists, that shares no
+        container with it.
+    """
+    copy = _plain(schema)
+    for part in _schema_parts(copy):
+        if part.kind != "schema":
+            part.holder[part.key] = rename(part.value)
+    return copy
+
+
+def _check_embeddable(schema: Any) -> None:
+    """Check that a conversion's schema can be embedded in a model's.
+
+    Args:
+        schema: The schema, in dictionaries and lists, as ``_plain()`` gives.
+
+    Raises:
+        TypeError: If the schema has ``$id``, ``$schema``, an anchor, ``$defs``
+            below its root or at it that is no mapping, or a reference, in
+            ``$ref`` or in the ``mapping`` of a ``discriminator``, other than
+            to a definition that it has. A value in a ``mapping`` that is no
+            reference into ``$defs``, such as a bare schema name, is not
+            checked.
+    """
+    own = schema.get("$defs") if isinstance(schema, Mapping) else None
+    if (
+        isinstance(schema, Mapping)
+        and "$defs" in schema
+        and not isinstance(own, Mapping)
+    ):
+        raise TypeError(
+            "A conversion's schema may have $defs only as a mapping of "
+            f"definitions, not {type(own).__name__}"
+        )
+    defs = own if isinstance(own, Mapping) else ()
+    for part in _schema_parts(schema):
+        if part.kind == "schema":
+            for key in part.value:
+                if key in _UNEMBEDDABLE:
+                    raise TypeError(
+                        f"A conversion's schema with {key} cannot be embedded "
+                        "in a model's schema"
+                    )
+                if key == "$defs" and part.value is not schema:
+                    raise TypeError(
+                        "A conversion's schema may have $defs only at its root"
+                    )
+            continue
+        value = part.value
+        reference = _definition_reference(value)
+        if part.kind == "$ref" and reference is None:
+            raise TypeError(
+                f"A conversion's schema may refer only to its own $defs, as "
+                f"#/$defs/Name, not to {value!r}"
+            )
+        if reference is not None and reference[0] not in defs:
+            raise TypeError(
+                f"A conversion's schema refers to {value!r}, which names "
+                "a definition that its $defs lacks"
+            )
 
 
 _ONE_MINUTE = datetime.timedelta(minutes=1)
@@ -541,32 +840,139 @@ def _encode_enum(value: Any, cls: type[Any]) -> Any:
     return value.value
 
 
+def _string(form: str) -> Mapping[str, Any]:
+    """Return the schema of a string in a JSON schema format.
+
+    Args:
+        form: The format, such as ``"date-time"``.
+
+    Returns:
+        The schema.
+    """
+    return MappingProxyType({"type": "string", "format": form})
+
+
+def _string_or_number(form: str) -> Callable[[type[Any], str], Any]:
+    """Return the schema of a string format that a read also takes as a number.
+
+    A datetime reads a Unix timestamp, and a duration a number of seconds.
+
+    Args:
+        form: The string's format, such as ``"date-time"``.
+
+    Returns:
+        A function of the declared type and mode that gives the schema.
+    """
+
+    def schema(cls: type[Any], mode: str) -> Mapping[str, Any]:
+        del cls
+        written = {"type": "string", "format": form}
+        if mode == "read":
+            return {"anyOf": [written, {"type": "number"}]}
+        return written
+
+    return schema
+
+
+def _decimal_schema(cls: type[Any], mode: str) -> Mapping[str, Any]:
+    """Return a ``Decimal``'s schema, which a read and a write differ in.
+
+    Args:
+        cls: The declared type.
+        mode: ``"read"`` or ``"write"``.
+
+    Returns:
+        A decimal string, or a JSON number too in a read.
+    """
+    del cls
+    written = {"type": "string", "format": "decimal"}
+    if mode == "read":
+        return {"anyOf": [written, {"type": "number"}]}
+    return written
+
+
+def _enum_schema(cls: type[Any], mode: str) -> Mapping[str, Any]:
+    """Return the schema of an enum: the values of its members.
+
+    A ``Flag`` reads and writes the combinations of its members, as ``3`` for
+    two members of values ``1`` and ``2``, so its schema is an integer, not the
+    values of the single members that iteration yields.
+
+    Args:
+        cls: The declared enum type.
+        mode: ``"read"`` or ``"write"``, which an enum's schema does not
+            depend on.
+
+    Returns:
+        The schema.
+    """
+    del mode
+    if issubclass(cls, enum.Flag):
+        return {"type": "integer"}
+    return {"enum": [member.value for member in cls]}
+
+
+def _schema_of_entry(entry: Conversion, ty: Any, mode: str) -> dict[str, Any]:
+    """Return the schema that a conversion gives a declared type.
+
+    Args:
+        entry: The conversion.
+        ty: The type to pass to it.
+        mode: ``"read"`` or ``"write"``.
+
+    Returns:
+        A copy of the schema in plain dictionaries and lists, which the caller
+        may change.
+
+    Raises:
+        TypeError: If a function that makes the schema returns no mapping, or a
+            schema that could not be embedded in a model's.
+    """
+    if callable(entry.schema):
+        schema = _plain_schema(
+            entry.schema(ty, cast(Literal["read", "write"], mode))
+        )
+        _check_embeddable(schema)
+        return schema
+    return _plain_schema(entry.schema)
+
+
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
     {
-        enum.Enum: Conversion(decode=_decode_enum_value, encode=_encode_enum),
+        enum.Enum: Conversion(
+            decode=_decode_enum_value,
+            encode=_encode_enum,
+            schema=_enum_schema,
+        ),
         decimal.Decimal: Conversion(
             decode=lambda value, _: _decode_decimal(value),
             encode=lambda value, _: _encode_decimal(value),
+            schema=_decimal_schema,
         ),
         datetime.time: Conversion(
             decode=lambda value, _: _decode_time(value),
             encode=lambda value, _: _encode_time(value),
+            schema=_string("time"),
         ),
         datetime.date: Conversion(
             decode=lambda value, _: _decode_date(value),
             encode=lambda value, _: _encode_date(value),
+            schema=_string("date"),
         ),
         datetime.datetime: Conversion(
             decode=lambda value, _: parse_datetime(value),
             encode=lambda value, _: _encode_datetime(value),
+            schema=_string_or_number("date-time"),
         ),
         uuid.UUID: Conversion(
             decode=lambda value, _: _decode_uuid(value),
             encode=lambda value, _: _uuid_wire_text(value),
+            schema=_string("uuid"),
         ),
         datetime.timedelta: Conversion(
             decode=lambda value, _: parse_duration(value),
             encode=lambda value, _: isodate.duration_isoformat(value),
+            schema=_string_or_number("duration"),
         ),
     }
 )

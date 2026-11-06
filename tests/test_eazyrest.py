@@ -1766,6 +1766,26 @@ def test_time_field_writes_iso_8601(requests_mock: Any) -> None:
     assert patch.last_request.json() == {"opens": "08:15:00.000500"}
 
 
+def test_json_schema_describes_decimal_and_time_fields() -> None:
+    """A decimal reads a string or a number and writes a string."""
+    written = {"type": "string", "format": "decimal"}
+
+    read = Shop.json_schema()["properties"]
+    write = Shop.json_schema("write")["properties"]
+
+    assert read["price"] == {"anyOf": [written, {"type": "number"}]}
+    assert write["price"] == written
+    assert write["prices"] == {"type": "array", "items": written}
+    assert (
+        read["opens"]
+        == write["opens"]
+        == {
+            "type": "string",
+            "format": "time",
+        }
+    )
+
+
 @pytest.mark.parametrize(
     "text", ["09:30:00+00:99", "09:30:00-00:60", "09:30+23:75"]
 )
@@ -2609,10 +2629,12 @@ def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
 
     text = "2024-01-01T00:00:00+00:00"
     when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
-    obj = Noted(json={"id": 1, "dates": [text]})
-    assert obj.dates == [when]
-    obj.dates = [when]
-    assert obj.json["dates"] == [text]
+    assert Noted(json={"id": 1, "dates": [text]}).dates == [when]
+    assert Noted.json_schema(mode="write")["properties"]["dates"] == {
+        "type": "array",
+        "items": {"type": "string", "format": "date-time"},
+    }
+    assert encode_json([when], Annotated[Dates, ListOf]) == [text]
 
 
 def test_unknown_name_in_quoted_alias_reports_the_alias_and_module() -> None:
@@ -3265,3 +3287,203 @@ def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
     assert found.m.name == "bulk1"
     assert calls == [{1}]
     assert requests_mock.call_count == requests
+
+
+class Shade(enum.Enum):
+    """Enum whose JSON values are strings."""
+
+    LIGHT = "light"
+    DARK = "dark"
+
+
+@json_object(
+    field_map={"kind": "type"},
+    write_map={"owner": "owner_id"},
+    write_only={"secret"},
+    read_only={"created"},
+)
+class Specimen(ModelBase):
+    """Model whose fields cover each kind of JSON schema."""
+
+    class_url = "/specimens/"
+
+    id: int
+    name: str
+    score: float
+    flag: bool
+    when: datetime.datetime
+    day: datetime.date
+    token: uuid.UUID
+    length: datetime.timedelta
+    shade: Shade
+    kind: typing.Literal["a", "b"]
+    tags: list[str]
+    labels: set[str]
+    note: str | None
+    extra: dict[str, Any]
+    owner: User
+    secret: str
+    created: datetime.datetime
+
+
+def test_json_schema_describes_what_a_model_reads() -> None:
+    """The read schema uses read keys and omits write-only fields."""
+    owner = {
+        "anyOf": [
+            {"type": "integer"},
+            {
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"type": "integer"}},
+            },
+        ]
+    }
+
+    assert Specimen.json_schema() == {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Specimen",
+        "type": "object",
+        "properties": {
+            "id": {"type": "integer"},
+            "name": {"type": "string"},
+            "score": {"type": "number"},
+            "flag": {"type": "boolean"},
+            "when": {
+                "anyOf": [
+                    {"type": "string", "format": "date-time"},
+                    {"type": "number"},
+                ]
+            },
+            "day": {"type": "string", "format": "date"},
+            "token": {"type": "string", "format": "uuid"},
+            "length": {
+                "anyOf": [
+                    {"type": "string", "format": "duration"},
+                    {"type": "number"},
+                ]
+            },
+            "shade": {"enum": ["light", "dark"]},
+            "type": {"enum": ["a", "b"]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "labels": {
+                "type": "array",
+                "items": {"type": "string"},
+                "uniqueItems": True,
+            },
+            "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "extra": {"type": "object", "additionalProperties": {}},
+            "owner": owner,
+            "created": {
+                "anyOf": [
+                    {"type": "string", "format": "date-time"},
+                    {"type": "number"},
+                ]
+            },
+        },
+        "required": ["id"],
+        "additionalProperties": True,
+    }
+
+
+def test_json_schema_describes_what_a_model_writes() -> None:
+    """The write schema uses write keys and keeps only writable fields."""
+    properties = Specimen.json_schema("write")["properties"]
+
+    assert "created" not in properties
+    assert properties["secret"] == {"type": "string"}
+    assert properties["owner_id"] == {"type": "integer"}
+    assert "owner" not in properties
+    assert list(properties)[:3] == ["id", "name", "score"]
+
+
+def test_json_schema_of_a_self_relation_has_the_models_key_schema() -> None:
+    """A relation to the model itself is written as the model's own key."""
+
+    @json_object
+    class Employee(ModelBase):
+        class_url = "/employees/"
+
+        id: int
+        manager: Employee | None
+        reports: list[Employee]
+
+    assert Employee.json_schema("write")["properties"]["manager"] == {
+        "anyOf": [{"type": "integer"}, {"type": "null"}]
+    }
+    assert Employee.json_schema("write")["properties"]["reports"] == {
+        "type": "array",
+        "items": {"type": "integer"},
+    }
+    assert Employee.json_schema()["properties"]["reports"]["items"] == {
+        "anyOf": [
+            {"type": "integer"},
+            {
+                "type": "object",
+                "required": ["id"],
+                "properties": {"id": {"type": "integer"}},
+            },
+        ]
+    }
+
+
+def test_json_schema_follows_declaration_order() -> None:
+    """Properties follow declaration order, a redeclared field staying put."""
+
+    @json_object
+    class Base(ModelBase):
+        class_url = "/ordered/"
+
+        id: int
+        a: str
+        b: int
+
+    @json_object
+    class Ordered(Base):
+        c: str
+        d: str
+        a: str
+
+    assert list(Ordered.json_schema()["properties"]) == [
+        "id",
+        "a",
+        "b",
+        "c",
+        "d",
+    ]
+
+
+@json_object
+class Odd(ModelBase):
+    """Model with a field that keeps any JSON."""
+
+    class_url = "/odd/"
+
+    id: int
+    address: Any
+
+
+def test_json_schema_allows_any_value_of_an_any_field() -> None:
+    """A field annotated ``Any`` accepts any value, which its schema says."""
+    properties = Odd.json_schema("write")["properties"]
+
+    assert properties["address"] == {}
+
+
+def test_json_schema_rejects_an_unknown_mode() -> None:
+    """Only the read and write modes exist."""
+    with pytest.raises(ValueError, match="mode must be"):
+        Specimen.json_schema("both")  # type: ignore[arg-type]
+
+
+def test_json_schema_reports_an_unresolvable_annotation() -> None:
+    """A field whose annotation does not resolve fails as a read does."""
+
+    @json_object
+    class Broken(ModelBase):
+        class_url = "/broken/"
+
+        id: int
+        missing: NoSuchType  # type: ignore[name-defined]  # noqa: F821
+
+    with pytest.raises(NameError, match="NoSuchType"):
+        Broken.json_schema()

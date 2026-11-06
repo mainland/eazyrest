@@ -10,7 +10,13 @@ import enum
 import sys
 import typing
 import uuid
-from collections.abc import KeysView
+from collections.abc import (
+    Collection,
+    KeysView,
+    MutableMapping,
+    MutableSequence,
+    MutableSet,
+)
 from collections.abc import Set as AbstractSet
 from typing import Any, Literal, NamedTuple, NewType, TypedDict
 
@@ -755,3 +761,158 @@ def test_union_in_a_typed_dict_is_refused_when_used() -> None:
 
 
 """Another string type, which a subclass converts, off the union."""
+
+
+def test_structure_schemas() -> None:
+    """Tuples are arrays by position, dataclasses objects, unions anyOf."""
+    properties = Shape.json_schema()["properties"]
+    date = {"type": "string", "format": "date"}
+
+    assert properties["span"] == {
+        "type": "array",
+        "prefixItems": [{"type": "integer"}, date],
+        "items": False,
+        "minItems": 2,
+        "maxItems": 2,
+    }
+    assert properties["point"]["prefixItems"] == [{"type": "integer"}, date]
+    assert properties["loose"] == {"type": "array", "items": {}}
+    assert properties["window"] == {
+        "type": "object",
+        "properties": {
+            "start": {
+                "anyOf": [
+                    {"type": "string", "format": "date-time"},
+                    {"type": "number"},
+                ]
+            },
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        },
+        "additionalProperties": False,
+        "required": ["start"],
+    }
+    assert properties["number"] == {
+        "anyOf": [{"type": "integer"}, {"type": "string"}]
+    }
+    assert properties["maybe"] == {
+        "anyOf": [
+            {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+            {"type": "null"},
+        ]
+    }
+
+
+Dates = NewType("Dates", list[datetime.date])
+
+
+@json_object
+class Collections(StructureBase):
+    """Model with each kind of collection whose items eazyrest converts."""
+
+    class_url = "/collections/"
+
+    id: int
+    mutable: MutableSequence[datetime.date]
+    collection: Collection[datetime.date]
+    abstract_set: AbstractSet[datetime.date]
+    mutable_set: MutableSet[datetime.date]
+    queue: collections.deque[datetime.date]
+    by_name: MutableMapping[str, datetime.date]
+    dates: Dates
+
+
+SECOND = datetime.date(2026, 1, 2)
+
+
+def test_abstract_collections_convert_their_items() -> None:
+    """Each collection type reads as a concrete one, its items converted.
+
+    A ``NewType`` of a collection converts as the collection.
+    """
+    item = Collections(
+        json={
+            "id": 1,
+            **{
+                key: ["2026-01-02"]
+                for key in (
+                    "mutable",
+                    "collection",
+                    "abstract_set",
+                    "mutable_set",
+                    "queue",
+                    "dates",
+                )
+            },
+            "by_name": {"a": "2026-01-02"},
+        }
+    )
+
+    assert item.mutable == [SECOND]
+    assert item.collection == (SECOND,)
+    assert item.abstract_set == frozenset({SECOND})
+    assert item.mutable_set == {SECOND}
+    assert item.queue == collections.deque([SECOND])
+    assert item.by_name == {"a": SECOND}
+    assert item.dates == [SECOND]
+
+    item.mutable.append(SECOND)
+    item.queue = collections.deque([SECOND, SECOND])
+    item.by_name["b"] = SECOND
+    assert item.json["queue"] == ["2026-01-02", "2026-01-02"]
+    with requests_mock.Mocker() as mock:
+        mock.patch(f"{BASE}collections/1/", json={"id": 1})
+        item.save()
+        assert mock.last_request.json() == {
+            "mutable": ["2026-01-02", "2026-01-02"],
+            "queue": ["2026-01-02", "2026-01-02"],
+            "by_name": {"a": "2026-01-02", "b": "2026-01-02"},
+        }
+    schema = Collections.json_schema()["properties"]
+    assert schema["abstract_set"]["uniqueItems"] is True
+    assert schema["mutable_set"]["uniqueItems"] is True
+    assert "uniqueItems" not in schema["collection"]
+
+
+@dataclasses.dataclass
+class Node:
+    """Dataclass that holds itself."""
+
+    value: int
+    children: list[Node]
+
+
+class Link(NamedTuple):
+    """``NamedTuple`` that holds itself."""
+
+    value: int
+    rest: Link | None
+
+
+@json_object
+class Tree(StructureBase):
+    """Model with structures that refer to themselves."""
+
+    class_url = "/trees/"
+
+    id: int
+    node: Node
+    link: Link
+
+
+def test_structures_inside_themselves_have_finite_schemas() -> None:
+    """A dataclass or ``NamedTuple`` inside itself allows any value there."""
+    properties = Tree.json_schema()["properties"]
+
+    assert properties["node"]["properties"]["children"] == {
+        "type": "array",
+        "items": {"type": "object"},
+    }
+    assert properties["link"]["prefixItems"][1] == {
+        "anyOf": [{"type": "array"}, {"type": "null"}]
+    }
+    tree = Tree(
+        json={"id": 1, "node": {"value": 1, "children": []}, "link": [1, None]}
+    )
+    assert tree.node == Node(1, [])
+    assert tree.link == Link(1, None)
