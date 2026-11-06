@@ -800,6 +800,7 @@ def _printed(error: BaseException) -> list[str]:
         "https://other.example.net/v1/items/?token=SECRETQ",
         "/v1/items/\x1b[2Jforged?token=SECRETQ",
         "mailto:alice:hunter2@example.com?token=SECRETQ",
+        "http://[::1/?token=SECRETQ",
         "https://example.com:99999/?token=SECRETQ",
     ],
 )

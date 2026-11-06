@@ -922,6 +922,7 @@ class API:
         # 301, 302, or 303 even from a GET, so a request that carries one
         # follows no redirect, as a write does.
         no_follow = write or _carries_body(kwargs)
+        what = "a write" if write else "a request with a body"
         if no_follow:
             # Such a request follows no redirect, whatever the caller passed.
             kwargs["allow_redirects"] = False
@@ -950,11 +951,12 @@ class API:
         # The preparation error can quote the raw header. Raise outside its
         # handler so the header is absent from the exception chain.
         if rejected is not None:
+            if no_follow:
+                raise _redirected_write(rejected, name, what) from None
             raise _unpreparable_redirect(rejected, name) from None
         _drop_response_hooks(resp)
         _record_asked_request(resp, name)
         if no_follow and _is_unfollowed_redirect(resp.status_code):
-            what = "a write" if write else "a request with a body"
             raise _redirected_write(resp, name, what)
         return self._check_response(resp)
 
