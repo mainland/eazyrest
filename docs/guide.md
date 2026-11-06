@@ -62,7 +62,10 @@ with API("https://api.example.com/v1/") as api:
 
 Register a client with `Model.register_api(api)`. Subclasses inherit the
 nearest registration. To use a different client for one object, pass `api=` to
-its constructor.
+its constructor. The query methods `filter()`, `all()`, `get()`, `create()`,
+and `get_or_create()` also take an explicit `api=`. The collection request,
+creation request, and bulk prefetch use that client. The returned objects keep
+it for their own requests and pass it to related objects they construct.
 
 Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
@@ -119,7 +122,10 @@ For example, return `payload["item"]` for a response of the form
 
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
-on headers. Each item must be a mapping with string keys.
+on headers. Each item must be a mapping with string keys. Both hooks receive
+the client that sent the request as `api=`. Use it for additional requests,
+including requests made while iterating a generator returned by the hook.
+`cls.api` still refers to the class's registered API.
 
 A field assignment converts the value before it loads a missing record. A
 conversion error leaves the object unloaded. A valid value assigned to a field
@@ -155,6 +161,13 @@ A successful PATCH keeps the fields it sent and applies the members of the
 response over them. A response with no body, including `204 No Content`,
 confirms the sent values. Other fields keep their values until the server
 returns replacements or the object is refreshed.
+
+Pass a mapping to `filter(params=...)`, `get(params=...)`, or
+`get_or_create(params=...)` to send a query parameter whose name is also a
+method argument. A name in the mapping goes to the server even when it is
+`prefetch`, `defaults`, or `url`. A positional URL still selects the endpoint
+for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
+can accompany either mapping. Giving one name both ways raises `TypeError`.
 
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of
@@ -387,7 +400,8 @@ Override a collection, detail, merge, or bulk lookup hook with a method that
 accepts `**kwargs` so future keyword arguments can reach it. Forward them when
 calling the corresponding base hook. The class checks an override when it is
 defined, including one inherited from a mixin. The error names the owner and
-the hook. The bulk lookup hook also receives the query client as `api=`.
+the hook. The collection and bulk lookup hooks also receive the query client as
+`api=`.
 
 A model field may name the model itself, including a model declared inside a
 function. In a string annotation, other names resolve in the model's module and

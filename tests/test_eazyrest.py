@@ -460,6 +460,68 @@ def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
     assert [u.pk for u in Wrapped.all()] == [2]
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_class_api_is_the_registered_api_inside_a_hook(
+    requests_mock: Any, explicit: bool
+) -> None:
+    """Both collection hooks receive the selected client."""
+    registered = API(ROOT)
+    selected = API("https://tenant.example.com/") if explicit else registered
+    seen: list[tuple[str, API, API]] = []
+
+    class Probe(User):
+        @classmethod
+        def collection_items_from_response(
+            cls, resp: requests.Response, *, api: API, **kwargs: Any
+        ) -> Iterable[Any]:
+            seen.append(("response", cls.api, api))
+            return super().collection_items_from_response(
+                resp, api=api, **kwargs
+            )
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: API, **kwargs: Any
+        ) -> Iterable[Any]:
+            seen.append(("items", cls.api, api))
+            return super().collection_items(payload, api=api, **kwargs)
+
+    Probe.register_api(registered)
+    url = "https://tenant.example.com/users/" if explicit else URL
+    requests_mock.get(url, json=[{"id": 1}])
+    objects = Probe.filter(api=selected) if explicit else Probe.filter()
+    assert [obj.pk for obj in objects] == [1]
+    assert seen == [
+        ("response", registered, selected),
+        ("items", registered, selected),
+    ]
+
+
+def test_class_api_is_the_registered_api_in_a_lazy_hook(
+    requests_mock: Any,
+) -> None:
+    """A generator can use the query's client after the hook returns."""
+    registered = API(ROOT)
+    selected = API("https://tenant.example.com/")
+    seen: list[tuple[API, API]] = []
+
+    class Probe(User):
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: API, **kwargs: Any
+        ) -> Iterable[Any]:
+            for item in payload:
+                seen.append((cls.api, api))
+                yield item
+
+    Probe.register_api(registered)
+    requests_mock.get("https://tenant.example.com/users/", json=[{"id": 1}])
+    objects = Probe.filter(api=selected)
+    assert not seen
+    assert [obj.pk for obj in objects] == [1]
+    assert seen == [(registered, selected)]
+
+
 def test_an_item_after_a_good_one_is_refused_at_its_own_position(
     requests_mock: Any,
 ) -> None:
@@ -1960,11 +2022,8 @@ def test_decorating_refuses_hook_overrides_without_kwargs(hook: str) -> None:
 
     setattr(Base, hook, classmethod(override))
 
-    takes = (
-        r"api= and \*\*kwargs" if hook == "bulk_get_by_pks" else r"\*\*kwargs"
-    )
     with pytest.raises(
-        TypeError, match=rf"Base\.{hook}\(\) must accept {takes}"
+        TypeError, match=rf"Base\.{hook}\(\) must accept api= and \*\*kwargs"
     ):
 
         @json_object
@@ -2277,3 +2336,91 @@ def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
         _ = broken.value
     assert type(error.value.__cause__) is TypeError
     assert broken.id == 1
+
+
+def test_queries_use_the_api_passed_to_them(requests_mock: Any) -> None:
+    """A query sends its requests and the returned objects' requests there."""
+    service = API("https://selected.example/")
+    requests_mock.get(
+        service.resolve_url("/tasks/"), json=[{"id": 1, "userId": 2}]
+    )
+    detail = requests_mock.get(
+        service.resolve_url("/users/2/"), json={"id": 2, "name": "Ada"}
+    )
+    tasks = [
+        *Task.filter(api=service),
+        *Task.all(api=service),
+        Task.get(api=service),
+    ]
+    assert all(task.api is service for task in tasks)
+    assert tasks[0].owner.name == "Ada"
+    assert detail.call_count == 1
+
+
+def test_creation_uses_the_api_passed_to_it(requests_mock: Any) -> None:
+    """The lookup and conditional POST use the same explicit client."""
+    service = API("https://selected.example/")
+    collection = service.resolve_url("/users/")
+    requests_mock.get(
+        collection, [{"json": []}, {"json": [{"id": 1, "name": "Ada"}]}]
+    )
+    made = requests_mock.post(collection, json={"id": 1})
+    direct = User.create(api=service, name="Ada")
+    created, is_new = User.get_or_create(api=service, name="Ada")
+    found, is_new_again = User.get_or_create(api=service, name="Ada")
+    assert is_new
+    assert not is_new_again
+    assert direct.api is created.api is found.api is service
+    assert made.call_count == 2
+    assert made.last_request.json() == {"name": "Ada"}
+
+
+def test_params_sends_reserved_names(requests_mock: Any) -> None:
+    """A wire parameter can have the same name as a query argument."""
+    User.register_api(API(ROOT))
+    lookup = requests_mock.get(URL, json=[])
+    names = {"api": "catalog", "prefetch": "one", "url": "u", "defaults": "d"}
+    assert list(User.filter(params=names, name="Ada")) == []
+    assert lookup.last_request.qs == {
+        k: [v.lower()] for k, v in {**names, "name": "Ada"}.items()
+    }
+    assert names["url"] == "u"
+
+
+def test_params_are_encoded_as_keyword_arguments(requests_mock: Any) -> None:
+    """The two forms send the same values to the server."""
+    User.register_api(API(ROOT))
+    lookup = requests_mock.get(URL, json=[{"id": 1}])
+    assert User.get(params={"id": 1}).pk == User.get(id=1).pk
+    assert [request.qs for request in lookup.request_history] == [
+        {"id": ["1"]}
+    ] * 2
+
+
+def test_name_given_both_ways_raises(requests_mock: Any) -> None:
+    """A duplicate argument fails before the request."""
+    User.register_api(API(ROOT))
+    with pytest.raises(TypeError, match="Query parameter id is given both"):
+        User.filter(params={"id": 1}, id=2)
+    with pytest.raises(TypeError, match="Field id is given both"):
+        User.create(fields={"id": 1}, id=2)
+    assert requests_mock.call_count == 0
+
+
+def test_get_or_create_sends_reserved_names(requests_mock: Any) -> None:
+    """Defaults and lookup fields keep their wire names during creation."""
+    User.register_api(API(ROOT))
+    lookup = requests_mock.get(URL, json=[])
+    made = requests_mock.post(URL, json={"id": 1})
+    names = {"params": "p", "prefetch": "q"}
+    obj, created = User.get_or_create(
+        params=names, defaults={"api": "catalog", "fields": "f"}
+    )
+    assert created
+    assert obj.pk == 1
+    assert lookup.last_request.qs == {"params": ["p"], "prefetch": ["q"]}
+    assert made.last_request.json() == {
+        **names,
+        "api": "catalog",
+        "fields": "f",
+    }
