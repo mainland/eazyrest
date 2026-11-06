@@ -21,6 +21,7 @@ from requests_mock import ANY
 
 from eazyrest import API, APIError, NotFound
 from eazyrest._errors import _response_json
+from eazyrest.api import _check_final_response
 
 PASSWORD = "PWSENT"
 USER = "USERMARK"
@@ -273,6 +274,24 @@ def _caller_failure_after_redirect(mock: Any) -> object:
     return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
 
 
+def _caller_final_redirect(mock: Any) -> object:
+    """Accept a final response that is a redirect.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(
+        ANY,
+        status_code=302,
+        headers={"Location": _url("h.test", "SERVERPATH", header=True)},
+    )
+    resp = _api().get(_url("h.test", "CALLERPATH"), allow_redirects=False)
+    return _caught(lambda: _check_final_response(resp, "nothing was read"))
+
+
 CALLER_CASES = {
     "caller-server-error": Case(
         _caller_status(500), shows=("CALLERPATH", "?..."), hides=(HOST,)
@@ -293,6 +312,11 @@ CALLER_CASES = {
     ),
     "caller-failure-after-redirect": Case(
         _caller_failure_after_redirect,
+        shows=("CALLERPATH",),
+        hides=("SERVERPATH",),
+    ),
+    "caller-final-redirect": Case(
+        _caller_final_redirect,
         shows=("CALLERPATH",),
         hides=("SERVERPATH",),
     ),

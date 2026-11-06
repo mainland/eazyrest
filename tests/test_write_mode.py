@@ -300,3 +300,32 @@ def test_redirected_save_keeps_pending_updates(
         # A failed eager write leaves the field as the server has it.
         assert todo.title == "old"
         assert todo._pending_updates == {}
+
+
+def test_query_with_unfollowed_redirect_raises(requests_mock: Any) -> None:
+    """``allow_redirects=False`` with a redirect leaves no collection."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        status_code=302,
+        headers={"Location": "/v1/elsewhere/"},
+    )
+
+    with pytest.raises(RedirectError, match="status 302"):
+        Todo.filter(request_options={"allow_redirects": False})
+
+
+@pytest.mark.parametrize("status", [300, 304])
+def test_filter_refuses_a_collection_redirect(
+    requests_mock: Any, status: int
+) -> None:
+    """A collection answered with an unfollowed redirect has no items.
+
+    Args:
+        status: Redirect status that requests does not follow.
+    """
+    requests_mock.get(
+        "https://example.com/v1/todos/", status_code=status, json=[{"id": 1}]
+    )
+
+    with pytest.raises(RedirectError, match=f"status {status}"):
+        Todo.filter()

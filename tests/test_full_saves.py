@@ -293,3 +293,17 @@ def test_multipart_write_answered_with_a_redirect_is_sent_once(
     (sent,) = requests_mock.request_history
     assert b"HELLO" in sent.body
     assert not created.called
+
+
+def test_unfollowed_redirects_allow_a_completed_write(
+    requests_mock: Any,
+) -> None:
+    """With ``allow_redirects=False``, a 2xx write is still acknowledged."""
+    patch = requests_mock.patch(DOC_URL, status_code=204)
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+
+    doc.save(request_options={"allow_redirects": False})
+
+    assert patch.last_request.json() == {"title": "new"}
+    assert doc._pending_updates == {}

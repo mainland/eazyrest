@@ -16,7 +16,13 @@ from typing import Any, Self
 import requests
 from requests.structures import CaseInsensitiveDict
 
-from ._errors import RedirectError, _api_error, _is_failure
+from ._errors import (
+    RedirectError,
+    _api_error,
+    _is_failure,
+    _is_unfollowed_redirect,
+    _response_name,
+)
 from ._urls import (
     Source,
     _base_origins,
@@ -312,6 +318,37 @@ def _merge_request_options(
             for event in {*base["hooks"], *override["hooks"]}
         }
     return merged
+
+
+def _check_final_response(
+    resp: requests.Response, consequence: str
+) -> requests.Response:
+    """Refuse a final response that is a redirect.
+
+    A request that expects a result, such as a model write or a query, has
+    none when it ends with a redirect that was not followed, as with
+    ``allow_redirects=False``.
+
+    Args:
+        resp: Response that the API accepted.
+        consequence: What the redirect means for the caller, ending the
+            message, such as "the model write was not confirmed".
+
+    Returns:
+        ``resp``, when its status is not a redirect.
+
+    Raises:
+        RedirectError: If the response has a 3xx status. The response is
+            closed first.
+    """
+    if _is_unfollowed_redirect(resp.status_code):
+        resp.close()
+        raise RedirectError(
+            f"{_response_name(resp)} returned status {resp.status_code}, so "
+            f"{consequence}",
+            response=resp,
+        )
+    return resp
 
 
 def _carries_body(kwargs: dict[str, Any]) -> bool:
@@ -718,7 +755,7 @@ class API:
         _drop_response_hooks(resp)
         for hop in (*resp.history, resp):
             hop._asked_name = name  # type: ignore[attr-defined]
-        if no_follow and 300 <= resp.status_code < 400:
+        if no_follow and _is_unfollowed_redirect(resp.status_code):
             what = "a write" if write else "a request with a body"
             raise _redirected_write(resp, name, what)
         return self._check_response(resp)
