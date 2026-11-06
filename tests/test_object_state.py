@@ -1,0 +1,800 @@
+"""Stateful property tests of an object's local state against a server.
+
+A rule-based state machine applies random sequences of assignments, in-place
+changes, saves, refreshes, pushed updates, and write-mode changes to one
+object, which it loads or creates, and changes the values that the caller
+passed to ``create()``. A fake server records every write, and a model of the
+server, of the object's stored JSON, and of the values that reads return
+predicts the outcome of each step. A detail load keeps an edited related
+object when its stored representation stays the same.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime
+import json
+import re
+from collections.abc import Callable
+from typing import Any, ClassVar
+
+import hypothesis.strategies as st
+import pytest
+import requests_mock
+from hypothesis import HealthCheck, settings
+from hypothesis.stateful import (
+    RuleBasedStateMachine,
+    initialize,
+    invariant,
+    precondition,
+    rule,
+)
+
+from eazyrest import (
+    API,
+    FieldConversionError,
+    JSONObject,
+    WriteMode,
+    json_object,
+)
+
+
+class StateBase(JSONObject):
+    """Base object for the state machine's model."""
+
+
+BASE = "https://state.example.com"
+StateBase.register_api(API(f"{BASE}/"))
+
+URL = "https://state.example.com/docs/1/"
+
+
+@json_object
+class Owner(StateBase):
+    """Related model, which the machine changes but never saves."""
+
+    class_url = "/owners/"
+
+    id: int
+    name: str
+
+
+OWNER_URL = re.compile(r"https://state\.example\.com/owners/(\d+)/$")
+
+OWNER_NAMES = {1: "one", 2: "two", 3: "three"}
+"""The name of each related object, which the server never changes."""
+
+
+@json_object
+class Doc(StateBase):
+    """Model with scalar, list, and dict fields."""
+
+    class_url = "/docs/"
+
+    id: int
+    title: str
+    count: int
+    tags: list[str]
+    meta: dict[str, int]
+    # A bare dict is not converted, so its value is passed through as it is.
+    extra: dict  # type: ignore[type-arg]
+    # Converted, so a value can fail to encode.
+    days: list[datetime.date]
+    owner: Owner
+
+
+FIELDS = ("title", "count", "tags", "meta", "extra", "days")
+"""Plain fields that the machine reads and writes."""
+
+DECLARED = (*FIELDS, "owner")
+"""Every field that the server returns, other than the key."""
+
+WORDS = st.text(alphabet="abc", max_size=3)
+OWNERS = st.integers(min_value=1, max_value=3)
+VALUES = {
+    "title": WORDS,
+    "count": st.integers(min_value=-3, max_value=3),
+    "tags": st.lists(WORDS, max_size=3),
+    "meta": st.dictionaries(WORDS, st.integers(0, 3), max_size=3),
+    "extra": st.dictionaries(
+        WORDS, st.lists(st.integers(0, 3), max_size=2), max_size=2
+    ),
+    "days": st.lists(
+        st.dates(datetime.date(2024, 1, 1), datetime.date(2024, 1, 9)).map(
+            datetime.date.isoformat
+        ),
+        max_size=2,
+    ),
+    "owner": OWNERS,
+}
+"""JSON values of each field, which the model holds."""
+
+BAD_VALUES: dict[str, Any] = {
+    "tags": 5,
+    "days": [datetime.datetime(2024, 1, 2, 3)],  # noqa: DTZ001
+}
+"""A value of each converted collection field that cannot be encoded."""
+
+
+def python_value(field: str, value: Any) -> Any:
+    """Return the Python value whose JSON is a field's JSON value.
+
+    Args:
+        field: Name of the field.
+        value: JSON value of the field.
+
+    Returns:
+        The value, with the ISO 8601 strings of ``days`` as dates.
+    """
+    if field == "days":
+        return [datetime.date.fromisoformat(day) for day in value]
+    return copy.deepcopy(value)
+
+
+def working_json(obj: JSONObject) -> dict[str, Any] | None:
+    """Return the JSON of an object that has loaded, with its pending updates.
+
+    The object is not loaded to answer. A field that an update has queued is in
+    the working JSON, so reading it does not load the object.
+
+    Args:
+        obj: Object to read.
+
+    Returns:
+        The server's JSON with the pending updates laid over it, or ``None`` if
+        the object has not loaded.
+    """
+    if vars(obj).get("_json") is None:
+        return None
+    return obj._working_json()
+
+
+class ObjectStateMachine(RuleBasedStateMachine):
+    """Compare one object's behavior with a model of its state.
+
+    ``server`` is the model of the fake server's JSON. ``stored`` is the
+    object's JSON as the model expects it, and ``expected`` holds the values
+    that reads should return, which differ from ``stored`` for a value changed
+    in place that has not been detected yet. ``pending`` names the fields
+    assigned but not saved, and ``in_place`` the fields changed in place but
+    not detected.
+
+    A subclass can model a subclass of ``Doc`` with more fields by setting
+    the class attributes, adding rules for the new fields, and extending
+    ``python_value()``.
+    """
+
+    MODEL: ClassVar[type[Doc]] = Doc
+    """Model of the object, ``Doc`` or a decorated subclass of it."""
+
+    FIELDS: ClassVar[tuple[str, ...]] = FIELDS
+    """Fields that the server returns, other than the key and the owner."""
+
+    DECLARED: ClassVar[tuple[str, ...]] = DECLARED
+    """Every field that the server returns, other than the key."""
+
+    VALUES: ClassVar[dict[str, st.SearchStrategy[Any]]] = VALUES
+    """JSON values of each field in ``DECLARED``."""
+
+    def python_value(self, field: str, value: Any) -> Any:
+        """Return the Python value whose JSON is a field's JSON value.
+
+        Args:
+            field: Name of the field.
+            value: JSON value of the field.
+
+        Returns:
+            The value, as reading the field returns it.
+        """
+        return python_value(field, value)
+
+    def __init__(self) -> None:
+        """Start the fake server."""
+        super().__init__()
+        self.mocker = requests_mock.Mocker()
+        self.mocker.start()
+        self.mocker.get(OWNER_URL, text=self.handle_owner)
+        self.mocker.get(URL, text=self.handle_get)
+        self.mocker.patch(URL, text=self.handle_patch)
+        self.mocker.post(f"{BASE}/docs/", text=self.handle_post)
+        # A related object whose name was changed but not saved, and the name.
+        self.dirty_owner: Owner | None = None
+        self.dirty_name = ""
+        self.response_mode = "full"
+        # Messages describing requests that the server should never receive.
+        self.violations: list[str] = []
+        self.fake: dict[str, Any] = {}
+        # What the server answers to create(), "full" or "key".
+        self.create_body = "full"
+
+    def teardown(self) -> None:
+        """Stop the fake server."""
+        self.mocker.stop()
+
+    def representation(self, fields: dict[str, Any]) -> dict[str, Any]:
+        """Return fields of the server's object as the server reads them.
+
+        Args:
+            fields: Fields of the server's object, with the owner as its key.
+
+        Returns:
+            The fields, with the owner nested as DRF nests a related object.
+        """
+        result = dict(fields)
+        if "owner" in result:
+            key = result["owner"]
+            result["owner"] = {"id": key, "name": OWNER_NAMES[key]}
+        return result
+
+    def handle_owner(self, request: Any, context: Any) -> str:
+        """Return the related object for a detail GET.
+
+        Args:
+            request: Mock request for the owner's URL.
+            context: Mock response context.
+
+        Returns:
+            The owner's key and name as JSON text.
+        """
+        match = OWNER_URL.match(request.url)
+        assert match is not None
+        key = int(match.group(1))
+        return json.dumps({"id": key, "name": OWNER_NAMES[key]})
+
+    def handle_get(self, request: Any, context: Any) -> str:
+        """Return the fake server's object.
+
+        Args:
+            request: Request that the mock received, which is ignored.
+            context: Mock response context, which is left unchanged.
+
+        Returns:
+            JSON text of the fake server's object, with ``id`` 1.
+        """
+        return json.dumps({"id": 1, **self.representation(self.fake)})
+
+    def answer(self, request: Any, body: dict[str, Any], context: Any) -> str:
+        """Answer an applied write as ``response_mode`` says.
+
+        Args:
+            request: Request that the mock received.
+            body: Fields that the write set, as ``accept()`` returns them.
+            context: Mock response context. Its status code becomes 204 when
+                ``response_mode`` is ``"empty"``.
+
+        Returns:
+            The empty string when ``response_mode`` is ``"empty"``, the JSON
+            text of the request body when it is ``"partial"``, and otherwise
+            the JSON text of the whole updated object.
+        """
+        if self.response_mode == "empty":
+            context.status_code = 204
+            return ""
+        if self.response_mode == "partial":
+            return json.dumps(self.representation(body))
+        return json.dumps({"id": 1, **self.representation(self.fake)})
+
+    def handle_patch(self, request: Any, context: Any) -> str:
+        """Apply a PATCH and answer it.
+
+        Args:
+            request: Request that the mock received, whose JSON body holds the
+                changed fields.
+            context: Mock response context, which ``answer()`` sets.
+
+        Returns:
+            The response text that ``answer()`` returns.
+        """
+        body = request.json()
+        self.fake.update(body)
+        return self.answer(request, body, context)
+
+    def handle_post(self, request: Any, context: Any) -> str:
+        """Answer the creation of the server's object.
+
+        Args:
+            request: Request that the mock received, whose JSON body holds the
+                created fields.
+            context: Mock response context, whose status code becomes 201.
+
+        Returns:
+            JSON text of the whole object when ``create_body`` is ``"full"``,
+            and otherwise of its key only.
+        """
+        body = request.json()
+        assert body.pop("id") == 1
+        if body != self.fake:
+            self.violations.append(f"create() sent {request.json()}")
+        context.status_code = 201
+        if self.create_body == "full":
+            return json.dumps({"id": 1, **self.representation(self.fake)})
+        return json.dumps({"id": 1})
+
+    @initialize(
+        data=st.data(),
+        how=st.sampled_from(["load", "create-full", "create-key", "pushed"]),
+    )
+    def create_object(self, data: st.DataObject, how: str) -> None:
+        """Make an object for a server object.
+
+        Args:
+            data: Hypothesis data object that draws each field's initial value
+                and, for ``"pushed"``, the fields pushed.
+            how: ``"load"`` for an unloaded object, ``"create-full"`` or
+                ``"create-key"`` for one that ``create()`` makes, with a
+                response holding the whole object or only its key, or
+                ``"pushed"`` for an unloaded object whose JSON is a pushed
+                subset of the server's fields, so that it is partial.
+        """
+        self.fake = {
+            field: data.draw(self.VALUES[field]) for field in self.DECLARED
+        }
+        self.server: dict[str, Any] = copy.deepcopy(self.fake)
+        self.stored: dict[str, Any] = copy.deepcopy(self.fake)
+        self.expected: dict[str, Any] = copy.deepcopy(self.fake)
+        self.pending: set[str] = set()
+        self.in_place: set[str] = set()
+        self.cached: set[str] = set()
+        # Whether the cached days hold a value changed in place that cannot
+        # be encoded, so that every write fails before sending anything.
+        self.poisoned = False
+        # The values passed to create(), which the caller still holds.
+        self.caller: dict[str, Any] = {}
+        if how == "load":
+            self.obj = self.MODEL(id=1)
+            return
+        if how == "pushed":
+            self.obj = self.MODEL(id=1)
+            fields = data.draw(st.sets(st.sampled_from(self.DECLARED)))
+            pushed = self.representation(
+                {name: copy.deepcopy(self.fake[name]) for name in fields}
+            )
+            # As for a later push, a related object may be named by its key.
+            if "owner" in pushed and data.draw(st.booleans()):
+                pushed["owner"] = self.fake["owner"]
+            self.obj.update_from_json(pushed)
+            return
+
+        self.caller = copy.deepcopy(self.fake)
+        self.create_body = "full" if how == "create-full" else "key"
+        self.obj = self.MODEL.create(id=1, **self.caller)
+
+    def detect_in_place_changes(self) -> None:
+        """Model the detection of in-place changes as pending updates.
+
+        A change that leaves the value as it was, such as setting a key to
+        the value that it already has, is no change.
+        """
+        for field in self.in_place:
+            if self.expected[field] != self.stored[field]:
+                self.stored[field] = copy.deepcopy(self.expected[field])
+                self.pending.add(field)
+        self.in_place.clear()
+
+    def detect_before_load(self, field: str) -> None:
+        """Model the detection of in-place changes before a possible load.
+
+        An object loads when its JSON is unloaded, or when it is partial and
+        lacks the field that a step uses. A load queues the values changed in
+        place as pending updates before it replaces the JSON. The model does
+        not follow an object whose cached days cannot be encoded.
+
+        Args:
+            field: Name of the field that the step reads or assigns.
+        """
+        if self.poisoned:
+            return
+
+        state = working_json(self.obj)
+        partial = vars(self.obj).get("_json_is_partial", False)
+        if state is None or (partial and field not in state):
+            self.detect_in_place_changes()
+
+    def send_pending(self) -> None:
+        """Model a PATCH of every pending update."""
+        self.server.update(
+            {name: copy.deepcopy(self.stored[name]) for name in self.pending}
+        )
+
+    def assign_value(self, field: str, value: Any, unchanged: bool) -> None:
+        """Model an assignment in the current write mode.
+
+        Args:
+            field: Name of the field assigned.
+            value: JSON value of the assignment, as ``stored`` holds it.
+            unchanged: Whether the object sees no change, and so sends
+                nothing.
+        """
+        self.cached.discard(field)
+        self.in_place.discard(field)
+        self.expected[field] = copy.deepcopy(value)
+        if unchanged:
+            return
+
+        self.stored[field] = copy.deepcopy(value)
+        self.pending.add(field)
+        if self.obj.write_mode == "lazy":
+            return
+
+        # An eager assignment sends earlier changes with its own.
+        self.detect_in_place_changes()
+        self.send_pending()
+        self.pending.clear()
+
+    def refused(self, step: Callable[[], object]) -> None:
+        """Check that a step fails on the poisoned days and sends nothing.
+
+        The write includes the in-place change to days, which cannot be
+        encoded. The refusal leaves every change as it was.
+
+        Args:
+            step: Step that would send a write.
+        """
+        before = len(self.mocker.request_history)
+        with pytest.raises(FieldConversionError, match=r"Doc\.days"):
+            step()
+        assert len(self.mocker.request_history) == before
+
+    def same_assignment(self, field: str, same: bool) -> bool:
+        """Return whether an assignment leaves the object's JSON as it is.
+
+        A pending update is in the JSON but not on the server. In eager mode,
+        assigning the value that such an update holds still sends it, so the
+        assignment is unchanged only when no update to the field is pending. In
+        lazy mode, an assignment of the stored value is no change.
+
+        Args:
+            field: Name of the field assigned.
+            same: Whether the assigned value equals the stored one.
+
+        Returns:
+            Whether the object sees no change, and so sends nothing.
+        """
+        return same and not (
+            self.obj.write_mode == "eager" and field in self.pending
+        )
+
+    def sends(self, unchanged: bool = False) -> bool:
+        """Return whether an assignment sends a write at once.
+
+        Args:
+            unchanged: Whether the assignment leaves the object's JSON as it
+                is, so that it sends nothing.
+
+        Returns:
+            Whether the object is in eager mode and the assignment changes it.
+        """
+        return self.obj.write_mode == "eager" and not unchanged
+
+    @rule(field=st.sampled_from(FIELDS))
+    def read(self, field: str) -> None:
+        """A read returns the expected value.
+
+        Args:
+            field: Name of the field to read.
+        """
+        self.detect_before_load(field)
+        value = getattr(self.obj, field)
+        if not (field == "days" and self.poisoned):
+            assert value == self.python_value(field, self.expected[field])
+        self.cached.add(field)
+
+    @rule()
+    def read_owner(self) -> None:
+        """A related object read nested has the expected key."""
+        self.detect_before_load("owner")
+        assert self.obj.owner.pk == self.expected["owner"]
+
+    @rule(name=WORDS)
+    def modify_owner(self, name: str) -> None:
+        """Change the related object's name without saving it.
+
+        Args:
+            name: New name of the related object.
+        """
+        self.detect_before_load("owner")
+        owner = self.obj.owner
+        owner.set_write_mode("lazy")
+        owner.name = name
+        self.dirty_owner = owner
+        self.dirty_name = name
+
+    @precondition(
+        lambda self: (
+            not self.poisoned
+            and vars(self.obj).get("_json_is_partial", False)
+            and any(
+                field not in (working_json(self.obj) or {})
+                for field in self.FIELDS
+            )
+        )
+    )
+    @rule(name=st.none() | WORDS)
+    def load_through_partial_read(self, name: str | None) -> None:
+        """A load keeps a related object whose JSON it does not change.
+
+        Reading a field that a partial object lacks loads the object. A
+        related object read before the load is kept, with any change made to
+        it, exactly when the load leaves the related object's JSON as it was.
+
+        Args:
+            name: New name to give the related object before the load, or
+                ``None`` to leave it unchanged.
+        """
+        state = working_json(self.obj)
+        assert state is not None
+        field = next(field for field in self.FIELDS if field not in state)
+        owner = None
+        if "owner" in state:
+            owner = self.obj.owner
+            if name is not None:
+                self.modify_owner(name)
+        owner_json = copy.deepcopy(state.get("owner"))
+
+        self.read(field)
+
+        if owner is None:
+            return
+        kept = self.obj._field_cache.get("owner") is owner
+        after = working_json(self.obj)
+        assert after is not None
+        assert kept == (after.get("owner") == owner_json)
+
+    @invariant()
+    def dirty_owner_keeps_its_change(self) -> None:
+        """A changed related object that the object holds keeps its change."""
+        owner = self.dirty_owner
+        if owner is None:
+            return
+        held = self.obj._field_cache.get("owner") is owner
+        if held:
+            assert owner._pending_updates == {"name": self.dirty_name}
+
+    @rule(data=st.data(), field=st.sampled_from(FIELDS))
+    def assign(self, data: st.DataObject, field: str) -> None:
+        """Assign a field in the current write mode.
+
+        Args:
+            data: Hypothesis data object that draws the new value.
+            field: Name of the field to assign.
+        """
+        value = data.draw(self.VALUES[field])
+        self.detect_before_load(field)
+        unchanged = self.same_assignment(field, value == self.stored[field])
+        if self.poisoned and field != "days" and self.sends(unchanged):
+            self.refused(
+                lambda: setattr(
+                    self.obj, field, self.python_value(field, value)
+                )
+            )
+            return
+
+        setattr(self.obj, field, self.python_value(field, value))
+        self.assign_value(field, value, unchanged)
+        # The assigned value replaces the one changed in place.
+        if field == "days":
+            self.poisoned = False
+
+    @precondition(lambda self: "tags" in self.cached)
+    @rule(word=WORDS)
+    def append_tag(self, word: str) -> None:
+        """Change a cached list in place.
+
+        Args:
+            word: Tag to append to the object's ``tags`` list.
+        """
+        self.obj.tags.append(word)
+        self.expected["tags"].append(word)
+        self.in_place.add("tags")
+
+    @precondition(lambda self: "meta" in self.cached)
+    @rule(key=WORDS, value=st.integers(0, 3))
+    def set_meta(self, key: str, value: int) -> None:
+        """Change a cached dict in place.
+
+        Args:
+            key: Key to set in the object's ``meta`` dict.
+            value: Value to store under ``key``.
+        """
+        self.obj.meta[key] = value
+        self.expected["meta"][key] = value
+        self.in_place.add("meta")
+
+    @precondition(lambda self: bool(self.caller))
+    @rule(word=WORDS, key=WORDS)
+    def change_caller_values(self, word: str, key: str) -> None:
+        """Changing the values passed to ``create()`` changes nothing else.
+
+        Args:
+            word: Tag to append to the caller's ``tags`` list.
+            key: Key to set in the caller's ``meta`` and ``extra`` dicts.
+        """
+        self.caller["tags"].append(word)
+        self.caller["meta"][key] = 99
+        self.caller["extra"][key] = [99]
+        for items in self.caller["extra"].values():
+            items.append(98)
+
+    @rule(field=st.sampled_from(sorted(BAD_VALUES)))
+    def assign_bad(self, field: str) -> None:
+        """Assigning a value that cannot be encoded changes nothing.
+
+        The assignment checks the value before any load or write.
+
+        Args:
+            field: Name of the converted collection field to assign.
+        """
+        before = len(self.mocker.request_history)
+        state = copy.deepcopy(self.obj._json)
+        pending = copy.deepcopy(self.obj._pending_updates)
+        cached = dict(self.obj._field_cache)
+        with pytest.raises(FieldConversionError, match=rf"Doc\.{field}"):
+            setattr(self.obj, field, BAD_VALUES[field])
+
+        assert len(self.mocker.request_history) == before
+        assert self.obj._json == state
+        assert self.obj._pending_updates == pending
+        assert self.obj._field_cache.keys() == cached.keys()
+        assert all(
+            self.obj._field_cache[name] is value
+            for name, value in cached.items()
+        )
+
+    @precondition(
+        lambda self: (
+            "days" in self.cached
+            and not self.poisoned
+            and not vars(self.obj).get("_json_is_partial", False)
+        )
+    )
+    @rule()
+    def poison_days(self) -> None:
+        """Change the cached days in place to a value that cannot be encoded.
+
+        A datetime is a date, so the list accepts it, but a date field cannot
+        write it. Only a complete object is poisoned, so that no read loads
+        it, because a load detects the change too.
+        """
+        self.obj.days.append(datetime.datetime(2024, 1, 2, 3))  # noqa: DTZ001
+        self.poisoned = True
+
+    @rule()
+    def save(self) -> None:
+        """Save sends every change, including those made in place."""
+        if self.poisoned:
+            self.refused(self.obj.save)
+            return
+
+        self.obj.save()
+        self.detect_in_place_changes()
+        self.send_pending()
+        self.pending.clear()
+
+    @rule()
+    def refresh(self) -> None:
+        """Refresh discards every unsaved change, encodable or not."""
+        self.obj.refresh()
+        self.stored = copy.deepcopy(self.server)
+        self.expected = copy.deepcopy(self.server)
+        self.pending.clear()
+        self.in_place.clear()
+        self.cached.clear()
+        self.poisoned = False
+
+    @rule(data=st.data(), field=st.sampled_from(DECLARED))
+    def push(self, data: st.DataObject, field: str) -> None:
+        """A pushed server update overrides local changes to its field.
+
+        A push may name the related object by its key, which a later load
+        replaces with the nested object, as a server's messages may differ
+        from its responses.
+
+        Args:
+            data: Hypothesis data object that draws the server's new value
+                and whether a related object is pushed as its key.
+            field: Name of the field that the server updates.
+        """
+        value = data.draw(self.VALUES[field])
+        self.fake[field] = copy.deepcopy(value)
+        self.server[field] = copy.deepcopy(value)
+        pushed = self.representation({field: copy.deepcopy(value)})
+        if field == "owner" and data.draw(st.booleans()):
+            pushed["owner"] = value
+        self.obj.update_from_json(pushed)
+        self.stored[field] = copy.deepcopy(value)
+        self.expected[field] = copy.deepcopy(value)
+        self.pending.discard(field)
+        self.in_place.discard(field)
+        self.cached.discard(field)
+        # The pushed value replaces the one changed in place.
+        if field == "days":
+            self.poisoned = False
+
+    @rule(mode=st.sampled_from(["lazy", "eager"]))
+    def set_write_mode(self, mode: WriteMode) -> None:
+        """Switching modes sends nothing by itself.
+
+        Args:
+            mode: Write mode to switch the object to, ``"lazy"`` or
+                ``"eager"``.
+        """
+        self.obj.set_write_mode(mode)
+
+    @rule(mode=st.sampled_from(["full", "partial", "empty"]))
+    def set_response_mode(self, mode: str) -> None:
+        """Change how the server answers a PATCH.
+
+        Args:
+            mode: How the server answers, ``"full"`` with the whole object,
+                ``"partial"`` with the changed fields, or ``"empty"`` with no
+                content.
+        """
+        self.response_mode = mode
+
+    @invariant()
+    def server_matches_model(self) -> None:
+        """The fake server holds what the model says it holds."""
+        assert not self.violations
+        if hasattr(self, "server"):
+            assert self.fake == self.server
+
+    @invariant()
+    def json_matches_model(self) -> None:
+        """Known fields agree with the model of stored and pending JSON."""
+        if not hasattr(self, "obj"):
+            return
+        state = working_json(self.obj)
+        if state is None:
+            return
+        for field in self.FIELDS:
+            if field in state:
+                assert state[field] == self.stored[field]
+
+
+class FixedData:
+    """Stand-in for a Hypothesis data object that draws given values."""
+
+    def __init__(self, *values: Any) -> None:
+        """Hold the values to draw, in order.
+
+        Args:
+            *values: The value of each draw.
+        """
+        self.values = list(values)
+
+    def draw(self, strategy: st.SearchStrategy[Any]) -> Any:
+        """Return the next value, whatever the strategy.
+
+        Args:
+            strategy: Strategy that a data object would draw from.
+
+        Returns:
+            The next given value.
+        """
+        return self.values.pop(0)
+
+
+def test_invalid_assignment_keeps_an_in_place_change_unqueued() -> None:
+    """A refused assignment to a missing field leaves a partial cache alone."""
+    machine = ObjectStateMachine()
+    try:
+        machine.create_object(
+            FixedData("", 0, [], {}, {}, [], 1, {"meta"}),
+            how="pushed",
+        )
+        machine.read("meta")
+        machine.set_meta("", 0)
+        machine.assign_bad("days")
+        machine.json_matches_model()
+        machine.read("meta")
+    finally:
+        machine.teardown()
+
+
+ObjectStateMachine.TestCase.settings = settings(
+    max_examples=200,
+    stateful_step_count=30,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+test_object_state = ObjectStateMachine.TestCase
