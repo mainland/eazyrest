@@ -636,6 +636,15 @@ def each_batch_reads_only_its_own_parents(world: World) -> None:
         PPost.prefetch_batch_size = saved
 
 
+SCHEMA = "keys-in-the-json-schema"
+
+
+@row(SCHEMA)
+def the_write_schema_requires_nothing(world: World) -> None:
+    for model in (User, Tag, Post):
+        assert "required" not in model.json_schema("write")
+
+
 SUBCLASS = "a-plain-field-given-a-subclasss-value"
 
 

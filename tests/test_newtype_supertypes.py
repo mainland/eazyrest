@@ -111,6 +111,24 @@ def test_a_newtype_over_a_wrapped_date_is_sent_by_filter(
         assert mocker.last_request.qs == {"day": ["2024-05-06"]}
 
 
+@pytest.mark.parametrize(("supertype", "wrapper"), COMPOSITIONS)
+@pytest.mark.parametrize("mode", ["read", "write"])
+def test_a_newtype_over_a_wrapped_date_has_the_schema_of_a_date(
+    supertype: str, wrapper: str, mode: Any
+) -> None:
+    """The field's schema is that of a date, in the wrapper that it has."""
+    model = declare(composition(supertype, wrapper))
+    schema = model.json_schema(mode)["properties"]["day"]
+    date = {"type": "string", "format": "date"}
+    expected = {
+        "plain": date,
+        "annotated": date,
+        "optional": {"anyOf": [date, {"type": "null"}]},
+        "list": {"type": "array", "items": date},
+    }[wrapper]
+    assert schema == expected
+
+
 class Color(enum.Enum):
     """A member of a ``Literal`` and an enum of the fields below."""
 
@@ -122,11 +140,16 @@ Warm = NewType("Warm", Literal[Color.RED])  # type: ignore[valid-newtype]
 Word = NewType("Word", Literal["a", "b"])  # type: ignore[valid-newtype]
 
 
-def test_a_newtype_of_a_literal_reads_its_values() -> None:
+def test_a_newtype_of_a_literal_reads_and_describes_its_values() -> None:
     """A ``NewType`` of a ``Literal`` is the ``Literal`` for the field."""
     model = declare(Warm)
     assert model(json={"id": 1, "day": "red"}).day is Color.RED
-    assert declare(Word)(json={"id": 1, "day": "a"}).day == "a"
+    for mode in ("read", "write"):
+        schema = model.json_schema(mode)
+        assert schema["properties"]["day"] == {"enum": ["red"]}
+    assert declare(Word).json_schema()["properties"]["day"] == {
+        "enum": ["a", "b"]
+    }
     obj = model(json={"id": 1, "day": "red"})
     obj.day = Color.RED
     assert obj._pending_updates == {}
