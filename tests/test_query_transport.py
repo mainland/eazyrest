@@ -303,6 +303,9 @@ def _note() -> Note:
 
 
 WRITES: dict[str, Call] = {
+    "write_options": lambda options: (
+        _note().write_options(**options).__enter__()
+    ),
     "save": lambda options: _changed().save(request_options=options),
     "delete": lambda options: _note().delete(request_options=options),
     "create": lambda options: Note.create(id=2, request_options=options),
@@ -443,3 +446,102 @@ def test_model_write_requires_confirmation(
     assert error.value.response.status_code == status
     assert note._pending_updates == {"text": "b"}
     assert requests_mock.call_count == 1
+
+
+def test_write_options_reach_eager_assignments(requests_mock: Any) -> None:
+    """Each eager ``PATCH`` in the block sends the block's options."""
+    patch = requests_mock.patch(BASE + "notes/1/", status_code=204)
+    todo = Note(json={"id": 1, "text": "a"}, write_mode="eager")
+
+    with todo.write_options(headers={"If-Match": '"v1"'}) as same:
+        assert same is todo
+        todo.text = "b"
+
+    assert patch.last_request.headers["If-Match"] == '"v1"'
+
+    todo.text = "c"
+
+    assert "If-Match" not in patch.last_request.headers
+
+
+def test_write_options_reach_save_and_delete_but_not_loads(
+    requests_mock: Any,
+) -> None:
+    """A lazy object sends the block's options with ``save()``, ``delete()``.
+
+    Loading the object inside the block does not send them.
+    """
+    get = requests_mock.get(BASE + "notes/1/", json={"id": 1, "text": "a"})
+    patch = requests_mock.patch(BASE + "notes/1/", status_code=204)
+    delete = requests_mock.delete(BASE + "notes/1/", status_code=204)
+    todo = Note(id=1)
+
+    with todo.write_options(headers={"If-Match": '"v1"'}):
+        todo.text = "b"
+        assert not patch.called
+        todo.save()
+        todo.delete()
+
+    assert "If-Match" not in get.last_request.headers
+    assert patch.last_request.headers["If-Match"] == '"v1"'
+    assert delete.last_request.headers["If-Match"] == '"v1"'
+
+
+def test_write_options_nest_and_yield_to_request_options(
+    requests_mock: Any,
+) -> None:
+    """Inner blocks and a call's ``request_options`` merge over outer ones."""
+    patch = requests_mock.patch(BASE + "notes/1/", status_code=204)
+    todo = Note(json={"id": 1, "text": "a"})
+
+    with todo.write_options(headers={"X-Outer": "o", "X-Shared": "outer"}):
+        with todo.write_options(headers={"X-Shared": "inner"}, timeout=7):
+            todo.text = "b"
+            todo.save(request_options={"headers": {"X-Call": "c"}})
+            inner = patch.last_request
+        todo.text = "c"
+        todo.save()
+        outer = patch.last_request
+
+    assert inner.headers["X-Outer"] == "o"
+    assert inner.headers["X-Shared"] == "inner"
+    assert inner.headers["X-Call"] == "c"
+    assert inner.timeout == 7
+    assert outer.headers["X-Shared"] == "outer"
+    assert outer.timeout != 7
+    assert dict(todo._write_options) == {}
+
+
+def test_write_options_are_restored_when_the_block_raises() -> None:
+    """The block's options end with the block, even when it raises."""
+    todo = Note(json={"id": 1, "text": "a"})
+
+    with pytest.raises(RuntimeError), todo.write_options(timeout=1):
+        raise RuntimeError
+
+    assert dict(todo._write_options) == {}
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"json": {}}, "cannot set json"),
+        ({"stream": True}, "stream"),
+        ({"method": "PUT"}, "cannot set method"),
+    ],
+)
+def test_write_options_reject_invalid_options(
+    options: dict[str, Any], match: str
+) -> None:
+    """Options that a write cannot send raise at the ``with`` statement.
+
+    Args:
+        options: Options that a write rejects.
+        match: Pattern that the ``TypeError`` message should match.
+    """
+    todo = Note(json={"id": 1, "text": "a"})
+
+    with pytest.raises(TypeError, match=match), todo.write_options(**options):
+        pass
+
+    assert dict(todo._write_options) == {}

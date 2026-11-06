@@ -10,6 +10,8 @@ client for subsequent requests. Collection hooks receive that client as `api=`.
 Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
+- `with obj.write_options(headers=h):` applies the headers to eager
+  assignments, saves, and deletes of that object until the block ends.
 - `save()` and `delete()` accept transport options in `request_options=`.
   Replace `obj.delete(headers=h)` with
   `obj.delete(request_options={"headers": h})`.
