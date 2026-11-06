@@ -85,6 +85,11 @@ class User(JSONObject):
     resource_url: str
 ```
 
+A minor release of eazyrest may add attributes to `JSONObject`, such as methods
+and hooks. A model with a field of the same name then raises `ValueError` when
+it is decorated, and `field_map=` keeps the field under another attribute name,
+as above.
+
 Use `write_map=` for a field that the API returns under one key and accepts
 under another, such as a related object returned nested under `user` and
 written as its primary key under `user_id`. Reads and the object's JSON use the
@@ -701,7 +706,12 @@ def object_json(cls, payload, **kwargs):
     return payload["result"]
 ```
 
-Each item must be a mapping with string keys.
+Each item that `collection_items()`, `collection_items_from_response()`, or
+`collection_page()` gives must be a JSON object whose names are all strings. An
+item that is not raises `ResponseShapeError` when the item is read, before any
+object is built from it. A hook that returns a string, bytes, a `bytearray`, a
+`memoryview`, or a mapping, which are iterable and hold no items, raises
+`TypeError` naming the hook.
 
 `max_items` counts the items that `filter()` yields, whatever hook gave them. A
 result with a size, such as a list, that holds more items than `max_items`
@@ -711,6 +721,41 @@ reads are counted whole, so a page that would pass the limit raises before any
 of its items is yielded. `max_pages` counts only the pages that eazyrest
 requests. A `collection_items()` that requests more pages through `api` is not
 bounded by it.
+
+### Pages
+
+`filter()` iterates every page of a collection. To show one page at a time
+instead, as a paginated view does, call `get_page()`, which takes the same
+arguments as `filter()`, and `url=`, and returns a `Page` of objects. Its
+`count` is the size of the whole collection, if the page reports it as an
+integer that is not negative, and `next_url` and `previous_url` are the URLs of
+the pages around it. `next_page()` and `previous_page()` request those pages
+with the same API, request options, and prefetch, and return `None` at either
+end:
+
+```python
+page = Todo.get_page(completed=False)
+for todo in page:
+    print(todo.title)
+print(page.count, page.next_url)
+older = page.next_page()
+```
+
+`len(page)` is the number of items on the page, so a page without items is
+false, even when its `next_url` names another page. Loop over pages with
+`while page is not None:`, not `while page:`, which would stop at such a page.
+
+`get_page(url=...)` fetches a page by a URL saved from `next_url` or
+`previous_url`. The URL must have the origin of the API's base URL, and it
+cannot be combined with query parameters, because a page's URL holds its query.
+
+Links are checked as `follow_next_links()` checks them. A link to another
+origin raises `PaginationError`. A link back to a page already read in the same
+direction raises `PaginationError`, and reading more than `max_pages` pages in
+one direction raises `LimitExceeded`, while going forward and back again is
+allowed. A page with more items than `max_items` raises `LimitExceeded`. A page
+that a hook builds itself with `Page(...)` holds its items, but cannot read
+other pages.
 
 ## Write modes
 
