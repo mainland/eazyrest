@@ -253,6 +253,29 @@ def test_package_reports_its_version() -> None:
     assert eazyrest.__version__ == importlib.metadata.version("eazyrest")
 
 
+def test_scoped_client_sends_its_options_with_every_request(
+    requests_mock: Any,
+) -> None:
+    """A request-scoped view adds its options, and a call's own options win."""
+    api = API("https://example.com/v1/")
+    get = requests_mock.get("https://example.com/v1/items/", json=[])
+    scoped = api._scoped(
+        {"headers": {"X-Tenant": "a", "Accept": "text/plain"}, "timeout": 3}
+    )
+
+    scoped.get("/items/", headers={"accept": "application/json"})
+
+    headers = get.last_request.headers
+    assert headers["X-Tenant"] == "a"
+    assert headers["Accept"] == "application/json"
+    assert get.last_request.timeout == 3
+
+    api.get("/items/")
+
+    assert "X-Tenant" not in get.last_request.headers
+    assert get.last_request.timeout == api.timeout
+
+
 def test_scoped_client_shares_its_session() -> None:
     """The view shares the session and leaves the API's options alone."""
     api = API("https://example.com/v1/")
@@ -263,6 +286,22 @@ def test_scoped_client_shares_its_session() -> None:
     assert api._scoped({})._scoped({"timeout": 1})._request_options == {
         "timeout": 1
     }
+
+
+def test_nested_scopes_merge_their_options_over_one_api(
+    requests_mock: Any,
+) -> None:
+    """A view of a view sends both option sets through the one API."""
+    api = API("https://example.com/v1/")
+    get = requests_mock.get("https://example.com/v1/items/", json=[])
+    outer = api._scoped({"headers": {"X-A": "1", "X-B": "1"}, "timeout": 3})
+
+    outer._scoped({"headers": {"X-B": "2"}}).get("/items/")
+
+    headers = get.last_request.headers
+    assert (headers["X-A"], headers["X-B"]) == ("1", "2")
+    assert get.last_request.timeout == 3
+    assert outer._scoped({"timeout": 9})._api is api
 
 
 def test_scoped_view_sends_every_request_through_the_apis_methods(

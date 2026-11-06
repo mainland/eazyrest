@@ -10,7 +10,68 @@ import pytest
 from eazyrest import API
 from eazyrest.api import _merge_request_options
 
+BASE = "https://option-merge.example/v1/"
+URL = BASE + "notes/1/"
+api = API(BASE)
+
+
 Merge = Callable[[Any, dict[str, Any], dict[str, Any]], Any]
+
+
+def _request_over_view(
+    requests_mock: Any, base: dict[str, Any], top: dict[str, Any]
+) -> Any:
+    """Send a request with ``top`` through a view with ``base``."""
+    mocked = requests_mock.get(URL, json={})
+    api._scoped(base).get(URL, **top)
+    return mocked.last_request
+
+
+def _view_of_a_view(
+    requests_mock: Any, base: dict[str, Any], top: dict[str, Any]
+) -> Any:
+    """Send a request through a view of a view, with ``top`` on the inner."""
+    mocked = requests_mock.get(URL, json={})
+    api._scoped(base)._scoped(top).get(URL)
+    return mocked.last_request
+
+
+MERGES: dict[str, Merge] = {
+    "a request over a view": _request_over_view,
+    "a view of a view": _view_of_a_view,
+}
+
+
+def _noop(resp: Any, **kwargs: Any) -> None:
+    """Response hook that does nothing."""
+
+
+# An option and a value under it, so that None over the value can be seen to
+# leave the request as it was.
+ABSENT_OPTIONS: dict[str, dict[str, Any]] = {
+    "headers": {"headers": {"X-Base": "b"}},
+    "hooks": {"hooks": {"response": [_noop]}},
+    "auth": {"auth": ("user", "dummy")},
+    "cookies": {"cookies": {"base": "b"}},
+    "timeout": {"timeout": 5},
+}
+
+
+@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
+@pytest.mark.parametrize("option", ABSENT_OPTIONS)
+def test_none_for_any_option_leaves_the_options_under_it_in_force(
+    requests_mock: Any, merge: Merge, option: str
+) -> None:
+    """The request that carries ``None`` is the one that carries nothing."""
+    base = ABSENT_OPTIONS[option]
+    with_none = merge(requests_mock, base, {option: None})
+    without = merge(requests_mock, base, {})
+
+    assert with_none.headers == without.headers
+    assert with_none.timeout == without.timeout
+    assert with_none.timeout is not None or option != "timeout"
+    assert option != "auth" or "Authorization" in with_none.headers
+    assert option != "cookies" or "base=b" in with_none.headers["Cookie"]
 
 
 @pytest.mark.parametrize("option", ["auth", "cookies", "timeout", "verify"])
@@ -155,6 +216,19 @@ def test_none_under_an_option_is_the_option_omitted(
     """A lower ``None`` is absent too, so the API's own timeout applies."""
     top = {option: None} if both else {}
     assert _outcome(server, run, {option: None}, top) == OMITTED
+
+
+@pytest.mark.parametrize("run", LAYERED.values(), ids=LAYERED)
+@pytest.mark.parametrize("option", LOWER_OPTIONS)
+def test_none_over_a_value_keeps_the_value(
+    server: Any, run: Merge, option: str
+) -> None:
+    """The request that carries ``None`` carries the value under it."""
+    lower = LOWER_OPTIONS[option]
+    seen = _outcome(server, run, lower, {option: None})
+
+    assert seen == _outcome(server, run, lower, {})
+    assert seen != OMITTED
 
 
 def test_a_merge_leaves_out_every_option_that_is_none() -> None:

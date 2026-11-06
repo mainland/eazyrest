@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import requests
 import requests.adapters
 import requests.cookies
+from requests.structures import CaseInsensitiveDict
 
 from ._urls import _check_uri_type, _uri_text
 from .write_mode import WriteMode, validate_write_mode
@@ -55,18 +56,38 @@ _REQUEST_OPTION_NAMES = frozenset(
 )
 
 
+def _response_hooks(hooks: Any) -> list[Callable[..., Any]]:
+    """Return response hooks as a list, as requests accepts them.
+
+    Args:
+        hooks: A response hook, a sequence of them, or ``None``.
+
+    Returns:
+        A new list of the hooks.
+    """
+    if hooks is None:
+        return []
+    if callable(hooks):
+        return [hooks]
+    return list(hooks)
+
+
 def _merge_request_options(
     base: Mapping[str, Any], override: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Return request options with ``override`` applied over ``base``.
 
-    Options of ``override`` win over those of ``base``. A value of ``None``
+    Headers are merged, matching names without regard to case, and hooks are
+    combined per event, with ``base``'s first. Both are merged whenever
+    ``override`` holds a mapping, an empty one included. A value of ``None``
     means the option is absent, whichever option it is, so ``override``'s
     ``None`` keeps ``base``'s value, as requests does with the options of a
     session. For any other option, ``override``'s value wins. An option whose
     merged value is ``None`` is left out, whether or not ``base`` holds a value
     for it. Requests would treat ``allow_redirects=None`` as false and
-    ``timeout=None`` as unlimited. Unknown options pass through to requests.
+    ``timeout=None`` as unlimited. Unknown options pass through to requests. A
+    header whose value is ``None`` is kept, so requests still removes that
+    header from the session's.
 
     Args:
         base: Options that apply unless ``override`` sets them.
@@ -82,6 +103,20 @@ def _merge_request_options(
         for name, value in layer.items()
         if value is not None or name not in _REQUEST_OPTION_NAMES
     }
+    if base.get("headers") is not None and override.get("headers") is not None:
+        headers: CaseInsensitiveDict[Any] = CaseInsensitiveDict(
+            base["headers"]
+        )
+        headers.update(override["headers"])
+        merged["headers"] = headers
+    if base.get("hooks") is not None and override.get("hooks") is not None:
+        merged["hooks"] = {
+            event: [
+                *_response_hooks(base["hooks"].get(event)),
+                *_response_hooks(override["hooks"].get(event)),
+            ]
+            for event in {*base["hooks"], *override["hooks"]}
+        }
     return merged
 
 
@@ -477,6 +512,19 @@ class _ScopedAPI:
             Representation of the view.
         """
         return f"<request-scoped view of {self._api!r}>"
+
+    def _scoped(self, options: Mapping[str, Any]) -> _ScopedAPI:
+        """Return a view of the same API with more options.
+
+        Args:
+            options: Request options that take precedence over this view's.
+
+        Returns:
+            The view, whose options are these merged over this view's.
+        """
+        return _ScopedAPI(
+            self._api, _merge_request_options(self._request_options, options)
+        )
 
     def _send(
         self,
