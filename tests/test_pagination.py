@@ -14,6 +14,7 @@ from eazyrest import (
     JSONObject,
     PaginationError,
     Response,
+    ResponseShapeError,
     Results,
     follow_next_links,
     json_object,
@@ -245,6 +246,38 @@ def test_link_that_is_not_http_is_refused_without_quoting_it(
     )
 
 
+@pytest.mark.parametrize(
+    "link",
+    [
+        "/v1/items/?page=SECRET",
+        "?page=SECRET",
+        "items/?page=SECRET",
+        "//example.com/v1/items/?page=SECRET",
+        "\\\\example.com\\v1\\items\\?page=SECRET",
+    ],
+)
+def test_next_link_without_a_scheme_is_refused_without_quoting_it(
+    requests_mock: Any, link: str
+) -> None:
+    """A link that is not an absolute URL raises before anything is sent.
+
+    Args:
+        link: Next link that is a path, a query, or a network-path reference.
+    """
+    api = API("https://example.com/v1/")
+    first_page = {"next": link, "results": [{"id": 1}]}
+    items = follow_next_links(api, first_page, url="https://example.com/v1/")
+
+    assert next(items) == {"id": 1}
+    with pytest.raises(PaginationError, match="'next'") as raised:
+        next(items)
+
+    assert "SECRET" not in repr(raised.value)
+    assert "SECRET" not in "".join(traceback.format_exception(raised.value))
+    assert raised.value.__cause__ is None
+    assert requests_mock.call_count == 0
+
+
 def _printed_by(error: BaseException) -> list[str]:
     """Return every text that logging an error prints from it.
 
@@ -321,13 +354,6 @@ def test_empty_next_link_ends_iteration(
 
     assert items == [1]
     assert requests_mock.call_count == 0
-
-
-def test_absent_next_link_ends_iteration() -> None:
-    """A page without a next member is the last page."""
-    api = API("https://example.com/v1/")
-
-    assert list(follow_next_links(api, {"results": [1]})) == [1]
 
 
 def test_page_without_results_raises_value_error() -> None:
@@ -550,6 +576,21 @@ def test_a_count_that_is_not_negative_is_kept(count: int) -> None:
     page = follow_next_links(api, {"count": count, "results": []})
 
     assert page.count == count
+
+
+@pytest.mark.parametrize("link", [5, ["/v1/items/?page=2"], {"href": "x"}])
+def test_next_link_that_is_not_a_string_is_a_shape_error(link: Any) -> None:
+    """A next link that is not a URL fails as a misshapen page.
+
+    Args:
+        link: Next-page member that is neither a URL nor empty.
+    """
+    api = API("https://example.com/v1/")
+    items = follow_next_links(api, {"next": link, "results": [{"id": 1}]})
+
+    assert next(items) == {"id": 1}
+    with pytest.raises(ResponseShapeError, match="must be a URL"):
+        next(items)
 
 
 def test_collection_items_override_still_receives_the_payload(

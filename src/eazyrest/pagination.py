@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterator, Mapping
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 
@@ -29,10 +31,31 @@ def _page_link(page: Mapping[str, Any], key: str) -> str | None:
     Returns:
         The link, or ``None`` if the member is absent, null, or empty. Some
         APIs mark the last page with an empty link.
+
+    Raises:
+        ResponseShapeError: If the member holds something other than a string.
+        PaginationError: If the link has no scheme, as a path, a query, and a
+            network-path reference such as ``//host/path`` have none. The
+            message names the member and quotes none of the link, which the
+            server chose.
     """
-    link: str | None = page.get(key)
+    link = page.get(key)
     if link is None or link == "":
         return None
+    if not isinstance(link, str):
+        raise ResponseShapeError(
+            f"The {key!r} member of a collection page must be a URL, got "
+            f"{type(link).__name__}"
+        )
+    scheme = ""
+    # The raise comes after the handler, so that no error is attached.
+    with contextlib.suppress(ValueError):
+        scheme = urlparse(link).scheme
+    if not scheme:
+        raise PaginationError(
+            f"The {key!r} member of a collection page is not an absolute "
+            "URL, so its next page was not requested"
+        )
     return link
 
 
@@ -211,6 +234,10 @@ def follow_next_links(
     have been consumed. A next-page URL that names a page already read raises
     ``PaginationError``, because following it would never end.
 
+    A next-page URL must be absolute, with a scheme. A path such as
+    ``/v1/items/?page=2``, a query such as ``?page=2``, and a network-path
+    reference such as ``//host/items/`` raise ``PaginationError``.
+
     A next-page URL must have the same scheme, host, and port as the API's base
     URL, and no other origin is allowed, not even one in the API's
     ``redirect_origins``. The session sends its headers and credentials with
@@ -243,11 +270,12 @@ def follow_next_links(
 
     Raises:
         ResponseShapeError: If a page is not JSON, if a payload is neither a
-            list nor a mapping, or if a page's ``results_key`` member is
-            missing or is not a list.
-        PaginationError: If a next-page URL names a page already read, or has
-            an origin other than the API's base URL's. The message quotes none
-            of a link that the server chose.
+            list nor a mapping, if a page's ``results_key`` member is missing
+            or is not a list, or if its ``next_key`` member is not a string.
+        PaginationError: If a next-page URL has no scheme or cannot be parsed,
+            if it names a page already read, or if it has an origin other than
+            the API's base URL's. The message quotes none of a link that the
+            server chose.
         RedirectError: If a redirect from a page request is refused, as for any
             request, or if the request does not follow redirects and a page
             request is redirected.

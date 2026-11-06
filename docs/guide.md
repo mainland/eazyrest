@@ -988,12 +988,15 @@ iteration reaches it, so `filter()` and `all()` stay lazy. With `prefetch=`,
 `filter()` and `all()` read up to `prefetch_batch_size` objects ahead of
 iteration to fill each batch, so they can request later pages early. A page
 whose `next` member is null, empty, or absent is the last page. A page that has
-no `results` list, and a payload that is neither a list nor a page, raise
-`ResponseShapeError`. `follow_next_links()` takes other member names as
-`results_key=` and `next_key=`.
+no `results` list, a `next` member that is not a string, and a payload that is
+neither a list nor a page raise `ResponseShapeError`. `follow_next_links()`
+takes other member names as `results_key=` and `next_key=`.
 
-A next link to a page that was already read raises `PaginationError`, rather
-than reading the same pages forever. The default
+A next link must be an absolute URL, with a scheme, as Django REST Framework
+sends it. A path such as `/v1/items/?page=2`, a query such as `?page=2`, and a
+network-path reference such as `//host/items/` raise `PaginationError`, which
+does not quote the link. A next link to a page that was already read raises
+`PaginationError`, rather than reading the same pages forever. The default
 `collection_items_from_response()` passes the URL of the response, so a link
 back to the first page is a repeat. A call of `follow_next_links()` without
 `url=` does not know the first page's URL, and the base URL is not a page, so
