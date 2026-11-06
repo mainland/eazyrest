@@ -4259,6 +4259,25 @@ def test_a_load_of_a_partial_object_keeps_a_pending_value(
 TODO_URL = "https://example.com/v1/todos/1/"
 
 
+def test_write_options_reach_eager_assignments(requests_mock: Any) -> None:
+    """Each eager ``PATCH`` in the block sends the block's options."""
+    patch = requests_mock.patch(TODO_URL, status_code=204)
+    todo = Todo(
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+        write_mode="eager",
+    )
+
+    with todo.write_options(headers={"If-Match": '"v1"'}) as same:
+        assert same is todo
+        todo.title = "b"
+
+    assert patch.last_request.headers["If-Match"] == '"v1"'
+
+    todo.title = "c"
+
+    assert "If-Match" not in patch.last_request.headers
+
+
 def test_write_options_reach_save_and_delete_but_not_loads(
     requests_mock: Any,
 ) -> None:

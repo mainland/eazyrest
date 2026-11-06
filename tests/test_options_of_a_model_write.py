@@ -1,7 +1,8 @@
 """Every write of an object sends the options of its open blocks.
 
-``save()`` and ``delete()`` send the headers of the open ``write_options()``
-block, with those of the call's ``request_options`` over them.
+``save()``, ``delete()``, and an assignment that writes at
+once send the headers of the open ``write_options()`` blocks, with those of the
+call's ``request_options`` over them.
 """
 
 from __future__ import annotations
@@ -88,6 +89,19 @@ def test_a_write_outside_a_block_sends_only_the_calls_headers(
     headers = mocked.last_request.headers
     assert headers["X-Call"] == "c"
     assert "X-Block" not in headers
+
+
+def test_an_eager_assignment_sends_the_headers_of_the_block(
+    requests_mock: Any,
+) -> None:
+    """An assignment has no options of its own, so it sends the block's."""
+    mocked = requests_mock.patch(URL, json={"id": 1, "text": "b"})
+    note = Note(json={"id": 1, "text": "a"}, write_mode="eager")
+
+    with note.write_options(headers={"X-Block": "b"}):
+        note.text = "b"
+
+    assert mocked.last_request.headers["X-Block"] == "b"
 
 
 @pytest.mark.parametrize(("method", "write"), WRITES.values(), ids=WRITES)

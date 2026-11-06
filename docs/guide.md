@@ -739,11 +739,19 @@ precondition with the PATCH. A write accepts query parameters in `params`,
 supplies its own body, and reads its response. Invalid options raise
 `TypeError` before the request, even when a save has nothing to send.
 
-Every `save()` and `delete()` of an object inside a block, as in
-`with todo.write_options(headers={"If-Match": etag}):`, sends the block's
-options, with the call's own `request_options` merged over them. Loads, and the
-writes of related objects, do not send them. Do not nest blocks of one object,
-because the end of the inner block also ends the outer one's options.
+An assignment in eager mode sends its `PATCH` at once, so there is no call to
+pass options to. Make the assignment inside a `write_options()` block instead.
+Every write of the object inside the block sends the block's options: each
+eager `PATCH`, and every `save()` and `delete()`, whose own `request_options`
+are merged over them. Loads, and the writes of related objects, do not send
+them. Do not nest blocks of one object, because the end of the inner block also
+ends the outer one's options.
+
+```python
+todo.set_write_mode("eager")
+with todo.write_options(headers={"If-Match": etag}):
+    todo.title = "new"
+```
 
 The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
 returned 3xx raises `RedirectError`, which holds the response. Pending edits

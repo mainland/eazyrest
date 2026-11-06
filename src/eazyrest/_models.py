@@ -2497,9 +2497,10 @@ class JSONObject:
     ) -> dict[str, Any]:
         """Return the request options of one of this object's writes.
 
-        This is the one place that assembles them, for ``save()`` and
-        ``delete()``. They are the options of the open ``write_options()``
-        block, or the class's when none is open, with the call's over them.
+        This is the one place that assembles them, for ``save()``,
+        ``delete()``, and an assignment that writes at once. They are the
+        options of the open ``write_options()`` block, or the class's when none
+        is open, with the call's over them.
 
         Args:
             request_options: The ``request_options`` of the call, if it has
@@ -2549,12 +2550,12 @@ class JSONObject:
     def write_options(self, **options: Any) -> Generator[Self, None, None]:
         """Send request options with every write of this object in a block.
 
-        Inside the ``with`` block, every ``save()`` and ``delete()`` of this
-        object send ``options``, keyword arguments for the request as
-        ``requests`` takes them, such as ``headers={"If-Match": etag}``.
-        Options that ``save()`` or ``delete()`` receive in ``request_options``
-        are merged over them. Loads and the writes of related objects do not
-        send them.
+        Inside the ``with`` block, the ``PATCH`` of each eager assignment and
+        every ``save()`` and ``delete()`` of this object send ``options``,
+        keyword arguments for the request as ``requests`` takes them, such as
+        ``headers={"If-Match": etag}``. Options that ``save()`` or ``delete()``
+        receive in ``request_options`` are merged over them. Loads and the
+        writes of related objects do not send them.
 
         Args:
             **options: Keyword arguments for the requests of the writes.
@@ -2573,7 +2574,10 @@ class JSONObject:
         """Queue one field or send it with any pending changes."""
         if self.write_mode == "eager":
             self._queue_in_place_changes(replacing=name)
-            self._patch_fields({**self._pending_updates, name: value})
+            self._patch_fields(
+                {**self._pending_updates, name: value},
+                **self._write_request_options(),
+            )
         else:
             self._queue_update(name, value)
 
