@@ -193,6 +193,40 @@ SearchResult.register_api(API("https://example.com/v1/"))
 
 
 @json_object
+class PaginatedSearchResult(JSONObject):
+    """Model that follows paginated collection responses."""
+
+    class_url = "/paginated-search/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def collection_items(
+        cls, payload: Any, *, api: Client, **kwargs: Any
+    ) -> Any:
+        """Follow ``next`` links and yield items across all pages.
+
+        Args:
+            payload: Decoded JSON body of the first page.
+            api: The query's client.
+
+        Yields:
+            Each item in the ``results`` list of each page, fetching the page
+            that ``next`` names until ``next`` is ``None``.
+        """
+        while True:
+            yield from payload["results"]
+            next_url = payload["next"]
+            if next_url is None:
+                return
+            payload = api.get(next_url).json()
+
+
+PaginatedSearchResult.register_api(API("https://example.com/v1/"))
+
+
+@json_object
 class Team(JSONObject):
     """Model with a lazy collection of related users."""
 
@@ -683,6 +717,30 @@ def test_collection_and_object_hooks_support_envelope_responses(
 
     assert [item.name for item in results] == ["Ada"]
     assert result.name == "Ada"
+
+
+def test_iter_collection_items_can_follow_paginated_responses(
+    requests_mock: Any,
+) -> None:
+    """Collection iterators can follow ``next`` links across pages."""
+    requests_mock.get(
+        "https://example.com/v1/paginated-search/",
+        json={
+            "next": "https://example.com/v1/paginated-search/?cursor=abc",
+            "results": [{"id": 1, "name": "Ada"}],
+        },
+    )
+    requests_mock.get(
+        "https://example.com/v1/paginated-search/?cursor=abc",
+        json={
+            "next": None,
+            "results": [{"id": 2, "name": "Grace"}],
+        },
+    )
+
+    results = list(PaginatedSearchResult.filter())
+
+    assert [item.name for item in results] == ["Ada", "Grace"]
 
 
 def test_get_or_create_returns_existing_object_without_patch(

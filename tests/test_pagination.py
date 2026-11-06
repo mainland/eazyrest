@@ -83,15 +83,21 @@ def test_a_page_with_a_next_link_under_another_key_raises() -> None:
 
 
 @pytest.mark.parametrize("last", [None, ""])
-def test_empty_next_link_ends_iteration(last: str | None) -> None:
+def test_empty_next_link_ends_iteration(
+    requests_mock: Any, last: str | None
+) -> None:
     """A null or empty next link marks the last page.
 
     Args:
-        last: Value of the page's ``"next"`` key, ``None`` or the empty string.
+        last: Value of the first page's ``"next"`` key, ``None`` or the empty
+            string.
     """
     api = API("https://example.com/v1/")
 
-    assert list(follow_next_links(api, {"results": [1], "next": last})) == [1]
+    items = list(follow_next_links(api, {"results": [1], "next": last}))
+
+    assert items == [1]
+    assert requests_mock.call_count == 0
 
 
 def test_absent_next_link_ends_iteration() -> None:
