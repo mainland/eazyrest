@@ -977,6 +977,25 @@ def test_a_write_block_reuses_hooks_from_an_iterator(server: Any) -> None:
     assert server.call_count == len(RAN) == 2
 
 
+def test_a_surviving_write_block_keeps_its_hooks(server: Any) -> None:
+    """Rebuilding the block stack keeps the surviving block's hooks."""
+    item = _lazy_item()
+
+    def outer_hook(response: Any, **kwargs: Any) -> None:
+        RAN.append("outer")
+
+    outer = item.write_options(hooks={"response": outer_hook})
+    outer.__enter__()
+    with item.write_options(hooks={"response": iter([_ran])}):
+        item.save()
+        with pytest.raises(UsageError, match="block that began later"):
+            outer.__exit__(None, None, None)
+        item.delete()
+
+    assert server.call_count == 2
+    assert RAN == ["outer", "ran", "ran"]
+
+
 @pytest.mark.parametrize("scoped", [False, True], ids=["direct", "scoped"])
 def test_private_parameter_names_reach_a_custom_sender(
     server: Any, monkeypatch: pytest.MonkeyPatch, scoped: bool

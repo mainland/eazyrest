@@ -2571,14 +2571,20 @@ class JSONObject:
                 argument that is not a request option, set ``headers`` or
                 ``hooks`` to a value that is not a mapping, or cannot be merged
                 over the options of the open blocks. Nothing has changed then.
+            UsageError: When a block ends while a block of the same object that
+                began later is still open, as two generators that each hold a
+                block open can end in the order they began. The ended block's
+                options are gone from the object by then, and the other block's
+                own keep applying until it ends, and then no options remain.
         """
         checked = _reusable_response_hooks(
             _checked_request_options(options, "write")
         )
         # Each block keeps its own options, and the object's are the merge of
-        # the open blocks' in the order that they began. An object that has no
-        # options of its own reads the class's, so the last block must leave it
-        # without any, as it found it. The merge comes before the block is
+        # the open blocks' in the order that they began. A block that ends out
+        # of order then takes only its own options with it. An object that has
+        # no options of its own reads the class's, so the last block must leave
+        # it without any, as it found it. The merge comes before the block is
         # registered, so that options that cannot be merged leave the object as
         # it was.
         blocks: list[Mapping[str, Any]] = vars(self).get("_write_blocks", [])
@@ -2589,12 +2595,20 @@ class JSONObject:
         try:
             yield self
         finally:
+            out_of_order = blocks[-1] is not checked
             del blocks[[block is checked for block in blocks].index(True)]
             if blocks:
                 self._write_options = self._merged_write_blocks(blocks)
             else:
                 del self._write_options
                 del vars(self)["_write_blocks"]
+            if out_of_order:
+                raise UsageError(
+                    f"A write_options() block of this {type(self).__name__} "
+                    "ended while a block that began later is still open. End "
+                    "blocks in the reverse of the order that they began, as "
+                    "nested with statements do"
+                )
 
     def _merged_write_blocks(
         self, blocks: Sequence[Mapping[str, Any]]

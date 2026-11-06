@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, JSONObject, UsageError, json_object
 
 api = API("https://options.example/")
 HEADERS = {"If-Match": "etag"}
@@ -62,6 +62,32 @@ def test_a_block_that_raises_leaves_no_write_options_on_the_object() -> None:
     assert "_write_options" not in vars(obj)
 
 
+def test_blocks_that_end_in_the_order_they_began_are_refused() -> None:
+    """The first block to end raises, and no options stay on the object."""
+
+    def edit(obj: Item, etag: str) -> Any:
+        """Hold a block open across a ``yield``."""
+        with obj.write_options(headers={"If-Match": etag}):
+            yield
+
+    obj = item()
+    first = edit(obj, "v1")
+    next(first)
+    second = edit(obj, "v2")
+    next(second)
+    with pytest.raises(UsageError, match="block that began later"):
+        first.close()
+    # The block that is still open keeps its options until it ends.
+    assert vars(obj)["_write_options"]["headers"]["If-Match"] == "v2"
+    second.close()
+    assert "_write_options" not in vars(obj)
+    obj.title = "b"
+    with requests_mock.Mocker() as mocker:
+        mocker.patch("https://options.example/items/1/", json={})
+        obj.save()
+        assert "If-Match" not in mocker.last_request.headers
+
+
 def test_blocks_that_end_in_the_reverse_order_are_not_refused() -> None:
     """Nested blocks end in reverse order and restore each level."""
     obj = item()
@@ -88,6 +114,47 @@ def sent_headers(obj: Item) -> Any:
         mocker.patch("https://options.example/items/1/", json={})
         obj.save()
     return mocker.last_request.headers
+
+
+def test_an_ended_block_keeps_none_of_its_options_for_the_next_write() -> None:
+    """The block that is still open sends only what it and the class set."""
+    obj = item()
+    first = edit(obj, {"If-Match": "v1"})
+    next(first)
+    second = edit(obj, {"X-Second": "2"})
+    next(second)
+    with pytest.raises(UsageError, match="block that began later"):
+        first.close()
+    headers = sent_headers(obj)
+    assert headers["X-Second"] == "2"
+    assert "If-Match" not in headers
+    second.close()
+
+
+def test_the_object_takes_the_merge_of_the_blocks_still_open() -> None:
+    """Of three nested blocks, the middle one ends first."""
+    obj = item()
+    blocks = [
+        edit(obj, {"X-First": "1", "X-Shared": "first"}),
+        edit(obj, {"X-Second": "2"}),
+        edit(obj, {"X-Third": "3", "X-Shared": "third"}),
+    ]
+    for block in blocks:
+        next(block)
+    with pytest.raises(UsageError, match="block that began later"):
+        blocks[1].close()
+    headers = sent_headers(obj)
+    assert "X-Second" not in headers
+    assert (headers["X-First"], headers["X-Third"]) == ("1", "3")
+    # The blocks that remain merge in the order that they began.
+    assert headers["X-Shared"] == "third"
+    with pytest.raises(UsageError, match="block that began later"):
+        blocks[0].close()
+    headers = sent_headers(obj)
+    assert "X-First" not in headers
+    assert headers["X-Third"] == "3"
+    blocks[2].close()
+    assert "_write_options" not in vars(obj)
 
 
 def hook(response: Any, **kwargs: Any) -> None:

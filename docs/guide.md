@@ -767,6 +767,12 @@ with todo.write_options(headers={"If-Match": etag}):
     todo.title = "new"
 ```
 
+Blocks of one object must end in the reverse of the order that they began, as
+nested `with` statements do. A block that ends while a block that began later
+is still open, as two generators that each hold a block open can, raises
+`UsageError`. The ended block's options are gone by then, and the other block's
+stay until it ends.
+
 A `write_options()` block that raises `TypeError` when it opens, because an
 option is refused or cannot be merged over the options of the open blocks,
 leaves the object as it was: the blocks that are open stay open with their own
