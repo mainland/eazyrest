@@ -201,6 +201,25 @@ def _caller_redirected_away(mock: Any) -> object:
     return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
 
 
+def _caller_redirect_unparsable(mock: Any) -> object:
+    """Send a request that a server redirects to a port that is no number.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(
+        ANY,
+        status_code=302,
+        headers={
+            "Location": _url("other.test:99999", "SERVERPATH", header=True)
+        },
+    )
+    return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
+
+
 def _caller_write_redirected(mock: Any) -> object:
     """Send a write that a server answers with a redirect.
 
@@ -306,6 +325,11 @@ CALLER_CASES = {
     "caller-redirected-away": Case(
         _caller_redirected_away,
         shows=("CALLERPATH", "?..."),
+        hides=("SERVERPATH", "other.test"),
+    ),
+    "caller-redirect-unparsable": Case(
+        _caller_redirect_unparsable,
+        shows=("CALLERPATH",),
         hides=("SERVERPATH", "other.test"),
     ),
     "caller-write-redirected": Case(

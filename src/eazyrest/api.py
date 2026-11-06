@@ -479,6 +479,33 @@ def _redirected_write(
     )
 
 
+def _unquotable_redirect(
+    resp: requests.Response, problem: str, name: str
+) -> RedirectError:
+    """Describe a redirect whose ``Location`` the message cannot quote.
+
+    The message quotes no part of the header. Where a parser rejects the
+    header, no rule says which of its text is the host and which is a password,
+    so any part of it might be either. The header stays on ``resp``.
+
+    Args:
+        resp: Response that holds the ``Location``.
+        problem: What is wrong with the location, completing "to a location
+            that".
+        name: The request's method and URL, as shown to the caller.
+
+    Returns:
+        The error to raise. ``resp`` is closed first.
+    """
+    resp.close()
+    return RedirectError(
+        f"{name} was redirected with status {resp.status_code} to a location "
+        f"that {problem}, so it was not followed. The response of this error "
+        "holds the Location header.",
+        response=resp,
+    )
+
+
 class API:
     """HTTP client wrapper for REST APIs.
 
@@ -891,10 +918,10 @@ class API:
                     return
                 prepared = _prepare_redirect(self.session, resp, target)
             except ValueError:
-                problem = "to a location that cannot be parsed"
+                problem = "cannot be parsed"
             else:
                 if prepared is None:
-                    problem = "to a location that requests cannot prepare"
+                    problem = "requests cannot prepare"
                 elif all(
                     _origin_matches(item.origin, allowed) for item in prepared
                 ):
@@ -909,13 +936,7 @@ class API:
                         "API.redirect_origins to follow it.",
                         response=resp,
                     )
-            resp.close()
-            raise RedirectError(
-                f"{name} was redirected with status {resp.status_code} "
-                f"{problem}, so it was not followed. The response of this "
-                "error holds the Location header.",
-                response=resp,
-            ) from None
+            raise _unquotable_redirect(resp, problem, name) from None
 
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,
