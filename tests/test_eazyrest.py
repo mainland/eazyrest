@@ -699,6 +699,48 @@ def test_filter_returns_iterable_and_preserves_base_path_prefix(
     assert built == [1, 2]
 
 
+def test_default_filter_reads_every_page(requests_mock: Any) -> None:
+    """By default, ``filter()`` follows next links from the collection URL.
+
+    A query-only link resolves against the collection's URL, not the base URL,
+    so the default passes the response's URL to ``follow_next_links()``.
+    """
+    User.register_api(API(ROOT))
+    requests_mock.get(
+        URL,
+        complete_qs=True,
+        json={
+            "count": 2,
+            "next": "?page=2",
+            "results": [{"id": 1, "name": "a"}],
+        },
+    )
+    requests_mock.get(
+        URL + "?page=2",
+        json={"next": None, "results": [{"id": 2, "name": "b"}]},
+    )
+
+    users = User.filter()
+
+    assert users.count == 2
+    assert [user.id for user in users] == [1, 2]
+
+
+def test_default_filter_rejects_other_payloads(requests_mock: Any) -> None:
+    """A payload that is neither a list nor a page raises."""
+    User.register_api(API(ROOT))
+    requests_mock.get(URL, json={"items": []})
+
+    with pytest.raises(ResponseShapeError):
+        list(User.filter())
+
+
+def test_default_collection_items_does_not_page() -> None:
+    """The default ``collection_items()`` itself accepts only a list."""
+    with pytest.raises(ResponseShapeError, match="expected a list"):
+        User.collection_items({"results": []}, api=API(ROOT))
+
+
 def test_collection_and_object_hooks_support_envelope_responses(
     requests_mock: Any,
 ) -> None:
@@ -4170,28 +4212,6 @@ def test_count_comes_from_a_custom_hook(requests_mock: Any) -> None:
     assert items.count == 42
     assert [item.id for item in items] == [1]
     assert Custom.all().count == 42
-
-
-@pytest.mark.parametrize(
-    "value", ["", b"", bytearray(), memoryview(b""), {}, 3]
-)
-def test_collection_hook_requires_items(
-    requests_mock: Any, value: Any
-) -> None:
-    """Empty byte-like values, mappings and scalars are refused too."""
-
-    class Wrapped(User):
-        @classmethod
-        def collection_items(cls, payload: Any, **kwargs: Any) -> Any:
-            return value
-
-    Wrapped.register_api(API(ROOT))
-    requests_mock.get(URL, json={})
-    with pytest.raises(TypeError, match="must return an iterable of JSON"):
-        list(Wrapped.filter())
-    User.register_api(API(ROOT))
-    with pytest.raises(TypeError, match="no 'results' member"):
-        list(User.filter())
 
 
 def test_eager_write_accepts_empty_patch_response(

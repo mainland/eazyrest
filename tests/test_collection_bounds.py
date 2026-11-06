@@ -18,6 +18,7 @@ from eazyrest import (
     Client,
     JSONObject,
     LimitExceeded,
+    Page,
     Response,
     Results,
     follow_next_links,
@@ -238,6 +239,26 @@ class TestACountThatAHookReports:
         requests_mock.get(f"{BASE}counted{given!r}/", json={"results": []})
 
         assert model.filter().count == kept
+
+
+def test_a_page_and_results_built_by_hand_keep_any_count() -> None:
+    """The constructors keep what they are given."""
+    assert Page([], url=BASE, count=-1).count == -1
+    assert Results([], count=-1).count == -1
+
+
+@pytest.mark.parametrize("method", ["filter", "all"])
+def test_a_page_over_the_bound_is_refused_before_any_item_is_yielded(
+    requests_mock: Any, method: str
+) -> None:
+    """The default hooks read a page whole, and refuse it with its first."""
+    model = _declare(None, "firstpage")
+    _serve(requests_mock, "firstpage", 3)
+    api = API(BASE)
+    api.max_items = 2
+
+    with pytest.raises(LimitExceeded, match="more than 2 items"):
+        next(getattr(model, method)(api=api))
 
 
 def test_the_default_hooks_refuse_a_later_page_before_yielding_its_items(

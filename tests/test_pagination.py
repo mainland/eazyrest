@@ -1644,6 +1644,12 @@ def test_collection_items_override_still_receives_the_payload(
             payloads.append(payload)
             return payload["rows"]
 
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            raise AssertionError("the override replaces the page hook")
+
     Wrapped.register_api(API("https://example.com/v1/"))
     requests_mock.get(
         "https://example.com/v1/wrapped/", json={"rows": [{"id": 1}]}
@@ -1669,6 +1675,12 @@ def test_collection_items_from_response_override_still_replaces_the_default(
             cls, resp: Response, *, api: Client, **kwargs: Any
         ) -> Any:
             return api.json(resp)["rows"]
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            raise AssertionError("the override replaces the page hook")
 
     Custom.register_api(API("https://example.com/v1/"))
     requests_mock.get(
@@ -1935,3 +1947,41 @@ def test_pagination_module_reads_no_session_attribute() -> None:
     ]
 
     assert reads == []
+
+
+def test_session_response_hook_sees_a_page_through_a_direct_session_override(
+    requests_mock: Any,
+) -> None:
+    """A session hook runs for a page that a direct-session ``get()`` skips."""
+
+    class Direct(API):
+        """API whose ``get()`` sends through the session."""
+
+        def get(
+            self, uri: str, *args: Any, **kwargs: Any
+        ) -> requests.Response:
+            """Send the request through the session.
+
+            Args:
+                uri: Relative or absolute request URI.
+                *args: Positional arguments for the request.
+                **kwargs: Keyword arguments for the request.
+
+            Returns:
+                The response.
+            """
+            return self.session.get(uri, *args, **kwargs)
+
+    api = Direct("https://api.test/")
+    statuses: list[int] = []
+    api.session.hooks["response"] = [
+        lambda resp, **kwargs: statuses.append(resp.status_code)
+    ]
+    requests_mock.get(
+        "https://api.test/two", json={"next": None, "results": [2]}
+    )
+
+    items = list(follow_next_links(api, {"next": "/two", "results": [1]}))
+
+    assert items == [1, 2]
+    assert statuses == [200]
