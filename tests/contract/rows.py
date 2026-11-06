@@ -338,6 +338,29 @@ def related_objects_are_posted_as_keys(world: World) -> None:
 FULL = "full-saves-and-server-state"
 
 
+@row(FULL)
+def a_query_item_that_is_no_object_is_refused(world: World) -> None:
+    bad: tuple[Any, ...] = (None, 7, [])
+    for item in bad:
+        world.mocker.get(
+            requests_mock.ANY, json=[{"id": 1, "name": "a"}, item]
+        )
+        for call in (
+            lambda: list(User.filter()),
+            lambda: list(User.all()),
+            lambda: User.get_page(),
+        ):
+            before = world.count
+            with pytest.raises(ResponseShapeError, match=r"\[1\]"):
+                call()
+            assert world.count == before + 1
+        world.mocker.get(requests_mock.ANY, json=[item])
+        before = world.count
+        with pytest.raises(ResponseShapeError, match=r"\[0\]"):
+            User.get()
+        assert world.count == before + 1
+
+
 LISTS: list[list[dict[str, Any]]] = [[], [{"id": 7}, {"id": 8}]]
 SCALARS: list[Any] = [7, "text"]
 NOT_ONE_OBJECT: list[Any] = [*LISTS, *SCALARS]
@@ -528,6 +551,7 @@ def a_batch_size_that_no_batch_can_have_is_refused(world: World) -> None:
     calls: list[Callable[[], Any]] = [
         lambda: list(PPost.filter(prefetch="owner")),
         lambda: list(PPost.all(prefetch="owner")),
+        lambda: PPost.get_page(prefetch="owner"),
         lambda: PPost.get(prefetch="owner"),
     ]
     saved = PPost.prefetch_batch_size

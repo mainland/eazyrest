@@ -69,9 +69,10 @@ from ._errors import (
     PrefetchNotSupported,
     ResponseShapeError,
     UsageError,
+    _asked_url,
 )
 from ._protocols import Client, Response
-from ._results import Results, _count_of
+from ._results import Results, _count_of, _valid_count
 from .api import (
     _REQUEST_OPTION_NAMES,
     API,
@@ -84,7 +85,13 @@ from .api import (
     _reusable_response_hooks,
     _takes_kwargs,
 )
-from .pagination import _ItemBound, follow_next_links
+from .pagination import (
+    Page,
+    _ItemBound,
+    _PageSource,
+    follow_next_links,
+    next_links_page,
+)
 from .write_mode import WriteMode, validate_write_mode
 
 if sys.version_info >= (3, 14):
@@ -306,6 +313,70 @@ class _Query:
         if not options:
             return self
         return dataclasses.replace(self, client=self.client._scoped(options))
+
+
+class _ModelPageSource(_PageSource[Any]):
+    """Reads pages of a model's collection as pages of objects."""
+
+    def __init__(
+        self,
+        model: type[JSONObject],
+        query: _Query,
+        prefetch: Sequence[str],
+    ) -> None:
+        """Read the pages of ``model``'s collection for one query.
+
+        Args:
+            model: Class whose collection the pages hold.
+            query: The query, whose client requests the pages.
+            prefetch: Related fields to prefetch on each page.
+        """
+        self._client = query.client
+        self._model = model
+        self._query = query
+        self._prefetch = prefetch
+
+    @property
+    def api(self) -> _AnyAPI:
+        """The query's client, which requests the pages."""
+        return self._client
+
+    def page(self, resp: Response) -> Page[Any]:
+        """Read a page of objects from its response.
+
+        Args:
+            resp: Response for the page.
+
+        Returns:
+            The page of objects, which can read the pages it links to when
+            the model's ``collection_page()`` returned a page that can.
+        """
+        model = self._model
+        raw = model.collection_page(resp, api=self.api)
+        _ItemBound(self.api).admit(raw.items)
+        if self._prefetch:
+            objects: list[JSONObject] = list(
+                model._prefetched_filter(
+                    raw.items, self._prefetch, self._query
+                )
+            )
+        else:
+            objects = [
+                model._collection_object(index, item, self._query.api)
+                for index, item in enumerate(raw.items)
+            ]
+        page: Page[Any] = Page(
+            objects,
+            url=raw.url,
+            count=_valid_count(raw.count),
+            next_url=raw.next_url,
+            previous_url=raw.previous_url,
+        )
+        if raw._source is not None:
+            page._attach(self, resp, raw._allow_other_origins)
+        else:
+            page._asked_url = _asked_url(resp)
+        return page
 
 
 class APIDescriptor:
@@ -4041,6 +4112,34 @@ class JSONObject:
         )
 
     @classmethod
+    def collection_page(
+        cls, resp: Response, *, api: Client, **kwargs: Any
+    ) -> Page[Any]:
+        """Read one page of a collection response.
+
+        ``get_page()`` calls this hook, and so does the default
+        ``collection_items_from_response()``, so ``filter()`` and ``all()``
+        read the page and the pages that it links to through it. The default
+        reads Django REST Framework's page shape with ``next_links_page()``.
+        Override it to return ``link_headers_page(api, resp)`` for an API that
+        links pages in Link headers, or ``next_links_page()`` with other member
+        names. A page built another way holds its items, but cannot read other
+        pages, so ``filter()`` stops after its items.
+
+        Args:
+            resp: Response for the page.
+            api: The query's client, as for ``collection_items()``, which the
+                page uses to read the pages it links to.
+            **kwargs: Context that later 1.x releases may pass, as for
+                ``collection_items()``.
+
+        Returns:
+            The page of JSON objects.
+        """
+        del kwargs
+        return next_links_page(api, resp)
+
+    @classmethod
     def collection_items_from_response(
         cls, resp: Response, *, api: Client, **kwargs: Any
     ) -> Iterable[Any]:
@@ -4212,6 +4311,59 @@ class JSONObject:
             # holds.
             return _copy_json_members(value)
         return dict(value)
+
+    @classmethod
+    def _open_query(
+        cls,
+        prefetch: str | Sequence[str] | None,
+        api: Client | None,
+        request_options: Mapping[str, Any] | None,
+        params: Mapping[str, Any] | None,
+        kwargs: Mapping[str, Any],
+    ) -> tuple[_Query, Sequence[str], Response]:
+        """Check a query for a collection and send its first request.
+
+        Args:
+            prefetch: The query's ``prefetch=``.
+            api: The query's ``api=``.
+            request_options: The query's ``request_options=``.
+            params: The query's ``params=``.
+            kwargs: The query's keyword arguments, which are parameters.
+
+        Returns:
+            The query, its prefetch fields, and the response of its first
+            request.
+
+        Raises:
+            TypeError: If an argument is refused as ``filter()`` refuses it.
+            ValueError: As for ``filter()``.
+            UsageError: As for ``filter()``.
+            PrefetchNotSupported: As for ``filter()``.
+            RedirectError: If the response is a redirect that was not followed.
+        """
+        _check_inherited_fields(cls)
+        options = _checked_request_options(request_options, "query")
+        parameters = _query_params(params, kwargs)
+        query = _Query.choose(cls, api)
+        prefetch_fields = _normalize_prefetch(prefetch)
+        # Check the fields before the request, so a misspelled field or a model
+        # without bulk lookup fails even when the query matches nothing.
+        for field in prefetch_fields:
+            cls._prefetch_info(field)
+        batch_size = (
+            cls._checked_prefetch_batch_size() if prefetch_fields else None
+        )
+        if prefetch_fields:
+            query = dataclasses.replace(query, prefetch_batch_size=batch_size)
+        collection = _class_url_of(cls)
+        # A refused lookup leaves a single-pass hook unread so a corrected
+        # query can use the same options.
+        query = query.with_options(options)
+        resp = _check_final_response(
+            query.client.get(collection, params=parameters),
+            "the query has no collection to read",
+        )
+        return query, prefetch_fields, resp
 
     @classmethod
     def _prefetch_info(
@@ -4539,6 +4691,68 @@ class JSONObject:
         return cls.filter(
             prefetch=prefetch, api=api, request_options=request_options
         )
+
+    @classmethod
+    def get_page(
+        cls: type[Self],
+        *,
+        prefetch: str | Sequence[str] | None = None,
+        api: Client | None = None,
+        request_options: Mapping[str, Any] | None = None,
+        params: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Page[Self]:
+        """Fetch one page of objects matching query parameters.
+
+        This sends the query as ``filter()`` does and returns the collection's
+        first page. ``collection_page()`` reads each page.
+
+        The page's ``next_page()`` and ``previous_page()`` request the pages
+        around it with the same API, request options, and prefetch, and
+        return pages of objects too.
+
+        Args:
+            prefetch: Optional related field name or field names to bulk-load
+                explicitly, for each page, as for ``filter()``.
+            api: Optional API to send the requests with, as for ``filter()``.
+            request_options: Optional keyword arguments for the requests, as
+                for ``filter()``.
+            params: Optional query parameters as a mapping, as for
+                ``filter()``.
+            **kwargs: Query string parameters, as for ``filter()``.
+
+        Returns:
+            The page of objects.
+
+        Raises:
+            ValueError: If a ``prefetch`` field is not a JSON-backed
+                related-object field or is named twice, or if
+                ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
+            ResponseShapeError: If an item of the page is not a JSON object.
+                The message names the item's position.
+            TypeError: If a parameter is given both as a keyword argument and
+                in ``params``, ``request_options`` is not valid for a query,
+                including ``headers`` or ``hooks`` that cannot be merged,
+                ``prefetch`` is neither a ``str`` nor a sequence of ``str``.
+                Also if ``prefetch_batch_size`` is neither an ``int`` nor
+                ``None`` and ``prefetch`` is given.
+            UsageError: If the model declares no ``class_url``, so it has no
+                collection to read, or no API is registered for it and no
+                ``api=`` is given, or a class had ``api`` assigned. No request
+                is sent.
+            PrefetchNotSupported: If the related model of a ``prefetch`` field
+                does not implement its bulk lookup.
+            RedirectError: If the response is a redirect that was not
+                followed, such as a 304.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
+            LimitExceeded: If a request exceeds a limit of the API.
+        """
+        query, fields, resp = cls._open_query(
+            prefetch, api, request_options, params, kwargs
+        )
+        source = _ModelPageSource(cls, query, fields)
+        return cast("Page[Self]", source.page(resp))
 
     @classmethod
     def get(

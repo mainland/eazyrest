@@ -129,8 +129,11 @@ def choose(result: Any) -> None:
 @pytest.mark.parametrize("wrong", sorted(WRONG))
 @pytest.mark.parametrize(
     "query",
-    [lambda: list(Team.filter(prefetch="lead"))],
-    ids=["filter"],
+    [
+        lambda: list(Team.filter(prefetch="lead")),
+        lambda: Team.get_page(prefetch="lead"),
+    ],
+    ids=["filter", "get_page"],
 )
 def test_a_bulk_lookup_must_return_a_mapping(
     query: Callable[[], Any], wrong: str

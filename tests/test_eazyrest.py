@@ -3605,9 +3605,11 @@ def test_default_hooks_accept_and_pass_on_keyword_arguments(
     resp = api.get(Probe.class_url)
 
     items = Probe.collection_items_from_response(resp, api=api, hint=1)
+    page = Probe.collection_page(resp, api=api, hint=1)
 
     assert list(items) == [{"id": 1}]
     assert seen == [{"hint": 1}]
+    assert page.items == [{"id": 1}]
     with pytest.raises(PrefetchNotSupported):
         Probe.bulk_get_by_pks({1}, api=api, hint=1)
 
@@ -5428,6 +5430,42 @@ def test_save_rejects_unknown_request_option(requests_mock: Any) -> None:
 
     assert requests_mock.call_count == 0
     assert todo._pending_updates == {"title": "b"}
+
+
+def test_an_assigned_api_is_refused(requests_mock: Any) -> None:
+    """An API assigned to a class's ``api``, rather than registered, raises.
+
+    The assignment would replace what resolves each object's own API, so
+    every ``api=`` would be ignored.
+    """
+    with pytest.raises(TypeError, match=r"register_api"):
+
+        class Defining(JSONObject):
+            api = API("https://service.example.com")
+
+    class Base(JSONObject):
+        pass
+
+    @json_object
+    class Assigned(Base):
+        class_url = "/assigned/"
+
+        id: int
+
+    Base.api = API("https://service.example.com")
+
+    with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+        Assigned(id=1, api=API("https://alice.example.com"))
+    # Nothing is sent, so a create() is not repeated after the correction.
+    for call in (
+        lambda: Assigned.create(id=1),
+        lambda: list(Assigned.filter()),
+        lambda: Assigned.get(id=1),
+        lambda: Assigned.get_page(),
+    ):
+        with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+            call()
+    assert requests_mock.call_count == 0
 
 
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(

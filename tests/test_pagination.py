@@ -1438,6 +1438,36 @@ def test_unfollowed_redirect_of_a_later_page_raises(
         next(items)
 
 
+def test_class_api_is_the_registered_api_in_the_page_hook(
+    requests_mock: Any,
+) -> None:
+    """``cls.api`` in ``collection_page()`` is the registered API."""
+    tenant = API("https://tenant.example.com/v1/")
+    seen: list[tuple[API, Client]] = []
+
+    @json_object
+    class Probe(PagedBase):
+        class_url = "/probes/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Any, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            seen.append((cls.api, api))
+            return super().collection_page(resp, api=api, **kwargs)
+
+    requests_mock.get(
+        "https://tenant.example.com/v1/probes/", json=[{"id": 1}]
+    )
+
+    Probe.get_page(api=tenant)
+
+    assert seen == [(Probe.api, tenant)]
+    assert Probe.api is not tenant
+
+
 def test_query_request_options_reach_later_pages(requests_mock: Any) -> None:
     """A query's options reach every page that its hook requests."""
     first = requests_mock.get(

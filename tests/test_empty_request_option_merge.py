@@ -556,6 +556,9 @@ READS: dict[str, Callable[[Any, dict[str, Any]], list[int]]] = {
     "get()": lambda api, top: [
         Item.get(id=1, api=api, request_options=top).id
     ],
+    "get_page()": lambda api, top: [
+        i.id for i in Item.get_page(api=api, request_options=top)
+    ],
     "a request of the API or a view": lambda api, top: [
         o["id"] for o in api.get(SBASE + "items/", **top).json()
     ],
@@ -809,7 +812,7 @@ def test_a_false_valued_hooks_mapping_supplies_its_callbacks(
 
 
 @pytest.mark.parametrize(
-    "entry", ["direct", "save", "query", "create", "write block"]
+    "entry", ["direct", "save", "query", "get_page", "create", "write block"]
 )
 @pytest.mark.parametrize(
     ("make_hooks", "expected"),
@@ -844,6 +847,8 @@ def test_response_hook_selection_uses_the_callbacks(
             item.save()
     elif entry == "query":
         list(Item.filter(request_options=options))
+    elif entry == "get_page":
+        Item.get_page(request_options=options)
     else:
         server.post(SBASE + "items/", json={"id": 1})
         Item.create(id=1, request_options=options)
