@@ -1442,9 +1442,7 @@ class API:
             send: Session method that sends the request with that method.
             uri: Relative or absolute request URI.
             *args: Positional arguments forwarded to ``send``.
-            **kwargs: Keyword arguments forwarded to ``send``. An option that
-                is ``None`` is absent, so the API's own ``timeout``,
-                ``verify``, and ``proxies`` apply, then requests' defaults.
+            **kwargs: Keyword arguments forwarded to ``send``.
 
         Returns:
             Validated HTTP response.
@@ -1470,6 +1468,43 @@ class API:
                 sent.
             ValueError: If a string in ``redirect_origins`` is no absolute
                 ``http`` or ``https`` URL with a host. The request is not sent.
+        """
+        return self._transmit(method, send, uri, args, kwargs)
+
+    def _transmit(
+        self,
+        method: str,
+        send: Callable[..., requests.Response],
+        uri: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> requests.Response:
+        """Send a request, checking its redirects, and check the response.
+
+        Args:
+            method: HTTP method of this request.
+            send: Session method that sends the request.
+            uri: Relative or absolute request URI.
+            args: Positional arguments forwarded to ``send``.
+            kwargs: Keyword arguments forwarded to ``send``. An option that is
+                ``None`` is absent, so the API's own ``timeout``, ``verify``,
+                and ``proxies`` apply, then requests' defaults.
+
+        Returns:
+            Validated HTTP response.
+
+        Raises:
+            RedirectError: If the request is a write or carries a body and the
+                response is a redirect, or a redirect leads to an origin that
+                is not allowed, or the final response is a redirect that is not
+                followed and requests raises ``ValueError`` or ``UnicodeError``
+                while it prepares the next request for it.
+            requests.HTTPError: If ``raise_for_response()`` raises it for the
+                response.
+            TypeError: If ``headers`` or ``hooks`` in ``kwargs`` is no mapping.
+                The request is not sent.
+            ValueError: If requests raises it, unless the final response is a
+                redirect that requests does not follow.
         """
         # The API's own settings stand where a session's would, so a request
         # that passes None for one leaves it in force. The session's verify and
