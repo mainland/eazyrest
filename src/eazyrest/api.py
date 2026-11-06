@@ -24,7 +24,8 @@ from urllib3.exceptions import (
     ReadTimeoutError,
     SSLError,
 )
-from urllib3.util import Timeout
+from urllib3.response import BaseHTTPResponse
+from urllib3.util import Retry, Timeout
 
 from ._errors import (
     LimitExceeded,
@@ -796,8 +797,77 @@ class _Budget:
         )
 
 
+class _BudgetRetry(Retry):
+    """Apply the active request's budget to urllib3's internal retries."""
+
+    @classmethod
+    def wrap(cls, retry: Retry) -> Self:
+        """Copy a retry configuration without changing its policy.
+
+        Args:
+            retry: Configuration that the HTTP adapter accepted.
+
+        Returns:
+            The same settings, with budget checks around retry work.
+        """
+        return cls(
+            total=retry.total,
+            connect=retry.connect,
+            read=retry.read,
+            redirect=retry.redirect,
+            status=retry.status,
+            other=retry.other,
+            allowed_methods=retry.allowed_methods,
+            status_forcelist=retry.status_forcelist,
+            backoff_factor=retry.backoff_factor,
+            backoff_max=retry.backoff_max,
+            retry_after_max=retry.retry_after_max,
+            raise_on_redirect=retry.raise_on_redirect,
+            raise_on_status=retry.raise_on_status,
+            history=retry.history,
+            respect_retry_after_header=retry.respect_retry_after_header,
+            remove_headers_on_redirect=retry.remove_headers_on_redirect,
+            backoff_jitter=retry.backoff_jitter,
+        )
+
+    def sleep(self, response: BaseHTTPResponse | None = None) -> None:
+        """Wait between attempts without sleeping past the request deadline.
+
+        Args:
+            response: Response whose Retry-After header may set the delay.
+
+        Raises:
+            LimitExceeded: If the request deadline is reached.
+        """
+        budget = _request_budget.get()
+        if budget is None or budget.deadline is None:
+            super().sleep(response)
+            return
+        budget.check_time()
+        delay = (
+            self.get_retry_after(response)
+            if self.respect_retry_after_header and response is not None
+            else None
+        )
+        if not delay:
+            delay = self.get_backoff_time()
+        remaining = max(budget.remaining() or 0.0, 0.0)
+        if delay > 0:
+            time.sleep(min(delay, remaining))
+        budget.check_time()
+
+
 class _HTTPAdapter(requests.adapters.HTTPAdapter):
-    """Read response bodies within the request limits before hooks run."""
+    """Requests adapter whose standard retry policy obeys the API budget."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Configure connection pools and budget-aware retries.
+
+        Args:
+            kwargs: Arguments accepted by Requests' HTTPAdapter.
+        """
+        super().__init__(**kwargs)
+        self.max_retries = _BudgetRetry.wrap(self.max_retries)
 
     def send(
         self,

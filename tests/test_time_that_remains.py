@@ -1,11 +1,19 @@
-"""Check the deadline and cap each socket timeout by the time remaining."""
+"""One method says how much time remains of a request.
+
+``_Budget.timeout()``, ``_Budget.check_time()``, and the wait between retries
+all read the deadline less the clock. They differ only in their floors, since a
+socket timeout of 0 does not wait at all.
+"""
 
 from __future__ import annotations
 
 import pytest
+from urllib3.response import HTTPResponse
+from urllib3.util import Retry
 
 from eazyrest import LimitExceeded
-from eazyrest.api import _Budget
+from eazyrest._errors import _request_budget
+from eazyrest.api import _Budget, _BudgetRetry
 
 
 class _Clock:
@@ -83,3 +91,36 @@ def test_the_deadline_is_reached_when_no_time_remains(
             budget.check_time()
     else:
         budget.check_time()
+
+
+@pytest.mark.parametrize("elapsed", [0.0, 5.0, 9.0, 9.9995, 9.9999])
+def test_a_wait_between_retries_is_cut_to_the_time_that_remains(
+    clock: _Clock, elapsed: float
+) -> None:
+    """A wait ends at the deadline, and its floor is 0."""
+    retry = _BudgetRetry.wrap(Retry(total=3, backoff_factor=0))
+    response = HTTPResponse(headers={"Retry-After": "100"}, status=503)
+    token = _request_budget.set(_Budget(None, 10.0))
+    clock.now = elapsed
+    try:
+        with pytest.raises(LimitExceeded, match="total_timeout"):
+            retry.sleep(response)
+    finally:
+        _request_budget.reset(token)
+
+    assert clock.waits == [pytest.approx(10.0 - elapsed)]
+
+
+def test_a_wait_shorter_than_the_time_that_remains_is_not_cut(
+    clock: _Clock,
+) -> None:
+    """The wait is the server's, and the request goes on."""
+    retry = _BudgetRetry.wrap(Retry(total=3))
+    response = HTTPResponse(headers={"Retry-After": "2"}, status=503)
+    token = _request_budget.set(_Budget(None, 10.0))
+    try:
+        retry.sleep(response)
+    finally:
+        _request_budget.reset(token)
+
+    assert clock.waits == [2.0]
