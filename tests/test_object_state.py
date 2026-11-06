@@ -5,13 +5,15 @@ changes, saves, refreshes, pushed updates, and write-mode changes to one
 object, which it loads or creates, and changes the values that the caller
 passed to ``create()``. A fake server records every write, and a model of the
 server, of the object's stored JSON, and of the values that reads return
-predicts the outcome of each step.
+predicts the outcome of each step. A detail load keeps an edited related
+object when its stored representation stays the same.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any, ClassVar
 
 import hypothesis.strategies as st
@@ -38,6 +40,22 @@ URL = "https://state.example.com/docs/1/"
 
 
 @json_object
+class Owner(StateBase):
+    """Related model, which the machine changes but never saves."""
+
+    class_url = "/owners/"
+
+    id: int
+    name: str
+
+
+OWNER_URL = re.compile(r"https://state\.example\.com/owners/(\d+)/$")
+
+OWNER_NAMES = {1: "one", 2: "two", 3: "three"}
+"""The name of each related object, which the server never changes."""
+
+
+@json_object
 class Doc(StateBase):
     """Model with scalar, list, and dict fields."""
 
@@ -49,6 +67,7 @@ class Doc(StateBase):
     tags: list[str]
     meta: dict[str, int]
     # A bare dict is not converted, so its value is passed through as it is.
+    owner: Owner
     extra: dict  # type: ignore[type-arg]
 
 
@@ -57,6 +76,7 @@ FIELDS = ("title", "count", "tags", "meta", "extra")
 
 WORDS = st.text(alphabet="abc", max_size=3)
 VALUES = {
+    "owner": st.integers(min_value=1, max_value=3),
     "title": WORDS,
     "count": st.integers(min_value=-3, max_value=3),
     "tags": st.lists(WORDS, max_size=3),
@@ -87,6 +107,9 @@ class ObjectStateMachine(RuleBasedStateMachine):
         super().__init__()
         self.mocker = requests_mock.Mocker()
         self.mocker.start()
+        self.mocker.get(OWNER_URL, text=self.handle_owner)
+        self.dirty_owner: Owner | None = None
+        self.dirty_name: str | None = None
         self.mocker.get(URL, text=self.handle_get)
         self.mocker.patch(URL, text=self.handle_patch)
         self.response_mode = "full"
@@ -94,6 +117,36 @@ class ObjectStateMachine(RuleBasedStateMachine):
     def teardown(self) -> None:
         """Stop the fake server."""
         self.mocker.stop()
+
+    def representation(self, fields: dict[str, Any]) -> dict[str, Any]:
+        """Embed each related object in a server response.
+
+        Args:
+            fields: Stored fields, with the owner represented by its key.
+
+        Returns:
+            A copy with the owner's key and name when it is present.
+        """
+        result = dict(fields)
+        if "owner" in result:
+            key = result["owner"]
+            result["owner"] = {"id": key, "name": OWNER_NAMES[key]}
+        return result
+
+    def handle_owner(self, request: Any, context: Any) -> str:
+        """Return the related object for a detail GET.
+
+        Args:
+            request: Mock request for the owner's URL.
+            context: Mock response context.
+
+        Returns:
+            The owner's key and name as JSON text.
+        """
+        match = OWNER_URL.match(request.url)
+        assert match is not None
+        key = int(match.group(1))
+        return json.dumps({"id": key, "name": OWNER_NAMES[key]})
 
     def handle_get(self, request: Any, context: Any) -> str:
         """Return the fake server's object.
@@ -105,7 +158,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         Returns:
             JSON text of the fake server's object, with ``id`` 1.
         """
-        return json.dumps({"id": 1, **self.fake})
+        return json.dumps({"id": 1, **self.representation(self.fake)})
 
     def handle_patch(self, request: Any, context: Any) -> str:
         """Apply a PATCH and answer it as ``response_mode`` says.
@@ -128,23 +181,23 @@ class ObjectStateMachine(RuleBasedStateMachine):
             return ""
         if self.response_mode == "partial":
             return json.dumps(body)
-        return json.dumps({"id": 1, **self.fake})
+        return json.dumps({"id": 1, **self.representation(self.fake)})
 
     @initialize(
         data=st.data(),
-        how=st.sampled_from(["load", "create-full", "create-key"]),
+        how=st.sampled_from(["load", "create-full", "create-key", "pushed"]),
     )
     def create_object(self, data: st.DataObject, how: str) -> None:
         """Make an object for a server object, by loading or creating it.
 
         Args:
             data: Hypothesis data object that draws each field's initial value.
-            how: ``"load"`` for an unloaded object, or ``"create-full"`` or
-                ``"create-key"`` for one that ``create()`` makes, with a
-                response holding the whole object or only its key.
+            how: Start unloaded, create with a full or key-only POST response,
+                or receive a pushed subset of the server fields.
         """
         self.fake: dict[str, Any] = {
-            field: data.draw(self.VALUES[field]) for field in self.FIELDS
+            field: data.draw(self.VALUES[field])
+            for field in (*self.FIELDS, "owner")
         }
         self.server: dict[str, Any] = copy.deepcopy(self.fake)
         self.stored: dict[str, Any] = copy.deepcopy(self.fake)
@@ -157,6 +210,16 @@ class ObjectStateMachine(RuleBasedStateMachine):
             self.obj = self.MODEL(id=1)
             return
 
+        if how == "pushed":
+            self.obj = self.MODEL(id=1)
+            fields = data.draw(
+                st.sets(st.sampled_from((*self.FIELDS, "owner")))
+            )
+            payload = self.representation({k: self.fake[k] for k in fields})
+            if "owner" in payload and data.draw(st.booleans()):
+                payload["owner"] = self.fake["owner"]
+            self.obj.update_from_json(payload)
+            return
         self.caller = copy.deepcopy(self.fake)
         self.create_body = how
         self.mocker.post(
@@ -179,7 +242,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.fake = body
         context.status_code = 201
         if self.create_body == "create-full":
-            return json.dumps({"id": 1, **self.fake})
+            return json.dumps({"id": 1, **self.representation(self.fake)})
         return json.dumps({"id": 1})
 
     def detect_in_place_changes(self) -> None:
@@ -211,6 +274,71 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.detect_before_load(field)
         assert getattr(self.obj, field) == self.expected[field]
         self.cached.add(field)
+
+    @rule()
+    def read_owner(self) -> None:
+        """A related object read nested has the expected key."""
+        self.detect_before_load("owner")
+        assert self.obj.owner.pk == self.expected["owner"]
+
+    @rule(name=WORDS)
+    def modify_owner(self, name: str) -> None:
+        """Change the related object's name without saving it.
+
+        Args:
+            name: New name of the related object.
+        """
+        self.detect_before_load("owner")
+        owner = self.obj.owner
+        owner.set_write_mode("lazy")
+        owner.name = name
+        self.dirty_owner = owner
+        self.dirty_name = name
+
+    @precondition(
+        lambda self: (
+            vars(self.obj).get("_json_is_partial", False)
+            and any(field not in self.obj.json for field in self.FIELDS)
+        )
+    )
+    @rule(name=st.none() | WORDS)
+    def load_through_partial_read(self, name: str | None) -> None:
+        """A load keeps a related object whose JSON it does not change.
+
+        Reading a field that a partial object lacks loads the object. A
+        related object read before the load is kept, with any change made to
+        it, exactly when the load leaves the related object's JSON as it was.
+
+        Args:
+            name: New name to give the related object before the load, or
+                ``None`` to leave it unchanged.
+        """
+        state = self.obj.json
+        field = next(field for field in self.FIELDS if field not in state)
+        owner = None
+        if "owner" in state:
+            owner = self.obj.owner
+            if name is not None:
+                self.modify_owner(name)
+        owner_json = copy.deepcopy(state.get("owner"))
+
+        self.read(field)
+
+        if owner is None:
+            return
+        kept = self.obj._field_cache.get("owner") is owner
+        after = self.obj.json
+        assert kept == (after.get("owner") == owner_json)
+
+    @invariant()
+    def dirty_owner_keeps_its_change(self) -> None:
+        """A changed related object that the object holds keeps its change."""
+        owner = self.dirty_owner
+        if owner is None:
+            return
+        held = self.obj._field_cache.get("owner") is owner
+        if held:
+            assert owner._pending_updates == {"name": self.dirty_name}
 
     @rule(data=st.data(), field=st.sampled_from(FIELDS))
     def assign(self, data: st.DataObject, field: str) -> None:
@@ -305,7 +433,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.in_place.clear()
         self.cached.clear()
 
-    @rule(data=st.data(), field=st.sampled_from(FIELDS))
+    @rule(data=st.data(), field=st.sampled_from((*FIELDS, "owner")))
     def push(self, data: st.DataObject, field: str) -> None:
         """A pushed server update overrides local changes to its field.
 
@@ -316,7 +444,10 @@ class ObjectStateMachine(RuleBasedStateMachine):
         value = data.draw(self.VALUES[field])
         self.fake[field] = copy.deepcopy(value)
         self.server[field] = copy.deepcopy(value)
-        self.obj.update_from_json({field: copy.deepcopy(value)})
+        pushed = self.representation({field: copy.deepcopy(value)})
+        if field == "owner" and data.draw(st.booleans()):
+            pushed["owner"] = value
+        self.obj.update_from_json(pushed)
         self.stored[field] = copy.deepcopy(value)
         self.expected[field] = copy.deepcopy(value)
         self.pending.discard(field)
