@@ -830,6 +830,49 @@ class _BudgetRetry(Retry):
             backoff_jitter=retry.backoff_jitter,
         )
 
+    def increment(
+        self,
+        method: str | None = None,
+        url: str | None = None,
+        response: BaseHTTPResponse | None = None,
+        error: Exception | None = None,
+        _pool: Any = None,
+        _stacktrace: Any = None,
+    ) -> Self:
+        """Bound an intermediate response before urllib3 drains its body.
+
+        Args:
+            method: Request method.
+            url: Request URL.
+            response: Response that would cause a retry, if any.
+            error: Transport failure that would cause a retry, if any.
+            _pool: Connection pool, forwarded to urllib3.
+            _stacktrace: Transport failure's traceback, forwarded to urllib3.
+
+        Returns:
+            Retry configuration for the next attempt.
+
+        Raises:
+            LimitExceeded: If the response or request exceeds its budget.
+            MaxRetryError: If the retry policy has been exhausted.
+        """
+        budget = _request_budget.get()
+        wrapped = None
+        if budget is not None:
+            if response is not None:
+                wrapped = requests.Response()
+                wrapped.raw = response
+                wrapped.status_code = response.status
+                wrapped.headers.update(response.headers)
+                wrapped.url = ""
+                wrapped.request = requests.PreparedRequest()
+                wrapped.request.method = method
+            budget.check_time(wrapped)
+
+        return super().increment(
+            method, url, response, error, _pool, _stacktrace
+        )
+
     def sleep(self, response: BaseHTTPResponse | None = None) -> None:
         """Wait between attempts without sleeping past the request deadline.
 
@@ -967,7 +1010,21 @@ class API:
     """
 
     total_timeout: float | None = 300.0
-    """Seconds available for one request, or ``None`` for no deadline."""
+    """Seconds that a request may take in all, or ``None`` for no limit.
+
+    The time includes redirects, retries, retry delays, and reading response
+    bodies with the adapters this client creates. It is checked between the
+    reads of a body and between attempts, so a body that arrives slowly
+    overruns it by at most one ``timeout``, but response headers, or the
+    framing of a chunked or compressed body, that a server sends byte by byte
+    can overrun it without bound. A request that overruns it raises
+    ``LimitExceeded``. Each request of an operation that sends several, such as
+    reading the pages of a collection, has its own. The adapter reads a
+    response's body before any response hook runs, so the limit also holds for
+    the body of a challenge that an authentication handler such as
+    ``requests.auth.HTTPDigestAuth`` reads. Custom adapters and application
+    hooks control their own work.
+    """
 
     max_response_bytes: int | None = 16 * 1024 * 1024
     """Greatest size of the response bodies of one request, or ``None``.

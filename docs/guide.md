@@ -1010,12 +1010,10 @@ body to the caller. A size violation closes the response and raises
 ## Request deadlines
 
 `API.total_timeout` defaults to 300 seconds. Each request caps its socket
-timeout by the time remaining. A wait for the response's headers that reaches
-the deadline raises `requests.ReadTimeout`, and a response that arrives after
-it raises `LimitExceeded`. Set it to `None` to disable the deadline. A
-successful response with `stream=True` leaves the body for the caller. The
-default adapter reads the body before response hooks run, including an
-authentication challenge.
+timeout by the time remaining and raises `LimitExceeded` if its deadline
+expires. Set it to `None` to disable the deadline. A successful response with
+`stream=True` leaves the body for the caller. The default adapter reads the
+body before response hooks run, including an authentication challenge.
 
 The deadline is checked between body reads. It does not interrupt a custom
 callback.

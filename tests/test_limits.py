@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 import requests
-from requests_mock import ANY as requests_mock_ANY
 from urllib3.util import Retry, Timeout
 
 from eazyrest import API, LimitExceeded
@@ -812,6 +811,17 @@ def test_session_used_directly_still_retries(
     assert attempts == ["/retry", "/retry"]
 
 
+def test_connection_retries_keep_requests_exception_type() -> None:
+    """A retried connection failure, which has no response, is not a limit."""
+    with socket.socket() as unused:
+        unused.bind(("127.0.0.1", 0))
+        port = unused.getsockname()[1]
+    api = API(f"http://127.0.0.1:{port}/", max_retries=Retry(total=1))
+
+    with pytest.raises(requests.ConnectionError):
+        api.get("/refused")
+
+
 class _FakeClock:
     """A clock that moves only when the test or a sleep moves it."""
 
@@ -918,7 +928,6 @@ def test_retry_without_a_response_past_the_deadline_names_the_request(
 
 @pytest.mark.parametrize("space", ["\xa0", "\u3000", "\x85", "\u2028"])
 def test_expired_total_timeout_leaves_out_credentials_after_unicode_space(
-    requests_mock: Any,
     space: str,
 ) -> None:
     """A base URL after Unicode whitespace is quoted without credentials.
@@ -929,10 +938,7 @@ def test_expired_total_timeout_leaves_out_credentials_after_unicode_space(
     Args:
         space: Unicode whitespace character before the base URL.
     """
-    url = "http://user:dummy-pass@example.test/"
-    requests_mock.register_uri(
-        requests_mock_ANY, requests_mock_ANY, content=b"ok"
-    )
+    url = _refused_url()
     api = API(space + url)
     api.total_timeout = 0.0
 
@@ -963,14 +969,52 @@ def test_retry_wait_past_the_deadline_names_the_request(
     ) in str(raised.value)
 
 
-def test_bytes_uri_past_the_deadline_names_the_decoded_url(
-    requests_mock: Any,
+def _retried_response_api(
+    local_server: Callable[[Any], str], body: bytes = b""
+) -> tuple[API, str]:
+    """Return an API whose first response is a 503 that the retry policy sees.
+
+    Args:
+        local_server: Fixture that serves a handler.
+        body: Body of the 503 response.
+
+    Returns:
+        The API, with a ``total_timeout`` of 5 seconds and one retry on 503,
+        and its base URL.
+    """
+    base = local_server(_unavailable_once([], body))
+    api = API(base, max_retries=Retry(total=1, status_forcelist=[503]))
+    api.total_timeout = 5.0
+    return api, base
+
+
+def test_retried_response_past_the_deadline_names_the_request(
+    monkeypatch: pytest.MonkeyPatch, local_server: Callable[[Any], str]
 ) -> None:
-    """A ``bytes`` URI is quoted as text, without its user and password."""
-    url = "http://user:dummy-pass@example.test/"
-    requests_mock.register_uri(
-        requests_mock_ANY, requests_mock_ANY, content=b"ok"
+    """A 503 that arrives after the deadline is named by its full URL."""
+    clock = _FakeClock()
+    monkeypatch.setattr("eazyrest.api.time", clock)
+    timeout = _Budget.timeout
+
+    def timeout_then_expire(budget: _Budget, value: Any) -> Any:
+        capped = timeout(budget, value)
+        clock.now = 100.0
+        return capped
+
+    monkeypatch.setattr(_Budget, "timeout", timeout_then_expire)
+    api, base = _retried_response_api(local_server)
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.get("/retry?q=1")
+
+    assert f"GET {base}retry?... took at least 5.0 seconds" in str(
+        raised.value
     )
+
+
+def test_bytes_uri_past_the_deadline_names_the_decoded_url() -> None:
+    """A ``bytes`` URI is quoted as text, without its user and password."""
+    url = _refused_url()
     api = API("http://example.invalid/")
     api.total_timeout = 0.0
 
@@ -986,7 +1030,6 @@ def test_bytes_uri_past_the_deadline_names_the_decoded_url(
 
 @pytest.mark.parametrize("method", ["get", "post", "put", "patch", "delete"])
 def test_total_timeout_error_names_the_method_of_the_request(
-    requests_mock: Any,
     method: str,
 ) -> None:
     """The error names the method that the caller used.
@@ -994,10 +1037,7 @@ def test_total_timeout_error_names_the_method_of_the_request(
     Args:
         method: Name of the API method that sends the request.
     """
-    url = "http://user:dummy-pass@example.test/"
-    requests_mock.register_uri(
-        requests_mock_ANY, requests_mock_ANY, content=b"ok"
-    )
+    url = _refused_url()
     api = API(url)
     api.total_timeout = 0.0
 
