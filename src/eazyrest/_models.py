@@ -40,6 +40,7 @@ from threading import local
 from typing import (
     Any,
     ClassVar,
+    Literal,
     NoReturn,
     Self,
     SupportsIndex,
@@ -66,11 +67,19 @@ from ._errors import (
     PrefetchNotSupported,
     UsageError,
 )
-from .api import API
+from .api import (
+    _REQUEST_OPTION_NAMES,
+    API,
+    _check_mergeable_options,
+    _ScopedAPI,
+)
 from .write_mode import WriteMode, validate_write_mode
 
 if sys.version_info >= (3, 14):
     from annotationlib import Format
+
+
+_Client = API | _ScopedAPI
 
 
 _api_registry: dict[type[JSONObject], API] = {}
@@ -96,13 +105,13 @@ class APIDescriptor:
     @overload
     def __get__(
         self, obj: JSONObject, objtype: type[JSONObject] | None = None
-    ) -> API: ...
+    ) -> _Client: ...
 
     def __get__(
         self,
         obj: JSONObject | None,
         objtype: type[JSONObject] | None = None,
-    ) -> API:
+    ) -> _Client:
         """Resolve and return the API for a model instance or class.
 
         Args:
@@ -240,8 +249,8 @@ def lenient_issubclass(cls: Any, class_or_tuple: Any) -> bool:
 class _Query:
     """The client of a query and the API override its objects keep."""
 
-    api: API | None
-    client: API
+    api: _Client | None
+    client: _Client
     prefetch_batch_size: int | None = None
     """The checked number of parents to prefetch in one batch.
 
@@ -250,15 +259,66 @@ class _Query:
     """
 
     @classmethod
-    def choose(cls, model: type[JSONObject], api: API | None) -> _Query:
+    def choose(
+        cls,
+        model: type[JSONObject],
+        api: _Client | None,
+        options: Mapping[str, Any] | None = None,
+    ) -> _Query:
         """Select an explicit client or the model's registered API."""
         _check_api_attribute(model, UsageError)
-        if api is not None and not isinstance(api, API):
+        if api is not None and not isinstance(api, API | _ScopedAPI):
             raise TypeError(
                 "eazyrest sends requests only through an API, not "
                 f"{type(api).__name__}"
             )
-        return cls(api, model.api if api is None else api)
+        base = model.api if api is None else api
+        return cls(api, base._scoped(options) if options else base)
+
+
+def _checked_request_options(
+    options: Mapping[str, Any] | None, kind: Literal["query", "write"]
+) -> dict[str, Any]:
+    """Check the transport options for a model query or write."""
+    if options is None:
+        return {}
+    if not isinstance(options, Mapping):
+        raise TypeError(
+            f"request_options must be a mapping, got {type(options).__name__}"
+        )
+    _check_mergeable_options(options)
+    body = sorted({"json", "data", "files"}.intersection(options))
+    if body:
+        reason = (
+            "a query sends no body"
+            if kind == "query"
+            else "the write builds the request body itself"
+        )
+        raise TypeError(
+            f"request_options cannot set {', '.join(body)}, because {reason}"
+        )
+    if kind == "query" and "params" in options:
+        raise TypeError(
+            "request_options cannot set params. "
+            "Pass query parameters in params."
+        )
+    if options.get("stream"):
+        if kind == "write":
+            raise TypeError("Model writes cannot stream their responses.")
+        raise TypeError(
+            "Queries read their responses, so request_options cannot "
+            "enable stream"
+        )
+    unknown = set(options) - _REQUEST_OPTION_NAMES
+    if unknown:
+        names = ", ".join(sorted(str(name) for name in unknown))
+        raise TypeError(
+            f"request_options cannot set {names}, which are not "
+            "request options"
+        )
+    if kind == "write":
+        return dict(options)
+    return {name: value for name, value in options.items() if name != "stream"}
 
 
 def _query_params(
@@ -1775,7 +1835,7 @@ class JSONObject:
     prefetch_batch_size: ClassVar[int | None] = 100
     """Maximum parents per prefetch batch. None reads the whole collection."""
 
-    _api_override: API | None
+    _api_override: _Client | None
     """The API passed to this instance."""
 
     _json: Any | None
@@ -1807,7 +1867,7 @@ class JSONObject:
         self,
         *,
         json: Mapping[str, Any] | None = None,
-        api: API | None = None,
+        api: _Client | None = None,
         write_mode: WriteMode | None = None,
         **kwargs: Any,
     ) -> None:
@@ -2256,7 +2316,7 @@ class JSONObject:
             raise TypeError("eazyrest sends requests only through an API")
         _api_registry[cls] = api
 
-    def _request_api(self) -> API:
+    def _request_api(self) -> _Client:
         """Return the API that this object's own requests go through.
 
         Returns:
@@ -2487,14 +2547,16 @@ class JSONObject:
     def create(
         cls: type[Self],
         *,
-        api: API | None = None,
+        api: _Client | None = None,
         fields: Mapping[str, Any] | None = None,
+        request_options: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Self:
         """Create and return a new remote object.
 
         Args:
             api: Optional client for the request and the returned object.
+            request_options: Transport options for the creation request.
             fields: Fields supplied as a mapping of wire names to values.
             **kwargs: Fields submitted as JSON in the ``POST`` request.
 
@@ -2502,6 +2564,7 @@ class JSONObject:
             Newly created object instance.
         """
         _check_inherited_fields(cls)
+        options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
         payload = _query_params(fields, kwargs, "Field", "fields", frozenset())
         names = {getattr(cls, field).json_field for field in cls._json_fields}
@@ -2510,7 +2573,7 @@ class JSONObject:
             for name, value in payload.items()
             if name in names
         }
-        resp = query.client.post(cls.class_url, json=payload)
+        resp = query.client.post(cls.class_url, json=payload, **options)
         # The response identifies the new object. Run the hook before calling
         # its constructor with the returned identity.
         reader = object.__new__(cls)
@@ -2526,7 +2589,7 @@ class JSONObject:
 
     @classmethod
     def collection_items(
-        cls, payload: Any, *, api: API, **kwargs: Any
+        cls, payload: Any, *, api: _Client, **kwargs: Any
     ) -> Iterable[Any]:
         """Return the items of a decoded collection response.
 
@@ -2549,7 +2612,7 @@ class JSONObject:
 
     @classmethod
     def collection_items_from_response(
-        cls, resp: requests.Response, *, api: API, **kwargs: Any
+        cls, resp: requests.Response, *, api: _Client, **kwargs: Any
     ) -> Iterable[Any]:
         """Extract items from the response, including its headers when needed.
 
@@ -2565,7 +2628,7 @@ class JSONObject:
 
     @classmethod
     def _collection_objects(
-        cls, items: object, api: API | None
+        cls, items: object, api: _Client | None
     ) -> Iterable[Self]:
         """Construct each result after validating it as a JSON object."""
         if not _is_collection_value(items):
@@ -2579,7 +2642,7 @@ class JSONObject:
 
     @classmethod
     def _collection_object(
-        cls, index: int, item: object, api: API | None
+        cls, index: int, item: object, api: _Client | None
     ) -> Self:
         """Construct the model at a position in the collection."""
         if not isinstance(item, Mapping) or not all(
@@ -2594,7 +2657,7 @@ class JSONObject:
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: API, **kwargs: Any
+        cls, pks: set[Any], *, api: _Client, **kwargs: Any
     ) -> Mapping[Any, Self]:
         """Return the objects named by these keys using the supplied API."""
         raise PrefetchNotSupported(f"{cls.__name__} does not support prefetch")
@@ -2714,7 +2777,8 @@ class JSONObject:
         url: str | None = None,
         *,
         prefetch: str | Sequence[str] | None = None,
-        api: API | None = None,
+        api: _Client | None = None,
+        request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Iterable[Self]:
@@ -2724,6 +2788,7 @@ class JSONObject:
             url: Optional endpoint override. Defaults to ``class_url``.
             prefetch: Related fields to bulk-load.
             api: Optional client for the query and its returned objects.
+            request_options: Transport options for each request of this query.
             params: Query parameters supplied as a mapping of wire names.
             **kwargs: Query string parameters.
 
@@ -2735,7 +2800,9 @@ class JSONObject:
         if url is None:
             url = cls.class_url
 
-        query = _Query.choose(cls, api)
+        query = _Query.choose(
+            cls, api, _checked_request_options(request_options, "query")
+        )
         fields = [
             cls._prefetch_field(name) for name in _normalize_prefetch(prefetch)
         ]
@@ -2756,13 +2823,15 @@ class JSONObject:
         cls: type[Self],
         *,
         prefetch: str | Sequence[str] | None = None,
-        api: API | None = None,
+        api: _Client | None = None,
+        request_options: Mapping[str, Any] | None = None,
     ) -> Iterable[Self]:
         """Return all objects for this resource type.
 
         Args:
             prefetch: Related fields to bulk-load.
             api: Optional client for the query and its returned objects.
+            request_options: Transport options for each request of this query.
 
         Returns:
             Iterable of all objects.
@@ -2772,6 +2841,8 @@ class JSONObject:
             options["prefetch"] = prefetch
         if api is not None:
             options["api"] = api
+        if request_options is not None:
+            options["request_options"] = request_options
         return cls.filter(**options)
 
     @classmethod
@@ -2779,7 +2850,8 @@ class JSONObject:
         cls: type[Self],
         *,
         prefetch: str | Sequence[str] | None = None,
-        api: API | None = None,
+        api: _Client | None = None,
+        request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Self:
@@ -2788,6 +2860,7 @@ class JSONObject:
         Args:
             prefetch: Related fields to bulk-load.
             api: Optional client for the query and its returned objects.
+            request_options: Transport options for each request of this query.
             params: Query parameters supplied as a mapping of wire names.
             **kwargs: Query string parameters.
 
@@ -2804,6 +2877,8 @@ class JSONObject:
             kwargs["prefetch"] = prefetch
         if api is not None:
             kwargs["api"] = api
+        if request_options is not None:
+            kwargs["request_options"] = request_options
         results = iter(cls.filter(**kwargs))
         first = next(results, None)
         if first is None:
@@ -2817,7 +2892,8 @@ class JSONObject:
         cls: type[Self],
         defaults: Mapping[str, Any] | None = None,
         *,
-        api: API | None = None,
+        api: _Client | None = None,
+        request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> tuple[Self, bool]:
@@ -2826,6 +2902,7 @@ class JSONObject:
         Args:
             defaults: Values applied only to the creation payload.
             api: Optional client for the lookup, creation, and returned object.
+            request_options: Transport options for the lookup and any creation.
             params: Lookup parameters supplied as a mapping of wire names.
             **kwargs: Fields used both for lookup and creation.
 
@@ -2837,7 +2914,11 @@ class JSONObject:
             MultipleObjectsReturned: If lookup matches multiple objects.
         """
         query = _query_params(params, kwargs)
-        results = iter(cls.filter(api=api, params=query))
+        options = _checked_request_options(request_options, "query")
+        lookup: dict[str, Any] = {"api": api, "params": query}
+        if options:
+            lookup["request_options"] = options
+        results = iter(cls.filter(**lookup))
         obj = next(results, None)
         if obj is not None:
             if next(results, None) is not None:
@@ -2847,5 +2928,8 @@ class JSONObject:
         creation = dict(query)
         if defaults is not None:
             creation.update(defaults)
-        obj = cls.create(api=api, fields=creation)
-        return obj, True
+        if request_options is not None:
+            return cls.create(
+                api=api, fields=creation, request_options=request_options
+            ), True
+        return cls.create(api=api, fields=creation), True

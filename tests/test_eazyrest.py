@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from builtins import int as LaterOwner
     from fractions import Fraction
 
+    from eazyrest._models import _Client
+
 ROOT = "https://example.com/"
 URL = ROOT + "users/"
 
@@ -467,12 +469,12 @@ def test_class_api_is_the_registered_api_inside_a_hook(
     """Both collection hooks receive the selected client."""
     registered = API(ROOT)
     selected = API("https://tenant.example.com/") if explicit else registered
-    seen: list[tuple[str, API, API]] = []
+    seen: list[tuple[str, API, _Client]] = []
 
     class Probe(User):
         @classmethod
         def collection_items_from_response(
-            cls, resp: requests.Response, *, api: API, **kwargs: Any
+            cls, resp: requests.Response, *, api: _Client, **kwargs: Any
         ) -> Iterable[Any]:
             seen.append(("response", cls.api, api))
             return super().collection_items_from_response(
@@ -481,7 +483,7 @@ def test_class_api_is_the_registered_api_inside_a_hook(
 
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: API, **kwargs: Any
+            cls, payload: Any, *, api: _Client, **kwargs: Any
         ) -> Iterable[Any]:
             seen.append(("items", cls.api, api))
             return super().collection_items(payload, api=api, **kwargs)
@@ -503,12 +505,12 @@ def test_class_api_is_the_registered_api_in_a_lazy_hook(
     """A generator can use the query's client after the hook returns."""
     registered = API(ROOT)
     selected = API("https://tenant.example.com/")
-    seen: list[tuple[API, API]] = []
+    seen: list[tuple[API, _Client]] = []
 
     class Probe(User):
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: API, **kwargs: Any
+            cls, payload: Any, *, api: _Client, **kwargs: Any
         ) -> Iterable[Any]:
             for item in payload:
                 seen.append((cls.api, api))

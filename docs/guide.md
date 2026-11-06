@@ -129,6 +129,20 @@ the client that sent the request as `api=`. Use it for additional requests,
 including requests made while iterating a generator returned by the hook.
 `cls.api` still refers to the class's registered API.
 
+Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
+to set headers, a timeout, or other transport options for the query. The
+collection request, requests sent by collection and bulk hooks through their
+`api`, and the POST after an empty lookup use these options. Returned objects
+use their original API on subsequent requests. Hooks can call the view's
+request methods, which send through the original API. A query builds its own
+parameters and reads its response, so its options cannot supply a body or
+parameters, or enable streaming.
+
+Direct creation accepts `request_options=` for its POST. It accepts `params` in
+those options because the creation fields go in the JSON body. Pass a wire
+field named `request_options` in `fields=`. The creation hook and the new
+object keep the original API.
+
 A field assignment converts the value before it loads a missing record. A
 conversion error leaves the object unloaded. A valid value assigned to a field
 that the loaded record omits raises `AttributeError` naming the field. Public
