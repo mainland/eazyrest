@@ -7,7 +7,7 @@ import pytest
 import requests
 import urllib3
 
-from eazyrest import API
+from eazyrest import API, RedirectError
 
 
 def test_api_mounts_adapter_with_retries() -> None:
@@ -271,3 +271,37 @@ def test_package_reports_its_version() -> None:
     import eazyrest
 
     assert eazyrest.__version__ == importlib.metadata.version("eazyrest")
+
+
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+@pytest.mark.parametrize("status", [301, 304, 307, 308])
+def test_a_write_refuses_a_redirect(
+    requests_mock: Any, method: str, status: int
+) -> None:
+    """A write stops at its first response even when asked to follow."""
+    api = API("https://example.com/")
+    requests_mock.register_uri(
+        method,
+        "https://example.com/item",
+        status_code=status,
+        headers={"Location": "/next"},
+    )
+    with pytest.raises(RedirectError) as error:
+        getattr(api, method)("item", allow_redirects=True)
+    assert isinstance(error.value, requests.HTTPError)
+    assert error.value.response is not None
+    assert error.value.response.status_code == status
+    assert requests_mock.call_count == 1
+
+
+def test_get_can_still_follow_a_redirect(requests_mock: Any) -> None:
+    """A GET follows the session's normal redirect policy."""
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/item",
+        status_code=307,
+        headers={"Location": "/next"},
+    )
+    requests_mock.get("https://example.com/next", json={"id": 1})
+    assert api.get("item").json() == {"id": 1}
+    assert requests_mock.call_count == 2

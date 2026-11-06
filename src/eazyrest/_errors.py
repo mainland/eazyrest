@@ -1,5 +1,7 @@
 """Exceptions that eazyrest raises for its own policies."""
 
+import requests
+
 
 class EazyrestError(Exception):
     """Base class of the exceptions that eazyrest defines."""
@@ -19,3 +21,7 @@ class UsageError(EazyrestError, RuntimeError):
 
 class PrefetchNotSupported(EazyrestError):
     """Raised when a related model does not support bulk lookup."""
+
+
+class RedirectError(EazyrestError, requests.HTTPError):
+    """A write returned a 3xx response, available as ``response``."""

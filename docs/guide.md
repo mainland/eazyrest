@@ -180,6 +180,44 @@ changes in one PATCH. `obj.refresh()` discards them. Set
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.
 
+Pass transport options to `save()` and `delete()` in `request_options=`. For
+example, `obj.save(request_options={"headers": {"If-Match": etag}})` sends the
+precondition with the PATCH. A write accepts query parameters in `params`,
+supplies its own body, and reads its response. Invalid options raise
+`TypeError` before the request, even when a save has nothing to send.
+
+An assignment in eager mode sends its `PATCH` at once, so there is no call to
+pass options to. Make the assignment inside a `write_options()` block instead.
+Every write of the object inside the block sends the block's options: each
+eager `PATCH`, and every `save()` and `delete()`, whose own `request_options`
+are merged over them. Loads, and the writes of related objects, do not send
+them. A nested block merges its options over the outer block's:
+
+```python
+todo.set_write_mode("eager")
+with todo.write_options(headers={"If-Match": etag}):
+    todo.title = "new"
+```
+
+A block copies the entries of its headers and hooks mappings when it opens.
+Adding, replacing, or removing an entry in either caller mapping afterward
+leaves the block's options as they were.
+
+Blocks of one object must end in the reverse of the order that they began, as
+nested `with` statements do. A block that ends while a block that began later
+is still open, as two generators that each hold a block open can, raises
+`UsageError`. The ended block's options are gone by then, and the other block's
+stay until it ends.
+
+A `write_options()` block that raises `TypeError` when it opens, because an
+option is refused or cannot be merged over the options of the open blocks,
+leaves the object as it was: the blocks that are open stay open with their own
+options, and none of the refused block's options remain.
+
+The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
+returned 3xx raises `RedirectError`, which holds the response. Pending edits
+remain available after a refused save.
+
 The `json` property returns a new mapping with pending assignments over the
 server's JSON. Changing a key in that mapping has no effect on the object. Its
 values still belong to the object. To edit a nested value, change it through
