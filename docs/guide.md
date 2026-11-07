@@ -815,13 +815,39 @@ the type cannot be resolved, earlier pending writes remain available to
 `save()`. Saving a change to another field does not require resolving an
 untouched field in the stored JSON or in the response.
 
+`dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read a JSON
+object whose values all convert as `T`, as a `dict`:
+
+```python
+import datetime
+
+from eazyrest import JSONObject, json_object
+
+
+@json_object
+class Reservation(JSONObject):
+    class_url = "/reservations/"
+
+    id: int
+    holidays: dict[str, datetime.date]
+```
+
+Here each value of `reservation.holidays` is a `datetime.date`. eazyrest
+converts these types but does not validate them: as for a field, a value
+declared `int` that holds a string reads the string. An error shows a key of a
+`dict[str, T]`, which the server chose, as `[key]`. A mapping whose keys are
+not strings, such as `dict[int, str]`, or one that holds a model raises
+`TypeError`, because JSON object keys are strings, and eazyrest does not
+convert related objects inside a mapping. Annotate such a field
+`dict[str, Any]`, or the model's primary key type.
+
 ## Custom field conversion
 
 A model converts field values by a table of conversions, keyed by type. The
 default table converts `datetime`, `date`, `time`, `timedelta`, `UUID`,
 `Decimal`, and enums. A field may also be a related model, a `TypedDict`, a
-`NamedTuple`, a dataclass, a collection of these, a `Literal`, `Any` or
-`object` for any JSON, or a JSON type: `str`, `int`, `float`, `bool`, and a
+`NamedTuple`, a dataclass, a collection or mapping of these, a `Literal`, `Any`
+or `object` for any JSON, or a JSON type: `str`, `int`, `float`, `bool`, and a
 bare `dict` or `list`. Any other class, such as `bytes`, `pathlib.Path`,
 `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`, `Mapping`, or
 `Sequence`, their aliases in `typing`, or a class of your own, has no JSON form
@@ -829,9 +855,9 @@ that eazyrest knows, and a field that names it raises `TypeError` when the
 class is decorated, or, for a type that is not defined yet,
 `FieldConversionError` when the field is first used. Annotate such a field
 `Any` to keep its JSON as it is, or give a bare collection its items, as
-`set[Any]`, `frozenset[Any]`, or `Sequence[Any]`. To convert another type, or
-to convert one of these differently, declare `conversions` on a shared base
-model, mapping the type to a `Conversion`:
+`set[Any]`, `frozenset[Any]`, `Mapping[str, Any]`, or `Sequence[Any]`. To
+convert another type, or to convert one of these differently, declare
+`conversions` on a shared base model, mapping the type to a `Conversion`:
 
 ```python
 import ipaddress

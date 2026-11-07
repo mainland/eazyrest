@@ -45,6 +45,7 @@ from eazyrest import (
     WriteMode,
     json_object,
 )
+from eazyrest._models import analyze_type
 
 if TYPE_CHECKING:
     from builtins import int as LaterOwner
@@ -132,18 +133,22 @@ def test_fields_and_conversions() -> None:
         missing.name = "absent"
     with pytest.raises(AttributeError):
         missing.unknown = 3  # type: ignore[attr-defined]
-    assert obj._from_json(None, str) is None
+    assert obj._from_json(None, analyze_type(str)) is None
     instant = datetime.datetime.fromtimestamp(1, datetime.UTC)
-    assert obj._from_json(1, datetime.datetime) == instant
-    assert obj._to_json(instant, datetime.datetime) == instant.isoformat()
+    when = analyze_type(datetime.datetime)
+    assert obj._from_json(1, when) == instant
+    assert obj._to_json(instant, when) == instant.isoformat()
     delta = datetime.timedelta(seconds=1)
-    assert obj._from_json("1s", datetime.timedelta) == delta
-    assert obj._to_json(delta, datetime.timedelta) == "PT1S"
-    users = obj._from_json([2, {"id": 3}], list[User])
-    assert obj._to_json(users, list[User]) == [2, 3]
-    assert obj._to_json(users[0], User) == 2
-    assert obj._to_json(2, User) == 2
-    optional: Any = Optional[User]  # noqa: UP045
+    span = analyze_type(datetime.timedelta)
+    assert obj._from_json("1s", span) == delta
+    assert obj._to_json(delta, span) == "PT1S"
+    many = analyze_type(list[User])
+    users = obj._from_json([2, {"id": 3}], many)
+    assert obj._to_json(users, many) == [2, 3]
+    one = analyze_type(User)
+    assert obj._to_json(users[0], one) == 2
+    assert obj._to_json(2, one) == 2
+    optional = analyze_type(typing.cast(Any, Optional[User]))  # noqa: UP045
     assert obj._to_json(obj._from_json(2, optional), optional) == 2
 
 
@@ -1860,7 +1865,7 @@ def test_zero_decimal_with_a_large_exponent_writes_one_digit() -> None:
     shop = Shop(json={"id": 1, "price": "0E+20000"})
 
     assert shop.price == 0
-    assert shop._to_json(shop.price, decimal.Decimal) == "0"
+    assert shop._to_json(shop.price, analyze_type(decimal.Decimal)) == "0"
 
 
 @pytest.mark.parametrize("value", [True, [1], {"amount": 1}])
@@ -3138,7 +3143,7 @@ def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
     with pytest.raises(NameError, match="LaterRelKey"):
         list(parent.filter(prefetch="m"))
     assert calls == []
-    assert "ty" not in vars(slot._pk)
+    assert "analyzed_type" not in vars(slot._pk)
 
     if annotation == "alias":
         later["LaterRelKey"] = int

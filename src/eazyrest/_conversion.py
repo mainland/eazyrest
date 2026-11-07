@@ -23,6 +23,7 @@ from collections.abc import (
     Collection,
     Iterable,
     Mapping,
+    MutableMapping,
     MutableSequence,
     MutableSet,
     Sequence,
@@ -595,6 +596,8 @@ _OWN_TYPES: frozenset[type[Any]] = frozenset(
         MutableSequence,
         AbstractSet,
         MutableSet,
+        Mapping,
+        MutableMapping,
     }
 )
 """Types that eazyrest converts itself, which cannot key a conversion.

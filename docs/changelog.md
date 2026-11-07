@@ -165,6 +165,8 @@ the hook. `cls.api` continues to return the registered API.
 - A field typed as a subclass of a type that converts, such as a subclass of
   `datetime`, converts as that type, and a `NewType` as its supertype, where
   0.9.0 read their JSON values unchanged.
+- A `dict[str, T]` or `Mapping[str, T]` field converts its values, where 0.9.0
+  returned the JSON value unchanged.
 - `from_json()` and `to_json()` are no longer override points. Declare a
   model's `conversions` instead, mapping each type to a `Conversion` that
   decodes and encodes it, as the guide's Custom field conversion section shows.
@@ -176,9 +178,10 @@ the hook. `cls.api` continues to return the registered API.
   `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`, `Mapping`, or
   `Sequence`, their aliases in `typing`, and any class that no entry of
   `conversions` converts, a subclass of `str` or `int` among them, at the field
-  and inside a collection. Annotate the field `Any` to keep its JSON, give a
-  bare collection its items, as `set[Any]`, or register a `Conversion` for the
-  class. A subclass's `conversions` decide for the fields that it inherits.
+  and inside a collection or a mapping. Annotate the field `Any` to keep its
+  JSON, give a bare collection its items, as `set[Any]` or `Mapping[str, Any]`,
+  or register a `Conversion` for the class. A subclass's `conversions` decide
+  for the fields that it inherits.
 - A `NewType` whose supertype holds a string, as in
   `NewType("Stamps", list["datetime.datetime"])`, raises `TypeError` when the
   class is decorated, naming the field and the `NewType` and saying to write
