@@ -841,3 +841,24 @@ def test_collection_field_reads_and_writes_none(
     assert patch.call_count == 1
     assert patch.last_request.json() == {"members": None}
     assert team.members is None
+
+
+def test_temporal_fields_preserve_values_already_in_wire_form(
+    requests_mock: Any,
+) -> None:
+    """The scalar encoder receives only instances of the declared type."""
+
+    @json_object
+    class Run(JSONObject):
+        class_url = "/runs/"
+        id: int
+        start: datetime.datetime
+        elapsed: datetime.timedelta
+
+    wire = {"start": 123, "elapsed": 5}
+    patch = requests_mock.patch(ROOT + "runs/1/", json={"id": 1, **wire})
+    run = Run(json={"id": 1, "start": 0, "elapsed": "1s"}, api=API(ROOT))
+    setattr(run, "start", 123)  # noqa: B010
+    setattr(run, "elapsed", 5)  # noqa: B010
+    run.save()
+    assert patch.last_request.json() == wire

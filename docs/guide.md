@@ -169,3 +169,7 @@ reading, writing, and prefetching a relation.
 
 Every field reads JSON `null` as `None` and writes `None` as `null`, including
 a collection whose annotation does not mention `None`.
+
+The built-in timestamp and duration encoders run when the assigned value is an
+instance of the declared Python type. An already encoded value passes through
+to the request.
