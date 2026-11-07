@@ -7,6 +7,7 @@ import decimal
 import enum
 import json
 import math
+import re
 import typing
 from collections import deque
 from collections.abc import Collection, Iterable, MutableSequence, Sequence
@@ -398,8 +399,8 @@ def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
 
     class Wrapped(User):
         @classmethod
-        def object_json(cls, payload: Any) -> Any:
-            return super().object_json(payload["item"])
+        def object_json(cls, payload: Any, **kwargs: Any) -> Any:
+            return super().object_json(payload["item"], **kwargs)
 
     Wrapped.register_api(API(ROOT))
     requests_mock.post(URL, json={"item": [{"id": 1, "name": "Ada"}]})
@@ -446,7 +447,7 @@ def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
     class Wrapped(User):
         @classmethod
         def collection_items_from_response(
-            cls, resp: requests.Response
+            cls, resp: requests.Response, **kwargs: Any
         ) -> list[Any]:
             return list(resp.json()[resp.headers["Items"]])
 
@@ -464,7 +465,7 @@ def test_an_item_after_a_good_one_is_refused_at_its_own_position(
 
     class Wrapped(User):
         @classmethod
-        def collection_items(cls, payload: Any) -> Any:
+        def collection_items(cls, payload: Any, **kwargs: Any) -> Any:
             return iter([payload["first"], {1: "invalid"}])
 
     Wrapped.register_api(API(ROOT))
@@ -485,7 +486,7 @@ def test_collection_hook_requires_items(
 
     class Wrapped(User):
         @classmethod
-        def collection_items(cls, payload: Any) -> Any:
+        def collection_items(cls, payload: Any, **kwargs: Any) -> Any:
             return value
 
     Wrapped.register_api(API(ROOT))
@@ -1658,3 +1659,376 @@ def test_embedded_related_object_does_not_share_parent_json() -> None:
     task = Task(json={"id": 1, "userId": {"id": 2, "name": "Ada"}})
     task.owner.name = "Grace"
     assert task.json["userId"] == {"id": 2, "name": "Ada"}
+
+
+def test_reserved_field_name_is_rejected() -> None:
+    """A field must not replace a ``JSONObject`` attribute such as ``url``."""
+    with pytest.raises(ValueError, match="field_map"):
+
+        @json_object
+        class Hyperlinked(JSONObject):
+            """Model with a field that would replace ``JSONObject.url``."""
+
+            class_url = "/hyperlinked/"
+
+            id: int
+            url: str
+
+
+def test_reserved_json_key_can_be_mapped_to_another_attribute() -> None:
+    """A reserved JSON key is usable through ``field_map``."""
+
+    @json_object(field_map={"resource_url": "url"})
+    class Hyperlinked(JSONObject):
+        """Model that maps the ``url`` JSON key to another attribute."""
+
+        class_url = "/hyperlinked/"
+
+        id: int
+        resource_url: str
+
+    obj = Hyperlinked(
+        json={"id": 1, "url": "https://example.com/v1/hyperlinked/1/"}
+    )
+
+    assert obj.resource_url == "https://example.com/v1/hyperlinked/1/"
+    assert obj.url == "/hyperlinked/1/"
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"pk": "uid"}, "pk='uid'"),
+        ({"pk": "name", "exclude": {"name"}}, "pk='name'"),
+        ({"field_map": {"emial": "emailAddress"}}, "'emial'"),
+        ({"field_map": {"label": "Label"}}, "'label'"),
+        ({"exclude": {"dispaly"}}, "'dispaly'"),  # codespell:ignore dispaly
+    ],
+)
+def test_json_object_rejects_options_that_name_no_field(
+    options: dict[str, Any], match: str
+) -> None:
+    """A misspelled option is an error, not silently ignored.
+
+    Args:
+        options: Keyword arguments to ``json_object()``, one of which names no
+            field.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+
+    class Thing(JSONObject):
+        """Model whose decoration fails."""
+
+        class_url = "/things/"
+        label: ClassVar[str] = "Thing"
+
+        id: int
+        name: str
+
+    with pytest.raises(ValueError, match=match):
+        json_object(**options)(Thing)
+
+
+def test_json_object_rejects_fields_that_share_a_json_key() -> None:
+    """Two attributes backed by one JSON key are rejected."""
+
+    class Alias(JSONObject):
+        """Model mapping a second attribute to the key of the first."""
+
+        class_url = "/aliases/"
+
+        id: int
+        name: str
+        label: str
+
+    class Renamed(User):
+        """Subclass mapping a new attribute to an inherited key."""
+
+        title: str
+
+    with pytest.raises(ValueError, match=r"Alias\.name and Alias\.label"):
+        json_object(field_map={"label": "name"})(Alias)
+    with pytest.raises(ValueError, match=r"Renamed\.name and Renamed\.title"):
+        json_object(field_map={"title": "name"})(Renamed)
+
+
+@json_object
+class Admin(User):
+    """Decorated subclass of a decorated model."""
+
+    role: str
+
+
+@json_object(pk="slug")
+class Org(JSONObject):
+    """Model with a string primary key."""
+
+    class_url = "/orgs/"
+
+    slug: str
+    name: str
+
+
+Org.register_api(API(ROOT))
+
+
+def test_json_object_accepts_inherited_primary_key() -> None:
+    """A subclass may name the primary key that it inherits."""
+
+    @json_object(pk="slug")
+    class Department(Org):
+        """Subclass that restates its inherited primary key."""
+
+        size: int
+
+    assert Department(slug="core").url == "/orgs/core/"
+
+
+def test_subclass_keeps_inherited_primary_key(requests_mock: Any) -> None:
+    """Without ``pk=``, a subclass keeps the primary key it inherits."""
+
+    @json_object
+    class Renamed(Org):
+        """Subclass that redeclares its inherited primary key."""
+
+        slug: str
+
+    @json_object
+    class Numbered(Org):
+        """Subclass that declares a field named ``id``."""
+
+        id: int
+
+    assert Renamed(slug="core").url == "/orgs/core/"
+    assert Numbered(slug="core").url == "/orgs/core/"
+    assert Numbered._pk.field == "slug"
+    assert requests_mock.call_count == 0
+
+
+def test_subclass_with_another_key_reads_the_old_key_as_a_field(
+    requests_mock: Any,
+) -> None:
+    """A field that is the base class's key is a plain field of the subclass.
+
+    The subclass's change must not change the base class either.
+    """
+
+    @json_object
+    class Thing(JSONObject):
+        """Model keyed by ``id``."""
+
+        class_url = "/things/"
+
+        id: int
+
+    @json_object(pk="slug")
+    class Slugged(Thing):
+        """Subclass keyed by ``slug``."""
+
+        slug: str
+
+    requests_mock.get(
+        "https://example.com/things/abc/", json={"id": 7, "slug": "abc"}
+    )
+
+    Thing.register_api(API(ROOT))
+    slugged = Slugged(slug="abc")
+
+    assert slugged.pk == "abc"
+    assert requests_mock.call_count == 0
+    assert slugged.id == 7
+    assert slugged.slug == "abc"
+    assert requests_mock.call_count == 1
+    assert Thing(id=3).id == 3
+    assert Thing._pk is Thing.id
+    assert requests_mock.call_count == 1
+
+
+@json_object
+class Dated(JSONObject):
+    """Model with a creation time, used to test mixed inheritance."""
+
+    class_url = "/dated/"
+
+    id: int
+    created: str
+
+
+def test_mixed_model_inheritance_is_rejected() -> None:
+    """A class cannot inherit fields from two separate models."""
+    # The class is rejected when it is created, before any decorator runs.
+    with pytest.raises(TypeError, match="both User and Dated"):
+        type("Both", (User, Dated), {})
+
+
+def test_undecorated_mixins_and_chains_are_accepted() -> None:
+    """Bases without fields mix in, and decorated chains are allowed."""
+
+    class Hooks(JSONObject):
+        """Mixin that declares no fields."""
+
+        prefetch_batch_size = 10
+
+    @json_object
+    class Member(User, Hooks):
+        """Model with a mixin."""
+
+        role: str
+
+    @json_object
+    class Admin(Member):
+        """Model two decorated classes below ``User``."""
+
+        level: int
+
+    assert Admin._json_fields == {"id", "name", "role", "level"}
+
+
+def test_subclass_accepts_inherited_and_own_fields(
+    requests_mock: Any,
+) -> None:
+    """A decorated subclass keeps the fields of its decorated base."""
+    patch = requests_mock.patch(
+        "https://example.com/users/1/",
+        json={"id": 1, "name": "Grace", "role": "owner"},
+    )
+
+    Admin.register_api(API(ROOT))
+    by_pk = Admin(pk=1)
+    by_id = Admin(id=1)
+    admin = Admin(json={"id": 1, "name": "Ada", "role": "staff"})
+    admin.name = "Grace"
+    admin.role = "owner"
+    admin.save()
+
+    assert by_pk.pk == 1
+    assert by_id.pk == 1
+    assert patch.last_request.json() == {"name": "Grace", "role": "owner"}
+
+
+def test_update_from_json_invalidates_inherited_fields() -> None:
+    """Incoming JSON replaces cached values of inherited fields."""
+    admin = Admin(json={"id": 1, "name": "old", "role": "staff"})
+    assert admin.name == "old"
+
+    admin.update_from_json({"name": "new"})
+
+    assert admin.name == "new"
+
+
+def test_a_mixin_after_the_base_class_may_define_an_unrelated_api() -> None:
+    """An ``api`` that a model never reads does not shadow the model's.
+
+    ``JSONObject`` precedes the mixin in the MRO, so ``User.api`` is eazyrest's
+    attribute and the mixin's is never read.
+    """
+
+    class Helper:
+        api = "unrelated"
+
+    class User(JSONObject, Helper):  # type: ignore[misc]
+        pass
+
+    api = API("https://good.example.com")
+    User.register_api(api)
+    assert User.api is api
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "bulk_get_by_pks",
+        "collection_items_from_response",
+        "collection_items",
+    ],
+)
+def test_decorating_refuses_hook_overrides_without_kwargs(hook: str) -> None:
+    """An override without ``**kwargs`` raises when its class is decorated.
+
+    The override is on an undecorated base class, as a shared hook is, so the
+    decorated subclass inherits it. Without the check, the override would fail
+    only when a query first called it.
+    """
+
+    def override(cls: type[JSONObject], value: Any, *, api: API) -> None:
+        del cls, value, api
+
+    class Base(JSONObject):
+        pass
+
+    setattr(Base, hook, classmethod(override))
+
+    takes = (
+        r"api= and \*\*kwargs" if hook == "bulk_get_by_pks" else r"\*\*kwargs"
+    )
+    with pytest.raises(
+        TypeError, match=rf"Base\.{hook}\(\) must accept {takes}"
+    ):
+
+        @json_object
+        class Old(Base):
+            class_url = "/old/"
+
+            id: int
+
+
+def test_hook_overrides_whose_signature_is_hidden_are_accepted() -> None:
+    """A hook whose signature cannot be read, such as a builtin, is valid."""
+
+    class Wrapped(JSONObject):
+        object_json = typing.cast(Any, staticmethod(dict))
+
+    assert Wrapped.object_json({"a": 1}) == {"a": 1}
+
+
+@pytest.mark.parametrize("name", ["object_json", "merge_response"])
+def test_hooks_without_kwargs_are_refused(name: str) -> None:
+    """An override of any hook must accept the keywords of later releases.
+
+    The check runs when the class is defined, also for a mixin that is never
+    decorated.
+
+    Args:
+        name: Hook to override.
+    """
+
+    def hook(self: Any, *args: Any) -> Any:
+        return {}
+
+    with pytest.raises(TypeError, match=rf"{name}\(\) must accept \*\*kwargs"):
+        type("Mixin", (JSONObject,), {name: hook})
+
+
+def test_an_api_assigned_none_is_refused(requests_mock: Any) -> None:
+    """``None`` assigned to a class's ``api`` is an assignment like any API."""
+
+    class Base(JSONObject):
+        pass
+
+    @json_object
+    class Nulled(Base):
+        class_url = "/nulled/"
+
+        id: int
+        name: str
+
+    Base.register_api(API("https://alice.example.com"))
+    for method in ("GET", "PATCH"):
+        requests_mock.register_uri(
+            method, re.compile(".*"), json={"id": 1, "name": "n"}
+        )
+    existing = Nulled(json={"id": 1, "name": "a"})
+    existing.name = "b"
+    Base.api = None  # type: ignore[assignment]
+    try:
+        for call in (
+            lambda: Nulled(id=1),
+            lambda: list(Nulled.filter()),
+            existing.save,
+        ):
+            with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+                call()
+    finally:
+        del Base.api
+
+    assert requests_mock.call_count == 0

@@ -351,3 +351,40 @@ class TimestampObject(JSONObject):
             return value.timestamp()
         return super().to_json(value, ty)
 ```
+
+## Declaring model fields
+
+Decorate a subclass of `JSONObject` and declare its fields with annotations. A
+class-body default such as `name: str = "guest"` raises `TypeError`. A
+`ClassVar` or an attribute named in `exclude=` may have a value in the class
+body.
+
+Use `field_map={"resource_url": "url"}` to read the JSON key `url` through the
+field `resource_url`. The name `url` on the model already computes the object
+URL. The decorator refuses a field that replaces a model attribute. Two fields
+that read the same JSON key would cache separate values, so the decorator
+refuses those too.
+
+Pass decorator options by keyword. An explicit `pk=` identifies a declared
+field or the inherited primary key. Each name in `field_map=` identifies a
+field declared on the class, and each name in `exclude=` identifies a direct
+annotation.
+
+A decorated subclass keeps the fields and primary key of its base. Set `pk=` on
+the subclass to choose another key. The former key then behaves as an ordinary
+field on instances of the subclass. A model can inherit from a chain of
+decorated classes and from undecorated mixins. A class that inherits from two
+independent decorated models raises `TypeError` at its definition.
+
+An inherited field must still be visible on the subclass. A property, method,
+plain value, or `None` under its name raises `TypeError` naming the class and
+field. A mixin earlier in the method resolution order can hide the field too.
+Decorating the subclass checks it immediately. For an undecorated subclass,
+construction or a query checks it before any request. To redeclare the field,
+annotate it on the subclass.
+
+Override a collection, detail, merge, or bulk lookup hook with a method that
+accepts `**kwargs` so future keyword arguments can reach it. Forward them when
+calling the corresponding base hook. The class checks an override when it is
+defined, including one inherited from a mixin. The error names the owner and
+the hook. The bulk lookup hook also receives the query client as `api=`.

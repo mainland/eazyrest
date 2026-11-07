@@ -68,6 +68,10 @@ from ._errors import (
 from .api import API
 from .write_mode import WriteMode, validate_write_mode
 
+if sys.version_info >= (3, 14):
+    from annotationlib import Format
+
+
 _api_registry: dict[type[JSONObject], API] = {}
 
 
@@ -128,6 +132,51 @@ class APIDescriptor:
                 return _api_registry[cls]
 
         raise UsageError(f"No API registered for {objtype.__name__}")
+
+
+def _takes_kwargs(method: Any) -> bool:
+    """Return whether a method has a ``**kwargs`` parameter.
+
+    Args:
+        method: Method to inspect, also a ``classmethod`` or ``staticmethod``
+            object.
+
+    Returns:
+        Whether it takes any keyword argument. A callable whose signature
+        cannot be read, such as a builtin, is taken to.
+    """
+    if isinstance(method, (classmethod, staticmethod)):
+        method = method.__func__
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+def _check_hook_signatures(cls: type[JSONObject]) -> None:
+    """Check the winning override, including a hook inherited from a mixin."""
+    for name in (
+        "bulk_get_by_pks",
+        "collection_items_from_response",
+        "collection_items",
+        "merge_response",
+        "object_json",
+    ):
+        owner = next(base for base in cls.__mro__ if name in vars(base))
+        if owner is JSONObject or _takes_kwargs(vars(owner)[name]):
+            continue
+        takes = (
+            "api= and **kwargs" if name == "bulk_get_by_pks" else "**kwargs"
+        )
+        raise TypeError(
+            f"{owner.__name__}.{name}() must accept {takes}, which "
+            "eazyrest passes to it, and pass them on when it calls "
+            "another hook"
+        )
 
 
 def _check_api_attribute(
@@ -959,17 +1008,29 @@ def _is_class_var(annotation: Any) -> bool:
     return annotation is ClassVar or typing.get_origin(annotation) is ClassVar
 
 
-def get_annotations(obj: Any) -> dict[str, type]:
-    """Get direct annotations from an object without resolving inheritance.
+def _annotations(cls: type) -> dict[str, Any]:
+    """Return the annotations made directly on a class.
+
+    The annotations are not evaluated. A field type may refer to a class that
+    is not defined yet, including the class being decorated, so
+    ``JSONProperty`` resolves field types when they are first used. An
+    annotation may therefore be a string or a ``typing.ForwardRef``.
 
     Args:
-        obj: Object whose ``__annotations__`` dictionary should be read.
+        cls: Class whose annotations are read.
 
     Returns:
-        The object's direct annotations dictionary, or an empty mapping when no
-        annotations are defined.
+        Mapping from each name annotated directly on ``cls`` to its annotation,
+        in declaration order.
     """
-    return inspect.get_annotations(obj)
+    if sys.version_info >= (3, 14):
+        # Python 3.14 evaluates annotations on demand, and the default VALUE
+        # format raises NameError for a forward reference.
+        return inspect.get_annotations(cls, format=Format.FORWARDREF)
+    else:
+        # Mypy skips the branch a version check rules out, but it would report
+        # code after the check as unreachable on Python 3.14.
+        return inspect.get_annotations(cls)
 
 
 T = TypeVar("T", bound="JSONObject")
@@ -989,10 +1050,128 @@ def _check_assignment_name(obj: JSONObject, name: str) -> None:
         )
 
 
+_RAISED_AS_IS = "_eazyrest_raised_as_is"
+_USABLE_CLASSES: weakref.WeakSet[type] = weakref.WeakSet()
+
+
+def _check_inherited_fields(cls: type[JSONObject]) -> None:
+    """Check the inherited descriptors on first use of an undecorated model."""
+    if cls in _USABLE_CLASSES:
+        return
+    if "_json_fields" not in vars(cls):
+        _refuse_hidden_fields(
+            cls, getattr(cls, "_json_fields", ()), frozenset()
+        )
+    _USABLE_CLASSES.add(cls)
+
+
+def _refuse_hidden_fields(
+    cls: type, fields: Collection[str], redeclared: AbstractSet[str]
+) -> None:
+    """Refuse a class attribute that hides an inherited field.
+
+    A subclass can define a property, a method, or a plain value under the name
+    of an inherited field. The attribute then hides the field's descriptor,
+    which the library reads, so every use of the model would fail with an
+    ``AttributeError`` that names neither the class nor the field.
+
+    Args:
+        cls: The class that inherits the fields.
+        fields: The names of the fields that it inherits.
+        redeclared: The names that ``cls`` declares again as fields, which
+            replace the inherited descriptors.
+
+    Raises:
+        TypeError: If a class attribute of ``cls`` hides an inherited field.
+    """
+    for field in sorted(set(fields) - set(redeclared)):
+        if not isinstance(
+            inspect.getattr_static(cls, field, None), JSONProperty
+        ):
+            hider = next(
+                (
+                    base
+                    for base in cls.__mro__
+                    if field in vars(base)
+                    and not isinstance(vars(base)[field], JSONProperty)
+                ),
+                cls,
+            )
+            error = TypeError(
+                f"{cls.__name__}.{field} is a class attribute of "
+                f"{hider.__name__} that hides the inherited field of that "
+                "name, which eazyrest reads through its descriptor. Rename "
+                f"the attribute, or declare {field} again in "
+                f"{cls.__name__} with an annotation"
+            )
+            setattr(error, _RAISED_AS_IS, True)
+            raise error
+
+
+def _check_options(
+    cls: type[JSONObject],
+    annotations: Mapping[str, Any],
+    declared: Mapping[str, Any],
+    pk: str | None,
+    field_map: Mapping[str, str],
+    exclude: AbstractSet[str],
+) -> None:
+    """Check the names used in decorator options against the model fields."""
+    unknown_excluded = sorted(set(exclude).difference(annotations))
+    if unknown_excluded:
+        raise ValueError(
+            f"json_object(exclude=...) names {unknown_excluded}, which "
+            f"{cls.__name__} does not annotate"
+        )
+    unknown_mapped = sorted(set(field_map).difference(declared))
+    if unknown_mapped:
+        raise ValueError(
+            f"json_object(field_map=...) maps {unknown_mapped}, which "
+            f"are not fields declared on {cls.__name__}"
+        )
+    inherited_key = inspect.getattr_static(cls, "_pk", None)
+    if (
+        pk is not None
+        and pk not in declared
+        and (
+            not isinstance(inherited_key, JSONProperty)
+            or inherited_key.field != pk
+        )
+    ):
+        raise ValueError(
+            f"json_object(pk={pk!r}) names no field declared on "
+            f"{cls.__name__} and is not the primary key it inherits"
+        )
+
+
+def _check_json_keys(
+    cls: type[JSONObject],
+    declared: Mapping[str, Any],
+    field_map: Mapping[str, str],
+) -> None:
+    """Refuse two fields that would cache different values for the same key."""
+    by_key: dict[str, str] = {}
+    for name in sorted(
+        set(getattr(cls, "_json_fields", ())) - declared.keys()
+    ):
+        prop = inspect.getattr_static(cls, name, None)
+        if isinstance(prop, JSONProperty):
+            by_key[prop.json_field] = name
+    for field in declared:
+        key = field_map.get(field, field)
+        if (other := by_key.setdefault(key, field)) != field:
+            raise ValueError(
+                f"Fields {cls.__name__}.{other} and "
+                f"{cls.__name__}.{field} both map to the JSON key {key!r}"
+            )
+
+
 @overload
 def json_object(
     cls: type[T],
-    pk: str = "id",
+    /,
+    *,
+    pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
 ) -> type[T]: ...
@@ -1001,7 +1180,9 @@ def json_object(
 @overload
 def json_object(
     cls: None = None,
-    pk: str = "id",
+    /,
+    *,
+    pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
 ) -> Callable[[type[T]], type[T]]: ...
@@ -1009,7 +1190,9 @@ def json_object(
 
 def json_object(
     cls: type[T] | None = None,
-    pk: str = "id",
+    /,
+    *,
+    pk: str | None = None,
     field_map: Mapping[str, str] | None = None,
     exclude: AbstractSet[str] = frozenset(),
 ) -> type[T] | Callable[[type[T]], type[T]]:
@@ -1031,7 +1214,7 @@ def json_object(
     if field_map is None:
         field_map = {}
 
-    def wrap(cls: type[T]) -> type[T]:
+    def install(cls: type[T]) -> type[T]:
         """Install JSON descriptors on a ``JSONObject`` subclass.
 
         Args:
@@ -1040,28 +1223,58 @@ def json_object(
         Returns:
             The same class after descriptor installation.
         """
-        fields: MutableSet[str] = set()
+        annotations = _annotations(cls)
+        declared = {
+            field: ty
+            for field, ty in annotations.items()
+            if field not in exclude and not _is_class_var(ty)
+        }
+        fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
+        _refuse_hidden_fields(cls, fields, declared.keys())
+        _check_options(cls, annotations, declared, pk, field_map, exclude)
+        _check_json_keys(cls, declared, field_map)
 
-        # Install descriptors only for annotations declared on this class.
-        for field, ty in get_annotations(cls).items():
-            if field not in exclude and not _is_class_var(ty):
-                json_field = field_map.get(field, field)
-
-                is_primary_key = field == pk
-
-                prop = JSONProperty(
-                    cls, json_field, field, ty, is_primary_key=is_primary_key
+        reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
+        inherited_key = getattr(cls, "_pk", None)
+        pk_field = (
+            pk
+            if pk is not None
+            else (inherited_key.field if inherited_key is not None else "id")
+        )
+        defaulted: list[str] = []
+        for field, ty in declared.items():
+            if field in reserved:
+                raise ValueError(
+                    f"Field {cls.__name__}.{field} would replace "
+                    f"JSONObject.{field}. Use another attribute name and map "
+                    f"it to the JSON key {field!r} with field_map."
                 )
-
-                # An unresolved field retries when it is first used.
-                with contextlib.suppress(NameError, AttributeError):
-                    _ = prop.ty
-                setattr(cls, field, prop)
-
-                fields.add(field)
+            given = vars(cls).get(field, _MISSING)
+            if given is not _MISSING and not isinstance(given, JSONProperty):
+                defaulted.append(field)
+            prop = JSONProperty(
+                cls,
+                field_map.get(field, field),
+                field,
+                ty,
+                is_primary_key=field == pk_field,
+            )
+            with contextlib.suppress(NameError, AttributeError):
+                _ = prop.ty
+            setattr(cls, field, prop)
+            fields.add(field)
 
         # pylint: disable=protected-access
-        cls._json_fields = fields
+        cls._json_fields = frozenset(fields)
+
+        if defaulted:
+            raise TypeError(
+                f"Field {cls.__name__}.{defaulted[0]} has a default in the "
+                "class body, which eazyrest does not apply, so reading the "
+                "field when the JSON lacks it raises AttributeError. Remove "
+                "the default, and declare the field optional if the server "
+                "may leave it out"
+            )
 
         def _setattr(self: JSONObject, name: str, value: Any) -> None:
             """Restrict arbitrary attribute assignment on JSON-backed models.
@@ -1080,6 +1293,33 @@ def json_object(
         cls.__setattr__ = _setattr  # type: ignore[assignment,method-assign]
 
         return cls
+
+    def wrap(cls: type[T]) -> type[T]:
+        """Restore field declarations if a model fails validation."""
+        if not lenient_issubclass(cls, JSONObject):
+            raise TypeError(
+                f"{getattr(cls, '__name__', repr(cls))} is not a JSONObject "
+                "subclass, so @json_object cannot give it fields. Derive it "
+                "from JSONObject"
+            )
+        original = vars(cls).copy()
+        try:
+            return install(cls)
+        except (TypeError, ValueError):
+            # Installing a key also writes its two class attributes. Restore
+            # just the descriptors and metadata installed by the decorator.
+            for name, value in list(vars(cls).items()):
+                if type(value) is not JSONProperty and name not in {
+                    "_pk",
+                    "_pk_json_field",
+                    "_json_fields",
+                }:
+                    continue
+                if name not in original:
+                    delattr(cls, name)
+                elif value is not original[name]:
+                    setattr(cls, name, original[name])
+            raise
 
     # See if we're being called as @json_object or @json_object().
     if cls is None:
@@ -1139,6 +1379,8 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
     except FieldConversionError:
         raise
     except (TypeError, ValueError) as err:
+        if getattr(err, _RAISED_AS_IS, False):
+            raise
         raise FieldConversionError(model, field, err) from err
 
 
@@ -1174,7 +1416,7 @@ class JSONProperty:
     """Name of JSON field corresponding to this property."""
 
     is_primary_key: bool = False
-    """Is this a primary key?"""
+    """Whether this field is the key of the class that declares it."""
 
     def __init__(
         self,
@@ -1205,6 +1447,22 @@ class JSONProperty:
         if self.is_primary_key:
             cls._pk = self
             cls._pk_json_field = json_field
+
+    def _is_key_of(self, obj: JSONObject) -> bool:
+        """Return whether this property is the primary key of ``obj``.
+
+        A subclass can choose another field as its key, so a property that is
+        its own class's key need not be the key of an instance of a subclass.
+
+        Args:
+            obj: Instance of the class that owns this property, or of a
+                subclass.
+
+        Returns:
+            Whether this property is the primary key of ``obj``'s class.
+        """
+        # A model without a key field has none.
+        return getattr(type(obj), "_pk", None) is self
 
     @cached_property
     def ty(self) -> Any:
@@ -1257,7 +1515,7 @@ class JSONProperty:
         if obj is None:
             return self
 
-        if self.is_primary_key and obj._json is None:
+        if self._is_key_of(obj) and obj._json is None:
             return getattr(obj, "_pk_value", None)
         elif (raw := obj._json_having(self.json_field)) is _MISSING:
             raise AttributeError
@@ -1295,7 +1553,7 @@ class JSONProperty:
         Raises:
             AttributeError: If the backing JSON does not contain this field.
         """
-        if self.is_primary_key and obj._json is None:
+        if self._is_key_of(obj) and obj._json is None:
             obj._pk_value = value
             return
         self._apply_assignment(obj, value, self._encode_assignment(obj, value))
@@ -1394,13 +1652,30 @@ class JSONObject:
     """Object's JSON representation."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Refuse a class attribute that shadows the API descriptor."""
+        """Check the API descriptor and the chain of decorated bases."""
         super().__init_subclass__(**kwargs)
         _check_api_attribute(cls, TypeError)
+        _check_hook_signatures(cls)
+
+        # A decorated class records its fields in its own namespace.
+        decorated = [
+            base for base in cls.__mro__[1:] if "_json_fields" in vars(base)
+        ]
+        # In a single chain, the MRO lists each decorated ancestor before the
+        # decorated ancestors it inherits from.
+        for derived, base in itertools.pairwise(decorated):
+            if not issubclass(derived, base):
+                raise TypeError(
+                    f"{cls.__name__} inherits fields from both "
+                    f"{derived.__name__} and {base.__name__}, which are not "
+                    "subclasses of one another. Declare the shared fields on "
+                    "one decorated base class instead."
+                )
 
     # pylint: disable=redefined-outer-name
     def __init__(
         self,
+        *,
         json: Mapping[str, Any] | None = None,
         api: API | None = None,
         write_mode: WriteMode | None = None,
@@ -1417,6 +1692,7 @@ class JSONObject:
                 Without a registered API, the default is lazy.
             **kwargs: Field values, typically including the primary key.
         """
+        _check_inherited_fields(type(self))
         _check_api_attribute(type(self), UsageError)
         self._api_override = api
         if write_mode is None:
@@ -1450,7 +1726,7 @@ class JSONObject:
                 else inspect.getattr_static(type(self), name, None)
             )
             if isinstance(prop, JSONProperty):
-                if prop.is_primary_key and self._json is None:
+                if prop is primary and self._json is None:
                     self._pk_value = value
                     continue
                 encoded = prop._encode_assignment(self, value)
@@ -1866,11 +2142,8 @@ class JSONObject:
     @property
     def pk(self) -> Any:
         """Return this object's primary key value."""
-        # If the primary key is another JSON object, return its primary key.
-        if isinstance(self._pk, JSONObject):
-            return self._pk.pk
-        else:
-            return self._pk
+        value = type(self)._pk.__get__(self, type(self))
+        return value.pk if isinstance(value, JSONObject) else value
 
     @pk.setter
     def pk(self, value: Any) -> None:
@@ -1964,7 +2237,7 @@ class JSONObject:
             del self._pk_value
 
     @classmethod
-    def object_json(cls, payload: Any) -> Any:
+    def object_json(cls, payload: Any, **kwargs: Any) -> Any:
         """Extract one object from a decoded response.
 
         Override this hook to unwrap an envelope. The default also accepts a
@@ -1975,6 +2248,7 @@ class JSONObject:
 
         Args:
             payload: Decoded JSON response.
+            **kwargs: Context a later release may pass.
 
         Returns:
             The extracted object.
@@ -2029,6 +2303,7 @@ class JSONObject:
         resp: requests.Response,
         current: Mapping[str, Any],
         sent: Mapping[str, Any],
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Return the state to install after a successful write.
 
@@ -2043,6 +2318,7 @@ class JSONObject:
             current: Copied fields of the object, or an empty mapping for
                 creation.
             sent: Copied fields sent by the write that the model can retain.
+            **kwargs: Context a later release may pass.
 
         Returns:
             The previous fields with sent values applied, followed by any
@@ -2085,6 +2361,7 @@ class JSONObject:
         Returns:
             Newly created object instance.
         """
+        _check_inherited_fields(cls)
         _check_api_attribute(cls, UsageError)
         names = {getattr(cls, field).json_field for field in cls._json_fields}
         sent = {
@@ -2103,11 +2380,12 @@ class JSONObject:
         return obj
 
     @classmethod
-    def collection_items(cls, payload: Any) -> Iterable[Any]:
+    def collection_items(cls, payload: Any, **kwargs: Any) -> Iterable[Any]:
         """Return the items of a decoded collection response.
 
         Args:
             payload: Decoded JSON response.
+            **kwargs: Context a later release may pass.
 
         Returns:
             Items to read as model objects.
@@ -2123,17 +2401,18 @@ class JSONObject:
 
     @classmethod
     def collection_items_from_response(
-        cls, resp: requests.Response
+        cls, resp: requests.Response, **kwargs: Any
     ) -> Iterable[Any]:
         """Extract items from the response, including its headers when needed.
 
         Args:
             resp: Response to the collection request.
+            **kwargs: Context a later release may pass.
 
         Returns:
             The items from the model's decoded-payload hook.
         """
-        return cls.collection_items(resp.json())
+        return cls.collection_items(resp.json(), **kwargs)
 
     @classmethod
     def _collection_objects(cls, items: object) -> Iterable[Self]:
@@ -2171,12 +2450,11 @@ class JSONObject:
         cls, name: str
     ) -> tuple[JSONProperty, type[JSONObject], bool]:
         """Find the related model and whether the field holds a collection."""
-        prop = getattr(cls, name, None)
-        if not isinstance(prop, JSONProperty):
-            # The name supplied by the caller is invalid.
-            raise ValueError(  # noqa: TRY004
-                f"{cls.__name__}.{name} is not a JSON field"
-            )
+        prop = inspect.getattr_static(cls, name, None)
+        if name not in getattr(cls, "_json_fields", ()) or not isinstance(
+            prop, JSONProperty
+        ):
+            raise ValueError(f"{cls.__name__}.{name} is not a JSON field")
         field_type = _classify_type(prop.ty)
         model = field_type.model
         if model is None:
@@ -2291,6 +2569,7 @@ class JSONObject:
         Returns:
             Iterable of objects built from the response payload.
         """
+        _check_inherited_fields(cls)
         if url is None:
             url = cls.class_url
 
