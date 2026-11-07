@@ -1290,21 +1290,27 @@ def _normalize_prefetch(
 
 
 _MAPPING_TYPES = (dict, Mapping, MutableMapping)
+"""Mapping types whose values eazyrest converts, which read as a ``dict``."""
 
 
-_READ_AS: Mapping[Any, type[Any]] = {
-    list: list,
-    tuple: tuple,
-    Sequence: tuple,
-    Iterable: tuple,
-    Collection: tuple,
-    MutableSequence: list,
-    deque: deque,
-    AbstractSet: frozenset,
-    MutableSet: set,
-    set: set,
-    frozenset: frozenset,
-}
+_READ_AS: Mapping[Any, type[Any]] = MappingProxyType(
+    {
+        list: list,
+        tuple: tuple,
+        set: set,
+        frozenset: frozenset,
+        deque: deque,
+        Iterable: tuple,
+        Collection: tuple,
+        Sequence: tuple,
+        MutableSequence: list,
+        AbstractSet: frozenset,
+        MutableSet: set,
+    }
+)
+"""Each collection type whose items eazyrest converts, and the type that a
+value of it reads as. An abstract type reads as an immutable one where it
+can."""
 
 
 def _is_collection_value(value: object) -> typing.TypeGuard[Iterable[Any]]:
@@ -1376,6 +1382,32 @@ class MappingType:
     value_type: AnalyzedType
 
 
+@dataclass(frozen=True)
+class FixedTupleType:
+    """Type metadata for a fixed-length tuple, such as ``tuple[int, str]``.
+
+    Its JSON form is an array of exactly that length, whose items convert
+    by position.
+    """
+
+    item_types: tuple[AnalyzedType, ...]
+
+
+@dataclass(frozen=True)
+class NewTypeType:
+    """Type metadata for a ``NewType`` of a type that eazyrest structures.
+
+    The ``NewType``, or else its supertype, may have a conversion, which
+    replaces the supertype's structure, such as a ``tuple``'s. Without one, it
+    converts as ``inner``. A ``NewType`` of a leaf type is a ``BaseType``, and
+    one whose supertype holds a model analyzes as its supertype, so that its
+    related objects read as any other field's do.
+    """
+
+    new_type: Any
+    inner: AnalyzedType
+
+
 AnalyzedType: TypeAlias = (
     BaseType
     | RelatedType
@@ -1383,6 +1415,8 @@ AnalyzedType: TypeAlias = (
     | CollectionType
     | MappingType
     | TypedDictType
+    | NewTypeType
+    | FixedTupleType
 )
 
 
@@ -1624,20 +1658,30 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         return BaseType(ty)
 
     if (supertype := _supertype(ty)) is not None:
-        # A NewType of a relation or a collection is the supertype for the
-        # field. One of a scalar converts by its own lookup.
+        # A NewType of a scalar converts by its own lookup. One of a type that
+        # eazyrest structures may have an entry that replaces it.
         inner = analyze_type(_without_metadata(supertype))
-        return BaseType(ty) if isinstance(inner, BaseType) else inner
+        if isinstance(inner, BaseType):
+            return BaseType(ty)
+        if _class_key(inner) is not None or not _holds_model(inner):
+            return NewTypeType(ty, inner)
+        return inner
 
     if lenient_issubclass(ty, JSONObject):
         assert issubclass(ty, JSONObject)
         return RelatedType(ty)
 
+    if ty is tuple:
+        # A bare tuple is a tuple of any length, of items read as they are.
+        return CollectionType(tuple, BaseType(cast(type[Any], Any)))
     if ty_origin is tuple and len(ty_args) == 2 and ty_args[1] is Ellipsis:
         # tuple[T, ...] is a homogeneous tuple of any length.
         ty_args = ty_args[:1]
     elif ty_origin is tuple:
-        return BaseType(ty)
+        item_types = tuple(analyze_type(arg) for arg in ty_args)
+        for item_type in item_types:
+            _check_no_models(item_type, ty)
+        return FixedTupleType(item_types)
 
     if ty_origin in _READ_AS and len(ty_args) == 1:
         item_type = analyze_type(ty_args[0])
@@ -1671,7 +1715,7 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
 
 
 def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
-    """Refuse a model inside a ``TypedDict`` or a mapping.
+    """Refuse a model inside a ``TypedDict``, a mapping, or a tuple.
 
     Reading a related object inside such a value would need its own rules,
     for its API, for reloads, and for prefetch, which a later release may
@@ -1679,7 +1723,7 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
 
     Args:
         analyzed: Analyzed type of a key or value of ``container``.
-        container: The ``TypedDict`` or mapping type, for the message.
+        container: The ``TypedDict``, mapping, or tuple, for the message.
 
     Raises:
         TypeError: If ``analyzed`` holds a related model.
@@ -1689,15 +1733,19 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
             name = getattr(container, "__name__", repr(container))
             raise TypeError(
                 f"{name} holds the model {model_type.__name__}, which "
-                "eazyrest does not convert inside a TypedDict or a mapping. "
-                "Annotate the model's primary key type instead."
+                "eazyrest does not convert inside a TypedDict, a mapping, or "
+                "a fixed-length tuple. Annotate the model's primary key type "
+                "instead."
             )
-        case OptionalType(inner):
+        case OptionalType(inner) | NewTypeType(_, inner):
             _check_no_models(inner, container)
         case CollectionType(_, item_type):
             _check_no_models(item_type, container)
         case MappingType(value_type):
             _check_no_models(value_type, container)
+        case FixedTupleType(item_types):
+            for item_type in item_types:
+                _check_no_models(item_type, container)
 
 
 def _check_json_form(ty: Any, ty_origin: Any) -> None:
@@ -1974,11 +2022,130 @@ def _unwrap_optional_type(analyzed_type: AnalyzedType) -> AnalyzedType:
     return analyzed_type
 
 
+def _inside_wrappers(analyzed: AnalyzedType) -> AnalyzedType:
+    """Return a type without its optional and ``NewType`` wrappers.
+
+    Args:
+        analyzed: Analyzed type metadata.
+
+    Returns:
+        The type inside any ``OptionalType`` and ``NewTypeType`` wrappers.
+    """
+    analyzed = _unwrap_optional_type(analyzed)
+    while isinstance(analyzed, NewTypeType):
+        analyzed = _unwrap_optional_type(analyzed.inner)
+    return analyzed
+
+
+def _holds_model(analyzed: AnalyzedType) -> bool:
+    """Return whether an analyzed type reads related objects.
+
+    Args:
+        analyzed: Analyzed type.
+
+    Returns:
+        Whether ``analyzed`` is a related model, or an optional or a collection
+        of one, at any depth of collections.
+    """
+    inside = _inside_wrappers(analyzed)
+    if isinstance(inside, RelatedType):
+        return True
+    return isinstance(inside, CollectionType) and _holds_model(
+        inside.item_type
+    )
+
+
+def _class_key(analyzed: AnalyzedType) -> Any:
+    """Return the class whose conversion would replace a type's structure.
+
+    Args:
+        analyzed: Analyzed type.
+
+    Returns:
+        The ``TypedDict``, or the ``NewType`` of a structure, which a
+        conversion table entry may convert instead. ``None`` for any other
+        type.
+    """
+    match analyzed:
+        case TypedDictType(key):
+            return key
+        case NewTypeType(key, _):
+            return key
+    return None
+
+
+def _class_entry(
+    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+) -> _Found | None:
+    """Return the table entry that converts a class instead of its structure.
+
+    Args:
+        analyzed: Analyzed type.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        The conversion found for the type's class, if it has one.
+    """
+    key = _class_key(analyzed)
+    if key is None:
+        return None
+    return _conversion_of(key, table)
+
+
+def _encodes(value: Any, found: _Found) -> bool:
+    """Return whether a conversion encodes a value.
+
+    Args:
+        value: Value to write.
+        found: The conversion, as ``_conversion_of()`` found it.
+
+    Returns:
+        Whether ``value`` is an instance of the type that the entry is keyed
+        by. A ``TypedDict`` has no instances, so an entry keyed by one, or
+        by a ``NewType`` of one, encodes any mapping.
+    """
+    if _is_typed_dict(_final_supertype(found.key)):
+        return isinstance(value, Mapping)
+    return _is_instance(value, found.key)
+
+
+def _fixed_items(value: Any, length: int, direction: str) -> list[Any]:
+    """Return the items of a fixed-length array, checking its length.
+
+    Args:
+        value: JSON array read, or tuple written.
+        length: The length that the annotation requires.
+        direction: ``"read"`` or ``"write"``, for the message.
+
+    Returns:
+        The items.
+
+    Raises:
+        TypeError: If ``value`` is not an array, or a sequence to write.
+        ValueError: If it has another length.
+    """
+    if not isinstance(value, (list, tuple)):
+        what = "JSON arrays" if direction == "read" else "tuples or lists"
+        raise TypeError(
+            f"Fixed-length values must be {what}, got {type(value).__name__}"
+        )
+    if len(value) != length:
+        raise ValueError(
+            f"Fixed-length values must have {length} items, got {len(value)}"
+        )
+    return list(value)
+
+
 def _unhashable_item(analyzed: AnalyzedType) -> str | None:
     """Name the first type whose decoded value cannot be hashed."""
     match analyzed:
-        case OptionalType(inner_type):
+        case OptionalType(inner_type) | NewTypeType(_, inner_type):
             return _unhashable_item(inner_type)
+        case FixedTupleType(item_types):
+            for item_type in item_types:
+                if (unhashable := _unhashable_item(item_type)) is not None:
+                    return unhashable
+            return None
         case CollectionType(collection_type, item_type):
             kind = _READ_AS[collection_type]
             if kind in (frozenset, tuple):
@@ -2048,10 +2215,10 @@ def _check_declared_scalar(ty: Any) -> None:
 
 
 _RAW_JSON_CLASSES: frozenset[Any] = frozenset(
-    {Any, object, str, int, float, bool, dict, list, tuple, type(None)}
+    {Any, object, str, int, float, bool, dict, list, type(None)}
 )
 """The classes whose JSON eazyrest reads and writes as it is: arbitrary JSON,
-the JSON primitives, and a bare JSON object, array, or tuple."""
+the JSON primitives, and a bare JSON object or array."""
 
 
 def _refuse_unconverted_class(ty: Any) -> None:
@@ -2200,11 +2367,16 @@ def _check_analyzed(
         TypeError: As ``_check_field_type()``. If ``late``, also whatever
             analyzing a member of a ``TypedDict`` raises.
     """
+    if _class_entry(analyzed, table) is not None:
+        return
     match analyzed:
-        case OptionalType(inner_type):
+        case OptionalType(inner_type) | NewTypeType(_, inner_type):
             _check_analyzed(inner_type, table, seen, late=late)
         case MappingType(value_type):
             _check_analyzed(value_type, table, seen, late=late)
+        case FixedTupleType(item_types):
+            for item_type in item_types:
+                _check_analyzed(item_type, table, seen, late=late)
         case RelatedType():
             return
         case TypedDictType(typed_dict):
@@ -3233,7 +3405,7 @@ class JSONProperty:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} has no value in the JSON"
             )
-        analyzed = _unwrap_optional_type(self.analyzed_type)
+        analyzed = _inside_wrappers(self.analyzed_type)
         if (
             isinstance(analyzed, CollectionType)
             and _READ_AS[analyzed.collection_type] in (set, frozenset)
@@ -3575,12 +3747,25 @@ class JSONObject:
         """
         if value is None:
             return None
+        found = _class_entry(conversion, _table_of(type(self)))
+        if found is not None:
+            return found.entry.decode(_copy_json(value), found.declared)
         match conversion:
-            case OptionalType(inner_type):
+            case OptionalType(inner_type) | NewTypeType(_, inner_type):
                 return self._from_json(value, inner_type)
 
             case RelatedType(model_type):
                 return self.create_related(value, model_type)
+
+            case FixedTupleType(item_types):
+                items = _fixed_items(value, len(item_types), "read")
+                read_items = []
+                for index, (item, item_type) in enumerate(
+                    zip(items, item_types, strict=True)
+                ):
+                    with _at_key(f"[{index}]"):
+                        read_items.append(self._from_json(item, item_type))
+                return tuple(read_items)
 
             case TypedDictType():
                 keys = conversion.keys
@@ -3654,12 +3839,29 @@ class JSONObject:
         """
         if value is None:
             return None
+        found = _class_entry(conversion, _table_of(type(self)))
+        if found is not None:
+            if _encodes(value, found):
+                return found.entry.encode(value, found.declared)
+            # The entry replaces the structure, so another value is written
+            # as it is, as for an entry of a leaf type.
+            return value
         match conversion:
-            case OptionalType(inner_type):
+            case OptionalType(inner_type) | NewTypeType(_, inner_type):
                 return self._to_json(value, inner_type)
 
             case RelatedType():
                 return value.pk if isinstance(value, JSONObject) else value
+
+            case FixedTupleType(item_types):
+                items = _fixed_items(value, len(item_types), "write")
+                written_items = []
+                for index, (item, item_type) in enumerate(
+                    zip(items, item_types, strict=True)
+                ):
+                    with _at_key(f"[{index}]"):
+                        written_items.append(self._to_json(item, item_type))
+                return written_items
 
             case TypedDictType():
                 keys = conversion.keys
@@ -4162,7 +4364,7 @@ class JSONObject:
                 and name in backing
                 and name not in self._pending_updates
                 and isinstance(
-                    _unwrap_optional_type(descriptor.analyzed_type),
+                    _inside_wrappers(descriptor.analyzed_type),
                     RelatedType,
                 )
                 and _same_representation(((backing[name], payload[name]),))
@@ -4807,7 +5009,7 @@ class JSONObject:
             prop, JSONProperty
         ):
             raise ValueError(f"{cls.__name__}.{name} is not a JSON field")
-        analyzed = _unwrap_optional_type(prop.analyzed_type)
+        analyzed = _inside_wrappers(prop.analyzed_type)
         collection = isinstance(analyzed, CollectionType)
         related = (
             analyzed.item_type

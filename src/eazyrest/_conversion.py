@@ -689,14 +689,16 @@ def _check_entry(owner: type[Any], key: Any, entry: Any) -> None:
             f"{owner.__name__}.conversions has the key {key.__name__}, a "
             f"NewType of {final!r}, which is not a class"
         )
-    # An entry encodes the instances of its key, so isinstance() must work.
-    try:
-        isinstance(None, final)
-    except TypeError:
-        raise TypeError(
-            f"{owner.__name__}.conversions has the key {key!r}, whose "
-            "instances cannot be recognized with isinstance()"
-        ) from None
+    if not _is_typed_dict(final):
+        # An entry encodes the instances of its key, so isinstance() must
+        # work. A TypedDict's entry encodes any mapping instead.
+        try:
+            isinstance(None, final)
+        except TypeError:
+            raise TypeError(
+                f"{owner.__name__}.conversions has the key {key!r}, whose "
+                "instances cannot be recognized with isinstance()"
+            ) from None
     try:
         own_type = key in _OWN_TYPES
     except TypeError:

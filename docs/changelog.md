@@ -168,6 +168,9 @@ the hook. `cls.api` continues to return the registered API.
 - A `TypedDict` field converts its declared keys by their annotations, and a
   `dict[str, T]` or `Mapping[str, T]` field its values, where 0.9.0 returned
   the JSON value unchanged. Undeclared keys are kept.
+- Fixed-length tuples convert as JSON arrays by position, where 0.9.0 returned
+  the JSON value unchanged. `tuple[T]` is a tuple of one item, as Python's
+  types say, so annotate a tuple of any length as `tuple[T, ...]`.
 - `from_json()` and `to_json()` are no longer override points. Declare a
   model's `conversions` instead, mapping each type to a `Conversion` that
   decodes and encodes it, as the guide's Custom field conversion section shows.
@@ -188,6 +191,10 @@ the hook. `cls.api` continues to return the registered API.
   `FieldConversionError` naming the field when the field is first used, also
   inside an optional or a collection, where 0.9.0 kept its JSON. Annotate the
   JSON form, such as `dict[str, Any]`.
+- `tuple[T]` is a tuple of exactly one item, so a longer array raises
+  `FieldConversionError`, where 0.9.0 read an array of any length as a tuple.
+  Annotate a tuple of any length as `tuple[T, ...]`. A bare `tuple` field reads
+  a tuple, where 0.9.0 read a list.
 - A `NewType` whose supertype holds a string, as in
   `NewType("Stamps", list["datetime.datetime"])`, raises `TypeError` when the
   class is decorated, naming the field and the `NewType` and saying to write
