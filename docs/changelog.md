@@ -168,6 +168,14 @@ the hook. `cls.api` continues to return the registered API.
   A class that still overrides either method with 0.9.0's `ty` parameter, as
   `from_json(self, value, ty)`, raises `TypeError` when it is defined, since
   the override would never be called.
+- A field type that eazyrest has no way to convert is refused, where 0.9.0 read
+  and wrote its JSON as it was. That covers `bytes` without a conversion,
+  `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`, `Mapping`, or
+  `Sequence`, their aliases in `typing`, and any class that no entry of
+  `conversions` converts, a subclass of `str` or `int` among them, at the field
+  and inside a collection. Annotate the field `Any` to keep its JSON, give a
+  bare collection its items, as `set[Any]`, or register a `Conversion` for the
+  class.
 - `conversions` is a `JSONObject` attribute, so a model with a field of that
   name raises `ValueError` when it is decorated, and a class variable, method,
   or property of that name raises `TypeError` when the class is defined. Give

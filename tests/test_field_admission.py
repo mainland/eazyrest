@@ -1,10 +1,145 @@
-"""Check a field declaration against the model's available conversions."""
+"""Tests of which field types a model admits.
 
-from __future__ import annotations
+A field type is admitted if an entry of the model's conversions converts it, or
+it is a relation, a ``Literal``, ``Any`` or ``object``, a JSON primitive, or a
+bare ``dict`` or ``list``. Any other class has no JSON form that eazyrest
+knows, so it is refused wherever it appears.
+"""
 
+import collections.abc
+import ipaddress
+import pathlib
+import typing
+from collections.abc import Callable
 from typing import Any
 
-from eazyrest import JSONObject, json_object
+import pytest
+
+from eazyrest import (
+    API,
+    Conversion,
+    JSONObject,
+    json_object,
+)
+
+BASE = "https://admission.example.com/"
+
+
+class Plain:
+    """Class of an application that nothing converts."""
+
+
+_ADDRESS = Conversion(
+    decode=lambda value, cls: cls(value),
+    encode=lambda value, cls: str(value),
+)
+
+_REFUSED: dict[str, Any] = {
+    "typing_hashable": typing.Hashable,
+    "abc_hashable": collections.abc.Hashable,
+    "builtin_type": type,
+    "typing_type": typing.Type,  # noqa: UP006
+    "typing_callable": typing.Callable,
+    "abc_callable": collections.abc.Callable,
+    "bytes": bytes,
+    "bare_set": set,
+    "typing_set": typing.Set,  # noqa: UP006
+    "bare_sequence": typing.Sequence,
+    "path": pathlib.Path,
+    "address": ipaddress.IPv4Address,
+    "class_of_the_application": Plain,
+    "annotated_bytes": typing.Annotated[bytes, "metadata"],
+    "new_type_of_bytes": typing.NewType("Blob", bytes),
+}
+
+
+_PLACES: dict[str, Callable[[Any], Any]] = {
+    "root": lambda ty: ty,
+    "optional": lambda ty: ty | None,
+    "list": lambda ty: list[ty],  # type: ignore[valid-type]
+    "mapping": lambda ty: dict[str, ty],  # type: ignore[valid-type]
+    "fixed_tuple": lambda ty: tuple[int, ty],  # type: ignore[valid-type]
+    "union": lambda ty: int | ty,
+    "new_type": lambda ty: typing.NewType("Wrapped", ty),
+}
+
+
+def _model(
+    hint: Any,
+    conversions: dict[Any, Conversion] | None = None,
+    base: type[JSONObject] = JSONObject,
+) -> Any:
+    """Decorate a model with one field of a type.
+
+    Args:
+        hint: Annotation of the field ``value``.
+        conversions: The model's conversions, or ``None`` for none.
+        base: Base class.
+
+    Returns:
+        The decorated class.
+
+    Raises:
+        TypeError: If decorating the class refuses the field.
+    """
+    body: dict[str, Any] = {
+        "__module__": __name__,
+        "__annotations__": {"id": int, "value": hint},
+    }
+    if conversions is not None:
+        body["conversions"] = conversions
+    model: Any = json_object(type("Holder", (base,), body))
+    model.register_api(API(BASE))
+    return model
+
+
+@pytest.mark.parametrize("place", sorted(_PLACES))
+@pytest.mark.parametrize("name", sorted(_REFUSED))
+def test_a_class_with_no_conversion_is_refused_at_decoration(
+    name: str, place: str
+) -> None:
+    """A field of such a class, at the root or inside, is refused.
+
+    Args:
+        name: Which class.
+        place: Where it appears.
+    """
+    hint = _PLACES[place](_REFUSED[name])
+
+    with pytest.raises(TypeError, match=r"Holder\.value: "):
+        _model(hint)
+
+
+@pytest.mark.parametrize("place", sorted(set(_PLACES) - {"union"}))
+def test_an_entry_of_the_conversions_admits_a_class(place: str) -> None:
+    """A class that an entry converts is admitted at the root and inside.
+
+    A union cannot hold a class that converts, whatever admits it.
+
+    Args:
+        place: Where the class appears.
+    """
+    hint = _PLACES[place](ipaddress.IPv4Address)
+
+    assert _model(hint, {ipaddress.IPv4Address: _ADDRESS}) is not None
+
+
+def test_the_message_names_the_class_and_the_two_remedies() -> None:
+    """The refusal says to annotate Any or to register a conversion."""
+    with pytest.raises(TypeError) as refused:
+        _model(Plain)
+
+    message = str(refused.value)
+    assert "Plain has no conversion" in message
+    assert "Annotate Any" in message
+    assert "register a Conversion" in message
+
+
+def test_the_bare_typing_alias_is_refused_as_the_class_is() -> None:
+    """``typing.Hashable`` and ``collections.abc.Hashable`` are one class."""
+    for spelling in (typing.Hashable, collections.abc.Hashable):
+        with pytest.raises(TypeError, match="Hashable has no conversion"):
+            _model(spelling)
 
 
 def test_raw_json_of_any_is_kept_as_it_is() -> None:

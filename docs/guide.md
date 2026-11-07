@@ -441,14 +441,12 @@ cannot grow the enum. A flag with a `_missing_()` of its own is asked, since
 the enum's rule decides what that method maps.
 
 An ordered collection converts each item according to its annotation, including
-items of a nested collection. An `Iterable` or a `Collection` of related
-objects is not converted, so declare a `Sequence` or a `list` of them. A list,
-deque, or variable-length tuple reads as its declared type. `Sequence[T]`,
-`Iterable[T]`, and `Collection[T]` of ordinary values read as tuples, and
-`MutableSequence[T]` reads as a list. Assignment writes a JSON array in the
-supplied order. A set, frozenset, or view of a dictionary's keys has no order
-to write to such a field. Assigning one, including inside a nested sequence,
-raises `FieldConversionError`.
+items of a nested collection. A list, deque, or variable-length tuple reads as
+its declared type. `Sequence[T]`, `Iterable[T]`, and `Collection[T]` of
+ordinary values read as tuples, and `MutableSequence[T]` reads as a list.
+Assignment writes a JSON array in the supplied order. A set, frozenset, or view
+of a dictionary's keys has no order to write to such a field. Assigning one,
+including inside a nested sequence, raises `FieldConversionError`.
 
 A set or frozenset field reads its items using their declared type. An abstract
 `Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
@@ -504,9 +502,25 @@ object, or number as the collection raises `TypeError`.
 
 A model converts field values by a table of conversions, keyed by type. The
 default table converts `datetime`, `date`, `time`, `timedelta`, `UUID`,
-`Decimal`, and enums. To convert another type, or to convert one differently,
-declare `conversions` on a shared base model, mapping the type to a
-`Conversion`:
+`Decimal`, and enums. A field may also be a related model, a `TypedDict`, a
+`NamedTuple`, a dataclass, a collection of these, a `Literal`, `Any` or
+`object` for any JSON, or a JSON type: `str`, `int`, `float`, `bool`, and a
+bare `dict`, `list`, or `tuple`. Any other class, such as `bytes`,
+`pathlib.Path`, `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`,
+`Mapping`, or `Sequence`, their aliases in `typing`, or a class of your own,
+has no JSON form that eazyrest knows, and a field that names it raises
+`TypeError` when the class is decorated, or, for a type that is defined only
+after the class, `FieldConversionError` when the field is first used. Annotate
+such a field `Any` to keep its JSON as it is, or give a bare collection its
+items, as `set[Any]`, `frozenset[Any]`, or `Sequence[Any]`.
+
+A bare `tuple` reads as a list. eazyrest does not convert the members of a
+`TypedDict`, a `NamedTuple`, or a dataclass. Its JSON reads and writes as it
+is.
+
+To convert another type, or to convert one of the default table's types
+differently, declare `conversions` on a shared base model, mapping the type to
+a `Conversion`:
 
 ```python
 import ipaddress
@@ -547,17 +561,17 @@ type converts by the entry for exactly that type, else by the entry of the
 nearest class in its MRO, so a subclass of `datetime.datetime` converts as a
 `datetime`, and reads a plain `datetime`, which writes back, unless it has an
 entry of its own. A `NewType` converts by its own entry, or else as its
-supertype. A `NewType` of a collection is not converted. A key cannot be a
-model, whose fields are relations, a type that eazyrest converts itself:
-`object`, `bool`, `int`, `float`, `str`, `None`'s type, or a collection type
-such as `list` or `dict`, or a type whose instances `isinstance()` cannot
-recognize, such as `Any` or a `Protocol` that is not runtime-checkable. An
-entry for `int` would also convert `bool` and `IntEnum` fields, so to convert
-some integers differently, key the entry by a `NewType`, such as
-`Cents = NewType("Cents", int)`. Declare `conversions` in the class body,
-because a class merges and checks its table when it is defined, and raises
-`TypeError` for a bad entry. `DEFAULT_CONVERSIONS` holds the default table, so
-an entry can reuse a default's `decode` or `encode`.
+supertype. A `NewType` of a collection raises `TypeError` when the class is
+decorated. A key cannot be a model, whose fields are relations, a type that
+eazyrest converts itself: `object`, `bool`, `int`, `float`, `str`, `None`'s
+type, or a collection type such as `list` or `dict`, or a type whose instances
+`isinstance()` cannot recognize, such as `Any` or a `Protocol` that is not
+runtime-checkable. An entry for `int` would also convert `bool` and `IntEnum`
+fields, so to convert some integers differently, key the entry by a `NewType`,
+such as `Cents = NewType("Cents", int)`. Declare `conversions` in the class
+body, because a class merges and checks its table when it is defined, and
+raises `TypeError` for a bad entry. `DEFAULT_CONVERSIONS` holds the default
+table, so an entry can reuse a default's `decode` or `encode`.
 
 Decoding accepts Unix timestamps for `datetime.datetime` fields, but encoding
 writes ISO 8601 strings. For an API that requires timestamps in requests,
