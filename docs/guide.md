@@ -515,7 +515,9 @@ Here `reservation.window["start"]` is a `datetime.datetime`, and after
 field, a key declared `int` that holds a string reads the string. An error
 names a declared key, as in `Reservation.window: ['start']: ...`, and a
 collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
-which the server chose, as `[key]`.
+which the server chose, as `[key]`. A value under an undeclared key is written
+as it is, so assigning one that is not JSON, such as a `datetime`, raises
+`FieldConversionError`.
 
 A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
 of exactly that length, each position by its own annotation, and a `NamedTuple`
@@ -668,7 +670,9 @@ value, such as a string assigned to `Host.address`, is written as it is.
 messages should not quote the value, which may be a secret. Any other exception
 is a bug in the conversion and propagates unchanged, and so does an error of
 eazyrest, such as a `ResponseShapeError` or a `PaginationError` that the code
-raises, though each is a `ValueError`.
+raises, though each is a `ValueError`. A value written, or returned by
+`encode`, must be JSON: one that is not, such as an `IPv4Address` assigned to a
+field annotated `Any`, raises `FieldConversionError` when it is assigned.
 
 A class's `conversions` are merged over those of its bases, and theirs over the
 default table, so a subclass can add conversions or replace its bases'. A field

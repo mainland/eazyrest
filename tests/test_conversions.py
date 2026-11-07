@@ -559,6 +559,55 @@ def test_an_entry_converts_a_class_that_eazyrest_would_refuse() -> None:
     assert item.json["owned"] == 8
 
 
+def test_writes_that_are_not_json_raise_when_assigned() -> None:
+    """A value that is not JSON raises, naming the field, and is not kept.
+
+    So does one that an entry's ``encode`` returns.
+    """
+
+    class BadEncodeBase(JSONObject):
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            ipaddress.IPv6Address: Conversion(
+                decode=lambda value, cls: cls(value),
+                encode=lambda value, cls: value,
+            )
+        }
+
+    BadEncodeBase.register_api(API("https://bad-encode.example.com/"))
+
+    @json_object
+    class Plain(BadEncodeBase):
+        class_url = "/plain/"
+
+        id: int
+        when: datetime.datetime
+        name: str
+        address: Any
+        v6: ipaddress.IPv6Address
+
+    plain = Plain(
+        json={"id": 1, "when": None, "name": "a", "address": "", "v6": "::"}
+    )
+    assignments: list[tuple[str, Any]] = [
+        ("when", datetime.date(2026, 1, 2)),
+        ("name", WHEN),
+        ("address", ipaddress.IPv4Address("10.0.0.1")),
+        ("v6", ipaddress.IPv6Address("::1")),
+    ]
+    for field, value in assignments:
+        with pytest.raises(
+            FieldConversionError, match=rf"^Plain\.{field}: .*does not encode"
+        ):
+            setattr(plain, field, value)
+    assert plain.json == {
+        "id": 1,
+        "when": None,
+        "name": "a",
+        "address": "",
+        "v6": "::",
+    }
+
+
 class Shade(enum.Enum):
     """Enum whose members a ``Literal`` names."""
 
@@ -624,6 +673,8 @@ def test_collection_errors_name_the_item() -> None:
 
     with pytest.raises(FieldConversionError, match=r"^Host\.allowed: \[1\]: "):
         _ = host.allowed
+    with pytest.raises(FieldConversionError, match=r"^Host\.allowed: \[0\]: "):
+        host.allowed = [WHEN]  # type: ignore[list-item]
 
 
 def test_an_equal_set_is_not_a_change() -> None:

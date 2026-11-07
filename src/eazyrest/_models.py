@@ -3313,6 +3313,31 @@ def _check_api_attribute(
         )
 
 
+def _check_json(value: Any, path: str) -> None:
+    """Check that a value is made only of JSON types.
+
+    Args:
+        value: Value to check.
+        path: Where ``value`` is in the encoded value, for the message, such
+            as ``[key][0]``. A key that this check reaches was chosen by the
+            input or an encoder, not declared, and can be a secret, so it is
+            shown as ``[key]``.
+
+    Raises:
+        TypeError: If ``value`` holds a value of another type, or a mapping
+            key that is not a string.
+        ValueError: If ``value`` holds a float that is not finite, which JSON
+            cannot write, an integer that Python cannot write as text, or holds
+            itself, or nests more deeply than Python can check.
+    """
+    try:
+        _walk_json(value, path)
+    except RecursionError:
+        raise ValueError(
+            f"The value{_at(path)} holds itself or nests too deeply to be JSON"
+        ) from None
+
+
 def _is_writable_int(value: int) -> bool:
     """Return whether Python can write an integer as decimal text.
 
@@ -3357,6 +3382,58 @@ def _plain_scalar(value: Any) -> Any:
     if isinstance(value, float):
         return float.__float__(value)
     return value
+
+
+def _walk_json(value: Any, path: str) -> None:
+    """Check each part of a value, which may recurse without bound.
+
+    Args:
+        value: Value to check.
+        path: Where ``value`` is, as ``_check_json()`` takes it.
+
+    Raises:
+        TypeError: If ``value`` holds a value of another type, or a mapping key
+            that is not a string.
+        ValueError: If ``value`` holds a float that is not finite, or an
+            integer that Python cannot write as text.
+        RecursionError: If ``value`` holds itself, or nests more deeply than
+            Python can check.
+    """
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"The value{_at(path)} is a float that is not finite, which "
+                "JSON cannot write"
+            )
+        return
+    if isinstance(value, int) and not isinstance(value, bool):
+        if not _is_writable_int(_plain_scalar(value)):
+            raise ValueError(
+                f"The value{_at(path)} is an integer of more than "
+                f"{sys.get_int_max_str_digits()} digits, which Python cannot "
+                "write as JSON"
+            )
+        return
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _walk_json(item, f"{path}[{index}]")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    f"The value{_at(path)} has a key that is not a string, "
+                    "which JSON objects cannot have"
+                )
+            _walk_json(item, f"{path}[key]")
+        return
+    raise TypeError(
+        f"The value{_at(path)} has the type {type(value).__name__}, which "
+        "does not encode to JSON. Annotate it with a type that eazyrest "
+        "converts."
+    )
 
 
 def _literal_json(member: Any, table: Mapping[Any, Conversion]) -> Any:
@@ -3592,6 +3669,36 @@ def _check_analyzed(
                         )
             elif found is None:
                 _check_admitted(base_type, table)
+
+
+def _checked_json(value: Any) -> Any:
+    """Return a value after checking that it is made only of JSON types.
+
+    Args:
+        value: Encoded value.
+
+    Returns:
+        ``value``.
+
+    Raises:
+        TypeError: If ``value`` holds a value of another type.
+        ValueError: As for ``_check_json()``.
+    """
+    _check_json(value, "")
+    return value
+
+
+def _at(path: str) -> str:
+    """Return where a value is, for a message.
+
+    Args:
+        path: Keys and indexes, such as ``['window'][0]``, or empty for the
+            whole value.
+
+    Returns:
+        `` at `` and ``path``, or nothing for an empty path.
+    """
+    return f" at {path}" if path else ""
 
 
 @overload
@@ -5035,10 +5142,10 @@ class JSONObject:
         found = _class_entry(conversion, _table_of(type(self)))
         if found is not None:
             if _encodes(value, found):
-                return _encode_by(found, value)
+                return _checked_json(_encode_by(found, value))
             # The entry replaces the structure, so another value is written
             # as it is, as for an entry of a leaf type.
-            return value
+            return _checked_json(value)
         match conversion:
             case OptionalType(inner_type):
                 return self._to_json(value, inner_type)
@@ -5053,12 +5160,15 @@ class JSONObject:
                 # plain datetime for a subclass of datetime, which must write
                 # back.
                 if found is not None and _encodes(value, found):
-                    return _encode_by(found, value)
+                    return _checked_json(_encode_by(found, value))
+
                 if _literal_of(base_type) is not None and isinstance(
                     value, enum.Enum
                 ):
-                    return value.value
-                return value
+                    value = value.value
+                # A value that is not JSON must fail here, naming the field,
+                # rather than in json.dumps() when it is sent.
+                return _checked_json(value)
 
             case FixedTupleType(item_types):
                 items = _fixed_items(value, len(item_types), "write")
@@ -5106,7 +5216,7 @@ class JSONObject:
                         )
                 return written_data
             case UnionType():
-                return value
+                return _checked_json(value)
             case TypedDictType():
                 keys = conversion.keys
                 _check_mapping(value, conversion)
@@ -5116,8 +5226,10 @@ class JSONObject:
                         with _at_key(f"[{key!r}]"):
                             written[key] = self._to_json(item, keys[key])
                     else:
-                        # An undeclared key is written as it is.
-                        written[key] = item
+                        # An undeclared key is written as it is, so it must
+                        # already be JSON.
+                        with _at_key("[key]"):
+                            written[key] = _checked_json(item)
                 return written
             case MappingType(value_type):
                 _check_mapping(value, conversion)

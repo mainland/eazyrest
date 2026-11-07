@@ -69,7 +69,8 @@ class Conversion:
     instances of the type that the entry is keyed by, so a plain
     ``datetime`` read from a field declared as a subclass of ``datetime``
     writes back. Any other value, such as a string assigned to a
-    ``datetime`` field, is written as it is."""
+    ``datetime`` field, is written as it is. The result, like a value written
+    as it is, must be JSON, or the write raises ``FieldConversionError``."""
 
 
 _UUID_TEXT = re.compile(

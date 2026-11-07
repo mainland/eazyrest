@@ -465,6 +465,22 @@ def test_typed_dict_errors_name_declared_keys_only(
     assert "secret-key" not in str(info.value)
 
 
+def test_typed_dict_writes_refuse_values_that_are_not_json_under_other_keys(
+    requests_mock: Any,
+) -> None:
+    """A non-JSON value under an undeclared key raises, and sends nothing."""
+    item = job()
+
+    with pytest.raises(
+        FieldConversionError, match=r"\[key\]: The value has the type date"
+    ):
+        item.window = cast(
+            "Window", {**WINDOW, "extra": datetime.date(2026, 1, 1)}
+        )
+
+    assert requests_mock.call_count == 0
+
+
 _STAMPED_SOURCE = """
 import datetime
 from typing_extensions import TypedDict

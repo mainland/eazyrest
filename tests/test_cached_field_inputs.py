@@ -42,15 +42,14 @@ def save_cyclic_field() -> None:
         api=API(ROOT),
         write_mode="lazy",
     )
-    previous = parent.raw
     with requests_mock.Mocker() as http:
         http.patch(URL, json={"id": 1, "name": "new"})
         parent.name = "new"
         parent.save()
         assert http.call_count == 1
         assert http.last_request.json() == {"name": "new"}
-    assert parent.raw is previous
-    assert parent.raw[0] is previous
+    stored = parent.json["raw"]
+    assert stored[0] is stored
 
 
 def test_scalar_patch_returns_with_an_unchanged_cycle() -> None:

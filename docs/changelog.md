@@ -171,6 +171,22 @@ the hook. `cls.api` continues to return the registered API.
   types say, so annotate a tuple of any length as `tuple[T, ...]`. A union
   converts only if each of its members passes through unchanged, as
   `int | str`'s do.
+- A mapping whose keys are not strings, a model inside a mapping or a
+  fixed-length tuple, and any parameterized type whose items eazyrest does not
+  convert, such as `Counter[str]`, raise `TypeError` when the class is defined,
+  naming the field, because eazyrest cannot read them as their types. So does a
+  union with a member that converts, such as `str | datetime`. Inside a
+  `TypedDict`, `NamedTuple`, or dataclass, any of these, and a model, raise
+  `FieldConversionError` when the field is first used. Annotate their JSON
+  form, such as `dict[str, Any]`. eazyrest does not convert a model inside one
+  of these either, so annotate it with its primary key type, such as `int`.
+  `MutableSequence`, `Collection`, `Set`, `MutableSet`, `deque`, and
+  `MutableMapping` fields convert their items, where 0.9.0 returned them
+  unchanged.
+- Assigning a value that is not JSON to a field, such as an `IPv4Address`
+  without a conversion, or a float that is not finite, raises
+  `FieldConversionError` naming the field, rather than failing when the request
+  is sent.
 - `from_json()` and `to_json()` are no longer override points. Declare a
   model's `conversions` instead, mapping each type to a `Conversion` that
   decodes and encodes it, as the guide's Custom field conversion section shows.
@@ -211,6 +227,17 @@ the hook. `cls.api` continues to return the registered API.
   names a type that is imported only under `TYPE_CHECKING` raises
   `FieldConversionError` when the field is first used, where `v1.0.0a5` passed
   its JSON through. Import the type at run time.
+- A value that cannot be written as JSON, such as a float that is not finite,
+  raises `FieldConversionError` when it is assigned, where `v1.0.0a5` accepted
+  the assignment. Inside a type that eazyrest does not convert, such as an
+  `Any` field or a value of `dict[str, Any]`, a tuple, which reads back as a
+  list, and a mapping whose keys are not strings are such values. Assign a list
+  instead of a tuple.
+- An integer of more than 4300 digits, which Python cannot write as text,
+  raises `FieldConversionError` when it is assigned. An enum or a `Literal`
+  with such a value raises `TypeError` when the class is decorated. `v1.0.0a5`
+  queued the assignment, so that every later `save()` raised
+  `requests.exceptions.InvalidJSONError`.
 - A field typed by a dataclass with an init-only field, of type
   `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
   the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every
