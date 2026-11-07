@@ -53,6 +53,43 @@ bodies obey the same total-time and body-size budgets as the final response.
 `reset_session()` keeps the session's configuration but not its adapters, so
 pass the adapter arguments again when you call it.
 
+### Request bodies
+
+`API.post()`, `patch()`, and `put()` pass `json=` to requests, which writes it
+with `json.dumps()`, so a body must already be JSON. A `datetime` or a model in
+it raises `TypeError` before anything is sent. To write Python values as fields
+write them, describe the body with a `TypedDict` and encode it with
+`encode_json()`:
+
+```python
+import datetime
+
+from typing import TypedDict
+
+from eazyrest import encode_json
+
+
+class Extension(TypedDict, total=False):
+    duration: datetime.timedelta
+    until: datetime.datetime
+
+
+body = encode_json({"duration": datetime.timedelta(hours=2)}, Extension)
+api.post("/reservations/1/extend/", json=body)
+```
+
+`encode_json(value, annotation)` returns the JSON value that a field annotated
+`annotation` writes, so `body` is `{"duration": "PT2H"}`. Any field annotation
+works, such as `datetime.datetime` for a query parameter or `list[Extension]`
+for a list. It converts by the default conversion table. Pass `model=` to
+convert by a model's table instead, as that model's fields would, such as
+`encode_json(body, Extension, model=Reservation)` for an API whose models
+declare their own `conversions`. A value that does not encode to JSON, such as
+a model under a key annotated `int`, raises `TypeError` naming its key. A set,
+a frozenset, or a view of a dict's keys given for a sequence annotation such as
+`list[str]` raises `TypeError` saying that a set has no order to write, as an
+assignment does. Under `set[str]` it returns the items sorted.
+
 Use `api.put(uri, json=body)` to replace a resource with a JSON document.
 
 Use the client as a context manager to ensure the session is closed:
@@ -853,7 +890,9 @@ Here `reservation.window["start"]` is a `datetime.datetime`, and after
 field, a key declared `int` that holds a string reads the string. An error
 names a declared key, as in `Reservation.window: ['start']: ...`, and a
 collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
-which the server chose, as `[key]`.
+which the server chose, as `[key]`. A value under an undeclared key is written
+as it is, so assigning one that is not JSON, such as a `datetime`, raises
+`FieldConversionError`.
 
 A union reads and writes its JSON value as it is when every member does, as
 `int | str`'s members do. A union with a member that converts, such as

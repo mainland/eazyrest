@@ -31,6 +31,7 @@ from typing import (
 )
 
 import pytest
+import requests_mock
 
 from eazyrest import (
     API,
@@ -38,6 +39,7 @@ from eazyrest import (
     Conversion,
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 
@@ -176,6 +178,30 @@ def test_lookup_follows_the_mro_and_new_types() -> None:
     assert host.user == 7
     assert host.start == WHEN
     assert host.alias == ipaddress.IPv4Address("10.0.0.5")
+
+
+def test_a_subclass_reads_values_that_write_back() -> None:
+    """A field of a subclass of a key's type writes back what it reads."""
+    host = Host(json=dict(HOST_JSON))
+    host.stamp = host.stamp
+    assert host.json["stamp"] == "2026-01-02T03:04:05+00:00"
+
+    @json_object
+    class Stamps(TableBase):
+        class_url = "/stamps/"
+
+        id: int
+        stamps: list[Stamp]
+
+    stamps = Stamps(json={"id": 1, "stamps": ["2026-01-02T03:04:05Z"]})
+    stamps.stamps.append(stamps.stamps[0])
+    with requests_mock.Mocker() as mock:
+        mock.patch("https://table.example.com/stamps/1/", json={"id": 1})
+        stamps.save()
+        assert mock.last_request.json() == {
+            "stamps": ["2026-01-02T03:04:05+00:00"] * 2
+        }
+    assert encode_json(host.stamp, Stamp) == "2026-01-02T03:04:05+00:00"
 
 
 def test_subclass_entries_replace_their_bases() -> None:
@@ -369,6 +395,23 @@ def test_subclasses_and_new_types_of_own_types_can_be_keys() -> None:
     assert price.id == 1
 
 
+def test_encode_json_converts_by_a_models_table() -> None:
+    """``encode_json(model=)`` writes a value as that model's fields do."""
+    address = ipaddress.IPv4Address("10.0.0.9")
+
+    assert encode_json([address], list[ipaddress.IPv4Address], model=Host) == [
+        "10.0.0.9"
+    ]
+    assert encode_json(WHEN, datetime.datetime, model=Event) == (
+        WHEN.timestamp()
+    )
+    assert encode_json(WHEN, datetime.datetime) == WHEN.isoformat()
+    with pytest.raises(TypeError, match="IPv4Address has no conversion"):
+        encode_json(address, ipaddress.IPv4Address)
+    with pytest.raises(TypeError, match="must be a JSONObject subclass"):
+        encode_json(1, int, model=int)  # type: ignore[arg-type]
+
+
 @dataclasses.dataclass
 class Money:
     """Dataclass whose JSON form is a string, such as ``"12 USD"``."""
@@ -522,6 +565,26 @@ def test_entries_replace_the_structure_of_classes() -> None:
     assert item.json["pair"] == "e=f"
 
 
+def test_an_entry_writes_other_values_as_they_are() -> None:
+    """A class entry writes a value that is not an instance as it is.
+
+    It must be JSON, as for an entry of a leaf type.
+    """
+    item = Item(json=dict(ITEM_JSON))
+
+    item.price = "15 USD"  # type: ignore[assignment]
+    item.point = "5,6"  # type: ignore[assignment]
+    # A TypedDict has no instances, so its entry encodes mappings only.
+    item.pair = "7=8"  # type: ignore[assignment]
+    assert item.json["price"] == "15 USD"
+    assert item.json["point"] == "5,6"
+    assert item.json["pair"] == "7=8"
+    assert encode_json("3 EUR", Money, model=Item) == "3 EUR"
+    with pytest.raises(FieldConversionError, match="does not encode to JSON"):
+        item.price = object()  # type: ignore[assignment]
+    assert item.json["price"] == "15 USD"
+
+
 def test_new_types_of_classes_convert_by_their_own_entry_or_the_class() -> (
     None
 ):
@@ -547,12 +610,92 @@ def test_an_entry_converts_a_class_that_eazyrest_would_refuse() -> None:
     assert item.json["owned"] == 8
 
 
+def test_writes_that_are_not_json_raise_when_assigned() -> None:
+    """A value that is not JSON raises, naming the field, and is not kept.
+
+    So does one that an entry's ``encode`` returns.
+    """
+
+    class BadEncodeBase(JSONObject):
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            ipaddress.IPv6Address: Conversion(
+                decode=lambda value, cls: cls(value),
+                encode=lambda value, cls: value,
+            )
+        }
+
+    BadEncodeBase.register_api(API("https://bad-encode.example.com/"))
+
+    @json_object
+    class Plain(BadEncodeBase):
+        class_url = "/plain/"
+
+        id: int
+        when: datetime.datetime
+        name: str
+        address: Any
+        v6: ipaddress.IPv6Address
+
+    plain = Plain(
+        json={"id": 1, "when": None, "name": "a", "address": "", "v6": "::"}
+    )
+    assignments: list[tuple[str, Any]] = [
+        ("when", datetime.date(2026, 1, 2)),
+        ("name", WHEN),
+        ("address", ipaddress.IPv4Address("10.0.0.1")),
+        ("v6", ipaddress.IPv6Address("::1")),
+    ]
+    for field, value in assignments:
+        with pytest.raises(
+            FieldConversionError, match=rf"^Plain\.{field}: .*does not encode"
+        ):
+            setattr(plain, field, value)
+    assert plain.json == {
+        "id": 1,
+        "when": None,
+        "name": "a",
+        "address": "",
+        "v6": "::",
+    }
+
+
 def test_collection_errors_name_the_item() -> None:
     """A failure in a collection's item names its position."""
     host = Host(json={**HOST_JSON, "allowed": ["10.0.0.1", "bad"]})
 
     with pytest.raises(FieldConversionError, match=r"^Host\.allowed: \[1\]: "):
         _ = host.allowed
+
+
+def test_sets_write_their_items_in_order() -> None:
+    """A set's items are written in one order, whatever order they iterate.
+
+    Numbers sort by value, strings by code point, and arrays and objects by
+    their JSON text, after ``None``, booleans, numbers, and strings.
+    """
+    assert encode_json({10, 9, 1}, set[int]) == [1, 9, 10]
+    assert encode_json(frozenset({"b", "a", "B"}), frozenset[str]) == [
+        "B",
+        "a",
+        "b",
+    ]
+    days = {datetime.date(2026, 11, 9), datetime.date(2025, 12, 1)}
+    assert encode_json(days, set[datetime.date]) == [
+        "2025-12-01",
+        "2026-11-09",
+    ]
+    assert encode_json({"a", 2, None, 1.5}, set[int | float | str | None]) == [
+        None,
+        1.5,
+        2,
+        "a",
+    ]
+    assert encode_json({(2, "a"), (10, "a")}, set[tuple[int, str]]) == [
+        [10, "a"],
+        [2, "a"],
+    ]
+    # A list keeps its own order.
+    assert encode_json([10, 9, 1], list[int]) == [10, 9, 1]
 
 
 QuotedStamps = NewType("QuotedStamps", list["datetime.datetime"])
@@ -608,6 +751,57 @@ def test_a_new_type_may_hold_strings_that_name_nothing() -> None:
 
     assert described.note == 2
     assert described.choice == "a"
+
+
+class _Count(TypedDict):
+    """``TypedDict`` keyed through a chain of ``NewType``s."""
+
+    n: int
+
+
+# mypy refuses a NewType of a TypedDict, which Python allows.
+_CountId = NewType("_CountId", _Count)  # type: ignore[valid-newtype]
+_CountRef = NewType("_CountRef", _CountId)
+
+
+def test_a_new_type_of_a_typed_dict_converts_by_its_entry() -> None:
+    """An entry keyed by a ``NewType`` of a ``TypedDict`` encodes mappings.
+
+    A ``TypedDict`` has no instances, so its entry encodes any mapping,
+    through a chain of ``NewType``s too.
+    """
+
+    class CountBase(JSONObject):
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            _CountId: Conversion(
+                decode=lambda value, cls: {"n": int(value)},
+                encode=lambda value, cls: str(value["n"]),
+            )
+        }
+
+    CountBase.register_api(API("https://counts.example.com/"))
+
+    @json_object
+    class Tally(CountBase):
+        class_url = "/tallies/"
+
+        id: int
+        count: _CountRef
+
+    tally: Any = Tally(json={"id": 1, "count": "3"})
+
+    assert tally.count == {"n": 3}
+    assert (
+        encode_json(_CountRef(_CountId({"n": 4})), _CountRef, model=Tally)
+        == "4"
+    )
+    tally.count["n"] = 5
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(
+            "https://counts.example.com/tallies/1/", status_code=204
+        )
+        tally.save()
+    assert patch.last_request.json() == {"count": "5"}
 
 
 ClassBase.register_api(API("https://classes.example.com/"))

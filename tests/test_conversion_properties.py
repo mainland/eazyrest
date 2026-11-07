@@ -36,6 +36,7 @@ from eazyrest import (
     Conversion,
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 
@@ -442,16 +443,9 @@ def _encode(value: Any, annotation: Any) -> Any:
         annotation: Its annotation.
 
     Returns:
-        Its JSON, as a save sends it.
+        Its JSON, by the base model's conversion table.
     """
-    if value is None:
-        return None
-    obj = _model(annotation)(json={"id": 1, "value": None})
-    with requests_mock.Mocker() as mock:
-        patch = mock.patch(URL, status_code=204)
-        obj.value = value
-        obj.save()
-    return patch.last_request.json()["value"]
+    return encode_json(value, annotation, model=ValueBase)
 
 
 def _model(annotation: Any) -> Any:
@@ -499,6 +493,34 @@ def test_writes_are_json_that_reads_back(data: st.DataObject) -> None:
     assert read == value
     rewritten = _encode(read, node.annotation)
     assert model(json={"id": 1, "value": rewritten}).value == value
+
+
+@_SETTINGS
+@given(st.data())
+def test_field_writes_send_what_encode_json_writes(
+    data: st.DataObject,
+) -> None:
+    """Assigning a field and saving sends the value's JSON, and only it.
+
+    The field starts as ``null``, so assigning ``None`` changes nothing and
+    sends nothing.
+    """
+    node = data.draw(NODES)
+    value = data.draw(node.values)
+    model = _model(node.annotation)
+    obj = model(json={"id": 1, "value": None})
+
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(URL, status_code=204)
+        obj.value = value
+        obj.save()
+
+    if value is None:
+        assert not patch.called
+    else:
+        assert patch.last_request.json() == {
+            "value": _encode(value, node.annotation)
+        }
 
 
 def _mutable_paths(value: Any, node: Node) -> list[tuple[Any, Node]]:

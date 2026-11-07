@@ -3139,6 +3139,158 @@ def _check_json_keys(
             )
 
 
+def encode_json(
+    value: Any, annotation: Any, *, model: type[JSONObject] | None = None
+) -> Any:
+    """Return the JSON value that a field annotated ``annotation`` writes.
+
+    Use it to encode a request body or a query parameter as fields encode
+    their values, for example
+    ``api.post(url, json=encode_json(body, Extension, model=Machine))`` with
+    a ``TypedDict`` ``Extension`` that describes the body. The request
+    methods send ``json=`` as it is given, so the body must already be JSON.
+
+    Args:
+        value: Python value to encode.
+        annotation: Type that describes ``value``, as a field annotation
+            would, such as a ``TypedDict`` or ``list[datetime.datetime]``.
+        model: Model whose conversion table to encode by, so that the value
+            is written as that model's fields write it. Without it, the
+            default table.
+
+    Returns:
+        The JSON value, made of dictionaries with string keys, lists,
+        strings, numbers, booleans, and ``None``.
+
+    Raises:
+        TypeError: If ``model`` is not a ``JSONObject`` subclass, if
+            ``annotation`` cannot be converted, as for a field, or if
+            ``value`` holds a value that does not encode to JSON, such as a
+            model under a key annotated ``int``. The message names the
+            declared key, field, or position where the value is, shows a
+            mapping's own keys as ``[key]``, and does not quote the value.
+        ValueError: If a value cannot be encoded, as for a field, or is a float
+            that is not finite, which JSON cannot write, or an integer of more
+            than ``sys.get_int_max_str_digits()`` digits, or holds itself.
+    """
+    if model is None:
+        model = JSONObject
+    elif not lenient_issubclass(model, JSONObject):
+        raise TypeError(
+            f"encode_json(model=) must be a JSONObject subclass, got {model!r}"
+        )
+    analyzed = analyze_type(annotation)
+    _check_analyzed(analyzed, _table_of(model), late=True)
+    return _checked_json(model._to_json(value, analyzed))
+
+
+def _check_json(value: Any, path: str) -> None:
+    """Check that a value is made only of JSON types.
+
+    Args:
+        value: Value to check.
+        path: Where ``value`` is in the encoded value, for the message, such
+            as ``[key][0]``. A key that this check reaches was chosen by the
+            input or an encoder, not declared, and can be a secret, so it is
+            shown as ``[key]``.
+
+    Raises:
+        TypeError: If ``value`` holds a value of another type, or a mapping
+            key that is not a string.
+        ValueError: If ``value`` holds a float that is not finite, which JSON
+            cannot write, an integer that Python cannot write as text, or holds
+            itself, or nests more deeply than Python can check.
+    """
+    try:
+        _walk_json(value, path)
+    except RecursionError:
+        raise ValueError(
+            f"The value{_at(path)} holds itself or nests too deeply to be JSON"
+        ) from None
+
+
+def _walk_json(value: Any, path: str) -> None:
+    """Check each part of a value, which may recurse without bound.
+
+    Args:
+        value: Value to check.
+        path: Where ``value`` is, as ``_check_json()`` takes it.
+
+    Raises:
+        TypeError: If ``value`` holds a value of another type, or a mapping key
+            that is not a string.
+        ValueError: If ``value`` holds a float that is not finite, or an
+            integer that Python cannot write as text.
+        RecursionError: If ``value`` holds itself, or nests more deeply than
+            Python can check.
+    """
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"The value{_at(path)} is a float that is not finite, which "
+                "JSON cannot write"
+            )
+        return
+    if isinstance(value, int) and not isinstance(value, bool):
+        if not _is_writable_int(_plain_scalar(value)):
+            raise ValueError(
+                f"The value{_at(path)} is an integer of more than "
+                f"{sys.get_int_max_str_digits()} digits, which Python cannot "
+                "write as JSON"
+            )
+        return
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _walk_json(item, f"{path}[{index}]")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    f"The value{_at(path)} has a key that is not a string, "
+                    "which JSON objects cannot have"
+                )
+            _walk_json(item, f"{path}[key]")
+        return
+    raise TypeError(
+        f"The value{_at(path)} has the type {type(value).__name__}, which "
+        "does not encode to JSON. Annotate it with a type that eazyrest "
+        "converts."
+    )
+
+
+def _checked_json(value: Any) -> Any:
+    """Return a value after checking that it is made only of JSON types.
+
+    Args:
+        value: Encoded value.
+
+    Returns:
+        ``value``.
+
+    Raises:
+        TypeError: If ``value`` holds a value of another type.
+        ValueError: As for ``_check_json()``.
+    """
+    _check_json(value, "")
+    return value
+
+
+def _at(path: str) -> str:
+    """Return where a value is, for a message.
+
+    Args:
+        path: Keys and indexes, such as ``['window'][0]``, or empty for the
+            whole value.
+
+    Returns:
+        `` at `` and ``path``, or nothing for an empty path.
+    """
+    return f" at {path}" if path else ""
+
+
 @overload
 def json_object(
     cls: type[T],
@@ -4438,7 +4590,8 @@ class JSONObject:
                     return _literal_member(literal, value)
                 return _copy_json(value)
 
-    def _to_json(self, value: Any, conversion: AnalyzedType) -> Any:
+    @classmethod
+    def _to_json(cls, value: Any, conversion: AnalyzedType) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
 
         Args:
@@ -4455,19 +4608,19 @@ class JSONObject:
         """
         if value is None:
             return None
-        found = _class_entry(conversion, _table_of(type(self)))
+        found = _class_entry(conversion, _table_of(cls))
         if found is not None:
             if _encodes(value, found):
-                return _encode_by(found, value)
+                return _checked_json(_encode_by(found, value))
             # The entry replaces the structure, so another value is written
             # as it is, as for an entry of a leaf type.
-            return value
+            return _checked_json(value)
         match conversion:
             case OptionalType(inner_type) | NewTypeType(_, inner_type):
-                return self._to_json(value, inner_type)
+                return cls._to_json(value, inner_type)
 
             case UnionType():
-                return value
+                return _checked_json(value)
 
             case RelatedType():
                 return value.pk if isinstance(value, JSONObject) else value
@@ -4479,7 +4632,7 @@ class JSONObject:
                     zip(items, item_types, strict=True)
                 ):
                     with _at_key(f"[{index}]"):
-                        written_items.append(self._to_json(item, item_type))
+                        written_items.append(cls._to_json(item, item_type))
                 return written_items
 
             case NamedTupleType():
@@ -4490,7 +4643,7 @@ class JSONObject:
                     items, positions, strict=True
                 ):
                     with _at_key(f"[{name!r}]"):
-                        written_fields.append(self._to_json(item, item_type))
+                        written_fields.append(cls._to_json(item, item_type))
                 return written_fields
 
             case DataclassType(dataclass_type):
@@ -4513,7 +4666,7 @@ class JSONObject:
                 written_data = {}
                 for field_name, item_type, _ in conversion.fields:
                     with _at_key(f"[{field_name!r}]"):
-                        written_data[field_name] = self._to_json(
+                        written_data[field_name] = cls._to_json(
                             getattr(value, field_name), item_type
                         )
                 return written_data
@@ -4525,10 +4678,12 @@ class JSONObject:
                 for key, item in value.items():
                     if key in keys:
                         with _at_key(f"[{key!r}]"):
-                            written[key] = self._to_json(item, keys[key])
+                            written[key] = cls._to_json(item, keys[key])
                     else:
-                        # An undeclared key is written as it is.
-                        written[key] = item
+                        # An undeclared key is written as it is, so it must
+                        # already be JSON.
+                        with _at_key("[key]"):
+                            written[key] = _checked_json(item)
                 return written
 
             case MappingType(value_type):
@@ -4536,7 +4691,7 @@ class JSONObject:
                 written = {}
                 for key, item in value.items():
                     with _at_key("[key]"):
-                        written[key] = self._to_json(item, value_type)
+                        written[key] = cls._to_json(item, value_type)
                 return written
 
             case CollectionType(collection_type, item_type):
@@ -4547,7 +4702,7 @@ class JSONObject:
                     )
                 if _READ_AS[collection_type] in (set, frozenset):
                     return _distinct_sorted(
-                        self._to_json(arg, item_type) for arg in value
+                        cls._to_json(arg, item_type) for arg in value
                     )
                 if isinstance(value, AbstractSet):
                     raise TypeError(
@@ -4555,21 +4710,23 @@ class JSONObject:
                         "list or a tuple, or declare the field as a set"
                     )
                 return _ordered_items(
-                    value, lambda arg: self._to_json(arg, item_type)
+                    value, lambda arg: cls._to_json(arg, item_type)
                 )
 
             case BaseType(base_type):
-                found = _conversion_of(base_type, _table_of(type(self)))
+                found = _conversion_of(base_type, _table_of(cls))
                 # A subclass of the key reads as the key's type, such as a
                 # plain datetime for a subclass of datetime, which must write
                 # back.
                 if found is not None and _is_instance(value, found.key):
-                    return _encode_by(found, value)
+                    return _checked_json(_encode_by(found, value))
                 if _literal_of(base_type) is not None and isinstance(
                     value, enum.Enum
                 ):
-                    return value.value
-                return value
+                    value = value.value
+                # A value that is not JSON must fail here, naming the field,
+                # rather than in json.dumps() when it is sent.
+                return _checked_json(value)
 
     def delete(
         self, *, request_options: Mapping[str, Any] | None = None

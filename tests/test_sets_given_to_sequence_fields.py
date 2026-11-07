@@ -16,6 +16,7 @@ from eazyrest import (
     API,
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 
@@ -173,3 +174,17 @@ def test_a_set_for_a_fixed_length_tuple_is_refused() -> None:
     """A fixed-length tuple keeps its own message."""
     with pytest.raises(FieldConversionError, match="Fixed-length"):
         loaded().pair = {1, 2}  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize("make", SETS.values(), ids=SETS)
+def test_encode_json_refuses_a_set_for_a_sequence_annotation(
+    make: Callable[[], Any],
+) -> None:
+    """The function refuses what an assignment refuses."""
+    with pytest.raises(TypeError, match="no order"):
+        encode_json(make(), list[str])
+
+
+def test_encode_json_sorts_a_set_for_a_set_annotation() -> None:
+    """A set annotation writes the items sorted."""
+    assert encode_json({"d", "b", "a"}, set[str]) == ["a", "b", "d"]

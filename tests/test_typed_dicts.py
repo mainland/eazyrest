@@ -17,12 +17,15 @@ from typing import (
 )
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from typing_extensions import ReadOnly, TypedDict
 
 from eazyrest import (
     API,
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 from eazyrest._models import (
@@ -423,6 +426,98 @@ def test_typed_dict_keys_are_checked_when_first_used(
         getattr(item, field)
 
 
+def test_encode_json_writes_values_as_fields_write_them() -> None:
+    """``encode_json()`` encodes by the annotation, as a field would."""
+    assert encode_json(WINDOW, Window) == {
+        **WINDOW_JSON,
+        "start": "2026-11-07T09:00:00+00:00",
+    }
+    assert encode_json([WINDOW], list[Window])[0]["length"] == "PT1H"
+    assert (
+        encode_json(datetime.date(2026, 1, 2), datetime.date) == "2026-01-02"
+    )
+    assert encode_json(None, Window) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "annotation", "message"),
+    [
+        (
+            {"days": [Owner(id=1)]},
+            dict[str, list[int]],
+            r"^\[key\]: \[0\]: The value has the type Owner",
+        ),
+        ({"a": {1: "x"}}, dict[str, Any], r"^\[key\]: The value has a key"),
+        ({"a": [{1: "x"}]}, Any, r"at \[key\]\[0\] has a key"),
+        (object(), Any, "^The value has the type object"),
+        (float("nan"), float, "^The value is a float that is not finite"),
+        ({"a": [float("inf")]}, Any, r"at \[key\]\[0\] is a float that"),
+        ({"day": "x"}, Window, None),
+    ],
+)
+def test_encode_json_refuses_values_that_are_not_json(
+    value: Any, annotation: Any, message: str | None
+) -> None:
+    """A value that does not encode to JSON raises, naming where it is.
+
+    A value that the annotation's conversion leaves alone, such as a string
+    under a date key, is JSON, so it is written as it is.
+
+    Args:
+        value: Value to encode.
+        annotation: Its annotation.
+        message: Pattern that the error should match, or ``None`` if the
+            value encodes.
+    """
+    if message is None:
+        assert encode_json(value, annotation) == value
+        return
+
+    with pytest.raises((TypeError, ValueError), match=message):
+        encode_json(value, annotation)
+
+
+JSON_SCALARS = st.none() | st.booleans() | st.integers() | st.text()
+
+WINDOWS = st.fixed_dictionaries(
+    {
+        "start": st.datetimes(timezones=st.just(datetime.UTC)),
+        "length": st.timedeltas(),
+        "token": st.uuids(),
+        "day": st.dates(),
+    },
+    optional={"note": st.text()},
+).flatmap(
+    lambda window: st.dictionaries(
+        st.text().filter(lambda key: key not in Window.__annotations__),
+        st.recursive(
+            JSON_SCALARS,
+            lambda inner: st.lists(inner) | st.dictionaries(st.text(), inner),
+            max_leaves=5,
+        ),
+        max_size=3,
+    ).map(lambda extra: {**extra, **window})
+)
+
+
+@given(WINDOWS)
+def test_typed_dict_values_read_back_as_written(
+    window: dict[str, Any],
+) -> None:
+    """A ``TypedDict`` value encodes to JSON that reads back as the value.
+
+    Undeclared keys, which hold JSON, are kept as they are.
+
+    Args:
+        window: Generated value, with undeclared keys.
+    """
+    encoded = encode_json(window, Window)
+    item = Job(json={**JOB_JSON, "window": encoded})
+
+    assert dict(item.window) == window
+    assert encode_json(item.window, Window) == encoded
+
+
 class Other(TypedDict):
     """Second mapping, for unions."""
 
@@ -466,6 +561,45 @@ def test_typed_dict_errors_name_declared_keys_only(
         getattr(item, field)
 
     assert "secret-key" not in str(info.value)
+
+
+def test_typed_dict_writes_refuse_values_that_are_not_json_under_other_keys(
+    requests_mock: Any,
+) -> None:
+    """A non-JSON value under an undeclared key raises, and sends nothing."""
+    item = job()
+
+    with pytest.raises(
+        FieldConversionError, match=r"\[key\]: The value has the type date"
+    ):
+        item.window = cast(
+            "Window", {**WINDOW, "extra": datetime.date(2026, 1, 1)}
+        )
+
+    assert requests_mock.call_count == 0
+
+
+def test_errors_do_not_show_keys_that_the_input_chose() -> None:
+    """A key of a value checked as JSON can be a secret, so it is hidden."""
+
+    @json_object
+    class Note(JSONObject):
+        class_url = "/notes/"
+
+        id: int
+        extra: Any
+
+    note = Note(json={"id": 1, "extra": {}})
+    for attempt in (
+        lambda: encode_json({"secret-key": object()}, Any),
+        lambda: encode_json({"secret-key": {"inner": float("inf")}}, Any),
+        lambda: setattr(note, "extra", {"secret-key": object()}),
+    ):
+        with pytest.raises((TypeError, ValueError)) as caught:
+            attempt()
+        assert "secret" not in str(caught.value)
+        assert "inner" not in str(caught.value)
+        assert "[key]" in str(caught.value)
 
 
 _STAMPED_SOURCE = """
