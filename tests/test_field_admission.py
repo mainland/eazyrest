@@ -1,11 +1,139 @@
-"""Check a field declaration against the model's available conversions."""
+"""Tests of which field types a model admits.
 
-from __future__ import annotations
+A field type is admitted if an entry of the model's conversions converts it, or
+it is a relation, a ``Literal``, ``Any`` or ``object``, a JSON primitive, or a
+bare ``dict`` or ``list``. Any other class has no JSON form that eazyrest
+knows, so it is refused wherever it appears.
+"""
 
+import collections.abc
+import enum
 import ipaddress
+import pathlib
+import typing
+from collections.abc import Callable
 from typing import Any
 
-from eazyrest import JSONObject, json_object
+import pytest
+
+from eazyrest import (
+    API,
+    Conversion,
+    FieldConversionError,
+    JSONObject,
+    json_object,
+)
+
+BASE = "https://admission.example.com/"
+
+
+class Plain:
+    """Class of an application that nothing converts."""
+
+
+_ADDRESS = Conversion(
+    decode=lambda value, cls: cls(value),
+    encode=lambda value, cls: str(value),
+)
+
+_REFUSED: dict[str, Any] = {
+    "typing_hashable": typing.Hashable,
+    "abc_hashable": collections.abc.Hashable,
+    "builtin_type": type,
+    "typing_type": typing.Type,  # noqa: UP006
+    "typing_callable": typing.Callable,
+    "abc_callable": collections.abc.Callable,
+    "bytes": bytes,
+    "bare_set": set,
+    "typing_set": typing.Set,  # noqa: UP006
+    "bare_sequence": typing.Sequence,
+    "path": pathlib.Path,
+    "address": ipaddress.IPv4Address,
+    "class_of_the_application": Plain,
+    "annotated_bytes": typing.Annotated[bytes, "metadata"],
+    "new_type_of_bytes": typing.NewType("Blob", bytes),
+}
+
+_PLACES: dict[str, Callable[[Any], Any]] = {
+    "root": lambda ty: ty,
+    "optional": lambda ty: ty | None,
+    "list": lambda ty: list[ty],  # type: ignore[valid-type]
+    "mapping": lambda ty: dict[str, ty],  # type: ignore[valid-type]
+    "fixed_tuple": lambda ty: tuple[int, ty],  # type: ignore[valid-type]
+    "union": lambda ty: int | ty,
+    "new_type": lambda ty: typing.NewType("Wrapped", ty),
+}
+
+
+def _model(
+    hint: Any,
+    conversions: dict[Any, Conversion] | None = None,
+    base: type[JSONObject] = JSONObject,
+) -> Any:
+    """Decorate a model with one field of a type.
+
+    Args:
+        hint: Annotation of the field ``value``.
+        conversions: The model's conversions, or ``None`` for none.
+        base: Base class.
+
+    Returns:
+        The decorated class.
+
+    Raises:
+        TypeError: If decorating the class refuses the field.
+    """
+    body: dict[str, Any] = {
+        "__module__": __name__,
+        "__annotations__": {"id": int, "value": hint},
+    }
+    if conversions is not None:
+        body["conversions"] = conversions
+    model: Any = json_object(type("Holder", (base,), body))
+    model.register_api(API(BASE))
+    return model
+
+
+@pytest.mark.parametrize("place", sorted(_PLACES))
+@pytest.mark.parametrize("name", sorted(_REFUSED))
+def test_a_class_with_no_conversion_is_refused_at_decoration(
+    name: str, place: str
+) -> None:
+    """A field of such a class, at the root or inside, is refused.
+
+    Args:
+        name: Which class.
+        place: Where it appears.
+    """
+    hint = _PLACES[place](_REFUSED[name])
+
+    with pytest.raises(TypeError, match=r"Holder\.value: "):
+        _model(hint)
+
+
+@pytest.mark.parametrize("place", sorted(set(_PLACES) - {"union"}))
+def test_an_entry_of_the_conversions_admits_a_class(place: str) -> None:
+    """A class that an entry converts is admitted at the root and inside.
+
+    A union cannot hold a class that converts, whatever admits it.
+
+    Args:
+        place: Where the class appears.
+    """
+    hint = _PLACES[place](ipaddress.IPv4Address)
+
+    assert _model(hint, {ipaddress.IPv4Address: _ADDRESS}) is not None
+
+
+def test_the_message_names_the_class_and_the_two_remedies() -> None:
+    """The refusal says to annotate Any or to register a conversion."""
+    with pytest.raises(TypeError) as refused:
+        _model(Plain)
+
+    message = str(refused.value)
+    assert "Plain has no conversion" in message
+    assert "Annotate Any" in message
+    assert "register a Conversion" in message
 
 
 def test_raw_json_of_any_is_kept_as_it_is() -> None:
@@ -18,26 +146,94 @@ def test_raw_json_of_any_is_kept_as_it_is() -> None:
     assert Holder(json={"value": [1, {"a": None}]}).value == [1, {"a": None}]
 
 
-def test_an_inherited_field_can_be_converted_by_model_hooks() -> None:
-    """A subclass may supply the conversions for its base class's field."""
+class Pair(enum.Enum):
+    """Enum whose member values are tuples, which JSON does not have."""
+
+    ORIGIN = (0, 0)
+
+
+class Mixed(enum.Enum):
+    """Enum whose member values are all JSON scalars."""
+
+    TEXT = "a"
+    NUMBER = 1
+    REAL = 1.5
+    FLAG = True
+
+
+@pytest.mark.parametrize(
+    "hint",
+    [
+        Mixed,
+        typing.Literal["a", 1, 1.5, True] | None,
+        typing.Literal[Mixed.TEXT, Mixed.NUMBER],
+    ],
+    ids=["enum", "literal", "literal_of_members"],
+)
+def test_json_scalar_values_are_admitted_in_a_literal_or_an_enum(
+    hint: Any,
+) -> None:
+    """A string, an integer, a float, and a ``bool`` decorate.
+
+    Args:
+        hint: Annotation of the field.
+    """
+    assert _model(hint) is not None
+
+
+def test_the_bare_typing_alias_is_refused_as_the_class_is() -> None:
+    """``typing.Hashable`` and ``collections.abc.Hashable`` are one class."""
+    for spelling in (typing.Hashable, collections.abc.Hashable):
+        with pytest.raises(TypeError, match="Hashable has no conversion"):
+            _model(spelling)
+
+
+def test_an_enum_with_an_entry_of_its_own_may_have_any_values() -> None:
+    """A conversion of the enum says how its members read."""
+    own = Conversion(
+        decode=lambda value, cls: cls(tuple(value)),
+        encode=lambda value, cls: list(value.value),
+    )
+
+    model = _model(Pair, {Pair: own})
+
+    assert model(json={"id": 1, "value": [0, 0]}).value is Pair.ORIGIN
+
+
+def test_an_inherited_field_follows_the_conversions_of_its_subclass() -> None:
+    """A subclass keeps a field that its own entry admits, not a sibling."""
+
+    class Shared(JSONObject):
+        """Base whose subclasses differ in their conversions."""
 
     @json_object
-    class Record(JSONObject):
+    class Owner(Shared):
+        class_url = "/owners/"
+
         id: int
-        address: ipaddress.IPv4Address
+        value: "Later"  # type: ignore[name-defined]  # noqa: F821
 
-    class Endpoint(Record):
-        def from_json(self, value: Any, ty: type[Any]) -> Any:
-            if ty is ipaddress.IPv4Address:
-                return ipaddress.IPv4Address(value)
-            return super().from_json(value, ty)
+    admitting: Any = json_object(
+        type(
+            "Admitting",
+            (Owner,),
+            {
+                "__module__": __name__,
+                "conversions": {ipaddress.IPv4Address: _ADDRESS},
+            },
+        )
+    )
+    other: Any = json_object(
+        type("Other", (Owner,), {"__module__": __name__, "conversions": {}})
+    )
+    for model in (Owner, admitting, other):
+        model.register_api(API(BASE))
+    globals()["Later"] = ipaddress.IPv4Address
+    try:
+        address = admitting(json={"id": 1, "value": "10.0.0.1"}).value
+        with pytest.raises(FieldConversionError, match="no conversion"):
+            _ = other(json={"id": 1, "value": "10.0.0.1"}).value
+    finally:
+        del globals()["Later"]
 
-        def to_json(self, value: Any, ty: type[Any]) -> Any:
-            if ty is ipaddress.IPv4Address:
-                return str(value)
-            return super().to_json(value, ty)
-
-    endpoint = Endpoint(json={"id": 1, "address": "192.0.2.1"})
-    assert endpoint.address == ipaddress.IPv4Address("192.0.2.1")
-    endpoint.address = ipaddress.IPv4Address("192.0.2.2")
-    assert endpoint.json["address"] == "192.0.2.2"
+    assert address == ipaddress.IPv4Address("10.0.0.1")

@@ -88,35 +88,6 @@ def test_patch_replaces_changed_aliases_in_an_ordinary_field(
     assert (current[0] is current[1]) is shared
 
 
-def test_patch_recomputes_a_reader_that_uses_another_field() -> None:
-    """A custom decoder can read a price and rate from the same object."""
-
-    @json_object
-    class Bill(JSONObject):
-        class_url = "bills/"
-        id: int
-        price: float
-        rate: int
-
-        def from_json(self, value: Any, ty: type[Any]) -> Any:
-            if ty is float:
-                return value * self.json["rate"]
-            return super().from_json(value, ty)
-
-    bill = Bill(
-        json={"id": 1, "price": 2.0, "rate": 10},
-        api=API(ROOT),
-        write_mode="lazy",
-    )
-    assert bill.price == 20.0
-    with requests_mock.Mocker() as http:
-        http.patch(ROOT + "bills/1/", json={"id": 1, "price": 2.0, "rate": 20})
-        bill.rate = 20
-        bill.save()
-        assert http.last_request.json() == {"rate": 20}
-    assert bill.price == 40.0
-
-
 def test_graph_comparison_checks_aliases_into_a_common_subtree() -> None:
     """A common subtree can contain a back edge or share another root."""
     from eazyrest._models import _same_representation

@@ -122,19 +122,19 @@ def test_fields_and_conversions() -> None:
         missing.name = "absent"
     with pytest.raises(AttributeError):
         missing.unknown = 3  # type: ignore[attr-defined]
-    assert obj.from_json(None, str) is None
+    assert obj._from_json(None, str) is None
     instant = datetime.datetime.fromtimestamp(1, datetime.UTC)
-    assert obj.from_json(1, datetime.datetime) == instant
-    assert obj.to_json(instant, datetime.datetime) == instant.isoformat()
+    assert obj._from_json(1, datetime.datetime) == instant
+    assert obj._to_json(instant, datetime.datetime) == instant.isoformat()
     delta = datetime.timedelta(seconds=1)
-    assert obj.from_json("1s", datetime.timedelta) == delta
-    assert obj.to_json(delta, datetime.timedelta) == "PT1S"
-    users = obj.from_json([2, {"id": 3}], list[User])
-    assert obj.to_json(users, list[User]) == [2, 3]
-    assert obj.to_json(users[0], User) == 2
-    assert obj.to_json(2, User) == 2
+    assert obj._from_json("1s", datetime.timedelta) == delta
+    assert obj._to_json(delta, datetime.timedelta) == "PT1S"
+    users = obj._from_json([2, {"id": 3}], list[User])
+    assert obj._to_json(users, list[User]) == [2, 3]
+    assert obj._to_json(users[0], User) == 2
+    assert obj._to_json(2, User) == 2
     optional: Any = Optional[User]  # noqa: UP045
-    assert obj.to_json(obj.from_json(2, optional), optional) == 2
+    assert obj._to_json(obj._from_json(2, optional), optional) == 2
 
 
 def test_session(requests_mock: Any) -> None:
@@ -1279,18 +1279,18 @@ def test_invalid_nested_item_names_its_positions() -> None:
 def test_ordered_relations_read_each_item_through_the_related_factory() -> (
     None
 ):
-    """The field decoder runs once and the factory validates every key."""
+    """The factory makes each item, and validates every key."""
     decoded = []
 
     class RecordedTeam(Team):
-        def from_json(self, value: Any, ty: type[Any]) -> Any:
-            decoded.append(ty)
-            return super().from_json(value, ty)
+        def create_related(self, arg: Any, ty: type[Any]) -> Any:
+            decoded.append(arg)
+            return super().create_related(arg, ty)
 
     team = RecordedTeam(json={"id": 1, "members": [3, None]})
     with pytest.raises(FieldConversionError, match=r"members: \[1\]: The key"):
         _ = team.members
-    assert decoded == [Sequence[User]]
+    assert decoded == [3, None]
 
 
 class IssueStatus(str, enum.Enum):  # noqa: UP042
@@ -1850,7 +1850,7 @@ def test_zero_decimal_with_a_large_exponent_writes_one_digit() -> None:
     shop = Shop(json={"id": 1, "price": "0E+20000"})
 
     assert shop.price == 0
-    assert shop.to_json(shop.price, decimal.Decimal) == "0"
+    assert shop._to_json(shop.price, decimal.Decimal) == "0"
 
 
 @pytest.mark.parametrize("value", [True, [1], {"amount": 1}])
@@ -2799,3 +2799,56 @@ def test_field_conversion_error_does_not_quote_the_value(
     assert str(info.value).startswith(f"Secretive.{field}: ")
     assert SECRET not in str(info.value)
     assert repr(value) not in str(info.value)
+
+
+def test_alpha_conversion_overrides_are_refused() -> None:
+    """An override of ``from_json()`` or ``to_json()`` with an old signature.
+
+    eazyrest no longer calls them, so the override would be skipped without a
+    word. The alphas' signature has a ``conversion`` parameter, and 0.9.0's has
+    a ``ty`` parameter. A method of either name with neither parameter is the
+    class's own.
+    """
+    with pytest.raises(TypeError, match=r"from_json\(\) is no longer called"):
+
+        class Reading(JSONObject):
+            def from_json(
+                self, value: Any, conversion: Any, **kwargs: Any
+            ) -> Any:
+                return value
+
+    with pytest.raises(TypeError, match=r"to_json\(\) is no longer called"):
+
+        class Writing(JSONObject):
+            @classmethod
+            def to_json(cls, value: Any, conversion: Any) -> Any:
+                return value
+
+    with pytest.raises(TypeError, match=r"from_json\(\) is no longer called"):
+
+        class OldReading(JSONObject):
+            def from_json(self, value: Any, ty: Any) -> Any:
+                return value
+
+    with pytest.raises(TypeError, match=r"to_json\(\) is no longer called"):
+
+        class OldWriting(JSONObject):
+            def to_json(self, value: Any, ty: Any) -> Any:
+                return value
+
+    class Helper(JSONObject):
+        def to_json(self) -> dict[str, Any]:
+            return {}
+
+    assert Helper().to_json() == {}
+
+    class ConversionMixin:
+        def from_json(self, value: Any, conversion: Any) -> Any:
+            return value
+
+    with pytest.raises(
+        TypeError, match=r"ConversionMixin\.from_json\(\) is no longer called"
+    ):
+
+        class Mixed(ConversionMixin, JSONObject):
+            pass

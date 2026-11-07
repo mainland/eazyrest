@@ -30,6 +30,7 @@ from collections.abc import (
     Iterable,
     Iterator,
     Mapping,
+    MutableMapping,
     MutableSequence,
     MutableSet,
     Sequence,
@@ -38,6 +39,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cached_property
 from threading import local
+from types import MappingProxyType
 from typing import (
     Any,
     ClassVar,
@@ -55,11 +57,18 @@ from urllib.parse import quote
 import requests
 
 from ._conversion import (
+    DEFAULT_CONVERSIONS,
+    Conversion,
     _check_member_values,
     _conversion_of,
     _decode_enum,
+    _final_supertype,
+    _Found,
+    _is_instance,
     _keeps_members,
     _names_member_value,
+    _supertype,
+    _table_of,
 )
 from ._errors import (
     DoesNotExist,
@@ -202,6 +211,46 @@ def _check_hook_signatures(cls: type[JSONObject]) -> None:
             "eazyrest passes to it, and pass them on when it calls "
             "another hook"
         )
+
+
+def _check_removed_methods(cls: type[JSONObject]) -> None:
+    """Refuse an override of a conversion method that 1.0 removed.
+
+    ``from_json(self, value, conversion)`` and ``to_json(cls, value,
+    conversion)`` were the alphas' override points, and ``from_json(self,
+    value, ty)`` and ``to_json(self, value, ty)`` were 0.9.0's. eazyrest no
+    longer calls any of them, so an override would be skipped without a word. A
+    method of either name that takes neither a ``conversion`` nor a ``ty``
+    parameter is the class's own.
+
+    Args:
+        cls: Class being defined.
+
+    Raises:
+        TypeError: If the class defines one of the methods with a
+            ``conversion`` or ``ty`` parameter.
+    """
+    for name in ("from_json", "to_json"):
+        # A mixin's method is found as the class's own would be.
+        owner = next(
+            (base for base in cls.__mro__ if name in vars(base)), None
+        )
+        method = None if owner is None else vars(owner)[name]
+        if isinstance(method, (classmethod, staticmethod)):
+            method = method.__func__
+        if not callable(method):
+            continue
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            continue
+        if "conversion" in parameters or "ty" in parameters:
+            assert owner is not None
+            raise TypeError(
+                f"{owner.__name__}.{name}() is no longer called. Declare the "
+                "conversions of the class's types in its conversions, as the "
+                "guide's Custom field conversion section shows."
+            )
 
 
 def _class_url_of(cls: type[JSONObject]) -> str:
@@ -1489,15 +1538,142 @@ def _check_declared_scalar(ty: Any) -> None:
     origin = typing.get_origin(ty)
     if origin is typing.Literal:
         return
-    if origin is None and not isinstance(ty, type):
+    if origin is None and not isinstance(ty, type) and _supertype(ty) is None:
         raise TypeError(
             f"{ty!r} is not a type, so eazyrest cannot convert a field "
             "that it annotates. Annotate a class, or Any to keep the JSON."
         )
 
 
-def _check_field_type(ty: Any) -> None:
-    """Check enum members and the hashability of set items."""
+_RAW_JSON_CLASSES: frozenset[Any] = frozenset(
+    {Any, object, str, int, float, bool, dict, list, tuple, type(None)}
+)
+"""The classes whose JSON eazyrest reads and writes as it is: arbitrary JSON,
+the JSON primitives, and a bare JSON object, array, or tuple."""
+
+
+def _refuse_unconverted_class(ty: Any) -> None:
+    """Refuse a class whose JSON eazyrest has no way to read and write.
+
+    A class that nothing converts, such as ``bytes``, ``Path``, a class of the
+    application, ``Hashable``, ``type``, or ``Callable``, has no JSON form that
+    eazyrest knows, so a value of it would pass through unconverted, and a
+    declaration that says otherwise would not hold.
+
+    Args:
+        ty: Class that no entry of the model's conversion table converts, as a
+            field or a member that eazyrest walks declares it.
+
+    Raises:
+        TypeError: If ``ty`` is not ``Any``, ``object``, a JSON primitive, a
+            bare ``dict`` or ``list``, or a ``Literal``.
+    """
+    cls = ty
+    if typing.get_origin(cls) is typing.Literal:
+        return
+    try:
+        if cls in _RAW_JSON_CLASSES:
+            return
+    except TypeError:
+        # An unhashable annotation is no class that passes through.
+        pass
+    name = getattr(cls, "__name__", repr(cls))
+    raise TypeError(
+        f"{name} has no conversion, so eazyrest cannot say how its JSON reads "
+        "or writes. Annotate Any to keep the JSON as it is, give a bare "
+        "collection its items, as set[Any], or register a Conversion for "
+        f"{name} in the model's conversions."
+    )
+
+
+def _is_structure(ty: Any) -> bool:
+    """Return whether a class is a dataclass, ``NamedTuple``, or ``TypedDict``.
+
+    Args:
+        ty: Declared type.
+
+    Returns:
+        Whether ``ty`` is a class of one of those three kinds, whose JSON a
+        field reads and writes as it is.
+    """
+    if not isinstance(ty, type):
+        return False
+    return (
+        dataclasses.is_dataclass(ty)
+        or (issubclass(ty, tuple) and hasattr(ty, "_fields"))
+        or (issubclass(ty, dict) and hasattr(ty, "__total__"))
+    )
+
+
+def _check_admitted(ty: Any, table: Mapping[Any, Conversion]) -> None:
+    """Check that eazyrest can convert a type that a field declares.
+
+    A type is admitted if an entry of the table converts it, or it is a
+    ``Literal``, ``Any`` or ``object``, a JSON primitive, a bare ``dict`` or
+    ``list``, a dataclass, a ``NamedTuple``, or a ``TypedDict``. A ``NewType``
+    is admitted as its supertype is, and a union, a mapping, and a fixed-length
+    tuple as their members are.
+
+    Args:
+        ty: Type of a field, or of an item of one.
+        table: Conversion table of the model that owns the field.
+
+    Raises:
+        TypeError: If the type, or a member of it, has no conversion.
+    """
+    if _conversion_of(ty, table) is not None or _is_structure(ty):
+        return
+    if (supertype := _supertype(ty)) is not None:
+        _check_admitted(supertype, table)
+        return
+    origin = typing.get_origin(ty)
+    args = typing.get_args(ty)
+    if origin in (Union, types.UnionType):
+        members = args
+    elif origin in (dict, Mapping, MutableMapping) and len(args) == 2:
+        members = args[1:]
+    elif origin is tuple and args:
+        members = tuple(arg for arg in args if arg is not Ellipsis)
+    elif origin is not None and not args and origin in (dict, list, tuple):
+        # A bare typing.Dict, typing.List, or typing.Tuple.
+        return
+    else:
+        _refuse_unconverted_class(ty)
+        return
+    for member in members:
+        _check_admitted(member, table)
+
+
+def _is_default_enum_entry(found: _Found | None) -> bool:
+    """Return whether a found conversion is eazyrest's own conversion of enums.
+
+    An entry that a model's ``conversions`` sets for ``enum.Enum`` replaces it,
+    and decides for itself what a member writes, so its members are not checked
+    as eazyrest's own writes are.
+
+    Args:
+        found: What ``_conversion_of()`` found for a type, or ``None``.
+
+    Returns:
+        Whether ``found`` is the default conversion of ``enum.Enum``.
+    """
+    return found is not None and found.entry is DEFAULT_CONVERSIONS.get(
+        enum.Enum
+    )
+
+
+def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
+    """Check enum members, the hashability of set items, and the conversion.
+
+    Args:
+        ty: Type of a field.
+        table: Conversion table of the model that owns the field.
+
+    Raises:
+        TypeError: If an enum or a ``Literal`` has a value that cannot be read,
+            if a set holds items that have no hash, or if eazyrest has no
+            conversion for the type or an item of it.
+    """
     field_type = _classify_type(ty)
     if field_type.container is None:
         scalar = field_type.value_type
@@ -1506,6 +1682,12 @@ def _check_field_type(ty: Any) -> None:
             for option in typing.get_args(scalar):
                 value = option
                 if isinstance(option, enum.Enum):
+                    # An entry of its own for the enum decides what a member
+                    # writes, so only the default conversion is checked.
+                    if not _is_default_enum_entry(
+                        _conversion_of(type(option), table)
+                    ):
+                        continue
                     value = option.value
                     if value is None:
                         raise TypeError(
@@ -1514,18 +1696,23 @@ def _check_field_type(ty: Any) -> None:
                             "which every field reads as no value"
                         )
                 _check_member_values("A Literal", (value,))
-        elif isinstance(scalar, type) and issubclass(scalar, enum.Enum):
-            _check_member_values(
-                scalar.__name__,
-                (member.value for member in scalar),
-            )
-            for member in scalar:
-                if member.value is None:
-                    raise TypeError(
-                        f"The member {member.name} of "
-                        f"{scalar.__name__} has the value None, which "
-                        "every field reads as no value"
-                    )
+        elif field_type.model is None:
+            found = _conversion_of(scalar, table)
+            if _is_default_enum_entry(found):
+                assert found is not None
+                _check_member_values(
+                    found.declared.__name__,
+                    (member.value for member in found.declared),
+                )
+                for member in found.declared:
+                    if member.value is None:
+                        raise TypeError(
+                            f"The member {member.name} of "
+                            f"{found.declared.__name__} has the value None, "
+                            "which every field reads as no value"
+                        )
+            elif found is None:
+                _check_admitted(scalar, table)
         return
     if field_type.container in (set, frozenset):
         kind = _unhashable_item(field_type.item_type)
@@ -1533,7 +1720,7 @@ def _check_field_type(ty: Any) -> None:
             raise TypeError(
                 f"A set holds items that have a hash, and {kind} has none"
             )
-    _check_field_type(field_type.item_type)
+    _check_field_type(field_type.item_type, table)
 
 
 # An unevaluated ClassVar annotation, such as "ClassVar[int]" or
@@ -1605,16 +1792,60 @@ def _check_assignment_name(obj: JSONObject, name: str) -> None:
 
 _RAISED_AS_IS = "_eazyrest_raised_as_is"
 _USABLE_CLASSES: weakref.WeakSet[type] = weakref.WeakSet()
+"""Classes that passed ``_require_decorated()``, so it checks each once."""
 
 
-def _check_inherited_fields(cls: type[JSONObject]) -> None:
-    """Check the inherited descriptors on first use of an undecorated model."""
+def _require_decorated(cls: type) -> None:
+    """Refuse a model class that sets conversions and is not decorated.
+
+    An undecorated subclass of a decorated model keeps the descriptors of its
+    base, whose types were checked against the base's conversions. What a
+    field's type may be depends on the conversions of the model that owns it,
+    so a subclass that sets its own ``conversions`` must be decorated, which
+    checks the inherited fields against them. ``__init_subclass__`` runs before
+    the decorator, so the class is refused when it is first used, not when it
+    is defined.
+
+    Args:
+        cls: Model class that an operation uses.
+
+    Raises:
+        TypeError: If ``cls`` is not decorated, has a decorated ancestor, and
+            sets ``conversions`` itself or inherits them from a class that is
+            not an ancestor of that decorated class, such as a mixin. Also if a
+            class attribute of ``cls`` hides a field that the ancestor
+            declares.
+    """
     if cls in _USABLE_CLASSES:
         return
-    if "_json_fields" not in vars(cls):
-        _refuse_hidden_fields(
-            cls, getattr(cls, "_json_fields", ()), frozenset()
-        )
+    decorated = next(
+        (base for base in cls.__mro__ if "_json_fields" in vars(base)), None
+    )
+    if decorated is None or decorated is cls:
+        # With no decorated ancestor no field was checked against another
+        # table, and a decorated class checked its own.
+        _USABLE_CLASSES.add(cls)
+        return
+    _refuse_hidden_fields(
+        cls, getattr(decorated, "_json_fields", ()), frozenset()
+    )
+    # Every class that contributes to the table but not to the decorated
+    # ancestor's, whether it comes before the ancestor in the MRO or after it.
+    undecorated = [
+        base for base in cls.__mro__ if base not in decorated.__mro__
+    ]
+    for base in undecorated:
+        if "conversions" in vars(base):
+            error = TypeError(
+                f"{cls.__name__} is not decorated, and "
+                f"{base.__name__} sets conversions, which the fields that "
+                f"{cls.__name__} inherits were not checked against. Decorate "
+                f"{cls.__name__} with @json_object."
+            )
+            # A conversion reports the error as a plain TypeError, as
+            # decorating the class would, not as the conversion of a value.
+            setattr(error, _RAISED_AS_IS, True)
+            raise error
     _USABLE_CLASSES.add(cls)
 
 
@@ -1827,6 +2058,7 @@ def json_object(
             if field not in exclude and not _is_class_var(ty)
         }
         fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
+        inherited_names = frozenset(fields)
         _refuse_hidden_fields(cls, fields, declared.keys())
         hidden = set(write_only or ())
         readonly = set(read_only or ())
@@ -1902,6 +2134,14 @@ def json_object(
             prop._check_declaration()
             setattr(cls, field, prop)
             fields.add(field)
+
+        # What a field's type may be depends on the conversions of the model
+        # that owns it, so the fields that this class inherits are checked
+        # against its own.
+        for field in sorted(inherited_names - declared.keys()):
+            inherited_prop = inspect.getattr_static(cls, field)
+            assert isinstance(inherited_prop, JSONProperty)
+            inherited_prop._check_declaration(cls)
 
         # pylint: disable=protected-access
         cls._json_fields = frozenset(fields)
@@ -2101,6 +2341,7 @@ class JSONProperty:
         self.write_only = write_only
         self.read_only = read_only
         self.write_field = write_field
+        self._admitted: weakref.WeakSet[type[JSONObject]] = weakref.WeakSet()
 
         # If this property is a primary key, then we store a reference to it in
         # the class's _pk attribute and the JSON field corresponding to the
@@ -2153,16 +2394,51 @@ class JSONProperty:
             holder, localns=localns, include_extras=include_extras
         )["value"]
 
-    def _check_declaration(self) -> None:
-        """Check an available annotation and retry a failed lookup at use."""
+    def _check_declaration(
+        self, model: type[JSONObject] | None = None
+    ) -> None:
+        """Check an available annotation and retry a failed lookup at use.
+
+        Args:
+            model: The model whose conversions the type is checked against, or
+                ``None`` for the class that declares the field. A decorated
+                subclass checks the fields that it inherits against its own.
+
+        Raises:
+            TypeError: If the annotation is available and the model cannot have
+                a field of that type. The message names the field.
+        """
+        model = self.cls if model is None else model
         try:
             resolved = self._resolve_type(include_extras=False)
         except Exception:  # noqa: BLE001
             return
         try:
             self._checked_type(resolved)
+            _check_field_type(resolved, _table_of(model))
         except TypeError as error:
-            raise TypeError(_in_field(self.cls, self.field, error)) from error
+            raise TypeError(_in_field(model, self.field, error)) from error
+        self._admitted.add(model)
+
+    def _admit(self, model: type[JSONObject]) -> None:
+        """Check once that a model can have this field.
+
+        What a field's type may be depends on the conversions of the model that
+        owns it, and a subclass has its own. A type that could not be resolved
+        when the class was decorated is checked here, the first time a model
+        uses the field.
+
+        Args:
+            model: The model whose object uses the field.
+
+        Raises:
+            TypeError: If the type has no conversion in the model's table, or
+                an enum or a ``Literal`` of the type has a value that cannot be
+                read.
+        """
+        if model not in self._admitted:
+            _check_field_type(self.ty, _table_of(model))
+            self._admitted.add(model)
 
     def _checked_type(self, resolved: Any) -> Any:
         """Check the resolved annotation for this field."""
@@ -2172,7 +2448,6 @@ class JSONProperty:
                 "A field named like its type, as in date: date = None, "
                 "shadows that type. Rename the field or qualify its type."
             )
-        _check_field_type(resolved)
         return resolved
 
     @cached_property
@@ -2219,23 +2494,25 @@ class JSONProperty:
         if self._is_key_of(obj) and obj._json is None:
             return getattr(obj, "_pk_value", None)
         ty = self.ty
+        with _converting(type(obj), self.field):
+            self._admit(type(obj))
         if (raw := obj._json_having(self.json_field)) is _MISSING:
             raise AttributeError
         else:
             if self.field not in obj._field_cache:
-                # Keep both conversion hooks' call signatures. A nested read
-                # gets its own field and restores this one before returning.
+                # A nested read gets its own field and restores this one before
+                # returning.
                 previous = _field_read.current
                 _field_read.current = (obj, self.field)
                 try:
                     with _converting(type(obj), self.field):
-                        value = obj.from_json(raw, ty)
+                        value = obj._from_json(raw, ty)
                         if not self.read_only and not isinstance(
                             value, (*_UNCHANGEABLE_VALUES, JSONObject)
                         ):
                             # Compare encodings so that alternate spellings
                             # of unchanged values do not cause writes.
-                            encoded = obj.to_json(value, ty)
+                            encoded = obj._to_json(value, ty)
                             obj._field_snapshots[self.field] = _copy_json(
                                 encoded
                             )
@@ -2267,7 +2544,8 @@ class JSONProperty:
             )
         ty = self.ty
         with _converting(type(obj), self.field):
-            return obj.to_json(value, ty)
+            self._admit(type(obj))
+            return obj._to_json(value, ty)
 
     def _apply_assignment(
         self, obj: JSONObject, value: Any, new_value: Any
@@ -2298,13 +2576,12 @@ class JSONProperty:
             # decoded value, even if its encoding equals the stored JSON.
             obj._forget_field(self.field)
 
-        # An encoder override can write a different key, and a decoder
-        # override can construct a different child from the same key.
+        # A related-object override can construct a different child from the
+        # same key.
         if (
             field_type.container is None
             and field_type.model is not None
             and isinstance(value, field_type.model)
-            and type(obj).to_json is JSONObject.to_json
             and obj._uses_default_reader()
             and new_value is not None
             and not isinstance(new_value, dict)
@@ -2356,6 +2633,20 @@ class JSONObject:
     prefetch_batch_size: ClassVar[int | None] = 100
     """Maximum parents per prefetch batch. None reads the whole collection."""
 
+    conversions: ClassVar[Mapping[Any, Conversion]] = MappingProxyType({})
+    """Conversions of field types, keyed by the type they convert.
+
+    A class's entries are merged over its bases', and theirs over the default
+    ones for ``datetime``, ``date``, ``time``, ``timedelta``, ``UUID``,
+    ``Decimal``, and enums. A field type converts by the entry for exactly that
+    type, else by the entry of the nearest class in its MRO, else, for a
+    ``NewType``, as its supertype. A key cannot be a model, or a type that
+    eazyrest converts itself: ``object``, ``bool``, ``int``, ``float``,
+    ``str``, ``None``'s type, or a collection type such as ``list`` or
+    ``dict``. Declare the mapping in the class body: the class merges and
+    checks its table when it is defined.
+    """
+
     _api_override: _AnyAPI | None
     """The API passed to this instance."""
 
@@ -2363,10 +2654,47 @@ class JSONObject:
     """Object's JSON representation."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Check the API descriptor and the chain of decorated bases."""
+        """Check a class's conversions and the models it inherits fields from.
+
+        The class's conversion table is merged and checked now, so that a
+        bad entry fails when the class is defined rather than when a field
+        first converts.
+
+        A model inherits its fields through a single chain of decorated
+        classes. Fields from two decorated classes, neither of which is a
+        subclass of the other, would need their field sets and primary keys
+        reconciled, so such a class is an error. Undecorated bases, which
+        declare no fields, may be mixed in freely.
+
+        Args:
+            **kwargs: Keyword arguments for ``object.__init_subclass__()``.
+
+        Raises:
+            TypeError: If the class's ``conversions`` or a base's has a bad
+                entry, such as one keyed by a model, if two decorated
+                ancestors of the class are not subclasses of one another, if
+                the class overrides ``from_json()`` or ``to_json()`` with the
+                alphas' signature, which is no longer called, or if it
+                assigns ``api``, which ``register_api()`` sets.
+        """
         super().__init_subclass__(**kwargs)
+        _check_removed_methods(cls)
         _check_api_attribute(cls, TypeError)
         _check_hook_signatures(cls)
+
+        for base in cls.__mro__:
+            own = vars(base).get("conversions")
+            if not isinstance(own, Mapping):
+                continue
+            for key in own:
+                if lenient_issubclass(_final_supertype(key), JSONObject):
+                    raise TypeError(
+                        f"{base.__name__}.conversions has the key "
+                        f"{key.__name__}, a model or a NewType of one. A "
+                        "field of a model's type is a relation, which a "
+                        "conversion cannot replace."
+                    )
+        _table_of(cls)
 
         # A decorated class records its fields in its own namespace.
         decorated = [
@@ -2405,7 +2733,7 @@ class JSONObject:
         """
         if json is not None and not isinstance(json, _OwnedJSON):
             _check_names_mapping(json, "json")
-        _check_inherited_fields(type(self))
+        _require_decorated(type(self))
         _check_api_attribute(type(self), UsageError)
         self._api_override = None if api is None else _as_client(api)
         if write_mode is None:
@@ -2554,7 +2882,7 @@ class JSONObject:
                 write_mode=self.write_mode,
             )
 
-    def from_json(self, value: Any, ty: type[Any]) -> Any:
+    def _from_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a raw JSON value to a typed Python value.
 
         Args:
@@ -2568,7 +2896,7 @@ class JSONObject:
             return None
         field_type = _classify_type(ty)
         if field_type.value_type is not ty:
-            return self.from_json(value, field_type.value_type)
+            return self._from_json(value, field_type.value_type)
         if field_type.container is not None:
             if not _is_collection_value(value):
                 expected = (
@@ -2583,7 +2911,7 @@ class JSONObject:
             def read_item(item: Any) -> Any:
                 if field_type.model is not None:
                     return self.create_related(item, field_type.model)
-                return self.from_json(item, field_type.item_type)
+                return self._from_json(item, field_type.item_type)
 
             if field_type.container in (set, frozenset):
                 return _read_collection(
@@ -2593,14 +2921,14 @@ class JSONObject:
             return field_type.container(items)
         if field_type.model is not None:
             return self.create_related(value, field_type.model)
-        entry = _conversion_of(ty)
-        if entry is not None:
-            return entry.decode(value, ty)
+        found = _conversion_of(ty, _table_of(type(self)))
+        if found is not None:
+            return found.entry.decode(value, found.declared)
         if typing.get_origin(ty) is typing.Literal:
             return _literal_member(ty, value)
         return _copy_json(value)
 
-    def to_json(self, value: Any, ty: type[Any]) -> Any:
+    def _to_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
 
         Args:
@@ -2614,7 +2942,7 @@ class JSONObject:
             return None
         field_type = _classify_type(ty)
         if field_type.value_type is not ty:
-            return self.to_json(value, field_type.value_type)
+            return self._to_json(value, field_type.value_type)
         if field_type.container is not None:
             if not _is_collection_value(value):
                 raise TypeError(
@@ -2623,7 +2951,7 @@ class JSONObject:
                 )
             if field_type.container in (set, frozenset):
                 return _distinct_sorted(
-                    self.to_json(arg, field_type.item_type) for arg in value
+                    self._to_json(arg, field_type.item_type) for arg in value
                 )
             if isinstance(value, AbstractSet):
                 raise TypeError(
@@ -2631,13 +2959,15 @@ class JSONObject:
                     "list or a tuple, or declare the field as a set"
                 )
             return _ordered_items(
-                value, lambda arg: self.to_json(arg, field_type.item_type)
+                value, lambda arg: self._to_json(arg, field_type.item_type)
             )
         if field_type.model is not None:
             return value.pk if isinstance(value, JSONObject) else value
-        entry = _conversion_of(ty)
-        if entry is not None and isinstance(value, ty):
-            return entry.encode(value, ty)
+        found = _conversion_of(ty, _table_of(type(self)))
+        # A subclass of the key reads as the key's type, such as a plain
+        # datetime for a subclass of datetime, which must write back.
+        if found is not None and _is_instance(value, found.key):
+            return found.entry.encode(value, found.declared)
         if typing.get_origin(ty) is typing.Literal and isinstance(
             value, enum.Enum
         ):
@@ -2895,10 +3225,7 @@ class JSONObject:
 
     def _uses_default_reader(self) -> bool:
         """Return whether field reads use the built-in conversion methods."""
-        return (
-            type(self).from_json is JSONObject.from_json
-            and type(self).create_related is JSONObject.create_related
-        )
+        return type(self).create_related is JSONObject.create_related
 
     def _patch_fields(
         self,
@@ -3032,8 +3359,9 @@ class JSONObject:
             elif not prop.read_only and name in current:
                 ty = prop.ty
                 with _converting(type(self), field):
-                    payload[name] = self.to_json(
-                        self.from_json(current[name], ty), ty
+                    prop._admit(type(self))
+                    payload[name] = self._to_json(
+                        self._from_json(current[name], ty), ty
                     )
         return payload
 
@@ -3066,12 +3394,12 @@ class JSONObject:
         if prop is not None:
             name = prop.json_field
             if old is None and hasattr(self, "_pk_value"):
-                backing[name] = self.to_json(self._pk_value, prop.ty)
+                backing[name] = self._to_json(self._pk_value, prop.ty)
             if name in backing and name in payload:
-                current = self.from_json(
+                current = self._from_json(
                     self._pending_updates.get(name, backing[name]), prop.ty
                 )
-                if self.from_json(payload[name], prop.ty) != current:
+                if self._from_json(payload[name], prop.ty) != current:
                     raise ValueError(
                         "Incoming JSON primary key does not match this object"
                     )
@@ -3246,7 +3574,9 @@ class JSONObject:
             if self._json is not None and prop.json_field in self._json:
                 result[prop.json_field] = self._json[prop.json_field]
             elif hasattr(self, "_pk_value"):
-                result[prop.json_field] = self.to_json(self._pk_value, prop.ty)
+                result[prop.json_field] = self._to_json(
+                    self._pk_value, prop.ty
+                )
         self._replace_json(result)
         self._json_is_partial = False
         if hasattr(self, "_pk_value"):
@@ -3431,7 +3761,7 @@ class JSONObject:
             Newly created object instance.
         """
         _check_files(files)
-        _check_inherited_fields(cls)
+        _require_decorated(cls)
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
         values = _query_params(
@@ -3692,7 +4022,7 @@ class JSONObject:
             RedirectError: If the response is a redirect that was not followed.
             PaginationError: If ``url`` has another origin.
         """
-        _check_inherited_fields(cls)
+        _require_decorated(cls)
         parameters = _query_params(params, kwargs)
         if url is not None and parameters:
             raise TypeError(
@@ -3916,6 +4246,7 @@ class JSONObject:
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """
+        _require_decorated(cls)
         options: dict[str, Any] = {}
         if prefetch is not None:
             options["prefetch"] = prefetch
@@ -4027,6 +4358,7 @@ class JSONObject:
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """
+        _require_decorated(cls)
         query_names = kwargs
         kwargs = dict(kwargs)
         if params is not None:
@@ -4081,6 +4413,7 @@ class JSONObject:
             PaginationError: If a next-page link of the lookup leads to another
                 origin, or to a page that was already read.
         """
+        _require_decorated(cls)
         query = _query_params(params, kwargs)
         options = _checked_request_options(request_options, "query")
         lookup: dict[str, Any] = {"api": api, "params": query}

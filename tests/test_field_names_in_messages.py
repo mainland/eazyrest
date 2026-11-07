@@ -81,10 +81,10 @@ def test_a_refusal_of_a_declaration_names_its_field_once() -> None:
     assert "Holder.value: " not in str(caught.value.__cause__)
 
 
-def test_a_deferred_refusal_names_its_declaring_field_once(
+def test_a_deferred_refusal_names_the_model_that_reads_it_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A subclass reads a deferred field in its declaring namespace."""
+    """A subclass checks a deferred field against its own conversions."""
     base: Any = json_object(
         type(
             "Base",
@@ -100,7 +100,7 @@ def test_a_deferred_refusal_names_its_declaring_field_once(
     obj = child(json={"value": "origin"})
     with pytest.raises(FieldConversionError) as caught:
         _ = obj.value
-    assert caught.value.model is base
+    assert caught.value.model is child
     assert caught.value.field == "value"
-    assert str(caught.value).count("Base.value: ") == 1
-    assert "Base.value: " not in str(caught.value.__cause__)
+    assert str(caught.value).count("Child.value: ") == 1
+    assert "Child.value: " not in str(caught.value.__cause__)
