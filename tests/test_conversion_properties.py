@@ -501,6 +501,88 @@ def test_writes_are_json_that_reads_back(data: st.DataObject) -> None:
     assert model(json={"id": 1, "value": rewritten}).value == value
 
 
+def _mutable_paths(value: Any, node: Node) -> list[tuple[Any, Node]]:
+    """Return the mutable containers inside a value, with their nodes.
+
+    Args:
+        value: Value of ``node``'s annotation.
+        node: Its node.
+
+    Returns:
+        Each list, dict, TypedDict, or dataclass value at any depth, with
+        the node that describes it. Tuples, NamedTuples, and frozensets
+        cannot change, but what they hold can.
+    """
+    if value is None:
+        return []
+    found: list[tuple[Any, Node]] = []
+    if node.kind == "optional":
+        return _mutable_paths(value, node.children[0][1])
+    if node.kind in ("list", "dict", "typeddict", "dataclass"):
+        found.append((value, node))
+    if node.kind in ("list", "tuple"):
+        for item in value:
+            found += _mutable_paths(item, node.children[0][1])
+    elif node.kind in ("fixed", "namedtuple"):
+        for item, (_, item_node) in zip(value, node.children, strict=True):
+            found += _mutable_paths(item, item_node)
+    elif node.kind == "dataclass":
+        for key, item_node in node.children:
+            found += _mutable_paths(getattr(value, key), item_node)
+    elif node.kind == "dict":
+        for item in value.values():
+            found += _mutable_paths(item, node.children[0][1])
+    elif node.kind == "typeddict":
+        keys = dict(node.children)
+        for key, item in value.items():
+            found += _mutable_paths(item, keys[key])
+    return found
+
+
+@_SETTINGS
+@given(st.data())
+def test_changes_made_in_place_are_saved(data: st.DataObject) -> None:
+    """A change made in place at any depth is saved, and nothing else is.
+
+    Reading a value and saving without changing it sends nothing.
+    """
+    node = data.draw(NODES)
+    value = data.draw(node.values)
+    model = _model(node.annotation)
+    encoded = _encode(value, node.annotation)
+    obj = model(json={"id": 1, "value": encoded})
+    read = obj.value
+
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(URL, status_code=204)
+        obj.save()
+        assert not patch.called
+
+        paths = _mutable_paths(read, node)
+        if not paths:
+            return
+        container, container_node = data.draw(st.sampled_from(paths))
+        if container_node.kind == "list":
+            item = container_node.children[0][1]
+            container.append(data.draw(item.values))
+        elif container_node.kind == "dict":
+            item = container_node.children[0][1]
+            container[data.draw(_KEYS)] = data.draw(item.values)
+        elif container_node.kind == "dataclass":
+            key, item = data.draw(st.sampled_from(container_node.children))
+            setattr(container, key, data.draw(item.values))
+        else:
+            key, item = data.draw(st.sampled_from(container_node.children))
+            container[key] = data.draw(item.values)
+        changed = _encode(read, node.annotation)
+        obj.save()
+
+    if changed == encoded:
+        assert not patch.called
+    else:
+        assert patch.last_request.json() == {"value": changed}
+
+
 _BAD_NODES = NODES.filter(lambda node: node.bad is not None)
 
 

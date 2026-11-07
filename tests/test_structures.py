@@ -10,6 +10,7 @@ import sys
 import typing
 import uuid
 from collections.abc import KeysView
+from collections.abc import Set as AbstractSet
 from typing import (
     Any,
     Generic,
@@ -729,6 +730,44 @@ def test_an_annotation_that_is_not_a_type_is_refused_when_decorated(
 
     with pytest.raises(TypeError, match=r"^Refused\.value: .*not a type"):
         json_object(type("Refused", (StructureBase,), namespace))
+
+
+@dataclasses.dataclass(eq=False)
+class Counter:
+    """Mutable dataclass that hashes by identity, so a set can hold it."""
+
+    n: int
+
+
+@pytest.mark.parametrize(
+    "annotation", [AbstractSet[Counter], frozenset[Counter], set[Counter]]
+)
+def test_items_of_a_set_changed_in_place_are_saved(annotation: Any) -> None:
+    """A change to an item of a set, even a frozenset, is saved.
+
+    Args:
+        annotation: Set annotation of the field.
+    """
+    tally_type: Any = json_object(
+        type(
+            "Tally",
+            (JSONObject,),
+            {
+                "class_url": "/tallies/",
+                "__annotations__": {"id": int, "counters": annotation},
+            },
+        )
+    )
+    tally_type.register_api(API(BASE))
+    tally = tally_type(json={"id": 1, "counters": [{"n": 1}]})
+    next(iter(tally.counters)).n = 2
+
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(f"{BASE}tallies/1/", status_code=204)
+        tally.save()
+
+    assert patch.last_request.json() == {"counters": [{"n": 2}]}
+    assert tally.json["counters"] == [{"n": 2}]
 
 
 class NamesNothingTuple(NamedTuple):
