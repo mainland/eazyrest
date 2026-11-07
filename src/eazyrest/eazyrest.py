@@ -142,6 +142,51 @@ class APIDescriptor:
         raise UsageError(f"No API registered for {objtype.__name__}")
 
 
+def _takes_kwargs(method: Any) -> bool:
+    """Return whether a method has a ``**kwargs`` parameter.
+
+    Args:
+        method: Method to inspect, also a ``classmethod`` or ``staticmethod``
+            object.
+
+    Returns:
+        Whether it takes any keyword argument. A callable whose signature
+        cannot be read, such as a builtin, is taken to.
+    """
+    if isinstance(method, (classmethod, staticmethod)):
+        method = method.__func__
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+def _check_hook_signatures(cls: type[JSONObject]) -> None:
+    """Check the winning override, including a hook inherited from a mixin."""
+    for name in (
+        "bulk_get_by_pks",
+        "collection_items_from_response",
+        "collection_items",
+        "merge_response",
+        "object_json",
+    ):
+        owner = next(base for base in cls.__mro__ if name in vars(base))
+        if owner is JSONObject or _takes_kwargs(vars(owner)[name]):
+            continue
+        takes = (
+            "api= and **kwargs" if name == "bulk_get_by_pks" else "**kwargs"
+        )
+        raise TypeError(
+            f"{owner.__name__}.{name}() must accept {takes}, which "
+            "eazyrest passes to it, and pass them on when it calls "
+            "another hook"
+        )
+
+
 def _check_api_attribute(
     cls: type[JSONObject], error: type[Exception]
 ) -> None:
@@ -1786,6 +1831,7 @@ class JSONObject:
         """Check the API descriptor and the chain of decorated bases."""
         super().__init_subclass__(**kwargs)
         _check_api_attribute(cls, TypeError)
+        _check_hook_signatures(cls)
 
         # A decorated class records its fields in its own namespace.
         decorated = [
@@ -2495,7 +2541,7 @@ class JSONObject:
             del self._pk_value
 
     @classmethod
-    def object_json(cls, payload: Any) -> Any:
+    def object_json(cls, payload: Any, **kwargs: Any) -> Any:
         """Extract one object from a decoded response.
 
         Override this hook to unwrap an envelope. The default also accepts a
@@ -2505,7 +2551,9 @@ class JSONObject:
         override's result raises ``TypeError`` before the object changes.
 
         Args:
-            payload: Decoded JSON response.
+            payload: Decoded JSON payload returned by the object endpoint.
+            **kwargs: Keyword arguments that later releases may pass, which
+                an override must accept.
 
         Returns:
             JSON object used to populate a model instance.
@@ -2566,6 +2614,7 @@ class JSONObject:
         resp: requests.Response,
         current: Mapping[str, Any],
         sent: Mapping[str, Any],
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Return the state to install after a successful write.
 
@@ -2587,6 +2636,8 @@ class JSONObject:
             sent: JSON fields that the write sent. For ``create()``, these are
                 only the JSON-backed fields, so that an extra key such as a
                 write-only password is not kept in the object's JSON.
+            **kwargs: Keyword arguments that later releases may pass, which
+                an override must accept.
 
         Returns:
             The previous fields with sent values applied, followed by any
@@ -2649,11 +2700,12 @@ class JSONObject:
         return obj
 
     @classmethod
-    def collection_items(cls, payload: Any) -> Iterable[Any]:
+    def collection_items(cls, payload: Any, **kwargs: Any) -> Iterable[Any]:
         """Return the items of a decoded collection response.
 
         Args:
             payload: Decoded JSON response.
+            **kwargs: Context a later release may pass.
 
         Returns:
             Items to read as model objects.
@@ -2671,17 +2723,18 @@ class JSONObject:
 
     @classmethod
     def collection_items_from_response(
-        cls, resp: requests.Response
+        cls, resp: requests.Response, **kwargs: Any
     ) -> Iterable[Any]:
         """Extract items from the response, including its headers when needed.
 
         Args:
             resp: Response to the collection request.
+            **kwargs: Context a later release may pass.
 
         Returns:
             The items from the model's decoded-payload hook.
         """
-        return cls.collection_items(resp.json())
+        return cls.collection_items(resp.json(), **kwargs)
 
     @classmethod
     def _collection_object(cls, index: int, item: object) -> Self:

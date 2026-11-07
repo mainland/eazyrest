@@ -39,6 +39,12 @@ class User(JSONObject):
     display_label: str
 ```
 
+Override a collection, detail, merge, or bulk lookup hook with a method that
+accepts `**kwargs` so future keyword arguments can reach it. Forward them when
+calling the corresponding base hook. The class checks an override when it is
+defined, including one inherited from a mixin. The error names the owner and
+the hook. The bulk lookup hook also receives the query client as `api=`.
+
 Use `field_map=` when the Python attribute name should differ from the JSON
 key. Use `exclude=` for annotated attributes that should not become JSON-backed
 fields. An attribute annotated with `ClassVar`, such as
@@ -178,8 +184,8 @@ a field that the object's JSON lacks raises `AttributeError` too, and a lazy
 object sends its `GET` before it raises. Call `refresh()` first to load the
 detail, and assign the field after it.
 
-Override `object_json(payload)` to extract a single object from an envelope.
-For example, return `payload["item"]` for a response of the form
+Override `object_json(payload, **kwargs)` to extract a single object from an
+envelope. For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
 
 With the default conversion methods, assigning a related object to a single
@@ -449,9 +455,9 @@ both before any request. Prefetched related objects may be shared by identity
 across parent objects in the same batch, similar to Django's
 `prefetch_related()`.
 
-Override `collection_items(payload)` to return the items of a collection
-envelope. Override `collection_items_from_response(resp)` when the items depend
-on headers. Each item must be a mapping with string keys.
+Override `collection_items(payload, **kwargs)` to return the items of a
+collection envelope. Override `collection_items_from_response(resp)` when the
+items depend on headers. Each item must be a mapping with string keys.
 
 ## Prefetching related objects
 
@@ -490,10 +496,11 @@ size is not an `int`, `True` among them, and `ValueError` if it is below 1.
 `None` reads the whole collection as one batch.
 
 Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
-`all()` to load their keys together. Implement `bulk_get_by_pks(pks, *, api)`
-on the related model and return a mapping of the loaded objects. Its values are
-matched by their own primary keys. Parents in the same batch share the loaded
-object for a common key. Embedded objects already have their data.
+`all()` to load their keys together. Implement
+`bulk_get_by_pks(pks, *, api, **kwargs)` on the related model and return a
+mapping of the loaded objects. Its values are matched by their own primary
+keys. Parents in the same batch share the loaded object for a common key.
+Embedded objects already have their data.
 
 For example, a service that accepts one query parameter for each key can
 implement the related model's hook as follows.
