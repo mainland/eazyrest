@@ -96,3 +96,6 @@ newer.
   inherit from separate decorated models raise `TypeError`.
 - A class attribute that hides an inherited field raises `TypeError` at
   decoration, or on first use of an undecorated subclass.
+- Model response hooks and bulk lookup hooks accept `**kwargs`. Defining a
+  subclass that overrides a hook without accepting extra keywords raises
+  `TypeError`.

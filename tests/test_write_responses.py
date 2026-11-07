@@ -115,7 +115,7 @@ def test_merge_response_can_be_overridden(requests_mock: Any) -> None:
 
     class StatusRow(Row):
         def merge_response(
-            self, resp: Any, current: Any, sent: Any
+            self, resp: Any, current: Any, sent: Any, **kwargs: Any
         ) -> dict[str, Any]:
             assert resp.json() == {"status": "done"}
             return {"id": 1, **current, **sent}
@@ -136,7 +136,9 @@ def test_invalid_merge_result_keeps_the_fields_and_queued_write(
     """An invalid result leaves the queued name available for retry."""
 
     class RetryRow(Row):
-        def merge_response(self, resp: Any, current: Any, sent: Any) -> Any:
+        def merge_response(
+            self, resp: Any, current: Any, sent: Any, **kwargs: Any
+        ) -> Any:
             current["items"].clear()
             if resp.content:
                 return resp.json()

@@ -382,3 +382,9 @@ field. A mixin earlier in the method resolution order can hide the field too.
 Decorating the subclass checks it immediately. For an undecorated subclass,
 construction or a query checks it before any request. To redeclare the field,
 annotate it on the subclass.
+
+Override a collection, detail, merge, or bulk lookup hook with a method that
+accepts `**kwargs` so future keyword arguments can reach it. Forward them when
+calling the corresponding base hook. The class checks an override when it is
+defined, including one inherited from a mixin. The error names the owner and
+the hook. The bulk lookup hook also receives the query client as `api=`.

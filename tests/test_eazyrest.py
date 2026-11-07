@@ -7,6 +7,7 @@ import decimal
 import enum
 import json
 import math
+import re
 import typing
 from collections import deque
 from collections.abc import Collection, Iterable, MutableSequence, Sequence
@@ -398,8 +399,8 @@ def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
 
     class Wrapped(User):
         @classmethod
-        def object_json(cls, payload: Any) -> Any:
-            return super().object_json(payload["item"])
+        def object_json(cls, payload: Any, **kwargs: Any) -> Any:
+            return super().object_json(payload["item"], **kwargs)
 
     Wrapped.register_api(API(ROOT))
     requests_mock.post(URL, json={"item": [{"id": 1, "name": "Ada"}]})
@@ -446,7 +447,7 @@ def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
     class Wrapped(User):
         @classmethod
         def collection_items_from_response(
-            cls, resp: requests.Response
+            cls, resp: requests.Response, **kwargs: Any
         ) -> list[Any]:
             return list(resp.json()[resp.headers["Items"]])
 
@@ -464,7 +465,7 @@ def test_an_item_after_a_good_one_is_refused_at_its_own_position(
 
     class Wrapped(User):
         @classmethod
-        def collection_items(cls, payload: Any) -> Any:
+        def collection_items(cls, payload: Any, **kwargs: Any) -> Any:
             return iter([payload["first"], {1: "invalid"}])
 
     Wrapped.register_api(API(ROOT))
@@ -485,7 +486,7 @@ def test_collection_hook_requires_items(
 
     class Wrapped(User):
         @classmethod
-        def collection_items(cls, payload: Any) -> Any:
+        def collection_items(cls, payload: Any, **kwargs: Any) -> Any:
             return value
 
     Wrapped.register_api(API(ROOT))
@@ -1931,3 +1932,103 @@ def test_a_mixin_after_the_base_class_may_define_an_unrelated_api() -> None:
     api = API("https://good.example.com")
     User.register_api(api)
     assert User.api is api
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "bulk_get_by_pks",
+        "collection_items_from_response",
+        "collection_items",
+    ],
+)
+def test_decorating_refuses_hook_overrides_without_kwargs(hook: str) -> None:
+    """An override without ``**kwargs`` raises when its class is decorated.
+
+    The override is on an undecorated base class, as a shared hook is, so the
+    decorated subclass inherits it. Without the check, the override would fail
+    only when a query first called it.
+    """
+
+    def override(cls: type[JSONObject], value: Any, *, api: API) -> None:
+        del cls, value, api
+
+    class Base(JSONObject):
+        pass
+
+    setattr(Base, hook, classmethod(override))
+
+    takes = (
+        r"api= and \*\*kwargs" if hook == "bulk_get_by_pks" else r"\*\*kwargs"
+    )
+    with pytest.raises(
+        TypeError, match=rf"Base\.{hook}\(\) must accept {takes}"
+    ):
+
+        @json_object
+        class Old(Base):
+            class_url = "/old/"
+
+            id: int
+
+
+def test_hook_overrides_whose_signature_is_hidden_are_accepted() -> None:
+    """A hook whose signature cannot be read, such as a builtin, is valid."""
+
+    class Wrapped(JSONObject):
+        object_json = typing.cast(Any, staticmethod(dict))
+
+    assert Wrapped.object_json({"a": 1}) == {"a": 1}
+
+
+@pytest.mark.parametrize("name", ["object_json", "merge_response"])
+def test_hooks_without_kwargs_are_refused(name: str) -> None:
+    """An override of any hook must accept the keywords of later releases.
+
+    The check runs when the class is defined, also for a mixin that is never
+    decorated.
+
+    Args:
+        name: Hook to override.
+    """
+
+    def hook(self: Any, *args: Any) -> Any:
+        return {}
+
+    with pytest.raises(TypeError, match=rf"{name}\(\) must accept \*\*kwargs"):
+        type("Mixin", (JSONObject,), {name: hook})
+
+
+def test_an_api_assigned_none_is_refused(requests_mock: Any) -> None:
+    """``None`` assigned to a class's ``api`` is an assignment like any API."""
+
+    class Base(JSONObject):
+        pass
+
+    @json_object
+    class Nulled(Base):
+        class_url = "/nulled/"
+
+        id: int
+        name: str
+
+    Base.register_api(API("https://alice.example.com"))
+    for method in ("GET", "PATCH"):
+        requests_mock.register_uri(
+            method, re.compile(".*"), json={"id": 1, "name": "n"}
+        )
+    existing = Nulled(json={"id": 1, "name": "a"})
+    existing.name = "b"
+    Base.api = None  # type: ignore[assignment]
+    try:
+        for call in (
+            lambda: Nulled(id=1),
+            lambda: list(Nulled.filter()),
+            existing.save,
+        ):
+            with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+                call()
+    finally:
+        del Base.api
+
+    assert requests_mock.call_count == 0
