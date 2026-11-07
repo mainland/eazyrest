@@ -162,6 +162,10 @@ the hook. `cls.api` continues to return the registered API.
 - A field typed as a subclass of a type that converts, such as a subclass of
   `datetime`, converts as that type, and a `NewType` as its supertype, where
   0.9.0 read their JSON values unchanged.
+- `conversions` is a `JSONObject` attribute, so a model with a field of that
+  name raises `ValueError` when it is decorated, and a class variable, method,
+  or property of that name raises `TypeError` when the class is defined. Give
+  the field another attribute name, with `field_map=` to keep its JSON key.
 - An integral float reads as the corresponding integer for a flag combination.
   A literal of flag members observes the flag's boundary and fallback.
 - Duration parsing accepts Django's day-and-clock form and reads Python's
@@ -337,3 +341,13 @@ the hook. `cls.api` continues to return the registered API.
 - Import model classes and decorators from `eazyrest`. The former
   `eazyrest.eazyrest` module has moved to `eazyrest._models`.
 - `eazyrest.__version__` gives the installed package version.
+
+## New features
+
+- Conversion tables: a model's `conversions` maps a type to a `Conversion` that
+  reads and writes its JSON form, merged over its bases' and the default table,
+  so a shared base model can convert a type of its own, such as `IPv4Address`,
+  or replace a default, such as writing datetimes as timestamps.
+  `DEFAULT_CONVERSIONS` holds the default table. A class checks its table when
+  it is defined, and refuses a key that is a model or a type that eazyrest
+  converts itself, such as `int`, whose entry would also convert `bool`.

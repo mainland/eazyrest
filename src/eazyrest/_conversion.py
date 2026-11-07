@@ -8,6 +8,7 @@ enums. JSON scalars need none.
 
 from __future__ import annotations
 
+import collections
 import datetime
 import decimal
 import enum
@@ -16,7 +17,16 @@ import re
 import sys
 import uuid
 import weakref
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    MutableSequence,
+    MutableSet,
+    Sequence,
+)
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -564,6 +574,34 @@ DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
 """eazyrest's conversions, keyed by the type they convert."""
 
 
+_OWN_TYPES: frozenset[type[Any]] = frozenset(
+    {
+        object,
+        type(None),
+        bool,
+        int,
+        float,
+        str,
+        list,
+        tuple,
+        dict,
+        set,
+        frozenset,
+        collections.deque,
+        Iterable,
+        Collection,
+        Sequence,
+        MutableSequence,
+        AbstractSet,
+        MutableSet,
+    }
+)
+"""Types that eazyrest converts itself, which cannot key a conversion.
+
+An entry for one would also convert its subclasses, as one for ``int``
+would convert ``bool`` and ``IntEnum`` fields, or would compete with the
+conversion of a collection's items."""
+
 _TABLES: weakref.WeakKeyDictionary[type[Any], Mapping[Any, Conversion]] = (
     weakref.WeakKeyDictionary()
 )
@@ -575,13 +613,21 @@ def _table_of(cls: type[Any]) -> Mapping[Any, Conversion]:
 
     The table is the default one, updated by the ``conversions`` mapping of
     each class in ``cls``'s MRO, from its last base to ``cls`` itself, so a
-    subclass's entries replace its bases'.
+    subclass's entries replace its bases'. A model computes its table when
+    it is defined, so that a bad entry fails then, and the table does not
+    change afterward.
 
     Args:
         cls: Model class.
 
     Returns:
         The merged table.
+
+    Raises:
+        TypeError: If a ``conversions`` attribute is not a mapping, or has a
+            key that is not a type or a ``NewType``, a key that eazyrest
+            converts itself, such as ``int`` or ``list``, or a value that is
+            not a ``Conversion``.
     """
     table = _TABLES.get(cls)
     if table is not None:
@@ -591,10 +637,94 @@ def _table_of(cls: type[Any]) -> Mapping[Any, Conversion]:
         own = vars(base).get("conversions")
         if own is None:
             continue
+        if not isinstance(own, Mapping):
+            raise TypeError(
+                f"{base.__name__}.conversions must be a mapping, got "
+                f"{type(own).__name__}"
+            )
+        for key, entry in own.items():
+            _check_entry(base, key, entry)
         merged.update(own)
     table = MappingProxyType(merged)
     _TABLES[cls] = table
     return table
+
+
+def _check_entry(owner: type[Any], key: Any, entry: Any) -> None:
+    """Check one entry of a class's ``conversions``.
+
+    Args:
+        owner: The class that declares the entry, for messages.
+        key: The entry's key.
+        entry: The entry's value.
+
+    Raises:
+        TypeError: If ``key`` is not a type or a ``NewType``, is a type
+            whose instances ``isinstance()`` cannot recognize, such as
+            ``Any``, or is a type that eazyrest converts itself, or ``entry``
+            is not a ``Conversion``.
+    """
+    if not (_is_class(key) or _supertype(key) is not None):
+        raise TypeError(
+            f"{owner.__name__}.conversions has the key {key!r}, which is "
+            "neither a type nor a NewType"
+        )
+    final = _final_supertype(key)
+    if not _is_class(final):
+        raise TypeError(
+            f"{owner.__name__}.conversions has the key {key.__name__}, a "
+            f"NewType of {final!r}, which is not a class"
+        )
+    # An entry encodes the instances of its key, so isinstance() must work.
+    try:
+        isinstance(None, final)
+    except TypeError:
+        raise TypeError(
+            f"{owner.__name__}.conversions has the key {key!r}, whose "
+            "instances cannot be recognized with isinstance()"
+        ) from None
+    try:
+        own_type = key in _OWN_TYPES
+    except TypeError:
+        own_type = False
+    if own_type:
+        raise TypeError(
+            f"{owner.__name__}.conversions has the key {key.__name__}, a type "
+            "that eazyrest converts itself. An entry for it would also "
+            "convert its subclasses, as one for int would convert bool. Key "
+            "the entry by a subclass or a NewType instead."
+        )
+    if not isinstance(entry, Conversion):
+        raise TypeError(
+            f"{owner.__name__}.conversions[{key!r}] is not a Conversion"
+        )
+
+
+def _is_class(ty: Any) -> bool:
+    """Return whether an annotation is a class, not a parameterized one.
+
+    Args:
+        ty: Annotation.
+
+    Returns:
+        Whether ``ty`` is a class, which a parameterized type such as
+        ``list[int]`` is not.
+    """
+    return isinstance(ty, type)
+
+
+def _final_supertype(ty: Any) -> Any:
+    """Return the type that a ``NewType``, or a chain of them, was made from.
+
+    Args:
+        ty: Declared type.
+
+    Returns:
+        The first supertype that is not a ``NewType``, or ``ty`` itself.
+    """
+    while (supertype := _supertype(ty)) is not None:
+        ty = supertype
+    return ty
 
 
 def _supertype(ty: Any) -> Any:

@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import collections
 import datetime
 import decimal
 import enum
 import ipaddress
 import uuid
 from collections.abc import (
+    Collection,
+    Iterable,
     Mapping,
+    MutableSequence,
+    MutableSet,
+    Sequence,
 )
-from typing import Any, ClassVar, NewType
+from collections.abc import Set as AbstractSet
+from typing import Any, ClassVar, NewType, Protocol
 
 import pytest
 
@@ -200,6 +207,80 @@ def test_conversion_fields_are_keywords() -> None:
     """``Conversion`` takes no positional arguments, so it can gain fields."""
     with pytest.raises(TypeError, match="positional"):
         Conversion(ADDRESS.decode, ADDRESS.encode)  # type: ignore[call-arg]
+
+
+class _Sized(Protocol):
+    """Protocol that is not runtime-checkable, so no value is an instance."""
+
+    def size(self) -> int:
+        """Return the size."""
+        ...
+
+
+class _Mixin:
+    """Class that is not a model, whose ``conversions`` a model inherits."""
+
+    conversions: ClassVar[Any] = {Level: ADDRESS, "text": ADDRESS}
+
+
+@pytest.mark.parametrize(
+    ("conversions", "message"),
+    [
+        ({"text": ADDRESS}, "neither a type nor a NewType"),
+        ({uuid.UUID: str}, r"conversions\[<class 'uuid.UUID'>\] is not a"),
+        ([(uuid.UUID, ADDRESS)], "must be a mapping, got list"),
+        *(
+            ({key: ADDRESS}, f"the key {key.__name__}, a type that eazyrest")
+            for key in (
+                object,
+                bool,
+                int,
+                float,
+                str,
+                type(None),
+                list,
+                tuple,
+                dict,
+                set,
+                frozenset,
+                collections.deque,
+                Iterable,
+                Collection,
+                Sequence,
+                MutableSequence,
+                AbstractSet,
+                MutableSet,
+            )
+        ),
+        ({Host: ADDRESS}, "the key Host, a model"),
+        ({NewType("Owner", Host): ADDRESS}, "the key Owner, a model or a"),
+        ({NewType("Ints", list[int]): ADDRESS}, "which is not a class"),
+        ({NewType("Labels", set[str]): ADDRESS}, "which is not a class"),
+        # Any is a class that isinstance() cannot check.
+        ({Any: ADDRESS}, r"the key typing\.Any, "),
+        ({_Sized: ADDRESS}, "cannot be recognized with isinstance"),
+        ({NewType("Sizes", _Sized): ADDRESS}, "cannot be recognized with"),
+    ],
+)
+def test_invalid_tables_raise_when_the_class_is_defined(
+    conversions: Any, message: str
+) -> None:
+    """A table whose key or entry is wrong raises ``TypeError`` at once.
+
+    Args:
+        conversions: The class's table.
+        message: Pattern that the error should match.
+    """
+    with pytest.raises(TypeError, match=message):
+        type("Bad", (JSONObject,), {"conversions": conversions})
+
+
+def test_a_mixins_table_is_checked_by_the_model() -> None:
+    """A model checks the ``conversions`` it inherits from a mixin."""
+    with pytest.raises(TypeError, match="'text', which is neither"):
+
+        class Bad(_Mixin, JSONObject):
+            pass
 
 
 def test_subclasses_and_new_types_of_own_types_can_be_keys() -> None:

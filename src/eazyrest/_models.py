@@ -60,6 +60,7 @@ from ._conversion import (
     _check_member_values,
     _conversion_of,
     _decode_enum,
+    _final_supertype,
     _is_instance,
     _keeps_members,
     _names_member_value,
@@ -2754,7 +2755,11 @@ class JSONObject:
     ones for ``datetime``, ``date``, ``time``, ``timedelta``, ``UUID``,
     ``Decimal``, and enums. A field type converts by the entry for exactly that
     type, else by the entry of the nearest class in its MRO, else, for a
-    ``NewType``, as its supertype.
+    ``NewType``, as its supertype. A key cannot be a model, or a type that
+    eazyrest converts itself: ``object``, ``bool``, ``int``, ``float``,
+    ``str``, ``None``'s type, or a collection type such as ``list`` or
+    ``dict``. Declare the mapping in the class body: the class merges and
+    checks its table when it is defined.
     """
 
     _api_override: _AnyAPI | None
@@ -2798,10 +2803,44 @@ class JSONObject:
     """Request options of the enclosing ``write_options()`` block, if any."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
-        """Check the API descriptor and the chain of decorated bases."""
+        """Check a class's conversions and the models it inherits fields from.
+
+        The class's conversion table is merged and checked now, so that a
+        bad entry fails when the class is defined rather than when a field
+        first converts.
+
+        A model inherits its fields through a single chain of decorated
+        classes. Fields from two decorated classes, neither of which is a
+        subclass of the other, would need their field sets and primary keys
+        reconciled, so such a class is an error. Undecorated bases, which
+        declare no fields, may be mixed in freely.
+
+        Args:
+            **kwargs: Keyword arguments for ``object.__init_subclass__()``.
+
+        Raises:
+            TypeError: If the class's ``conversions`` or a base's has a bad
+                entry, such as one keyed by a model, if two decorated
+                ancestors of the class are not subclasses of one another, or if
+                it assigns ``api``, which ``register_api()`` sets.
+        """
         super().__init_subclass__(**kwargs)
         _check_api_attribute(cls, TypeError)
         _check_hook_signatures(cls)
+
+        for base in cls.__mro__:
+            own = vars(base).get("conversions")
+            if not isinstance(own, Mapping):
+                continue
+            for key in own:
+                if lenient_issubclass(_final_supertype(key), JSONObject):
+                    raise TypeError(
+                        f"{base.__name__}.conversions has the key "
+                        f"{key.__name__}, a model or a NewType of one. A "
+                        "field of a model's type is a relation, which a "
+                        "conversion cannot replace."
+                    )
+        _table_of(cls)
 
         # A decorated class records its fields in its own namespace.
         decorated = [
