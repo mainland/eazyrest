@@ -19,6 +19,7 @@ import pytest
 from eazyrest import (
     API,
     Conversion,
+    FieldConversionError,
     JSONObject,
     json_object,
 )
@@ -198,3 +199,42 @@ def test_raw_json_of_any_is_kept_as_it_is() -> None:
         value: Any
 
     assert Holder(json={"value": [1, {"a": None}]}).value == [1, {"a": None}]
+
+
+def test_an_inherited_field_follows_the_conversions_of_its_subclass() -> None:
+    """A subclass keeps a field that its own entry admits, not a sibling."""
+
+    class Shared(JSONObject):
+        """Base whose subclasses differ in their conversions."""
+
+    @json_object
+    class Owner(Shared):
+        class_url = "/owners/"
+
+        id: int
+        value: "Later"  # type: ignore[name-defined]  # noqa: F821
+
+    admitting: Any = json_object(
+        type(
+            "Admitting",
+            (Owner,),
+            {
+                "__module__": __name__,
+                "conversions": {ipaddress.IPv4Address: _ADDRESS},
+            },
+        )
+    )
+    other: Any = json_object(
+        type("Other", (Owner,), {"__module__": __name__, "conversions": {}})
+    )
+    for model in (Owner, admitting, other):
+        model.register_api(API(BASE))
+    globals()["Later"] = ipaddress.IPv4Address
+    try:
+        address = admitting(json={"id": 1, "value": "10.0.0.1"}).value
+        with pytest.raises(FieldConversionError, match="no conversion"):
+            _ = other(json={"id": 1, "value": "10.0.0.1"}).value
+    finally:
+        del globals()["Later"]
+
+    assert address == ipaddress.IPv4Address("10.0.0.1")

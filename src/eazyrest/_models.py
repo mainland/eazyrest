@@ -2377,6 +2377,7 @@ def json_object(
         """
         reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
         fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
+        inherited_names = frozenset(fields)
         _refuse_hidden_fields(cls, fields, set(_declared_fields(cls, exclude)))
         read_keys = dict(field_map)
         write_keys = dict(write_map)
@@ -2439,6 +2440,16 @@ def json_object(
             prop._check_declaration()
             setattr(cls, field, prop)
             fields.add(field)
+
+        # What a field's type may be depends on the conversions of the model
+        # that owns it, so the fields that this class inherits are checked
+        # against its own.
+        for field in sorted(
+            inherited_names.difference(_declared_fields(cls, exclude))
+        ):
+            inherited_prop = inspect.getattr_static(cls, field)
+            assert isinstance(inherited_prop, JSONProperty)
+            inherited_prop._check_declaration(cls)
 
         # pylint: disable=protected-access
         cls._json_fields = frozenset(fields)
@@ -2745,16 +2756,31 @@ class JSONProperty:
             holder, localns=localns, include_extras=include_extras
         )["value"]
 
-    def _check_declaration(self) -> None:
-        """Check an available annotation and retry a failed lookup at use."""
+    def _check_declaration(
+        self, model: type[JSONObject] | None = None
+    ) -> None:
+        """Check an available annotation and retry a failed lookup at use.
+
+        Args:
+            model: The model whose conversions the type is checked against, or
+                ``None`` for the class that declares the field. A decorated
+                subclass checks the fields that it inherits against its own.
+
+        Raises:
+            TypeError: If the annotation is available and the model cannot have
+                a field of that type. The message names the field.
+        """
+        model = self.cls if model is None else model
         try:
             resolved = self._resolve_type(include_extras=False)
         except Exception:  # noqa: BLE001
             return
         try:
             self._checked_type(resolved)
+            _check_field_type(resolved, _table_of(model))
         except TypeError as error:
-            raise TypeError(_in_field(self.cls, self.field, error)) from error
+            raise TypeError(_in_field(model, self.field, error)) from error
+        self._admitted.add(model)
 
     def _admit(self, model: type[JSONObject]) -> None:
         """Check once that a model can have this field.
@@ -2784,7 +2810,6 @@ class JSONProperty:
                 "A field named like its type, as in date: date = None, "
                 "shadows that type. Rename the field or qualify its type."
             )
-        _check_field_type(resolved, _table_of(self.cls))
         return resolved
 
     @cached_property

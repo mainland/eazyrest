@@ -175,7 +175,7 @@ the hook. `cls.api` continues to return the registered API.
   `conversions` converts, a subclass of `str` or `int` among them, at the field
   and inside a collection. Annotate the field `Any` to keep its JSON, give a
   bare collection its items, as `set[Any]`, or register a `Conversion` for the
-  class.
+  class. A subclass's `conversions` decide for the fields that it inherits.
 - `conversions` is a `JSONObject` attribute, so a model with a field of that
   name raises `ValueError` when it is decorated, and a class variable, method,
   or property of that name raises `TypeError` when the class is defined. Give
