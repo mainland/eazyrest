@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
 from typing import (
+    Annotated,
     Any,
     ClassVar,
     Literal,
@@ -575,7 +576,7 @@ def _is_class_var(annotation: Any) -> bool:
     return annotation is ClassVar or typing.get_origin(annotation) is ClassVar
 
 
-_READ_AS = {
+_READ_AS: Mapping[Any, type[Any]] = {
     list: list,
     tuple: tuple,
     Sequence: tuple,
@@ -606,6 +607,110 @@ def _is_collection_value(value: Any) -> bool:
     return isinstance(value, Iterable) and not isinstance(
         value, (str, bytes, bytearray, memoryview, Mapping)
     )
+
+
+@dataclass(frozen=True)
+class BaseType:
+    """Leaf type metadata for a non-related Python type."""
+
+    base_type: type[Any]
+
+
+@dataclass(frozen=True)
+class RelatedType:
+    """Leaf type metadata for a related ``JSONObject`` type."""
+
+    model_type: type[JSONObject]
+
+
+@dataclass(frozen=True)
+class OptionalType:
+    """Wrapper type metadata for optional values."""
+
+    inner_type: AnalyzedType
+
+
+@dataclass(frozen=True)
+class CollectionType:
+    """Wrapper type metadata for homogeneous collections."""
+
+    collection_type: type[Any]
+    item_type: AnalyzedType
+
+
+AnalyzedType: TypeAlias = (
+    BaseType | RelatedType | OptionalType | CollectionType
+)
+
+
+def analyze_type(ty: type[Any]) -> AnalyzedType:
+    """Analyze a declared field type into recursive type metadata.
+
+    A named type alias, such as one that the ``type`` statement creates,
+    analyzes as the type it stands for, and so does a bare alias from
+    ``typing``, such as ``typing.List``, which analyzes as ``list``.
+
+    Args:
+        ty: Declared field type.
+
+    Returns:
+        Structured type metadata for ``ty``.
+
+    Raises:
+        TypeError: If ``ty`` holds a named type alias that refers to itself, or
+            whose type parameters cannot be substituted. A string in a named
+            type alias that names nothing in the alias's module raises one that
+            says the annotations cannot be resolved.
+        NameError: If ``ty`` holds a named type alias whose value names a class
+            that is not defined yet. Evaluating the value raises whatever the
+            name raises, so an attribute of a module that does not have it yet
+            raises an ``AttributeError``, and that is raised as it is.
+    """
+    ty = _expand_aliases(ty)
+    ty_origin = typing.get_origin(ty)
+    ty_args = typing.get_args(ty)
+    if ty_origin is not None and not ty_args and not hasattr(ty, "__args__"):
+        # A bare alias from typing, such as typing.List, which stands for its
+        # origin, here list. A subscripted one has __args__, even tuple[()].
+        ty = ty_origin
+        ty_origin = None
+
+    if ty_origin is Annotated:
+        return analyze_type(ty_args[0])
+
+    if ty_origin in (Union, types.UnionType):
+        non_none_args = tuple(arg for arg in ty_args if arg is not type(None))
+        if len(non_none_args) == 1 and len(non_none_args) != len(ty_args):
+            return OptionalType(analyze_type(non_none_args[0]))
+        return BaseType(ty)
+
+    if (supertype := _supertype(ty)) is not None:
+        # A NewType of a relation or a collection is the supertype for the
+        # field. One of a scalar converts by its own lookup.
+        inner = analyze_type(_without_metadata(supertype))
+        return BaseType(ty) if isinstance(inner, BaseType) else inner
+
+    if lenient_issubclass(ty, JSONObject):
+        assert issubclass(ty, JSONObject)
+        return RelatedType(ty)
+
+    if ty_origin is tuple and len(ty_args) == 2 and ty_args[1] is Ellipsis:
+        # tuple[T, ...] is a homogeneous tuple of any length.
+        ty_args = ty_args[:1]
+    elif ty_origin is tuple:
+        return BaseType(ty)
+
+    if ty_origin in _READ_AS and len(ty_args) == 1:
+        item_type = analyze_type(ty_args[0])
+        if ty_origin in (Collection, Iterable) and lenient_issubclass(
+            ty_args[0], JSONObject
+        ):
+            return BaseType(ty)
+        return CollectionType(
+            collection_type=cast(type[Any], ty_origin), item_type=item_type
+        )
+
+    return BaseType(ty)
 
 
 _RAW_JSON_CLASSES: frozenset[Any] = frozenset(
@@ -793,6 +898,21 @@ def _check_prefetched_class(
             f"{type(obj).__name__} for {owner.__name__}.{field}, which is "
             f"not a {model_type.__name__}"
         )
+
+
+def _unwrap_optional_type(analyzed_type: AnalyzedType) -> AnalyzedType:
+    """Remove any optional wrappers from analyzed type metadata.
+
+    Args:
+        analyzed_type: Analyzed type metadata, which may be optional.
+
+    Returns:
+        The type metadata inside all ``OptionalType`` wrappers.
+    """
+    while isinstance(analyzed_type, OptionalType):
+        analyzed_type = analyzed_type.inner_type
+
+    return analyzed_type
 
 
 def _json_identity(owner: type[Any], field: str, value: Any) -> str:
@@ -2290,41 +2410,68 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
             if a set holds items that have no hash, or if eazyrest has no
             conversion for the type or an item of it.
     """
-    field_type = _classify_type(ty)
-    if field_type.container is None:
-        base_type = field_type.value_type
-        _check_declared_scalar(base_type)
-        if (literal := _literal_of(base_type)) is not None:
-            # As for an enum, a conversion of its own decides what a member
-            # writes, so only eazyrest's conversion of enums is checked.
-            _check_member_values(
-                "A Literal",
-                (
-                    _literal_json(member, table)
-                    for member in typing.get_args(literal)
-                    if not isinstance(member, enum.Enum)
-                    or _is_default_enum_entry(
-                        _conversion_of(type(member), table)
-                    )
-                ),
-            )
-            for member in typing.get_args(literal):
-                if not isinstance(member, enum.Enum):
-                    continue
-                held = _conversion_of(type(member), table)
-                if (
-                    held is not None
-                    and _is_default_enum_entry(held)
-                    and held.entry.encode(member, held.declared) is None
-                ):
+    _check_analyzed(analyze_type(ty), table)
+
+
+def _check_analyzed(
+    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+) -> None:
+    """Check the members of an analyzed type, as ``_check_field_type()`` does.
+
+    Args:
+        analyzed: Analyzed type of a field, or of an item or a value of one.
+        table: Conversion table of the model that owns the field.
+
+    Raises:
+        TypeError: As ``_check_field_type()``.
+    """
+    match analyzed:
+        case OptionalType(inner_type):
+            _check_analyzed(inner_type, table)
+        case RelatedType():
+            return
+        case CollectionType(collection_type, item_type):
+            if _READ_AS[collection_type] in (set, frozenset):
+                kind = _unhashable_item(item_type)
+                if kind is not None:
                     raise TypeError(
-                        f"The member {type(member).__name__}."
-                        f"{member.name} in a Literal has the value None, "
-                        "which every field reads as no value, so the member "
-                        "would never be read. Give it another value, or "
-                        "write None in the Literal instead."
+                        f"A set holds items that have a hash, and {kind} has "
+                        "none"
                     )
-        elif field_type.model is None:
+            _check_analyzed(item_type, table)
+        case BaseType(base_type):
+            _check_declared_scalar(base_type)
+            if (literal := _literal_of(base_type)) is not None:
+                # As for an enum, a conversion of its own decides what a member
+                # writes, so only eazyrest's conversion of enums is checked.
+                _check_member_values(
+                    "A Literal",
+                    (
+                        _literal_json(member, table)
+                        for member in typing.get_args(literal)
+                        if not isinstance(member, enum.Enum)
+                        or _is_default_enum_entry(
+                            _conversion_of(type(member), table)
+                        )
+                    ),
+                )
+                for member in typing.get_args(literal):
+                    if not isinstance(member, enum.Enum):
+                        continue
+                    held = _conversion_of(type(member), table)
+                    if (
+                        held is not None
+                        and _is_default_enum_entry(held)
+                        and held.entry.encode(member, held.declared) is None
+                    ):
+                        raise TypeError(
+                            f"The member {type(member).__name__}."
+                            f"{member.name} in a Literal has the value "
+                            "None, which every field reads as no value, so "
+                            "the member would never be read. Give it "
+                            "another value, or write None in the Literal "
+                            "instead."
+                        )
             found = _conversion_of(base_type, table)
             if _is_default_enum_entry(found):
                 assert found is not None
@@ -2347,14 +2494,6 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
                         )
             elif found is None:
                 _check_admitted(base_type, table)
-        return
-    if field_type.container in (set, frozenset):
-        kind = _unhashable_item(field_type.item_type)
-        if kind is not None:
-            raise TypeError(
-                f"A set holds items that have a hash, and {kind} has none"
-            )
-    _check_field_type(field_type.item_type, table)
 
 
 @overload
@@ -2694,17 +2833,20 @@ def _classify_type(ty: Any) -> _FieldType:
     return _FieldType(ty, model, _READ_AS[origin], item)
 
 
-def _unhashable_item(ty: Any) -> str | None:
+def _unhashable_item(analyzed: AnalyzedType) -> str | None:
     """Name the first type whose decoded value cannot be hashed."""
-    field_type = _classify_type(ty)
-    kind = field_type.container
-    if kind in (frozenset, tuple):
-        return _unhashable_item(field_type.item_type)
-    item = (
-        kind
-        or typing.get_origin(field_type.value_type)
-        or field_type.value_type
-    )
+    match analyzed:
+        case OptionalType(inner_type):
+            return _unhashable_item(inner_type)
+        case CollectionType(collection_type, item_type):
+            kind = _READ_AS[collection_type]
+            if kind in (frozenset, tuple):
+                return _unhashable_item(item_type)
+            item: Any = kind
+        case RelatedType(model_type):
+            item = model_type
+        case BaseType(base_type):
+            item = typing.get_origin(base_type) or base_type
     if isinstance(item, type) and cast(object, item.__hash__) is None:
         return item.__name__
     return None
@@ -2930,7 +3072,7 @@ class JSONProperty:
                 read.
         """
         if model not in self._admitted:
-            _check_field_type(self.ty, _table_of(model))
+            _check_analyzed(self.analyzed_type, _table_of(model))
             self._admitted.add(model)
 
     def _checked_type(self, resolved: Any) -> Any:
@@ -2956,6 +3098,17 @@ class JSONProperty:
             ):
                 raise
             raise FieldConversionError(self.cls, self.field, err) from err
+
+    @cached_property
+    def analyzed_type(self) -> AnalyzedType:
+        """Analyze the resolved type at first use and cache a success.
+
+        Raises:
+            TypeError: If the type cannot be analyzed, such as a mapping whose
+                keys are not strings. Nothing is cached then, so the field
+                analyzes once what it names is defined.
+        """
+        return analyze_type(self.ty)
 
     def __get__(
         self,
