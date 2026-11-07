@@ -375,7 +375,8 @@ with type arguments, as in `ListOf[datetime.datetime]`. A string inside an
 alias, as in `list["datetime.datetime"]`, names a type in the module that
 defines the alias. A string that names no type there raises
 `FieldConversionError`. An alias that refers to itself raises `TypeError` when
-a field's own type holds it, at decoration.
+a field's own type holds it, at decoration, and `FieldConversionError` when a
+member of a `TypedDict`, dataclass, or `NamedTuple` does, at first use.
 
 A value that a field cannot convert, when it is read, assigned, or passed to
 `create()`, raises `FieldConversionError`. Its message names the model and
@@ -476,6 +477,92 @@ in a different order leaves the field unchanged. A set's item type must have a
 hash. A known unhashable item type is refused at decoration, and a forward
 reference is checked when it resolves.
 
+A `TypedDict` field reads a JSON object whose declared keys convert by their
+annotations, as fields do, and writes each declared key in its JSON form. A key
+that the `TypedDict` does not declare is kept as JSON, so that writing the
+value back does not delete it on the server. A key may be missing, as a field
+may, and reading it from the dictionary then raises `KeyError`, so `Required`,
+`NotRequired`, and `ReadOnly` do not change conversion. A `TypedDict` may refer
+to itself. `dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read
+a JSON object whose values all convert as `T`, as a `dict`:
+
+```python
+import datetime
+
+from typing import TypedDict
+
+from eazyrest import JSONObject, json_object
+
+
+class Window(TypedDict):
+    start: datetime.datetime
+    length: datetime.timedelta
+    note: str
+
+
+@json_object
+class Reservation(JSONObject):
+    class_url = "/reservations/"
+
+    id: int
+    window: Window
+    holidays: dict[str, datetime.date]
+```
+
+Here `reservation.window["start"]` is a `datetime.datetime`, and after
+`reservation.window["length"] = datetime.timedelta(hours=2)`, `save()` sends
+`"PT2H"`. eazyrest converts these types but does not validate them: as for a
+field, a key declared `int` that holds a string reads the string. An error
+names a declared key, as in `Reservation.window: ['start']: ...`, and a
+collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
+which the server chose, as `[key]`.
+
+A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
+of exactly that length, each position by its own annotation, and a `NamedTuple`
+reads one by its fields, in order. Both write lists. A standard library
+dataclass reads a JSON object by the fields that its `__init__` takes, each by
+its annotation, and writes them all. A dataclass cannot keep keys that it does
+not declare, and writing it back would delete them on the server, so a value
+with such a key raises `FieldConversionError`, as does a value without a
+required field. For the same reason, assigning an instance of a subclass that
+adds fields raises `FieldConversionError`, because writing it would drop them.
+
+A union reads and writes its JSON value as it is when every member does, as
+`int | str`'s members do. A union with a member that converts, such as
+`str | datetime.datetime`, or with a `Literal` that holds an enum member, which
+reads as the member, raises `TypeError` when the class is decorated, because a
+JSON value does not say which member it is. That holds for a union in the
+field's own type, also inside an optional, a collection, a mapping, a
+fixed-length tuple, or a `NewType`, and the model's conversions decide which
+members convert. A subclass whose conversions change an inherited field's union
+into one that converts is refused when the subclass is decorated. In a
+`TypedDict`, `NamedTuple`, or dataclass, it raises `FieldConversionError` when
+the field is first used. Annotate such a field as `Any` to keep its JSON, and
+convert it in the application.
+
+Some annotations raise because eazyrest cannot read them as their types. A
+mapping whose keys are not strings is one, because JSON object keys are
+strings. So is a model inside a `TypedDict`, a mapping, a fixed-length tuple, a
+`NamedTuple`, or a dataclass, because eazyrest does not convert related objects
+there yet, so annotate such a key or field with the model's primary key type,
+such as `int`. So are a `TypedDict` that is closed or has extra items (PEP 728)
+or a subclass of one, and a generic `TypedDict`, `NamedTuple`, or dataclass
+with type arguments. Annotate its JSON form, such as `dict[str, Any]`. So is a
+tuple class whose fields have no annotations, as `collections.namedtuple()`
+makes one, unless a conversion converts it. Declare it with `typing.NamedTuple`
+instead. The field's own type raises `TypeError` when the class is decorated,
+except a `TypedDict` that is closed or has extra items. Such a field raises
+`FieldConversionError` when it is first used, also inside an optional or a
+collection, since a conversion of the `TypedDict` may replace the check. A
+member of a `TypedDict`, `NamedTuple`, or dataclass that is a class that
+nothing converts raises `TypeError` when the class is decorated, and any other
+member that eazyrest cannot read raises `FieldConversionError` when the field
+is first used.
+
+A dataclass with an init-only field, of type `dataclasses.InitVar`, is refused
+the same way when a field's type names it, because the dataclass does not keep
+the value that the key would give. Make it a field.
+
 A field's own annotation that is not a type also raises `TypeError` when the
 class is decorated, since its JSON would pass through unconverted. That covers
 a function, a module, a value, a bare `LiteralString`, `Never`, `Self`, or
@@ -486,6 +573,14 @@ a type. On Python 3.14 and later, a method with the name of a field's type, as
 a method `date` beside a field `created: date`, makes the annotation evaluate
 to the method, and the class is refused for the same reason. Annotate the type
 by a name that the class does not shadow, such as `datetime.date`.
+
+A class that nothing converts is refused too, wherever it appears in a field's
+type, at the field or inside an optional, a collection, a mapping, a union, or
+a `TypedDict`, `NamedTuple`, or dataclass. An entry of the model's
+`conversions` for the class admits it, as
+[Custom field conversion](#custom-field-conversion) describes, and a subclass's
+entries admit it for the subclass. Its message names the class and says to
+annotate `Any` or register a `Conversion`.
 
 A field has no default. A default in the class body, as in
 `name: str = "anonymous"`, raises `TypeError` naming the class and the field
@@ -519,25 +614,22 @@ object, or number as the collection raises `TypeError`.
 
 A model converts field values by a table of conversions, keyed by type. The
 default table converts `datetime`, `date`, `time`, `timedelta`, `UUID`,
-`Decimal`, and enums. A field may also be a related model, a `TypedDict`, a
-`NamedTuple`, a dataclass, a collection of these, a `Literal`, `Any` or
-`object` for any JSON, or a JSON type: `str`, `int`, `float`, `bool`, and a
-bare `dict`, `list`, or `tuple`. Any other class, such as `bytes`,
-`pathlib.Path`, `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`,
-`Mapping`, or `Sequence`, their aliases in `typing`, or a class of your own,
-has no JSON form that eazyrest knows, and a field that names it raises
-`TypeError` when the class is decorated, or, for a type that is defined only
-after the class, `FieldConversionError` when the field is first used. Annotate
-such a field `Any` to keep its JSON as it is, or give a bare collection its
-items, as `set[Any]`, `frozenset[Any]`, or `Sequence[Any]`.
+`Decimal`, and enums, as [Field conversion](#field-conversion) describes. A
+field may also be a related model, a `TypedDict`, a `NamedTuple`, a dataclass,
+a collection or mapping of these, a `Literal`, `Any` or `object` for any JSON,
+or a JSON type: `str`, `int`, `float`, `bool`, and a bare `dict`, `list`, or
+`tuple`. Any other class, such as `bytes`, `pathlib.Path`, `Hashable`, `type`,
+`Callable`, a bare `set`, `frozenset`, `Mapping`, or `Sequence`, their aliases
+in `typing`, or a class of your own, has no JSON form that eazyrest knows, and
+a field that names it raises `TypeError` when the class is decorated, or, for a
+member that names something not defined yet, `FieldConversionError` when the
+field is first used. Annotate such a field `Any` to keep its JSON as it is, or
+give a bare collection its items, as `set[Any]`, `frozenset[Any]`,
+`Mapping[str, Any]`, or `Sequence[Any]`.
 
-A bare `tuple` reads as a list. eazyrest does not convert the members of a
-`TypedDict`, a `NamedTuple`, or a dataclass. Its JSON reads and writes as it
-is.
-
-To convert another type, or to convert one of the default table's types
-differently, declare `conversions` on a shared base model, mapping the type to
-a `Conversion`:
+To convert another type, or to convert one of the default table's types, a
+`TypedDict`, a `NamedTuple`, or a dataclass differently, declare `conversions`
+on a shared base model, mapping the type to a `Conversion`:
 
 ```python
 import ipaddress
@@ -566,17 +658,17 @@ class Host(APIObject):
 `decode` reads a JSON value as the declared type, and `encode` writes a value
 of the declared type as JSON. Both receive the declared type, so one conversion
 can serve a family of types, as the default one for enums does. The conversion
-applies to a field of its type and to each item of a list, a set, or a
-sequence, so `Host.allowed` converts each item. `null` reads as `None` and
-`None` writes as `null` without a conversion, and `encode` is called only for
-instances of the type that the entry is keyed by: any other value, such as a
-string assigned to `Host.address`, is written as it is. `decode` and `encode`
-report a value that they cannot convert by raising `TypeError` or `ValueError`,
-which reaches the caller as a `FieldConversionError` that names the field, with
-the error as its cause. Their messages should not quote the value, which may be
-a secret. Any other exception is a bug in the conversion and propagates
-unchanged, and so does an error of eazyrest, such as a `ResponseShapeError` or
-a `PaginationError` that the code raises, though each is a `ValueError`.
+applies wherever its type appears, so `Host.allowed` converts each item. `null`
+reads as `None` and `None` writes as `null` without a conversion, and `encode`
+is called only for instances of the type that the entry is keyed by: any other
+value, such as a string assigned to `Host.address`, is written as it is.
+`decode` and `encode` report a value that they cannot convert by raising
+`TypeError` or `ValueError`, which reaches the caller as a
+`FieldConversionError` that names the field, with the error as its cause. Their
+messages should not quote the value, which may be a secret. Any other exception
+is a bug in the conversion and propagates unchanged, and so does an error of
+eazyrest, such as a `ResponseShapeError` or a `PaginationError` that the code
+raises, though each is a `ValueError`.
 
 A class's `conversions` are merged over those of its bases, and theirs over the
 default table, so a subclass can add conversions or replace its bases'. A field
@@ -595,6 +687,16 @@ some integers differently, key the entry by a `NewType`, such as
 because a class merges and checks its table when it is defined, and raises
 `TypeError` for a bad entry. `DEFAULT_CONVERSIONS` holds the default table, so
 an entry can reuse a default's `decode` or `encode`.
+
+An entry can also convert a class whose structure eazyrest would otherwise
+convert: a dataclass, a `NamedTuple`, or a `TypedDict`. The entry replaces the
+structure, so a `Money` dataclass can read and write `"12 USD"`, and eazyrest
+does not analyze the class's fields, so the entry can convert one that eazyrest
+refuses, such as a dataclass that holds a model. A `NewType` of such a class
+converts by its own entry, else by the class's. An entry for a `TypedDict`
+converts exactly that `TypedDict`, because a `TypedDict` that extends it does
+not have it in its MRO, and its `encode` is called for any mapping, because a
+`TypedDict` has no instances.
 
 Decoding accepts Unix timestamps for `datetime.datetime` fields, but encoding
 writes ISO 8601 strings. For an API that requires timestamps in requests,
@@ -1527,6 +1629,18 @@ too:
 - `LimitExceeded`, for a response or traversal that exceeds one of the API's
   [limits](#limits).
 
+An HTTP error status raises whatever `API.raise_for_response()` raises,
+`APIError` or `NotFound` by default. Invalid JSON gives these errors
+`data=None`. A depth-limit violation instead raises `LimitExceeded`, including
+for an error body, and a transport failure raises the exception of the HTTP
+library that sent the request. For `API`, that is the requests exception that
+describes the failure, such as `requests.ConnectionError`. Invalid decorator
+options raise `TypeError` or `ValueError` when the class is defined, and so
+does a field whose own type eazyrest does not convert. A field annotation that
+names a class not defined yet, and a member of a structure that names one,
+resolve lazily, so an invalid conversion declaration there can raise
+`FieldConversionError` at first use.
+
 ### Error messages
 
 The messages of eazyrest's errors name models, fields, and query parameters,
@@ -1578,11 +1692,12 @@ The `repr()` of a `Page` shows the URL that it was asked for by the same rules,
 and not the one that a redirect chose. An exception that requests raises while
 it sends, such as `requests.ConnectionError`, passes unchanged, and quotes the
 URL as requests does, with its path and query, also for the host that a
-redirect reached. A conversion error says which field and which position of it
-is invalid, and why, without the input. The error that eazyrest replaced
-remains the `__cause__`, and it can quote the value, so a logged traceback can
-still expose it. A message that your own conversion code or validator writes
-appears as written.
+redirect reached. A conversion error says which field and which key or position
+of it is invalid, and why, without the input. A mapping key that the input
+chose appears as `[key]`. The error that eazyrest replaced remains the
+`__cause__`, and it can quote the value, so a logged traceback can still expose
+it. A message that your own conversion code or validator writes appears as
+written.
 
 ## Threads
 

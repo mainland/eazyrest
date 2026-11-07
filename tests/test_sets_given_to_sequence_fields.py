@@ -38,6 +38,7 @@ class Labeled(Base):
     labels: list[str]
     codes: tuple[int, ...]
     queue: deque[str]
+    pair: tuple[int, int]
     grid: list[list[str]]
     labelset: set[str]
 
@@ -50,6 +51,7 @@ def loaded(mode: str = "lazy") -> Labeled:
             "labels": ["x"],
             "codes": [1],
             "queue": ["x"],
+            "pair": [1, 2],
             "grid": [["x"]],
             "labelset": ["x"],
         },
@@ -154,6 +156,12 @@ def test_a_refused_set_leaves_nothing_for_save_to_send(field: str) -> None:
         obj.save()
         assert mocker.call_count == 0
     assert obj.json == before
+
+
+def test_a_set_for_a_fixed_length_tuple_is_refused() -> None:
+    """A fixed-length tuple keeps its own message."""
+    with pytest.raises(FieldConversionError, match="Fixed-length"):
+        loaded().pair = {1, 2}  # type: ignore[assignment]
 
 
 def test_a_list_and_a_tuple_for_a_sequence_keep_their_order() -> None:

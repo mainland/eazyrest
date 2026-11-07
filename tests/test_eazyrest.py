@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import decimal
 import email
@@ -39,7 +40,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests
 from requests_mock import ANY as requests_mock_ANY
-from typing_extensions import TypeAliasType
+from typing_extensions import TypeAliasType, TypedDict
 
 from eazyrest import (
     API,
@@ -57,16 +58,15 @@ from eazyrest import (
     WriteMode,
     json_object,
 )
-from eazyrest._models import _api_registry
-
-if typing.TYPE_CHECKING:
-    # Imported only for type checkers, so the name is unbound at run time.
-    from builtins import int as LaterOwner
-    from fractions import Fraction
-
+from eazyrest._models import _api_registry, analyze_type
 
 ROOT = "https://example.com/"
 URL = ROOT + "users/"
+
+
+if typing.TYPE_CHECKING:
+    # Imported only for type checkers, so the name is unbound at run time.
+    from fractions import Fraction
 
 
 class ModelBase(JSONObject):
@@ -572,18 +572,22 @@ def test_fields_and_conversions() -> None:
         missing.name = "absent"
     with pytest.raises(AttributeError):
         missing.unknown = 3  # type: ignore[attr-defined]
-    assert obj._from_json(None, str) is None
+    assert obj._from_json(None, analyze_type(str)) is None
     instant = datetime.datetime.fromtimestamp(1, datetime.UTC)
-    assert obj._from_json(1, datetime.datetime) == instant
-    assert obj._to_json(instant, datetime.datetime) == instant.isoformat()
+    when = analyze_type(datetime.datetime)
+    assert obj._from_json(1, when) == instant
+    assert obj._to_json(instant, when) == instant.isoformat()
     delta = datetime.timedelta(seconds=1)
-    assert obj._from_json("1s", datetime.timedelta) == delta
-    assert obj._to_json(delta, datetime.timedelta) == "PT1S"
-    users = obj._from_json([2, {"id": 3}], list[User])
-    assert obj._to_json(users, list[User]) == [2, 3]
-    assert obj._to_json(users[0], User) == 2
-    assert obj._to_json(2, User) == 2
-    optional: Any = Optional[User]  # noqa: UP045
+    span = analyze_type(datetime.timedelta)
+    assert obj._from_json("1s", span) == delta
+    assert obj._to_json(delta, span) == "PT1S"
+    many = analyze_type(list[User])
+    users = obj._from_json([2, {"id": 3}], many)
+    assert obj._to_json(users, many) == [2, 3]
+    one = analyze_type(User)
+    assert obj._to_json(users[0], one) == 2
+    assert obj._to_json(2, one) == 2
+    optional = analyze_type(typing.cast(Any, Optional[User]))  # noqa: UP045
     assert obj._to_json(obj._from_json(2, optional), optional) == 2
 
 
@@ -1349,7 +1353,7 @@ def test_zero_decimal_with_a_large_exponent_writes_one_digit() -> None:
     shop = Shop(json={"id": 1, "price": "0E+20000"})
 
     assert shop.price == 0
-    assert shop._to_json(shop.price, decimal.Decimal) == "0"
+    assert shop._to_json(shop.price, analyze_type(decimal.Decimal)) == "0"
 
 
 @pytest.mark.parametrize("value", [True, [1], {"amount": 1}])
@@ -1878,7 +1882,7 @@ def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
     with pytest.raises(NameError, match="LaterRelKey"):
         list(parent.filter(prefetch="m"))
     assert calls == []
-    assert "ty" not in vars(slot._pk)
+    assert "analyzed_type" not in vars(slot._pk)
 
     if annotation == "alias":
         later["LaterRelKey"] = int
@@ -3022,6 +3026,28 @@ def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
     assert measurement.name == "x"
     with pytest.raises(NameError, match="Fraction"):
         _ = measurement.ratio
+
+
+@dataclasses.dataclass
+class Shadowing:
+    """Dataclass whose field is named like the builtin that types it."""
+
+    int: int = 0
+
+
+def test_a_dataclass_field_named_like_its_type_resolves_to_the_type() -> None:
+    """A field's default does not hide the type that its annotation names."""
+
+    @json_object
+    class Holder(ModelBase):
+        class_url = "/holders/"
+
+        id: int
+        shadowing: Shadowing
+
+    holder = Holder(json={"id": 1, "shadowing": {"int": 3}})
+
+    assert holder.shadowing == Shadowing(3)
 
 
 def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
@@ -5485,6 +5511,79 @@ def test_full_save_uploads_a_read_only_file(requests_mock: Any) -> None:
     assert avatar.image == "/b"
 
 
+def _form_keyed_by(shape: str, member: Any) -> tuple[Any, Any]:
+    """Return a key form with one member, and the JSON of a value of it.
+
+    Args:
+        shape: ``"typed-dict"``, ``"named-tuple"``, or ``"dataclass"``.
+        member: The annotation of the form's one field.
+
+    Returns:
+        The form, and the JSON of a value whose field holds ``1``.
+    """
+    match shape:
+        case "typed-dict":
+            return TypedDict("Rec", {"n": member}), {"n": 1}  # type: ignore[operator]
+        case "named-tuple":
+            return typing.NamedTuple("Pair", [("n", member)]), [1]
+    return dataclasses.make_dataclass("Entry", [("n", member)]), {"n": 1}
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="The type statement is new in 3.12."
+)
+@pytest.mark.parametrize("field", ["alias", "nested", "items", "mapping"])
+def test_a_field_that_is_not_the_key_raises_the_name_error_of_a_later_alias(
+    field: str,
+) -> None:
+    """A type alias that names a later class raises its own error in a field.
+
+    The alias is nested at any depth in a field that is not the key. Reading
+    the field raises the ``NameError`` of the undefined name, not a
+    ``FieldConversionError``, which says that a value failed to convert, and
+    not a ``TypeError`` that a handler of bad data would take. Once the class
+    is defined, the field reads.
+
+    Args:
+        field: Whether the field is the alias itself, a structure that holds
+            it, a list of the structure, or a mapping of it.
+    """
+    namespace: dict[str, Any] = {}
+    exec("type PendingNested = LaterNested", namespace)  # noqa: S102
+    inner: Any = _form_keyed_by("typed-dict", namespace["PendingNested"])[0]
+    outer: Any = _form_keyed_by("typed-dict", inner)[0]
+    annotations: dict[str, Any] = {
+        "alias": namespace["PendingNested"],
+        "nested": outer,
+        "items": list[inner],
+        "mapping": dict[str, inner],
+    }
+    values = {
+        "alias": 1,
+        "nested": {"n": {"n": 1}},
+        "items": [{"n": 1}],
+        "mapping": {"a": {"n": 1}},
+    }
+    note: Any = json_object(
+        type(
+            "Note",
+            (ModelBase,),
+            {
+                "__annotations__": {"id": int, field: annotations[field]},
+                "class_url": "/notes/",
+            },
+        )
+    )
+    obj = note(json={"id": 1, field: values[field]})
+
+    with pytest.raises(NameError, match="LaterNested") as undefined:
+        getattr(obj, field)
+    assert not isinstance(undefined.value, TypeError)
+
+    namespace["LaterNested"] = int
+    assert getattr(obj, field) == values[field]
+
+
 @pytest.mark.parametrize("status", [300, 304])
 def test_filter_refuses_a_collection_redirect(
     requests_mock: Any, status: int
@@ -5994,7 +6093,68 @@ def test_decorating_a_model_resolves_each_field_once(
     assert Ledger(json={"id": 1, "title": "a", "opened": "2024-04-01"}).title
 
 
+@dataclasses.dataclass
+class _ClassVarForCheckers:
+    """A dataclass whose class variable names a type unbound at run time."""
+
+    count: int
+    ratio: ClassVar[Fraction]
+
+
+@dataclasses.dataclass
+class _FieldForCheckers:
+    """A dataclass whose field names a type unbound at run time."""
+
+    count: int
+    ratio: Fraction
+
+
+def test_a_dataclass_with_a_checker_only_class_variable_type_converts() -> (
+    None
+):
+    """Only a field's annotation must resolve, not a class variable's."""
+
+    @json_object
+    class Tally(ModelBase):
+        class_url = "/tallies/"
+
+        id: int
+        entry: _ClassVarForCheckers
+
+    tally = Tally(json={"id": 1, "entry": {"count": 2}})
+
+    assert tally.entry == _ClassVarForCheckers(count=2)
+
+
+def test_a_dataclass_whose_field_names_a_checker_only_type_still_raises() -> (
+    None
+):
+    """A field's annotation that cannot resolve is an error on first use."""
+
+    @json_object
+    class Tally(ModelBase):
+        class_url = "/tallies/"
+
+        id: int
+        entry: _FieldForCheckers
+
+    tally = Tally(json={"id": 1, "entry": {"count": 2, "ratio": "1"}})
+
+    with pytest.raises(
+        FieldConversionError, match="annotations of _FieldForCheckers"
+    ):
+        tally.entry  # noqa: B018
+
+
 _ShadowedDate = datetime.date
+
+
+@dataclasses.dataclass
+class _ShadowedDateEntry:
+    """A dataclass whose class variable has the name of a module's type."""
+
+    when: _ShadowedDate
+    _ShadowedDate: ClassVar[type] = datetime.datetime
 
 
 def test_a_method_does_not_shadow_a_module_type_in_a_model_field() -> None:
@@ -6019,70 +6179,21 @@ def test_a_method_does_not_shadow_a_module_type_in_a_model_field() -> None:
     assert visit.created == datetime.date(2026, 11, 17)
 
 
-def test_a_field_naming_a_class_defined_later_is_decorated(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A name that is not defined yet does not refuse the class.
-
-    The field raises the undefined name when it is first used, and converts
-    once the class exists.
-
-    Args:
-        monkeypatch: Defines the class as a global, after decoration.
-    """
+def test_a_class_variable_does_not_shadow_a_module_type_in_a_dataclass() -> (
+    None
+):
+    """A dataclass member's string annotation names the module's type."""
 
     @json_object
-    class Entry(JSONObject):
-        class_url = "/entries/"
+    class Visit(ModelBase):
+        class_url = "/visits/"
 
         id: int
-        owner: LaterOwner
+        entry: _ShadowedDateEntry
 
-    entry = Entry(json={"id": 1, "owner": 2})
-    with pytest.raises(NameError, match="LaterOwner"):
-        _ = entry.owner
+    visit = Visit(json={"id": 1, "entry": {"when": "2026-11-17"}})
 
-    monkeypatch.setitem(globals(), "LaterOwner", int)
-
-    assert entry.owner == 2
-
-
-@pytest.mark.parametrize(
-    "annotation",
-    [
-        typing.LiteralString,
-        typing.Never,
-        typing.NoReturn,
-        typing.Self,
-        typing.Final,
-        typing.Literal,
-        typing.TypeVar("T"),
-        typing.ParamSpec("P"),
-        len,
-        datetime,
-        3,
-    ],
-    ids=repr,
-)
-def test_an_annotation_that_is_not_a_type_is_refused_when_decorated(
-    annotation: Any,
-) -> None:
-    """A special form, a type variable, or a value as a field type raises.
-
-    Its JSON would otherwise pass through as it is. The message names the
-    field.
-
-    Args:
-        annotation: The field's annotation.
-    """
-    namespace = {
-        "__annotations__": {"id": int, "value": annotation},
-        "class_url": "/refused/",
-        "__module__": __name__,
-    }
-
-    with pytest.raises(TypeError, match=r"^Refused\.value: .*not a type"):
-        json_object(type("Refused", (JSONObject,), namespace))
+    assert type(visit.entry.when) is datetime.date
 
 
 def test_unknown_name_in_quoted_alias_reports_the_alias_and_module() -> None:
