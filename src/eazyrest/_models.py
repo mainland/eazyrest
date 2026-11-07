@@ -593,20 +593,27 @@ def _is_class_var(annotation: Any) -> bool:
     return annotation is ClassVar or typing.get_origin(annotation) is ClassVar
 
 
-_READ_AS: Mapping[Any, type[Any]] = {
-    list: list,
-    tuple: tuple,
-    Sequence: tuple,
-    Iterable: tuple,
-    Collection: tuple,
-    MutableSequence: list,
-    collections.deque: collections.deque,
-    AbstractSet: frozenset,
-    MutableSet: set,
-    set: set,
-    frozenset: frozenset,
-}
+_READ_AS: Mapping[Any, type[Any]] = MappingProxyType(
+    {
+        list: list,
+        tuple: tuple,
+        set: set,
+        frozenset: frozenset,
+        collections.deque: collections.deque,
+        Iterable: tuple,
+        Collection: tuple,
+        Sequence: tuple,
+        MutableSequence: list,
+        AbstractSet: frozenset,
+        MutableSet: set,
+    }
+)
+"""Each collection type whose items eazyrest converts, and the type that a
+value of it reads as. An abstract type reads as an immutable one where it
+can."""
+
 _MAPPING_TYPES = (dict, Mapping, MutableMapping)
+"""Mapping types whose values eazyrest converts, which read as a ``dict``."""
 
 
 def _is_collection_value(value: Any) -> bool:
@@ -689,6 +696,17 @@ class MappingType:
     value_type: AnalyzedType
 
 
+@dataclass(frozen=True)
+class FixedTupleType:
+    """Type metadata for a fixed-length tuple, such as ``tuple[int, str]``.
+
+    Its JSON form is an array of exactly that length, whose items convert
+    by position.
+    """
+
+    item_types: tuple[AnalyzedType, ...]
+
+
 AnalyzedType: TypeAlias = (
     BaseType
     | RelatedType
@@ -696,6 +714,7 @@ AnalyzedType: TypeAlias = (
     | CollectionType
     | MappingType
     | TypedDictType
+    | FixedTupleType
 )
 
 
@@ -763,11 +782,17 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         assert issubclass(ty, JSONObject)
         return RelatedType(ty)
 
+    if ty is tuple:
+        # A bare tuple is a tuple of any length, of items read as they are.
+        return CollectionType(tuple, BaseType(cast(type[Any], Any)))
     if ty_origin is tuple and len(ty_args) == 2 and ty_args[1] is Ellipsis:
         # tuple[T, ...] is a homogeneous tuple of any length.
         ty_args = ty_args[:1]
     elif ty_origin is tuple:
-        return BaseType(ty)
+        item_types = tuple(analyze_type(arg) for arg in ty_args)
+        for item_type in item_types:
+            _check_no_models(item_type, ty)
+        return FixedTupleType(item_types)
 
     if ty_origin in _READ_AS and len(ty_args) == 1:
         item_type = analyze_type(ty_args[0])
@@ -830,10 +855,10 @@ def _check_is_type(ty: Any, ty_origin: Any) -> None:
 
 
 _RAW_JSON_CLASSES: frozenset[Any] = frozenset(
-    {Any, object, str, int, float, bool, dict, list, tuple, type(None)}
+    {Any, object, str, int, float, bool, dict, list, type(None)}
 )
 """The classes whose JSON eazyrest reads and writes as it is: arbitrary JSON,
-the JSON primitives, and a bare JSON object, array, or tuple."""
+the JSON primitives, and a bare JSON object or array."""
 
 
 def _refuse_unconverted_class(ty: Any) -> None:
@@ -1246,7 +1271,7 @@ def _check_prefetched_class(
 
 
 def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
-    """Refuse a model inside a ``TypedDict`` or a mapping.
+    """Refuse a model inside a ``TypedDict``, a mapping, or a tuple.
 
     Reading a related object inside such a value would need its own rules,
     for its API, for reloads, and for prefetch, which a later release may
@@ -1254,7 +1279,7 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
 
     Args:
         analyzed: Analyzed type of a value that ``container`` holds.
-        container: The ``TypedDict`` or mapping type, for the message.
+        container: The ``TypedDict``, mapping, or tuple, for the message.
 
     Raises:
         TypeError: If ``analyzed`` holds a related model.
@@ -1264,8 +1289,9 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
             name = getattr(container, "__name__", repr(container))
             raise TypeError(
                 f"{name} holds the model {model_type.__name__}, which "
-                "eazyrest does not convert inside a TypedDict or a mapping. "
-                "Annotate the model's primary key type instead."
+                "eazyrest does not convert inside a TypedDict, a mapping, or "
+                "a fixed-length tuple. Annotate the model's primary key type "
+                "instead."
             )
         case OptionalType(inner):
             _check_no_models(inner, container)
@@ -1273,6 +1299,9 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
             _check_no_models(item_type, container)
         case MappingType(value_type):
             _check_no_models(value_type, container)
+        case FixedTupleType(item_types):
+            for item_type in item_types:
+                _check_no_models(item_type, container)
 
 
 def _check_json_form(ty: Any, ty_origin: Any) -> None:
@@ -2822,6 +2851,9 @@ def _check_analyzed(
             _check_analyzed(inner_type, table, seen, late=late)
         case MappingType(value_type):
             _check_analyzed(value_type, table, seen, late=late)
+        case FixedTupleType(item_types):
+            for item_type in item_types:
+                _check_analyzed(item_type, table, seen, late=late)
         case RelatedType():
             return
         case TypedDictType(typed_dict):
@@ -3244,6 +3276,11 @@ def _unhashable_item(analyzed: AnalyzedType) -> str | None:
     match analyzed:
         case OptionalType(inner_type):
             return _unhashable_item(inner_type)
+        case FixedTupleType(item_types):
+            for item_type in item_types:
+                if (unhashable := _unhashable_item(item_type)) is not None:
+                    return unhashable
+            return None
         case CollectionType(collection_type, item_type):
             kind = _READ_AS[collection_type]
             if kind in (frozenset, tuple):
@@ -3305,6 +3342,33 @@ def _set_order_number(token: str) -> int | float:
     """
     number = float(token)
     return int(number) if number.is_integer() else number
+
+
+def _fixed_items(value: Any, length: int, direction: str) -> list[Any]:
+    """Return the items of a fixed-length array, checking its length.
+
+    Args:
+        value: JSON array read, or tuple written.
+        length: The length that the annotation requires.
+        direction: ``"read"`` or ``"write"``, for the message.
+
+    Returns:
+        The items.
+
+    Raises:
+        TypeError: If ``value`` is not an array, or a sequence to write.
+        ValueError: If it has another length.
+    """
+    if not isinstance(value, (list, tuple)):
+        what = "JSON arrays" if direction == "read" else "tuples or lists"
+        raise TypeError(
+            f"Fixed-length values must be {what}, got {type(value).__name__}"
+        )
+    if len(value) != length:
+        raise ValueError(
+            f"Fixed-length values must have {length} items, got {len(value)}"
+        )
+    return list(value)
 
 
 def _check_mapping(
@@ -4086,6 +4150,27 @@ class JSONObject:
                 write_mode=self.write_mode,
             )
 
+    def _read_at(
+        self,
+        where: str,
+        value: Any,
+        conversion: AnalyzedType,
+        field: str | None,
+    ) -> Any:
+        """Read one item of a structure, naming it in a conversion error.
+
+        Args:
+            where: The item's position or declared key, such as ``[0]``.
+            value: The item's JSON value.
+            conversion: The item's analyzed type.
+            field: Owning field name, as for ``_from_json()``.
+
+        Returns:
+            The item's value.
+        """
+        with _at_key(where):
+            return self._from_json(value, conversion, field=field)
+
     def _from_json(
         self,
         value: Any,
@@ -4160,6 +4245,15 @@ class JSONObject:
                         )
                 return read
 
+            case FixedTupleType(item_types):
+                items = _fixed_items(value, len(item_types), "read")
+                return tuple(
+                    self._read_at(f"[{index}]", item, item_type, field)
+                    for index, (item, item_type) in enumerate(
+                        zip(items, item_types, strict=True)
+                    )
+                )
+
             case CollectionType(collection_type, item_type):
                 if not _is_collection_value(value):
                     expected = (
@@ -4214,6 +4308,16 @@ class JSONObject:
 
             case RelatedType():
                 return value.pk if isinstance(value, JSONObject) else value
+
+            case FixedTupleType(item_types):
+                items = _fixed_items(value, len(item_types), "write")
+                written_items = []
+                for index, (item, item_type) in enumerate(
+                    zip(items, item_types, strict=True)
+                ):
+                    with _at_key(f"[{index}]"):
+                        written_items.append(self._to_json(item, item_type))
+                return written_items
 
             case TypedDictType():
                 keys = conversion.keys

@@ -54,6 +54,7 @@ def declare(annotation: Any, **namespace: Any) -> Any:
         (frozenset[list[int]], "list"),
         (set[set[int]], "set"),
         (set[Point | None], "Point"),
+        (set[tuple[int, list[int]]], "list"),
         (set[Point] | None, "Point"),
     ],
     ids=[
@@ -63,6 +64,7 @@ def declare(annotation: Any, **namespace: Any) -> Any:
         "list",
         "set",
         "optional_item",
+        "tuple_holding_a_list",
         "optional_set",
     ],
 )

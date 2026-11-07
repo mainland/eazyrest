@@ -516,21 +516,24 @@ names a declared key, as in `Reservation.window: ['start']: ...`, and a
 collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
 which the server chose, as `[key]`.
 
+A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
+of exactly that length, each position by its own annotation, and writes a list.
+
 Some annotations raise because eazyrest cannot read them as their types. A
 mapping whose keys are not strings is one, because JSON object keys are
-strings. So is a model inside a `TypedDict` or a mapping, because eazyrest does
-not convert related objects there yet, so annotate such a key or field with the
-model's primary key type, such as `int`. So are a `TypedDict` that is closed or
-has extra items (PEP 728) or a subclass of one, and a generic `TypedDict` with
-type arguments. Annotate its JSON form, such as `dict[str, Any]`. The field's
-own type raises `TypeError` when the class is decorated, except a `TypedDict`
-that is closed or has extra items. Such a field raises `FieldConversionError`
-when it first reads or writes a value of the `TypedDict`, also inside an
-optional or a collection, since a conversion of the `TypedDict` may replace the
-check. A member of a `TypedDict` that is a class that nothing converts raises
-`TypeError` when the class is decorated, and any other member that eazyrest
-cannot read raises `FieldConversionError` when the field first reads or writes
-a value of the `TypedDict`.
+strings. So is a model inside a `TypedDict`, a mapping, or a fixed-length
+tuple, because eazyrest does not convert related objects there yet, so annotate
+such a key or field with the model's primary key type, such as `int`. So are a
+`TypedDict` that is closed or has extra items (PEP 728) or a subclass of one,
+and a generic `TypedDict` with type arguments. Annotate its JSON form, such as
+`dict[str, Any]`. The field's own type raises `TypeError` when the class is
+decorated, except a `TypedDict` that is closed or has extra items. Such a field
+raises `FieldConversionError` when it first reads or writes a value of the
+`TypedDict`, also inside an optional or a collection, since a conversion of the
+`TypedDict` may replace the check. A member of a `TypedDict` that is a class
+that nothing converts raises `TypeError` when the class is decorated, and any
+other member that eazyrest cannot read raises `FieldConversionError` when the
+field first reads or writes a value of the `TypedDict`.
 
 A field's own annotation that is not a type also raises `TypeError` when the
 class is decorated, since its JSON would pass through unconverted. That covers
@@ -588,8 +591,8 @@ field is first used. Annotate such a field `Any` to keep its JSON as it is, or
 give a bare collection its items, as `set[Any]`, `frozenset[Any]`,
 `Mapping[str, Any]`, or `Sequence[Any]`.
 
-A bare `tuple` reads as a list. eazyrest does not convert the members of a
-`NamedTuple` or a dataclass. Its JSON reads and writes as it is.
+eazyrest does not convert the members of a `NamedTuple` or a dataclass. Its
+JSON reads and writes as it is.
 
 To convert another type, or to convert one of the default table's types
 differently, declare `conversions` on a shared base model, mapping the type to
