@@ -56,11 +56,13 @@ from urllib.parse import quote
 import requests
 
 from ._conversion import (
+    Conversion,
     _check_member_values,
     _conversion_of,
     _decode_enum,
     _keeps_members,
     _names_member_value,
+    _table_of,
 )
 from ._errors import (
     DoesNotExist,
@@ -2743,6 +2745,12 @@ class JSONObject:
     collection as one batch.
     """
 
+    conversions: ClassVar[Mapping[Any, Conversion]] = MappingProxyType({})
+    """Conversions of field types, keyed by the type they convert.
+
+    A field converts by the entry for exactly its type, if the class has one.
+    """
+
     _api_override: _AnyAPI | None
     """Instance-scoped API override."""
 
@@ -3028,9 +3036,9 @@ class JSONObject:
             return field_type.container(items)
         if field_type.model is not None:
             return self.create_related(value, field_type.model)
-        entry = _conversion_of(ty)
-        if entry is not None:
-            return entry.decode(value, ty)
+        found = _conversion_of(ty, _table_of(type(self)))
+        if found is not None:
+            return found.entry.decode(value, found.declared)
         if typing.get_origin(ty) is typing.Literal:
             return _literal_member(ty, value)
 
@@ -3073,9 +3081,9 @@ class JSONObject:
             )
         if field_type.model is not None:
             return value.pk if isinstance(value, JSONObject) else value
-        entry = _conversion_of(ty)
-        if entry is not None and isinstance(value, ty):
-            return entry.encode(value, ty)
+        found = _conversion_of(ty, _table_of(type(self)))
+        if found is not None and isinstance(value, ty):
+            return found.entry.encode(value, found.declared)
         if typing.get_origin(ty) is typing.Literal and isinstance(
             value, enum.Enum
         ):

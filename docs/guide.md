@@ -521,6 +521,49 @@ class TimestampObject(JSONObject):
         return super().to_json(value, ty)
 ```
 
+## Custom field conversion
+
+A model converts field values by a table of conversions, keyed by type. The
+default table converts `datetime`, `date`, `time`, `timedelta`, `UUID`,
+`Decimal`, and enums. To convert another type, or to convert one differently,
+declare `conversions` on a shared base model, mapping the type to a
+`Conversion`:
+
+```python
+import ipaddress
+
+from eazyrest import Conversion, JSONObject, json_object
+
+
+class APIObject(JSONObject):
+    conversions = {
+        ipaddress.IPv4Address: Conversion(
+            decode=lambda value, cls: cls(value),
+            encode=lambda value, cls: str(value),
+        ),
+    }
+
+
+@json_object
+class Host(APIObject):
+    class_url = "/hosts/"
+
+    id: int
+    address: ipaddress.IPv4Address
+    allowed: list[ipaddress.IPv4Address]
+```
+
+`decode` reads a JSON value as the declared type, and `encode` writes a value
+of the declared type as JSON. Both receive the declared type, so one conversion
+can serve a family of types, as the default one for enums does. The conversion
+applies to a field of its type and to each item of a list, a set, or a
+sequence, so `Host.allowed` converts each item. `null` reads as `None` and
+`None` writes as `null` without a conversion.
+
+A field type converts by the entry for exactly that type. `DEFAULT_CONVERSIONS`
+holds the default table, so an entry can reuse a default's `decode` or
+`encode`.
+
 ## Collections
 
 `filter()` and `all()` return iterators over model instances. The request is

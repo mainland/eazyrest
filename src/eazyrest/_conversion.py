@@ -15,10 +15,11 @@ import math
 import re
 import sys
 import uuid
+import weakref
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NamedTuple
 
 import isodate
 
@@ -559,10 +560,75 @@ DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
 """eazyrest's conversions, keyed by the type they convert."""
 
 
-def _conversion_of(ty: Any) -> Conversion | None:
-    """Find the built-in conversion for a scalar type."""
-    if isinstance(ty, type):
-        if issubclass(ty, enum.Enum):
-            return DEFAULT_CONVERSIONS[enum.Enum]
-        return DEFAULT_CONVERSIONS.get(ty)
+_TABLES: weakref.WeakKeyDictionary[type[Any], Mapping[Any, Conversion]] = (
+    weakref.WeakKeyDictionary()
+)
+"""Each class's conversion table, merged through its MRO."""
+
+
+def _table_of(cls: type[Any]) -> Mapping[Any, Conversion]:
+    """Return a class's conversion table.
+
+    The table is the default one, updated by the ``conversions`` of ``cls``.
+
+    Args:
+        cls: Model class.
+
+    Returns:
+        The merged table.
+    """
+    table = _TABLES.get(cls)
+    if table is not None:
+        return table
+    merged: dict[Any, Conversion] = dict(DEFAULT_CONVERSIONS)
+    own = getattr(cls, "conversions", None)
+    if own is not None:
+        merged.update(own)
+    table = MappingProxyType(merged)
+    _TABLES[cls] = table
+    return table
+
+
+class _Found(NamedTuple):
+    """A declared type's conversion, as ``_conversion_of()`` finds it."""
+
+    entry: Conversion
+    """The conversion."""
+
+    declared: Any
+    """The type to pass to the conversion's functions: the declared type, or
+    the supertype of a ``NewType`` that converts as its supertype."""
+
+    key: Any
+    """The table key that the conversion was found under, whose instances
+    the conversion encodes."""
+
+
+def _conversion_of(
+    ty: Any, table: Mapping[Any, Conversion] = DEFAULT_CONVERSIONS
+) -> _Found | None:
+    """Return the conversion for a declared type, if it has one.
+
+    An entry for exactly ``ty`` comes first, and an enum converts by the
+    ``Enum`` entry.
+
+    Args:
+        ty: Declared type of a field or item.
+        table: Conversion table of the model class.
+
+    Returns:
+        The conversion, the type to pass to it, and the key it was found
+        under. ``None`` for a type whose JSON value is read and written as it
+        is.
+    """
+    try:
+        if ty in table:
+            return _Found(table[ty], ty, ty)
+    except TypeError:
+        # An unhashable annotation has no entry.
+        return None
+    if not isinstance(ty, type):
+        return None
+    if issubclass(ty, enum.Enum):
+        return _Found(table[enum.Enum], ty, enum.Enum)
     return None
