@@ -272,7 +272,7 @@ def _read_outcome(model: Any, value: Any) -> tuple[str, Any]:
     obj = model(json={"id": 1, "value": copy.deepcopy(value)})
     try:
         read = obj.value
-        written = obj._to_json(read, vars(model)["value"].ty)
+        written = obj._to_json(read, vars(model)["value"].analyzed_type)
         reread = model(json={"id": 1, "value": written}).value
         return "ok", (_plain(read), _plain(reread))
     except (FieldConversionError, TypeError, ValueError) as err:

@@ -1858,16 +1858,6 @@ def _normalize_prefetch(prefetch: PrefetchFields) -> tuple[str, ...]:
     return tuple(names)
 
 
-@dataclass(frozen=True)
-class _FieldType:
-    """A field's non-null annotation, related model and read container."""
-
-    value_type: Any
-    model: type[JSONObject] | None = None
-    container: type[Any] | None = None
-    item_type: Any = None
-
-
 T = TypeVar("T", bound="JSONObject")
 
 
@@ -2802,37 +2792,6 @@ def _without_metadata(ty: Any) -> Any:
     return typing.get_type_hints(holder, include_extras=False)["value"]
 
 
-def _classify_type(ty: Any) -> _FieldType:
-    """Recognize optional fields, related objects and related collections."""
-    origin = typing.get_origin(ty)
-    args = typing.get_args(ty)
-    if origin in (Union, types.UnionType) and len(args) == 2:
-        if args[0] is type(None):
-            return _classify_type(args[1])
-        if args[1] is type(None):
-            return _classify_type(args[0])
-    if lenient_issubclass(ty, JSONObject):
-        return _FieldType(ty, ty)
-    if (supertype := _supertype(ty)) is not None:
-        # A NewType of a relation or a collection is the supertype for the
-        # field. One of a scalar converts by its own lookup.
-        inner = _classify_type(_without_metadata(supertype))
-        if inner.model is not None or inner.container is not None:
-            return inner
-        if inner.value_type is not supertype:
-            return inner
-    if origin is tuple:
-        if len(args) != 2 or args[1] is not Ellipsis:
-            return _FieldType(ty)
-    elif origin not in _READ_AS or len(args) != 1:
-        return _FieldType(ty)
-    item = args[0]
-    model = item if lenient_issubclass(item, JSONObject) else None
-    if origin in (Collection, Iterable) and model is not None:
-        return _FieldType(ty)
-    return _FieldType(ty, model, _READ_AS[origin], item)
-
-
 def _unhashable_item(analyzed: AnalyzedType) -> str | None:
     """Name the first type whose decoded value cannot be hashed."""
     match analyzed:
@@ -3141,15 +3100,15 @@ class JSONProperty:
 
         if self._is_key_of(obj) and obj._json is None:
             return getattr(obj, "_pk_value", None)
-        ty = self.ty
         with _converting(type(obj), self.field):
+            conversion = self.analyzed_type
             self._admit(type(obj))
         if (raw := obj._json_having(self.json_field)) is _MISSING:
             raise AttributeError
         else:
             if self.field not in obj._field_cache:
                 with _converting(type(obj), self.field):
-                    value = obj._from_json(raw, ty, field=self.field)
+                    value = obj._from_json(raw, conversion, field=self.field)
                     # A related object saves its own changes. A read-only value
                     # cannot be sent, so a change made to it in place is not
                     # tracked, and it would otherwise make every later write
@@ -3162,7 +3121,7 @@ class JSONProperty:
                         # Encoding the value rather than copying the JSON keeps
                         # a different spelling of the same value, such as "Z"
                         # for "+00:00", from counting as a change.
-                        encoded = obj._to_json(value, ty)
+                        encoded = obj._to_json(value, conversion)
                         obj._field_snapshots[self.field] = _copy_json(encoded)
                     # Cache the value only once its encoding is known, so that
                     # a field whose value cannot be encoded fails on every
@@ -3196,10 +3155,10 @@ class JSONProperty:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} is read-only"
             )
-        ty = self.ty
         with _converting(type(obj), self.field):
+            conversion = self.analyzed_type
             self._admit(type(obj))
-            return obj._to_json(value, ty)
+            return obj._to_json(value, conversion)
 
     def _apply_assignment(
         self, obj: JSONObject, value: Any, new_value: Any
@@ -3213,9 +3172,11 @@ class JSONProperty:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} has no value in the JSON"
             )
-        field_type = _classify_type(self.ty)
-        if field_type.container in (set, frozenset) and isinstance(
-            stored, list
+        analyzed = _unwrap_optional_type(self.analyzed_type)
+        if (
+            isinstance(analyzed, CollectionType)
+            and _READ_AS[analyzed.collection_type] in (set, frozenset)
+            and isinstance(stored, list)
         ):
             stored = _distinct_sorted(stored)
         changed = not _json_equal(stored, new_value)
@@ -3233,9 +3194,8 @@ class JSONProperty:
         # A related-object override can construct a different child from the
         # same key.
         if (
-            field_type.container is None
-            and field_type.model is not None
-            and isinstance(value, field_type.model)
+            isinstance(analyzed, RelatedType)
+            and isinstance(value, analyzed.model_type)
             and new_value is not None
             and not isinstance(new_value, dict)
             and _same_representation(
@@ -3244,7 +3204,7 @@ class JSONProperty:
         ):
             # Keep a malformed key subject to the normal read error.
             try:
-                _related_key(field_type.model, new_value)
+                _related_key(analyzed.model_type, new_value)
             except TypeError:
                 return
             obj._field_cache[self.field] = value
@@ -3639,7 +3599,7 @@ class JSONObject:
     def _from_json(
         self,
         value: Any,
-        ty: type[Any],
+        conversion: AnalyzedType,
         *,
         field: str | None = None,
     ) -> Any:
@@ -3647,99 +3607,125 @@ class JSONObject:
 
         Args:
             value: Value read from JSON payload.
-            ty: Target Python type.
+            conversion: Analyzed type metadata that guides conversion.
             field: Optional owning field name for prefetch lookup.
 
         Returns:
             Converted Python value.
+
+        Raises:
+            TypeError: If ``conversion`` is a collection type and ``value`` is
+                not iterable or is a string, bytes, or dict.
         """
         if value is None:
             return value
 
-        field_type = _classify_type(ty)
-        if field_type.value_type is not ty:
-            return self._from_json(value, field_type.value_type, field=field)
+        match conversion:
+            case OptionalType(inner_type):
+                return self._from_json(value, inner_type, field=field)
 
-        if field_type.container is not None:
-            if not _is_collection_value(value):
-                expected = (
-                    "a collection of related objects"
-                    if field_type.model is not None
-                    else "a collection"
-                )
-                raise TypeError(
-                    f"Expected {expected}, got {type(value).__name__}"
-                )
-
-            def read_item(item: Any) -> Any:
-                if field_type.model is not None:
-                    return self._create_related(
-                        item, field_type.model, field=field
+            case BaseType(base_type):
+                found = _conversion_of(base_type, _table_of(type(self)))
+                if found is not None:
+                    return found.entry.decode(
+                        _copy_json(value), found.declared
                     )
-                return self._from_json(item, field_type.item_type, field=field)
+                if (literal := _literal_of(base_type)) is not None:
+                    return _literal_member(
+                        literal, value, _table_of(type(self))
+                    )
 
-            if field_type.container in (set, frozenset):
-                return _read_collection(
-                    field_type.container, [read_item(item) for item in value]
+                # Changing the returned value in place must not change the
+                # object's JSON without recording an update.
+                return _copy_json(value)
+
+            case RelatedType(model_type):
+                return self._create_related(value, model_type, field=field)
+
+            case CollectionType(collection_type, item_type):
+                if not _is_collection_value(value):
+                    expected = (
+                        "a collection of related objects"
+                        if isinstance(item_type, RelatedType)
+                        else "a collection"
+                    )
+                    raise TypeError(
+                        f"Expected {expected}, got {type(value).__name__}"
+                    )
+
+                def read_item(item: Any) -> Any:
+                    if isinstance(item_type, RelatedType):
+                        return self._create_related(
+                            item, item_type.model_type, field=field
+                        )
+                    return self._from_json(item, item_type, field=field)
+
+                kind = _READ_AS[collection_type]
+                if kind in (set, frozenset):
+                    return _read_collection(
+                        kind, [read_item(item) for item in value]
+                    )
+                return kind(_ordered_items(value, read_item))
+
+            case _:
+                raise TypeError(
+                    f"Unsupported analyzed type {type(conversion).__name__}"
                 )
-            items = _ordered_items(value, read_item)
-            return field_type.container(items)
-        if field_type.model is not None:
-            return self._create_related(value, field_type.model, field=field)
-        found = _conversion_of(ty, _table_of(type(self)))
-        if found is not None:
-            return found.entry.decode(_copy_json(value), found.declared)
-        literal = _literal_of(ty)
-        if literal is not None:
-            return _literal_member(literal, value, _table_of(type(self)))
 
-        # Changing the returned value in place must not change the
-        # object's JSON without recording an update.
-        return _copy_json(value)
-
-    def _to_json(self, value: Any, ty: type[Any]) -> Any:
+    def _to_json(self, value: Any, conversion: AnalyzedType) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
 
         Args:
             value: Python value to serialize.
-            ty: Declared field type.
+            conversion: Analyzed type metadata that guides conversion.
 
         Returns:
             JSON-serializable representation of ``value``.
+
+        Raises:
+            TypeError: If ``conversion`` is a collection type and ``value`` is
+                not a collection.
         """
         if value is None:
             return None
-        field_type = _classify_type(ty)
-        if field_type.value_type is not ty:
-            return self._to_json(value, field_type.value_type)
-        if field_type.container is not None:
-            if not _is_collection_value(value):
-                raise TypeError(
-                    "Collection field values must be collections, "
-                    f"got {type(value).__name__}"
+        match conversion:
+            case OptionalType(inner_type):
+                return self._to_json(value, inner_type)
+
+            case RelatedType():
+                return value.pk if isinstance(value, JSONObject) else value
+
+            case CollectionType(collection_type, item_type):
+                if not _is_collection_value(value):
+                    raise TypeError(
+                        "Collection field values must be collections, "
+                        f"got {type(value).__name__}"
+                    )
+                if _READ_AS[collection_type] in (set, frozenset):
+                    return _distinct_sorted(
+                        self._to_json(arg, item_type) for arg in value
+                    )
+                if isinstance(value, AbstractSet):
+                    raise TypeError(
+                        "A set has no order to write as a sequence. Give a "
+                        "list or a tuple, or declare the field as a set"
+                    )
+                return _ordered_items(
+                    value, lambda arg: self._to_json(arg, item_type)
                 )
-            if field_type.container in (set, frozenset):
-                return _distinct_sorted(
-                    self._to_json(arg, field_type.item_type) for arg in value
-                )
-            if isinstance(value, AbstractSet):
-                raise TypeError(
-                    "A set has no order to write as a sequence. Give a "
-                    "list or a tuple, or declare the field as a set"
-                )
-            return _ordered_items(
-                value, lambda arg: self._to_json(arg, field_type.item_type)
-            )
-        if field_type.model is not None:
-            return value.pk if isinstance(value, JSONObject) else value
-        found = _conversion_of(ty, _table_of(type(self)))
-        # A subclass of the key reads as the key's type, such as a plain
-        # datetime for a subclass of datetime, which must write back.
-        if found is not None and _is_instance(value, found.key):
-            return found.entry.encode(value, found.declared)
-        if _literal_of(ty) is not None and isinstance(value, enum.Enum):
-            return value.value
-        return value
+
+            case BaseType(base_type):
+                found = _conversion_of(base_type, _table_of(type(self)))
+                # A subclass of the key reads as the key's type, such as a
+                # plain datetime for a subclass of datetime, which must write
+                # back.
+                if found is not None and _is_instance(value, found.key):
+                    return found.entry.encode(value, found.declared)
+                if _literal_of(base_type) is not None and isinstance(
+                    value, enum.Enum
+                ):
+                    return value.value
+                return value
 
     def delete(
         self, *, request_options: Mapping[str, Any] | None = None
@@ -4303,11 +4289,12 @@ class JSONObject:
                 or descriptor.json_field not in json
             ):
                 continue
-            ty = descriptor.ty
             with _converting(type(self), field):
+                conversion = descriptor.analyzed_type
                 descriptor._admit(type(self))
                 payload[descriptor.json_field] = self._to_json(
-                    self._from_json(json[descriptor.json_field], ty), ty
+                    self._from_json(json[descriptor.json_field], conversion),
+                    conversion,
                 )
         write_only = self._write_only_keys()
         payload.update(
@@ -4349,12 +4336,18 @@ class JSONObject:
         if prop is not None:
             name = prop.json_field
             if old is None and hasattr(self, "_pk_value"):
-                backing[name] = self._to_json(self._pk_value, prop.ty)
+                backing[name] = self._to_json(
+                    self._pk_value, prop.analyzed_type
+                )
             if name in backing and name in payload:
                 current = self._from_json(
-                    self._pending_updates.get(name, backing[name]), prop.ty
+                    self._pending_updates.get(name, backing[name]),
+                    prop.analyzed_type,
                 )
-                if self._from_json(payload[name], prop.ty) != current:
+                if (
+                    self._from_json(payload[name], prop.analyzed_type)
+                    != current
+                ):
                     raise ValueError(
                         "Incoming JSON primary key does not match this object"
                     )
@@ -4367,14 +4360,16 @@ class JSONObject:
             name = descriptor.json_field
             if name not in payload:
                 continue
-            if name in backing and name not in self._pending_updates:
-                field_type = _classify_type(descriptor.ty)
-                if (
-                    field_type.model is not None
-                    and field_type.container is None
-                    and _same_representation(((backing[name], payload[name]),))
-                ):
-                    continue
+            if (
+                name in backing
+                and name not in self._pending_updates
+                and isinstance(
+                    _unwrap_optional_type(descriptor.analyzed_type),
+                    RelatedType,
+                )
+                and _same_representation(((backing[name], payload[name]),))
+            ):
+                continue
             stale.append(field)
         self._json = backing | self._readable_json(payload)
         if old is None:
@@ -4570,7 +4565,7 @@ class JSONObject:
                 result[prop.json_field] = self._json[prop.json_field]
             elif hasattr(self, "_pk_value"):
                 result[prop.json_field] = self._to_json(
-                    self._pk_value, prop.ty
+                    self._pk_value, prop.analyzed_type
                 )
         self._replace_json(result, partial=False)
         if hasattr(self, "_pk_value"):
@@ -5066,8 +5061,16 @@ class JSONObject:
             descriptor, JSONProperty
         ):
             raise ValueError(f"{cls.__name__}.{field} is not a JSON field")
-        field_type = _classify_type(descriptor.ty)
-        model = field_type.model
+        analyzed = _unwrap_optional_type(descriptor.analyzed_type)
+        collection = isinstance(analyzed, CollectionType)
+        related = (
+            analyzed.item_type
+            if isinstance(analyzed, CollectionType)
+            else analyzed
+        )
+        model = (
+            related.model_type if isinstance(related, RelatedType) else None
+        )
         if model is None:
             raise ValueError(
                 f"{cls.__name__}.{field} is not a related-object field"
@@ -5084,7 +5087,7 @@ class JSONObject:
             raise PrefetchNotSupported(
                 f"{cls.__name__}.{field} needs an integer or text key"
             )
-        return descriptor, model, field_type.container is not None
+        return descriptor, model, collection
 
     @classmethod
     def _overrides_hook(cls, name: str) -> bool:
