@@ -67,6 +67,12 @@ The `url` property appends the percent-encoded primary key as one path segment.
 
 ## Field conversion
 
+Field annotations drive JSON conversion when values are read from or written to
+model instances. Scalar fields preserve normal JSON values, while a few common
+Python types are converted automatically:
+
+- `JSONObject` subclasses decode from embedded objects or primary keys.
+
 Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
 its type, so `T | None` does not change conversion. A server that sends `null`
 for a field typed `list[int]` therefore reads as `None`, and assigning `None`

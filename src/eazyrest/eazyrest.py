@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import datetime
 import inspect
 import itertools
 import json
@@ -30,6 +29,7 @@ from urllib.parse import quote
 
 import requests
 
+from ._conversion import _conversion_of
 from ._errors import (
     DoesNotExist,
     MultipleObjectsReturned,
@@ -37,7 +37,6 @@ from ._errors import (
     UsageError,
 )
 from .api import API
-from .dateparse import parse_duration
 from .write_mode import WriteMode, validate_write_mode
 
 PrefetchMap = dict[str, Mapping[Any, "JSONObject"]]
@@ -805,10 +804,9 @@ class JSONObject:
             return field_type.container(
                 self.create_related(arg, field_type.model) for arg in value
             )
-        if ty is datetime.datetime:
-            return datetime.datetime.fromtimestamp(value, datetime.UTC)
-        if ty is datetime.timedelta:
-            return parse_duration(value)
+        entry = _conversion_of(ty)
+        if entry is not None:
+            return entry.decode(value, ty)
 
         # Changing the returned value in place must not change the
         # object's JSON without recording an update.
@@ -833,10 +831,9 @@ class JSONObject:
             if field_type.container is None:
                 return value.pk if isinstance(value, JSONObject) else value
             return [self.to_json(arg, field_type.model) for arg in value]
-        if ty is datetime.datetime:
-            return value.timestamp()
-        if ty is datetime.timedelta:
-            return str(value)
+        entry = _conversion_of(ty)
+        if entry is not None and isinstance(value, ty):
+            return entry.encode(value, ty)
         return value
 
     def delete(self, *args: Any, **kwargs: Any) -> None:
