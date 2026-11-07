@@ -56,6 +56,7 @@ from eazyrest import (
     ResponseShapeError,
     UsageError,
     WriteMode,
+    encode_json,
     json_object,
 )
 from eazyrest._models import _api_registry, analyze_type
@@ -1353,7 +1354,7 @@ def test_zero_decimal_with_a_large_exponent_writes_one_digit() -> None:
     shop = Shop(json={"id": 1, "price": "0E+20000"})
 
     assert shop.price == 0
-    assert shop._to_json(shop.price, analyze_type(decimal.Decimal)) == "0"
+    assert encode_json(shop.price, decimal.Decimal) == "0"
 
 
 @pytest.mark.parametrize("value", [True, [1], {"amount": 1}])

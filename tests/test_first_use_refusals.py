@@ -18,6 +18,7 @@ from eazyrest import (
     Conversion,
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 
@@ -124,6 +125,19 @@ def test_a_union_in_a_typed_dict_is_refused_when_its_key_is_missing() -> None:
     for value in ({}, {"other": 1}):
         with pytest.raises(FieldConversionError, match=r"Holder\.value"):
             _ = model(json={"id": 1, "value": value}).value
+
+
+@pytest.mark.parametrize("structure", _STRUCTURES)
+def test_encode_json_refuses_a_union_in_a_structure_for_an_empty_list(
+    structure: type[Any],
+) -> None:
+    """An empty list of such a structure is refused, not written as ``[]``.
+
+    Args:
+        structure: Structure with a union that has a converting member.
+    """
+    with pytest.raises(TypeError, match="do not all pass through"):
+        encode_json([], list[structure])  # type: ignore[valid-type]
 
 
 _Code = NewType("_Code", str)

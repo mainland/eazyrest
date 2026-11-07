@@ -39,6 +39,7 @@ from eazyrest import (
     Conversion,
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 
@@ -189,6 +190,30 @@ def test_lookup_follows_the_mro_and_new_types() -> None:
     assert host.user == 7
     assert host.start == WHEN
     assert host.alias == ipaddress.IPv4Address("10.0.0.5")
+
+
+def test_a_subclass_reads_values_that_write_back() -> None:
+    """A field of a subclass of a key's type writes back what it reads."""
+    host = Host(json=dict(HOST_JSON))
+    host.stamp = host.stamp
+    assert host.json["stamp"] == "2026-01-02T03:04:05+00:00"
+
+    @json_object
+    class Stamps(TableBase):
+        class_url = "/stamps/"
+
+        id: int
+        stamps: list[Stamp]
+
+    stamps = Stamps(json={"id": 1, "stamps": ["2026-01-02T03:04:05Z"]})
+    stamps.stamps.append(stamps.stamps[0])
+    with requests_mock.Mocker() as mock:
+        mock.patch("https://table.example.com/stamps/1/", json={"id": 1})
+        stamps.save()
+        assert mock.last_request.json() == {
+            "stamps": ["2026-01-02T03:04:05+00:00"] * 2
+        }
+    assert encode_json(host.stamp, Stamp) == "2026-01-02T03:04:05+00:00"
 
 
 def test_subclass_entries_replace_their_bases() -> None:
@@ -665,6 +690,10 @@ def test_literals_read_and_write_their_enum_members() -> None:
     assert named.shade is Shade.DARK
     unchecked: Any = Shaded(json={"id": 1, "shade": "none", "level": True})
     assert unchecked.level is True
+    shaded.shade = Shade.DARK
+    named.shade = Shade.DARK
+    assert shaded.json["shade"] == "dark"
+    assert named.json["shade"] == "DARK"
 
 
 def test_collection_errors_name_the_item() -> None:
@@ -675,6 +704,37 @@ def test_collection_errors_name_the_item() -> None:
         _ = host.allowed
     with pytest.raises(FieldConversionError, match=r"^Host\.allowed: \[0\]: "):
         host.allowed = [WHEN]  # type: ignore[list-item]
+
+
+def test_sets_write_their_items_in_order() -> None:
+    """A set's items are written in one order, whatever order they iterate.
+
+    Numbers sort by value, strings by code point, and arrays and objects by
+    their JSON text, after ``None``, booleans, numbers, and strings.
+    """
+    assert encode_json({10, 9, 1}, set[int]) == [1, 9, 10]
+    assert encode_json(frozenset({"b", "a", "B"}), frozenset[str]) == [
+        "B",
+        "a",
+        "b",
+    ]
+    days = {datetime.date(2026, 11, 9), datetime.date(2025, 12, 1)}
+    assert encode_json(days, set[datetime.date]) == [
+        "2025-12-01",
+        "2026-11-09",
+    ]
+    assert encode_json({"a", 2, None, 1.5}, set[int | float | str | None]) == [
+        None,
+        1.5,
+        2,
+        "a",
+    ]
+    assert encode_json({(2, "a"), (10, "a")}, set[tuple[int, str]]) == [
+        [10, "a"],
+        [2, "a"],
+    ]
+    # A list keeps its own order.
+    assert encode_json([10, 9, 1], list[int]) == [10, 9, 1]
 
 
 def test_an_equal_set_is_not_a_change() -> None:

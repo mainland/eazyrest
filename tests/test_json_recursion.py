@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from eazyrest import FieldConversionError, JSONObject, json_object
+from eazyrest import FieldConversionError, JSONObject, encode_json, json_object
 
 
 @json_object
@@ -75,3 +75,13 @@ def test_a_value_inside_a_mapping_field_is_refused(
     with pytest.raises(FieldConversionError, match=r"Holder\.mapping"):
         holder.mapping = {"key": make()}
     assert holder._pending_updates == {}
+
+
+@pytest.mark.parametrize("make", VALUES.values(), ids=VALUES.keys())
+def test_encode_json_raises_value_error_for_such_a_value(
+    make: Callable[[], Any],
+) -> None:
+    """``encode_json()`` raises ``ValueError``, as ``json.dumps()`` does."""
+    with pytest.raises(ValueError, match="nests too deeply") as caught:
+        encode_json(make(), Any)
+    assert not isinstance(caught.value, RecursionError)

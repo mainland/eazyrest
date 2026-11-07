@@ -19,6 +19,7 @@ from ._errors import (
 from ._models import (
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 from ._protocols import Client, Request, Response
@@ -63,6 +64,7 @@ __all__ = [
     "Results",
     "UsageError",
     "WriteMode",
+    "encode_json",
     "follow_link_headers",
     "follow_next_links",
     "json_object",

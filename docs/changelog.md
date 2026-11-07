@@ -234,10 +234,10 @@ the hook. `cls.api` continues to return the registered API.
   list, and a mapping whose keys are not strings are such values. Assign a list
   instead of a tuple.
 - An integer of more than 4300 digits, which Python cannot write as text,
-  raises `FieldConversionError` when it is assigned. An enum or a `Literal`
-  with such a value raises `TypeError` when the class is decorated. `v1.0.0a5`
-  queued the assignment, so that every later `save()` raised
-  `requests.exceptions.InvalidJSONError`.
+  raises `FieldConversionError` when it is assigned, and `ValueError` from
+  `encode_json()`. An enum or a `Literal` with such a value raises `TypeError`
+  when the class is decorated. `v1.0.0a5` queued the assignment, so that every
+  later `save()` raised `requests.exceptions.InvalidJSONError`.
 - A field typed by a dataclass with an init-only field, of type
   `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
   the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every
