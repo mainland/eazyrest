@@ -155,3 +155,10 @@ def test_the_default_entry_given_again_is_checked() -> None:
     with pytest.raises(TypeError, match="not a JSON scalar"):
         declare(Level, entry)
     declare(Color, entry)
+
+
+def test_a_literal_of_members_is_checked_as_the_enum_is() -> None:
+    """A ``Literal`` of an enum's members follows the entry for the enum."""
+    declare(Literal[Color.RED], ENTRIES["an object"])
+    with pytest.raises(TypeError, match="not a JSON scalar"):
+        declare(Literal[Level.LOW], DEFAULT_CONVERSIONS[enum.Enum])

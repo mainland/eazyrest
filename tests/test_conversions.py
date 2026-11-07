@@ -17,7 +17,7 @@ from collections.abc import (
     Sequence,
 )
 from collections.abc import Set as AbstractSet
-from typing import Any, ClassVar, NewType, Protocol
+from typing import Any, ClassVar, Literal, NewType, Protocol
 
 import pytest
 
@@ -318,6 +318,65 @@ def test_subclasses_and_new_types_of_own_types_can_be_keys() -> None:
     assert price.amount == 125
     assert price.flag is True
     assert price.id == 1
+
+
+class Shade(enum.Enum):
+    """Enum whose members a ``Literal`` names."""
+
+    DARK = "dark"
+    LIGHT = "light"
+
+
+class NamedBase(JSONObject):
+    """Base whose table writes ``Shade`` members by name."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Shade: Conversion(
+            decode=lambda value, cls: cls[value],
+            encode=lambda value, cls: value.name,
+        )
+    }
+
+
+NamedBase.register_api(API("https://named.example.com/"))
+
+
+@json_object
+class Shaded(TableBase):
+    """Model with ``Literal`` fields of enum members."""
+
+    class_url = "/shaded/"
+
+    id: int
+    shade: Literal[Shade.DARK, "none"]
+    level: Literal[Level.LOW]
+
+
+@json_object
+class Named(NamedBase):
+    """Model whose ``Literal`` members encode by name."""
+
+    class_url = "/named/"
+
+    id: int
+    shade: Literal[Shade.DARK]
+
+
+def test_literals_read_and_write_their_enum_members() -> None:
+    """A ``Literal``'s enum member reads from, and writes, its JSON value.
+
+    The member's JSON value is its conversion's, from the model's table.
+    Another value reads as it is, and ``true`` is not the member whose
+    value is 1.
+    """
+    shaded = Shaded(json={"id": 1, "shade": "dark", "level": 1})
+    named = Named(json={"id": 1, "shade": "DARK"})
+
+    assert shaded.shade is Shade.DARK
+    assert shaded.level is Level.LOW
+    assert named.shade is Shade.DARK
+    unchecked: Any = Shaded(json={"id": 1, "shade": "none", "level": True})
+    assert unchecked.level is True
 
 
 def test_enum_members_are_not_read_across_booleans_and_numbers() -> None:

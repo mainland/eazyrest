@@ -142,6 +142,15 @@ class Pair(enum.Enum):
     ORIGIN = (0, 0)
 
 
+class Mixed(enum.Enum):
+    """Enum whose member values are all JSON scalars."""
+
+    TEXT = "a"
+    NUMBER = 1
+    REAL = 1.5
+    FLAG = True
+
+
 def test_an_enum_with_an_entry_of_its_own_may_have_any_values() -> None:
     """A conversion of the enum says how its members read."""
     own = Conversion(
@@ -152,6 +161,26 @@ def test_an_enum_with_an_entry_of_its_own_may_have_any_values() -> None:
     model = _model(Pair, {Pair: own})
 
     assert model(json={"id": 1, "value": [0, 0]}).value is Pair.ORIGIN
+
+
+@pytest.mark.parametrize(
+    "hint",
+    [
+        Mixed,
+        typing.Literal["a", 1, 1.5, True] | None,
+        typing.Literal[Mixed.TEXT, Mixed.NUMBER],
+    ],
+    ids=["enum", "literal", "literal_of_members"],
+)
+def test_json_scalar_values_are_admitted_in_a_literal_or_an_enum(
+    hint: Any,
+) -> None:
+    """A string, an integer, a float, and a ``bool`` decorate.
+
+    Args:
+        hint: Annotation of the field.
+    """
+    assert _model(hint) is not None
 
 
 def test_the_bare_typing_alias_is_refused_as_the_class_is() -> None:

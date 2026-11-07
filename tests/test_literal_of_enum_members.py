@@ -13,7 +13,7 @@ from typing import Any, Literal
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, Conversion, JSONObject, json_object
 
 
 class Status(str, enum.Enum):  # noqa: UP042
@@ -99,3 +99,37 @@ def test_a_literal_writes_the_json_of_an_enum_member() -> None:
         doc.level_literal = Level.HIGH
         doc.save()
         assert patch.last_request.json() == {"level_literal": 2}
+
+
+class Tone(enum.Enum):
+    """An enum whose conversion writes names and cannot read them."""
+
+    LOW = 1
+    HIGH = 2
+
+
+def _unreadable(value: Any, cls: type[Any]) -> Any:
+    """Refuse every value."""
+    raise ValueError("unreadable")
+
+
+@json_object
+class Toned(JSONObject):
+    """A model whose enum converts by name in one direction."""
+
+    conversions = {  # noqa: RUF012
+        Tone: Conversion(
+            decode=_unreadable, encode=lambda value, cls: value.name.lower()
+        )
+    }
+    class_url = "/toned/"
+    id: int
+    tone: Literal[Tone.LOW, Tone.HIGH]
+
+
+def test_a_literal_matches_the_json_a_conversion_writes_for_a_member() -> None:
+    """A member is read from the value that its conversion encodes."""
+    assert Toned(json={"id": 1, "tone": "low"}).tone is Tone.LOW
+    assert Toned(json={"id": 1, "tone": "high"}).tone is Tone.HIGH
+    other: Any = Toned(json={"id": 1, "tone": "other"}).tone
+    assert other == "other"

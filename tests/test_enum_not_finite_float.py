@@ -86,16 +86,6 @@ def test_finite_floats_are_admitted(annotation: Any) -> None:
     )
 
 
-def test_a_tuple_valued_enum_is_refused() -> None:
-    """A JSON array cannot stand for a Python tuple member value."""
-
-    class Pair(enum.Enum):
-        ONE = (1, 2)
-
-    with pytest.raises(TypeError, match=r"Gauge.reading.*not a JSON scalar"):
-        declare(Pair)
-
-
 def test_an_enum_integer_must_have_a_json_spelling() -> None:
     """The decimal digit limit of the interpreter applies to members."""
     limit = sys.get_int_max_str_digits()
