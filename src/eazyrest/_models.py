@@ -15,6 +15,7 @@ import inspect
 import itertools
 import json
 import math
+import operator
 import re
 import struct
 import sys
@@ -26,6 +27,7 @@ from collections import deque
 from collections.abc import (
     Callable,
     Collection,
+    Container,
     Generator,
     Iterable,
     Iterator,
@@ -41,12 +43,14 @@ from functools import cached_property
 from threading import local
 from types import MappingProxyType
 from typing import (
+    Annotated,
     Any,
     ClassVar,
     Literal,
     NoReturn,
     Self,
     SupportsIndex,
+    TypeAlias,
     TypeVar,
     Union,
     cast,
@@ -56,7 +60,11 @@ from urllib.parse import quote
 
 import requests
 
-from ._aliases import _expand_aliases, _UnresolvedAliasError
+from ._aliases import (
+    _expand_aliases,
+    _resolve_in_module,
+    _UnresolvedAliasError,
+)
 from ._conversion import (
     DEFAULT_CONVERSIONS,
     Conversion,
@@ -66,6 +74,7 @@ from ._conversion import (
     _final_supertype,
     _Found,
     _is_instance,
+    _is_typed_dict,
     _keeps_members,
     _names_member_value,
     _supertype,
@@ -107,6 +116,17 @@ from .write_mode import WriteMode, validate_write_mode
 
 if sys.version_info >= (3, 14):
     from annotationlib import Format
+
+# typing_extensions recognizes its own TypedDicts as well as typing's, and
+# reads the qualifiers of their keys on every supported Python. The package
+# does not require it, so it is optional here.
+_typing_extensions: types.ModuleType | None
+try:
+    import typing_extensions as _typing_extensions_module
+except ImportError:  # pragma: no cover
+    _typing_extensions = None
+else:
+    _typing_extensions = _typing_extensions_module
 
 
 _api_registry: dict[type[JSONObject], API] = {}
@@ -1270,29 +1290,28 @@ def _normalize_prefetch(
     return tuple(names)
 
 
-@dataclass(frozen=True)
-class _FieldType:
-    """A field's non-null annotation, related model and read container."""
-
-    value_type: Any
-    model: type[JSONObject] | None = None
-    container: type[Any] | None = None
-    item_type: Any = None
+_MAPPING_TYPES = (dict, Mapping, MutableMapping)
+"""Mapping types whose values eazyrest converts, which read as a ``dict``."""
 
 
-_READ_AS = {
-    list: list,
-    tuple: tuple,
-    Sequence: tuple,
-    Iterable: tuple,
-    Collection: tuple,
-    MutableSequence: list,
-    deque: deque,
-    AbstractSet: frozenset,
-    MutableSet: set,
-    set: set,
-    frozenset: frozenset,
-}
+_READ_AS: Mapping[Any, type[Any]] = MappingProxyType(
+    {
+        list: list,
+        tuple: tuple,
+        set: set,
+        frozenset: frozenset,
+        deque: deque,
+        Iterable: tuple,
+        Collection: tuple,
+        Sequence: tuple,
+        MutableSequence: list,
+        AbstractSet: frozenset,
+        MutableSet: set,
+    }
+)
+"""Each collection type whose items eazyrest converts, and the type that a
+value of it reads as. An abstract type reads as an immutable one where it
+can."""
 
 
 def _is_collection_value(value: object) -> typing.TypeGuard[Iterable[Any]]:
@@ -1300,6 +1319,183 @@ def _is_collection_value(value: object) -> typing.TypeGuard[Iterable[Any]]:
     return isinstance(value, Iterable) and not isinstance(
         value, (str, bytes, bytearray, memoryview, Mapping)
     )
+
+
+@dataclass(frozen=True)
+class BaseType:
+    """Leaf type metadata for a non-related Python type."""
+
+    base_type: type[Any]
+
+
+@dataclass(frozen=True)
+class RelatedType:
+    """Leaf type metadata for a related ``JSONObject`` type."""
+
+    model_type: type[JSONObject]
+
+
+@dataclass(frozen=True)
+class OptionalType:
+    """Wrapper type metadata for optional values."""
+
+    inner_type: AnalyzedType
+
+
+@dataclass(frozen=True)
+class CollectionType:
+    """Wrapper type metadata for homogeneous collections."""
+
+    collection_type: type[Any]
+    item_type: AnalyzedType
+
+
+@dataclass(frozen=True)
+class TypedDictType:
+    """Type metadata for a ``TypedDict``, whose keys convert by annotation.
+
+    Each declared key converts by its annotation, and an undeclared key is
+    kept as JSON. A missing key is not an error. The keys are analyzed when
+    they are first needed, so a ``TypedDict`` can refer to itself.
+    """
+
+    typed_dict: type[Any]
+
+    @cached_property
+    def keys(self) -> Mapping[str, AnalyzedType]:
+        """Return the analyzed type of each declared key.
+
+        Raises:
+            TypeError: If a key's annotation cannot be resolved or converted,
+                or holds a model.
+        """
+        return _typed_dict_keys(self.typed_dict)
+
+
+@dataclass(frozen=True)
+class MappingType:
+    """Type metadata for a JSON object whose values all have one type.
+
+    ``dict[str, T]`` and ``Mapping[str, T]`` read and write a JSON object
+    whose values convert as ``T``.
+    """
+
+    value_type: AnalyzedType
+
+
+@dataclass(frozen=True)
+class FixedTupleType:
+    """Type metadata for a fixed-length tuple, such as ``tuple[int, str]``.
+
+    Its JSON form is an array of exactly that length, whose items convert
+    by position.
+    """
+
+    item_types: tuple[AnalyzedType, ...]
+
+
+@dataclass(frozen=True)
+class NewTypeType:
+    """Type metadata for a ``NewType`` of a type that eazyrest structures.
+
+    The ``NewType``, or else its supertype, may have a conversion, which
+    replaces the supertype's structure, such as a ``tuple``'s. Without one, it
+    converts as ``inner``. A ``NewType`` of a leaf type is a ``BaseType``, and
+    one whose supertype holds a model analyzes as its supertype, so that its
+    related objects read as any other field's do.
+    """
+
+    new_type: Any
+    inner: AnalyzedType
+
+
+@dataclass(frozen=True)
+class NamedTupleType:
+    """Type metadata for a ``NamedTuple``, whose JSON form is an array.
+
+    The array's items convert by position, as the fields' annotations say.
+    The fields are analyzed when they are first needed.
+    """
+
+    named_tuple: type[Any]
+
+    @cached_property
+    def fields(self) -> tuple[tuple[str, AnalyzedType], ...]:
+        """Return each field's name and analyzed type, in order.
+
+        Raises:
+            TypeError: If an annotation cannot be resolved or converted, or
+                holds a model.
+        """
+        hints = _hints_of(self.named_tuple)
+        return tuple(
+            (name, _structure_member(hints[name], self.named_tuple, name))
+            for name in self.named_tuple._fields
+        )
+
+
+@dataclass(frozen=True)
+class DataclassType:
+    """Type metadata for a standard library dataclass.
+
+    Its JSON form is an object whose keys are the fields that ``__init__``
+    takes, each converting by its annotation. The fields are analyzed when
+    they are first needed.
+    """
+
+    dataclass_type: type[Any]
+
+    @cached_property
+    def fields(self) -> tuple[tuple[str, AnalyzedType, bool], ...]:
+        """Return each field's name, analyzed type, and whether it is required.
+
+        Raises:
+            TypeError: If an annotation cannot be resolved or converted, or
+                holds a model.
+        """
+        cls = self.dataclass_type
+
+        names = {field.name for field in dataclasses.fields(cls)}
+
+        return tuple(
+            (
+                field.name,
+                _structure_member(
+                    _member_hint(cls, field.name, names), cls, field.name
+                ),
+                field.default is dataclasses.MISSING
+                and field.default_factory is dataclasses.MISSING,
+            )
+            for field in dataclasses.fields(self.dataclass_type)
+            if field.init
+        )
+
+
+@dataclass(frozen=True)
+class UnionType:
+    """Type metadata for a union whose members are leaf types.
+
+    It converts only if every member passes through unchanged, which a
+    class's conversion table decides, since a JSON value does not say which
+    member it is.
+    """
+
+    members: tuple[BaseType, ...]
+
+
+AnalyzedType: TypeAlias = (
+    BaseType
+    | RelatedType
+    | OptionalType
+    | CollectionType
+    | MappingType
+    | TypedDictType
+    | NewTypeType
+    | FixedTupleType
+    | NamedTupleType
+    | DataclassType
+    | UnionType
+)
 
 
 def _json_equal(left: Any, right: Any) -> bool:
@@ -1487,51 +1683,871 @@ def _without_metadata(ty: Any) -> Any:
     return typing.get_type_hints(holder, include_extras=False)["value"]
 
 
-def _classify_type(ty: Any) -> _FieldType:
-    """Recognize optional fields, related objects and related collections."""
-    origin = typing.get_origin(ty)
-    args = typing.get_args(ty)
-    if origin in (Union, types.UnionType) and len(args) == 2:
-        if args[0] is type(None):
-            return _classify_type(args[1])
-        if args[1] is type(None):
-            return _classify_type(args[0])
-    if lenient_issubclass(ty, JSONObject):
-        return _FieldType(ty, ty)
+def analyze_type(ty: type[Any]) -> AnalyzedType:
+    """Analyze a declared field type into recursive type metadata.
+
+    A named type alias, such as one that the ``type`` statement creates,
+    analyzes as the type it stands for, and so does a bare alias from
+    ``typing``, such as ``typing.List``, which analyzes as ``list``. A
+    ``TypedDict`` and a mapping with string keys, such as ``dict[str, T]``,
+    analyze as structure whose keys or values eazyrest converts.
+
+    Args:
+        ty: Declared field type.
+
+    Returns:
+        Structured type metadata for ``ty``.
+
+    Raises:
+        TypeError: If ``ty`` holds a named type alias that refers to itself, or
+            whose type parameters cannot be substituted. Also raised for a
+            mapping whose keys are not strings, whose JSON form would read them
+            as strings, for a model inside a mapping, for a union that holds a
+            ``TypedDict``, and for a ``TypedDict`` that is parameterized. A
+            closed ``TypedDict`` raises when its keys are first analyzed, since
+            a conversion may replace it.
+        NameError: If ``ty`` holds a named type alias whose value names a class
+            that is not defined yet. Evaluating the value raises whatever the
+            name raises, so an attribute of a module that does not have it yet
+            raises an ``AttributeError``, and that is raised as it is.
+    """
+    ty = _expand_aliases(ty)
+    if cast(Any, ty) is None:
+        # typing spells None as its type in a type argument, as in List[None],
+        # and the builtin generics keep it as None.
+        ty = type(None)
+    ty_origin = typing.get_origin(ty)
+    ty_args = typing.get_args(ty)
+    if ty_origin is not None and not ty_args and not hasattr(ty, "__args__"):
+        # A bare alias from typing, such as typing.List, which stands for its
+        # origin, here list. A subscripted one has __args__, even tuple[()].
+        ty = ty_origin
+        ty_origin = None
+
+    if ty_origin is Annotated:
+        return analyze_type(ty_args[0])
+
+    if ty_origin in (Union, types.UnionType):
+        non_none_args = tuple(arg for arg in ty_args if arg is not type(None))
+        if len(non_none_args) == 1 and len(non_none_args) != len(ty_args):
+            return OptionalType(analyze_type(non_none_args[0]))
+        if any(_names_typed_dict(arg) for arg in non_none_args):
+            raise TypeError(
+                f"{ty!r} is a union that holds a TypedDict, which eazyrest "
+                "cannot convert, because a JSON object does not say which "
+                "member it is. Annotate the field as Any to keep its JSON."
+            )
+        union = _union_type(ty, non_none_args)
+        if len(non_none_args) != len(ty_args):
+            return OptionalType(union)
+        return union
+
     if (supertype := _supertype(ty)) is not None:
-        # A NewType of a relation or a collection is the supertype for the
-        # field. One of a scalar converts by its own lookup.
-        inner = _classify_type(_without_metadata(supertype))
-        if inner.model is not None or inner.container is not None:
-            return inner
-        if inner.value_type is not supertype:
-            return inner
-    if origin is tuple:
-        if len(args) != 2 or args[1] is not Ellipsis:
-            return _FieldType(ty)
-    elif origin not in _READ_AS or len(args) != 1:
-        return _FieldType(ty)
-    item = args[0]
-    model = item if lenient_issubclass(item, JSONObject) else None
-    if origin in (Collection, Iterable) and model is not None:
-        return _FieldType(ty)
-    return _FieldType(ty, model, _READ_AS[origin], item)
+        # A NewType of a scalar converts by its own lookup. One of a type that
+        # eazyrest structures may have an entry that replaces it.
+        inner = analyze_type(_without_metadata(supertype))
+        if isinstance(inner, BaseType):
+            return BaseType(ty)
+        if _class_key(inner) is not None or not _holds_model(inner):
+            return NewTypeType(ty, inner)
+        return inner
+
+    if lenient_issubclass(ty, JSONObject):
+        assert issubclass(ty, JSONObject)
+        return RelatedType(ty)
+
+    if ty is tuple:
+        # A bare tuple is a tuple of any length, of items read as they are.
+        return CollectionType(tuple, BaseType(cast(type[Any], Any)))
+    if ty_origin is tuple and len(ty_args) == 2 and ty_args[1] is Ellipsis:
+        # tuple[T, ...] is a homogeneous tuple of any length.
+        ty_args = ty_args[:1]
+    elif ty_origin is tuple:
+        item_types = tuple(analyze_type(arg) for arg in ty_args)
+        for item_type in item_types:
+            _check_no_models(item_type, ty)
+        return FixedTupleType(item_types)
+
+    if ty_origin in _READ_AS and len(ty_args) == 1:
+        item_type = analyze_type(ty_args[0])
+        if ty_origin in (Collection, Iterable) and lenient_issubclass(
+            ty_args[0], JSONObject
+        ):
+            return BaseType(ty)
+        return CollectionType(
+            collection_type=cast(type[Any], ty_origin), item_type=item_type
+        )
+
+    if (
+        ty_origin in _MAPPING_TYPES
+        and len(ty_args) == 2
+        and ty_args[0] in (str, Any)
+    ):
+        value_type = analyze_type(ty_args[1])
+        _check_no_models(value_type, ty)
+        return MappingType(value_type)
+
+    if _is_typed_dict(ty_origin):
+        raise TypeError(
+            f"{ty!r} is a parameterized generic TypedDict, which eazyrest "
+            "cannot convert. Annotate the TypedDict that it stands for."
+        )
+    if _is_typed_dict(ty):
+        return TypedDictType(ty)
+
+    _check_json_form(ty, ty_origin)
+    if _is_named_tuple(ty):
+        return NamedTupleType(ty)
+    if _is_dataclass(ty):
+        _check_no_init_only(ty)
+        return DataclassType(ty)
+    return BaseType(ty)
 
 
-def _unhashable_item(ty: Any) -> str | None:
-    """Name the first type whose decoded value cannot be hashed."""
-    field_type = _classify_type(ty)
-    kind = field_type.container
-    if kind in (frozenset, tuple):
-        return _unhashable_item(field_type.item_type)
-    item = (
-        kind
-        or typing.get_origin(field_type.value_type)
-        or field_type.value_type
+def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
+    """Refuse a model inside a ``TypedDict``, a mapping, a tuple, or the like.
+
+    Reading a related object inside such a value would need its own rules,
+    for its API, for reloads, and for prefetch, which a later release may
+    add.
+
+    Args:
+        analyzed: Analyzed type of a key or value of ``container``.
+        container: The ``TypedDict``, mapping, tuple, ``NamedTuple``, or
+            dataclass, for the message.
+
+    Raises:
+        TypeError: If ``analyzed`` holds a related model.
+    """
+    match analyzed:
+        case RelatedType(model_type):
+            name = getattr(container, "__name__", repr(container))
+            raise TypeError(
+                f"{name} holds the model {model_type.__name__}, which "
+                "eazyrest does not convert inside a TypedDict, a mapping, a "
+                "fixed-length tuple, a NamedTuple, or a dataclass. Annotate "
+                "the model's primary key type instead."
+            )
+        case OptionalType(inner) | NewTypeType(_, inner):
+            _check_no_models(inner, container)
+        case CollectionType(_, item_type):
+            _check_no_models(item_type, container)
+        case MappingType(value_type):
+            _check_no_models(value_type, container)
+        case FixedTupleType(item_types):
+            for item_type in item_types:
+                _check_no_models(item_type, container)
+
+
+def _check_json_form(ty: Any, ty_origin: Any) -> None:
+    """Refuse a type whose JSON form eazyrest cannot read as the type.
+
+    A mapping with keys other than strings has string keys in JSON, and a
+    parameterized generic ``NamedTuple`` or dataclass would need its type
+    arguments substituted, which a later release may do. Any other
+    parameterized type that eazyrest does not convert would pass its items
+    through unconverted.
+
+    Args:
+        ty: Declared type, which eazyrest would otherwise pass through.
+        ty_origin: ``typing.get_origin(ty)``.
+
+    Raises:
+        TypeError: If ``ty`` is such a type.
+    """
+    if ty_origin in _MAPPING_TYPES:
+        raise TypeError(
+            f"{ty!r} is a mapping whose keys are not strings, whose JSON form "
+            "eazyrest would read as another type. Annotate its JSON form, "
+            "such as dict[str, Any]."
+        )
+    if _is_dataclass(ty_origin) or _is_named_tuple(ty_origin):
+        raise TypeError(
+            f"{ty!r} is a parameterized generic class, which eazyrest cannot "
+            "convert. Annotate the class itself."
+        )
+    if ty_origin is not None and ty_origin is not Literal:
+        raise TypeError(
+            f"{ty!r} is a parameterized type that eazyrest does not convert, "
+            "whose items would pass through unconverted. Annotate a type that "
+            "it converts, such as list[T] or dict[str, T]."
+        )
+
+
+def _union_type(ty: Any, members: tuple[Any, ...]) -> UnionType:
+    """Analyze a union of the types that a JSON value could be.
+
+    Args:
+        ty: The union, for the message.
+        members: Its members other than ``None``.
+
+    Returns:
+        The union's type metadata.
+
+    Raises:
+        TypeError: If a member is not a leaf type, such as a collection or a
+            model, which a union cannot convert.
+    """
+    analyzed = tuple(analyze_type(member) for member in members)
+    leaves = tuple(
+        member for member in analyzed if isinstance(member, BaseType)
     )
-    if isinstance(item, type) and cast(object, item.__hash__) is None:
-        return item.__name__
+    if len(leaves) != len(analyzed):
+        raise TypeError(_union_message(ty))
+    return UnionType(leaves)
+
+
+def _union_message(ty: Any) -> str:
+    """Return the message for a union that eazyrest cannot convert.
+
+    Args:
+        ty: The union.
+
+    Returns:
+        The message.
+    """
+    return (
+        f"{ty!r} is a union whose members do not all pass through "
+        "unchanged, which eazyrest cannot convert, because a JSON value does "
+        "not say which member it is. Annotate the field as Any to keep "
+        "its JSON."
+    )
+
+
+def _check_union(union: UnionType, table: Mapping[Any, Conversion]) -> None:
+    """Check that every member of a union passes through unchanged.
+
+    Args:
+        union: The union's type metadata.
+        table: Conversion table of the model whose field it is.
+
+    Raises:
+        TypeError: If a member has a conversion, or is a ``Literal`` with an
+            enum member, which reads as the member rather than its value.
+    """
+    for member in union.members:
+        ty = member.base_type
+        literal = _literal_of(ty)
+        if _conversion_of(ty, table) is not None or (
+            literal is not None
+            and any(
+                isinstance(arg, enum.Enum) for arg in typing.get_args(literal)
+            )
+        ):
+            raise TypeError(
+                _union_message(
+                    functools.reduce(
+                        operator.or_,
+                        (member.base_type for member in union.members),
+                    )
+                )
+            )
+
+
+def _check_field_unions(
+    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+) -> None:
+    """Check each union in a field's own type, as reading the field would.
+
+    The walk goes through optionals, unions, collections, mappings,
+    fixed-length tuples, and ``NewType``. It does not enter a structure or a
+    model, whose members are checked when the field is first used.
+
+    Args:
+        analyzed: Analyzed type of a field.
+        table: Conversion table of the model that declares the field.
+
+    Raises:
+        TypeError: If a union has a member that converts.
+    """
+    match analyzed:
+        case UnionType():
+            _check_union(analyzed, table)
+        case OptionalType(inner):
+            _check_field_unions(inner, table)
+        case CollectionType(_, item):
+            _check_field_unions(item, table)
+        case MappingType(value):
+            _check_field_unions(value, table)
+        case FixedTupleType(items):
+            for item in items:
+                _check_field_unions(item, table)
+        case NewTypeType(_, inner):
+            _check_field_unions(inner, table)
+
+
+def _is_dataclass(ty: Any) -> bool:
+    """Return whether a type is a dataclass, rather than an instance of one.
+
+    Args:
+        ty: Type to test.
+
+    Returns:
+        Whether ``ty`` is a dataclass.
+    """
+    return isinstance(ty, type) and dataclasses.is_dataclass(ty)
+
+
+def _check_no_init_only(ty: type[Any]) -> None:
+    """Refuse a dataclass with an init-only field.
+
+    An init-only field, of type ``dataclasses.InitVar``, is a parameter of
+    ``__init__`` that the dataclass does not keep, so a read cannot give it the
+    key's value and a write cannot find the value to write.
+
+    Args:
+        ty: Dataclass.
+
+    Raises:
+        TypeError: If ``ty`` has an init-only field, own or inherited.
+    """
+    for name, field in ty.__dataclass_fields__.items():
+        if field._field_type is dataclasses._FIELD_INITVAR:  # type: ignore[attr-defined]
+            raise TypeError(
+                f"{ty.__name__} has the init-only field {name}, which a "
+                "dataclass does not keep, so eazyrest cannot read or write "
+                "it. Make it a field."
+            )
+
+
+def _is_named_tuple(ty: Any) -> bool:
+    """Return whether a type is a ``NamedTuple`` class.
+
+    Args:
+        ty: Type to test.
+
+    Returns:
+        Whether ``ty`` is a tuple class with named fields.
+    """
+    return (
+        isinstance(ty, type)
+        and issubclass(ty, tuple)
+        and hasattr(ty, "_fields")
+    )
+
+
+def _check_named_tuple_annotated(ty: type[Any]) -> None:
+    """Refuse a tuple class whose fields have no annotations.
+
+    A ``NamedTuple`` annotates each field, which says how the field converts.
+    ``collections.namedtuple()`` makes a class without annotations, so nothing
+    says how its fields read or write.
+
+    Args:
+        ty: Tuple class with named fields.
+
+    Raises:
+        TypeError: If a field has no annotation on the class or a base.
+    """
+    missing = [
+        name
+        for name in ty._fields
+        if not any(name in _annotations(base) for base in ty.__mro__)
+    ]
+    if missing:
+        raise TypeError(
+            f"{ty.__name__} has the fields {', '.join(missing)} without "
+            "annotations, so eazyrest cannot tell how they convert. Declare "
+            f"{ty.__name__} with typing.NamedTuple, which annotates each "
+            "field."
+        )
+
+
+def _structure_member(hint: Any, container: Any, name: str) -> AnalyzedType:
+    """Analyze the annotation of a field of a ``NamedTuple`` or dataclass.
+
+    Args:
+        hint: The field's annotation.
+        container: The class, for messages.
+        name: The field's name, for messages.
+
+    Returns:
+        The field's type metadata.
+
+    Raises:
+        TypeError: If the annotation cannot be converted, or holds a model.
+    """
+    del name
+    analyzed = analyze_type(hint)
+    _check_no_models(analyzed, container)
+    return analyzed
+
+
+def _hints_of(cls: type[Any]) -> dict[str, Any]:
+    """Resolve the annotations of a class whose fields eazyrest converts.
+
+    Args:
+        cls: ``TypedDict`` or ``NamedTuple``.
+
+    Returns:
+        Each annotation, resolved, with its ``Annotated`` metadata.
+
+    Raises:
+        TypeError: If an annotation cannot be resolved.
+    """
+    # A subclass of a NamedTuple annotates no field, and inherits them.
+    names = tuple(getattr(cls, "_fields", None) or _annotations(cls))
+    return {name: _member_hint(cls, name, names) for name in names}
+
+
+def _member_hint(
+    cls: type[Any], name: str, hidden: Container[str] = ()
+) -> Any:
+    """Resolve the annotation of one member of a structure.
+
+    Every member of a ``TypedDict``, ``NamedTuple``, or dataclass resolves
+    here, by ``_resolve_annotation()``, so that a structure declared inside a
+    function can name itself, whatever its form.
+
+    Args:
+        cls: ``TypedDict``, ``NamedTuple``, or dataclass.
+        name: Name of one of its members.
+        hidden: Names of the class's attributes that must not resolve, as for
+            ``_resolve_annotation()``.
+
+    Returns:
+        The annotation, resolved, with its ``Annotated`` metadata.
+
+    Raises:
+        TypeError: If the annotation cannot be resolved.
+    """
+    try:
+        return _resolve_annotation(_annotation_owner(cls, name), name, hidden)
+    except Exception as err:
+        raise TypeError(
+            f"The annotations of {cls.__name__} cannot be resolved: {err}"
+        ) from err
+
+
+def _annotation_owner(cls: type[Any], name: str) -> type[Any]:
+    """Return the class in a class's MRO that annotates a name.
+
+    Args:
+        cls: Class whose annotation is wanted.
+        name: Name that a class in its MRO annotates.
+
+    Returns:
+        The first class in ``cls``'s MRO that annotates ``name`` itself.
+    """
+    return next(base for base in cls.__mro__ if name in _annotations(base))
+
+
+def _resolve_annotation(
+    owner: type[Any], name: str, hidden: Container[str] = ()
+) -> Any:
+    """Resolve one annotation of a class, with its ``Annotated`` metadata.
+
+    Only this annotation is evaluated. Another one, such as a ``ClassVar`` or
+    an excluded field, may name a type that exists only for type checkers, and
+    it must not make this one unresolvable.
+
+    A name resolves to the owner itself if it is the owner's own name, so that
+    a class can name itself whatever its module binds the name to. Otherwise it
+    resolves in the owner's module, and only then in the owner's namespace
+    without ``hidden``, which lets a class defined inside a function name
+    others from that function. This is the order of ``get_type_hints()`` on a
+    class, so an attribute of the class that is not a field, such as a method
+    named ``date``, does not shadow the module's ``date`` in a string
+    annotation.
+
+    Args:
+        owner: Class that declares the annotation.
+        name: Name that it annotates.
+        hidden: Names of the owner's attributes that must not resolve, such as
+            the descriptors or defaults of its fields, which could hide the
+            types that annotations name.
+
+    Returns:
+        The annotation, resolved.
+
+    Raises:
+        Exception: If the annotation names something undefined, whatever
+            resolving it raises.
+    """
+    module = sys.modules.get(owner.__module__)
+    module_names = vars(module) if module is not None else {}
+    localns = {
+        key: value
+        for key, value in vars(owner).items()
+        if key not in hidden and key not in module_names
+    }
+    localns[owner.__name__] = owner
+    return _resolve_in_module(
+        _annotations(owner)[name], owner.__module__, owner.__name__, localns
+    )
+
+
+def _names_typed_dict(ty: Any) -> bool:
+    """Return whether a union member is a ``TypedDict``.
+
+    Args:
+        ty: Member of a union, which may be a named type alias or
+            ``Annotated``.
+
+    Returns:
+        Whether ``ty`` is a ``TypedDict``, or a parameterized one.
+    """
+    ty = _expand_aliases(ty)
+    if typing.get_origin(ty) is Annotated:
+        ty = typing.get_args(ty)[0]
+    cls = typing.get_origin(ty) or ty
+    return _is_typed_dict(cls)
+
+
+_NO_EXTRA_ITEMS: tuple[Any, ...] = (
+    None,
+    getattr(typing, "NoExtraItems", None),
+    getattr(_typing_extensions, "NoExtraItems", None),
+)
+"""Values of ``__extra_items__`` for a ``TypedDict`` without extra items."""
+
+
+def _has_extra_items_rule(ty: type[Any]) -> bool:
+    """Return whether a ``TypedDict`` is closed or has extra items.
+
+    PEP 728 inherits both from a superclass, but the class attributes
+    ``__closed__`` and ``__extra_items__`` reflect only what the class itself
+    passed. So a subclass of a closed ``TypedDict`` is closed, though its own
+    attributes say it is not.
+
+    Args:
+        ty: ``TypedDict`` class.
+
+    Returns:
+        Whether ``ty`` or a ``TypedDict`` that it inherits from is closed or
+        has extra items.
+    """
+    if getattr(ty, "__closed__", None) or not any(
+        getattr(ty, "__extra_items__", None) is marker
+        for marker in _NO_EXTRA_ITEMS
+    ):
+        return True
+    for base in getattr(ty, "__orig_bases__", ()):
+        base = typing.get_origin(base) or base
+        if _is_typed_dict(base) and _has_extra_items_rule(base):
+            return True
+    return False
+
+
+def _key_qualifiers() -> frozenset[Any]:
+    """Return the qualifiers that a ``TypedDict`` key's annotation may have.
+
+    Returns:
+        ``Required``, ``NotRequired``, and ``ReadOnly``, from ``typing`` and
+        ``typing_extensions``, as far as each has them.
+    """
+    modules = [typing]
+    if _typing_extensions is not None:
+        modules.append(_typing_extensions)
+    return frozenset(
+        getattr(module, name)
+        for module in modules
+        for name in ("Required", "NotRequired", "ReadOnly")
+        if hasattr(module, name)
+    )
+
+
+_KEY_QUALIFIERS = _key_qualifiers()
+
+
+def _without_key_qualifiers(hint: Any) -> Any:
+    """Remove a ``TypedDict`` key's qualifiers, inside ``Annotated`` too.
+
+    PEP 655 allows ``Annotated[NotRequired[T], ...]`` as well as
+    ``NotRequired[Annotated[T, ...]]``, and both mean the same key.
+
+    Args:
+        hint: The key's annotation.
+
+    Returns:
+        ``hint`` without ``Required``, ``NotRequired``, and ``ReadOnly``, with
+        the metadata of any ``Annotated`` kept.
+    """
+    origin = typing.get_origin(hint)
+    if origin in _KEY_QUALIFIERS:
+        return _without_key_qualifiers(typing.get_args(hint)[0])
+    if origin is Annotated:
+        inner, *metadata = typing.get_args(hint)
+        stripped = _without_key_qualifiers(inner)
+        if stripped is not inner:
+            return Annotated[(stripped, *metadata)]
+    return hint
+
+
+def _typed_dict_keys(ty: type[Any]) -> dict[str, AnalyzedType]:
+    """Analyze the declared keys of a ``TypedDict``.
+
+    ``Required``, ``NotRequired``, and ``ReadOnly`` say whether a key may be
+    missing or changed, which conversion does not check, so they are removed.
+
+    Args:
+        ty: ``TypedDict`` class.
+
+    Returns:
+        The analyzed type of each declared key.
+
+    Raises:
+        TypeError: If ``ty`` is closed or has extra items (PEP 728), also by
+            inheritance, or if an annotation cannot be resolved or converted,
+            or holds a model.
+    """
+    if _has_extra_items_rule(ty):
+        raise TypeError(
+            f"{ty.__name__} is closed or declares extra items, which eazyrest "
+            "does not convert yet. Remove closed= and extra_items=, or give "
+            "it a Conversion."
+        )
+    keys: dict[str, AnalyzedType] = {}
+    for key, hint in _hints_of(ty).items():
+        analyzed = analyze_type(_without_key_qualifiers(hint))
+        _check_no_models(analyzed, ty)
+        keys[key] = analyzed
+    return keys
+
+
+def _unwrap_optional_type(analyzed_type: AnalyzedType) -> AnalyzedType:
+    """Remove any optional wrappers from analyzed type metadata.
+
+    Args:
+        analyzed_type: Analyzed type metadata, which may be optional.
+
+    Returns:
+        The type metadata inside all ``OptionalType`` wrappers.
+    """
+    while isinstance(analyzed_type, OptionalType):
+        analyzed_type = analyzed_type.inner_type
+
+    return analyzed_type
+
+
+def _inside_wrappers(analyzed: AnalyzedType) -> AnalyzedType:
+    """Return a type without its optional and ``NewType`` wrappers.
+
+    Args:
+        analyzed: Analyzed type metadata.
+
+    Returns:
+        The type inside any ``OptionalType`` and ``NewTypeType`` wrappers.
+    """
+    analyzed = _unwrap_optional_type(analyzed)
+    while isinstance(analyzed, NewTypeType):
+        analyzed = _unwrap_optional_type(analyzed.inner)
+    return analyzed
+
+
+def _holds_model(analyzed: AnalyzedType) -> bool:
+    """Return whether an analyzed type reads related objects.
+
+    Args:
+        analyzed: Analyzed type.
+
+    Returns:
+        Whether ``analyzed`` is a related model, or an optional or a collection
+        of one, at any depth of collections.
+    """
+    inside = _inside_wrappers(analyzed)
+    if isinstance(inside, RelatedType):
+        return True
+    return isinstance(inside, CollectionType) and _holds_model(
+        inside.item_type
+    )
+
+
+def _class_key(analyzed: AnalyzedType) -> Any:
+    """Return the class whose conversion would replace a type's structure.
+
+    Args:
+        analyzed: Analyzed type.
+
+    Returns:
+        The dataclass, ``NamedTuple``, or ``TypedDict``, or the ``NewType`` of
+        one, which a conversion table entry may convert instead. ``None`` for
+        any other type.
+    """
+    match analyzed:
+        case DataclassType(key) | NamedTupleType(key) | TypedDictType(key):
+            return key
+        case NewTypeType(key, _):
+            return key
     return None
+
+
+def _class_entry(
+    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+) -> _Found | None:
+    """Return the table entry that converts a class instead of its structure.
+
+    Args:
+        analyzed: Analyzed type.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        The conversion found for the type's class, if it has one.
+    """
+    key = _class_key(analyzed)
+    if key is None:
+        return None
+    return _conversion_of(key, table)
+
+
+def _encodes(value: Any, found: _Found) -> bool:
+    """Return whether a conversion encodes a value.
+
+    Args:
+        value: Value to write.
+        found: The conversion, as ``_conversion_of()`` found it.
+
+    Returns:
+        Whether ``value`` is an instance of the type that the entry is keyed
+        by. A ``TypedDict`` has no instances, so an entry keyed by one, or
+        by a ``NewType`` of one, encodes any mapping.
+    """
+    if _is_typed_dict(_final_supertype(found.key)):
+        return isinstance(value, Mapping)
+    return _is_instance(value, found.key)
+
+
+def _fixed_items(value: Any, length: int, direction: str) -> list[Any]:
+    """Return the items of a fixed-length array, checking its length.
+
+    Args:
+        value: JSON array read, or tuple written.
+        length: The length that the annotation requires.
+        direction: ``"read"`` or ``"write"``, for the message.
+
+    Returns:
+        The items.
+
+    Raises:
+        TypeError: If ``value`` is not an array, or a sequence to write.
+        ValueError: If it has another length.
+    """
+    if not isinstance(value, (list, tuple)):
+        what = "JSON arrays" if direction == "read" else "tuples or lists"
+        raise TypeError(
+            f"Fixed-length values must be {what}, got {type(value).__name__}"
+        )
+    if len(value) != length:
+        raise ValueError(
+            f"Fixed-length values must have {length} items, got {len(value)}"
+        )
+    return list(value)
+
+
+def _unhashable_kind(
+    analyzed: AnalyzedType,
+    table: Mapping[Any, Conversion],
+    seen: frozenset[type[Any]] = frozenset(),
+) -> str | None:
+    """Return what makes the value of a type unhashable, if anything does.
+
+    A conversion of its own decides what its class reads as, so a class that
+    the table converts is taken to have a hash. So is a type whose members
+    cannot be analyzed yet. The class that a ``NewType`` stands for decides for
+    the ``NewType``, and the fields of a ``NamedTuple`` and of a dataclass that
+    has a hash decide for it, as the items of a fixed-length tuple do.
+
+    Args:
+        analyzed: Analyzed type of a set's items.
+        table: Conversion table of the model that owns the field.
+        seen: The ``NamedTuple`` and dataclass classes that are being walked,
+            so that a class that refers to itself ends the walk.
+
+    Returns:
+        A name for the kind of value that has no hash, such as ``dict`` or a
+        dataclass's name, or ``None`` if the values have one or it is unknown.
+    """
+    if _class_entry(analyzed, table) is not None:
+        return None
+    match analyzed:
+        case BaseType(base_type):
+            if _conversion_of(base_type, table) is not None:
+                return None
+            final = _final_supertype(base_type)
+            if _has_no_hash(final):
+                return str(getattr(final, "__name__", final))
+        case OptionalType(inner) | NewTypeType(_, inner):
+            return _unhashable_kind(inner, table, seen)
+        case CollectionType(collection_type, item):
+            if _READ_AS[collection_type] not in (tuple, frozenset):
+                return _READ_AS[collection_type].__name__
+            return _unhashable_kind(item, table, seen)
+        case MappingType():
+            return "dict"
+        case TypedDictType(cls):
+            return cls.__name__
+        case DataclassType(cls):
+            if _has_no_hash(cls):
+                return cls.__name__
+            if cls in seen:
+                return None
+            try:
+                members = [item for _, item, _ in analyzed.fields]
+            except Exception:  # noqa: BLE001
+                # A field that cannot be analyzed yet is left to its first use.
+                return None
+            return _first_unhashable(members, table, seen | {cls})
+        case NamedTupleType(cls):
+            if cls in seen:
+                return None
+            try:
+                members = [item for _, item in analyzed.fields]
+            except Exception:  # noqa: BLE001
+                return None
+            return _first_unhashable(members, table, seen | {cls})
+        case FixedTupleType(items):
+            return _first_unhashable(items, table, seen)
+    return None
+
+
+def _first_unhashable(
+    items: Iterable[AnalyzedType],
+    table: Mapping[Any, Conversion],
+    seen: frozenset[type[Any]],
+) -> str | None:
+    """Return what makes the first of some types unhashable, if anything does.
+
+    Args:
+        items: Analyzed types of the members of a value that is hashed whole.
+        table: Conversion table of the model that owns the field.
+        seen: As for ``_unhashable_kind()``.
+
+    Returns:
+        The kind of the first member that has no hash, or ``None``.
+    """
+    return next(
+        (
+            kind
+            for item in items
+            if (kind := _unhashable_kind(item, table, seen)) is not None
+        ),
+        None,
+    )
+
+
+def _refuse_unhashable_item(
+    item: AnalyzedType, table: Mapping[Any, Conversion]
+) -> None:
+    """Refuse a set whose items have no hash.
+
+    Such a field decorates and reads an empty array, but refuses any other
+    value, since a set holds only what it can hash.
+
+    Args:
+        item: Analyzed type of the set's items.
+        table: Conversion table of the model that owns the field.
+
+    Raises:
+        TypeError: If the items have no hash, naming the item type.
+    """
+    kind = _unhashable_kind(item, table)
+    if kind is not None:
+        raise TypeError(
+            f"A set holds items that have a hash, and {kind} has none, so "
+            "no item could be read or written. Declare a list, or use items "
+            "of a type that has a hash, such as a frozen dataclass or a "
+            "tuple"
+        )
 
 
 def _literal_member(ty: Any, value: Any) -> Any:
@@ -1585,10 +2601,10 @@ def _check_declared_scalar(ty: Any) -> None:
 
 
 _RAW_JSON_CLASSES: frozenset[Any] = frozenset(
-    {Any, object, str, int, float, bool, dict, list, tuple, type(None)}
+    {Any, object, str, int, float, bool, dict, list, type(None)}
 )
 """The classes whose JSON eazyrest reads and writes as it is: arbitrary JSON,
-the JSON primitives, and a bare JSON object, array, or tuple."""
+the JSON primitives, and a bare JSON object or array."""
 
 
 def _refuse_unconverted_class(ty: Any) -> None:
@@ -1625,33 +2641,13 @@ def _refuse_unconverted_class(ty: Any) -> None:
     )
 
 
-def _is_structure(ty: Any) -> bool:
-    """Return whether a class is a dataclass, ``NamedTuple``, or ``TypedDict``.
-
-    Args:
-        ty: Declared type.
-
-    Returns:
-        Whether ``ty`` is a class of one of those three kinds, whose JSON a
-        field reads and writes as it is.
-    """
-    if not isinstance(ty, type):
-        return False
-    return (
-        dataclasses.is_dataclass(ty)
-        or (issubclass(ty, tuple) and hasattr(ty, "_fields"))
-        or (issubclass(ty, dict) and hasattr(ty, "__total__"))
-    )
-
-
 def _check_admitted(ty: Any, table: Mapping[Any, Conversion]) -> None:
     """Check that eazyrest can convert a type that a field declares.
 
     A type is admitted if an entry of the table converts it, or it is a
     ``Literal``, ``Any`` or ``object``, a JSON primitive, a bare ``dict`` or
-    ``list``, a dataclass, a ``NamedTuple``, or a ``TypedDict``. A ``NewType``
-    is admitted as its supertype is, and a union, a mapping, and a fixed-length
-    tuple as their members are.
+    ``list``. A ``NewType`` is admitted as its supertype is, and a union, a
+    mapping, and a fixed-length tuple as their members are.
 
     Args:
         ty: Type of a field, or of an item of one.
@@ -1660,7 +2656,7 @@ def _check_admitted(ty: Any, table: Mapping[Any, Conversion]) -> None:
     Raises:
         TypeError: If the type, or a member of it, has no conversion.
     """
-    if _conversion_of(ty, table) is not None or _is_structure(ty):
+    if _conversion_of(ty, table) is not None:
         return
     if (supertype := _supertype(ty)) is not None:
         _check_admitted(supertype, table)
@@ -1683,6 +2679,19 @@ def _check_admitted(ty: Any, table: Mapping[Any, Conversion]) -> None:
         _check_admitted(member, table)
 
 
+def _has_no_hash(cls: type[Any]) -> bool:
+    """Return whether the instances of a class have no hash.
+
+    Args:
+        cls: The class.
+
+    Returns:
+        Whether the class sets ``__hash__`` to ``None``, as ``list`` does and a
+        dataclass that is not frozen does.
+    """
+    return cast("object", cls.__hash__) is None
+
+
 def _is_default_enum_entry(found: _Found | None) -> bool:
     """Return whether a found conversion is eazyrest's own conversion of enums.
 
@@ -1701,42 +2710,137 @@ def _is_default_enum_entry(found: _Found | None) -> bool:
     )
 
 
-def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
+def _check_field_type(
+    ty: Any,
+    table: Mapping[Any, Conversion],
+    pending: list[type[Any]] | None = None,
+) -> None:
     """Check enum members, the hashability of set items, and the conversion.
 
     Args:
         ty: Type of a field.
         table: Conversion table of the model that owns the field.
+        pending: Receives each structure that has a member that cannot be
+            analyzed yet, which is left to the field's first use.
 
     Raises:
         TypeError: If an enum or a ``Literal`` has a value that cannot be read,
             if a set holds items that have no hash, or if eazyrest has no
             conversion for the type or an item of it.
     """
-    field_type = _classify_type(ty)
-    if field_type.container is None:
-        scalar = field_type.value_type
-        _check_declared_scalar(scalar)
-        literal = _literal_of(scalar)
-        if literal is not None:
-            for option in typing.get_args(literal):
-                value = option
-                if isinstance(option, enum.Enum):
-                    # An entry of its own for the enum decides what a member
-                    # writes, so only the default conversion is checked.
-                    if not _is_default_enum_entry(
-                        _conversion_of(type(option), table)
-                    ):
-                        continue
-                    value = option.value
-                    if value is None:
-                        raise TypeError(
-                            f"The member {type(option).__name__}."
-                            f"{option.name} in a Literal has the value None, "
-                            "which every field reads as no value"
-                        )
-                _check_member_values("A Literal", (value,))
-        elif field_type.model is None:
+    analyzed = analyze_type(ty)
+    _check_field_unions(analyzed, table)
+    _check_analyzed(analyzed, table, pending=pending)
+
+
+def _check_analyzed(
+    analyzed: AnalyzedType,
+    table: Mapping[Any, Conversion],
+    seen: frozenset[type[Any]] = frozenset(),
+    *,
+    late: bool = False,
+    pending: list[type[Any]] | None = None,
+) -> None:
+    """Check the members of an analyzed type, as ``_check_field_type()`` does.
+
+    A member of a ``TypedDict`` whose annotations cannot be analyzed yet waits
+    for the field's first use, unless ``late`` says that this is it. So does
+    the check of a union that holds a member that converts, which decoration
+    makes only for a field's own type.
+
+    Args:
+        analyzed: Analyzed type of a field, or of an item or a value of one.
+        table: Conversion table of the model that owns the field.
+        seen: The ``TypedDict`` classes being walked, to stop at a cycle.
+        late: Whether the field is in use, so that a member that cannot be
+            analyzed raises.
+        pending: Receives each structure that has a member that cannot be
+            analyzed yet, which is left to the field's first use.
+
+    Raises:
+        TypeError: As ``_check_field_type()``. If ``late``, also whatever
+            analyzing a member of a ``TypedDict`` raises.
+    """
+    if _class_entry(analyzed, table) is not None:
+        return
+    match analyzed:
+        case OptionalType(inner_type) | NewTypeType(_, inner_type):
+            _check_analyzed(
+                inner_type, table, seen, late=late, pending=pending
+            )
+        case MappingType(value_type):
+            _check_analyzed(
+                value_type, table, seen, late=late, pending=pending
+            )
+        case FixedTupleType(item_types):
+            for item_type in item_types:
+                _check_analyzed(
+                    item_type, table, seen, late=late, pending=pending
+                )
+        case RelatedType():
+            return
+        case UnionType(leaves):
+            if late:
+                # A structure's union is refused whatever the value, so a value
+                # that holds none of it, such as an empty list, is refused too.
+                _check_union(analyzed, table)
+            elif seen and pending is not None:
+                # A union inside a structure is checked at the first use.
+                pending.append(next(iter(seen)))
+            for leaf in leaves:
+                _check_analyzed(leaf, table, seen, late=late, pending=pending)
+        case TypedDictType(cls) | NamedTupleType(cls) | DataclassType(cls):
+            if isinstance(analyzed, NamedTupleType):
+                _check_named_tuple_annotated(cls)
+            if cls in seen:
+                return
+            try:
+                match analyzed:
+                    case TypedDictType():
+                        members = tuple(analyzed.keys.values())
+                    case NamedTupleType():
+                        members = tuple(item for _, item in analyzed.fields)
+                    case DataclassType():
+                        members = tuple(item for _, item, _ in analyzed.fields)
+            except Exception:
+                if late:
+                    raise
+                # Whatever analyzing a member raises, as for a name that is not
+                # defined yet, waits for the field's first use.
+                if pending is not None:
+                    pending.append(cls)
+                return
+            for member in members:
+                _check_analyzed(
+                    member, table, seen | {cls}, late=late, pending=pending
+                )
+        case CollectionType(collection_type, item_type):
+            if _READ_AS[collection_type] in (set, frozenset):
+                _refuse_unhashable_item(item_type, table)
+            _check_analyzed(item_type, table, seen, late=late, pending=pending)
+        case BaseType(scalar):
+            _check_declared_scalar(scalar)
+            literal = _literal_of(scalar)
+            if literal is not None:
+                for option in typing.get_args(literal):
+                    value = option
+                    if isinstance(option, enum.Enum):
+                        # An entry of its own for the enum decides what a
+                        # member writes, so only the default conversion is
+                        # checked.
+                        if not _is_default_enum_entry(
+                            _conversion_of(type(option), table)
+                        ):
+                            continue
+                        value = option.value
+                        if value is None:
+                            raise TypeError(
+                                f"The member {type(option).__name__}."
+                                f"{option.name} in a Literal has the value "
+                                "None, which every field reads as no value"
+                            )
+                    _check_member_values("A Literal", (value,))
+                return
             found = _conversion_of(scalar, table)
             if _is_default_enum_entry(found):
                 assert found is not None
@@ -1753,14 +2857,6 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
                         )
             elif found is None:
                 _check_admitted(scalar, table)
-        return
-    if field_type.container in (set, frozenset):
-        kind = _unhashable_item(field_type.item_type)
-        if kind is not None:
-            raise TypeError(
-                f"A set holds items that have a hash, and {kind} has none"
-            )
-    _check_field_type(field_type.item_type, table)
 
 
 # An unevaluated ClassVar annotation, such as "ClassVar[int]" or
@@ -2319,6 +3415,78 @@ class FieldConversionError(EazyrestError, TypeError, ValueError):
         self._detail = str(error)
 
 
+_CONVERSION_RECURSION = "_eazyrest_conversion_recursion"
+"""Attribute that marks a ``RecursionError`` that a conversion's code raised.
+
+Such an error is a bug in the conversion, not a value that holds itself, so
+the walk of a value does not report it as one.
+"""
+
+
+def _marked_call(
+    func: Callable[..., Any], /, *args: Any, **kwargs: Any
+) -> Any:
+    """Call a conversion's code, marking a ``RecursionError`` that it raises.
+
+    Every call of code that a conversion or a declared type supplies goes
+    through here: an entry's ``decode`` or ``encode``, and the constructor of a
+    ``NamedTuple`` or dataclass, whose ``__post_init__()`` may recurse. The
+    arguments are given already read, so that the read of a value's own parts
+    is never inside the call.
+
+    Args:
+        func: The code to call.
+        *args: Its positional arguments.
+        **kwargs: Its keyword arguments.
+
+    Returns:
+        What ``func`` returns.
+
+    Raises:
+        RecursionError: If ``func`` raises it, marked so that the walk of a
+            value does not report it as a value that holds itself or nests too
+            deeply.
+    """
+    try:
+        return func(*args, **kwargs)
+    except RecursionError as err:
+        setattr(err, _CONVERSION_RECURSION, True)
+        raise
+
+
+def _encode_by(found: _Found, value: Any) -> Any:
+    """Encode a value by a conversion entry.
+
+    Args:
+        found: The entry that applies, with the type that it was found for.
+        value: The value to encode.
+
+    Returns:
+        What the entry's ``encode`` gives.
+
+    Raises:
+        RecursionError: As for ``_marked_call()``.
+    """
+    return _marked_call(found.entry.encode, value, found.declared)
+
+
+def _decode_by(found: _Found, value: Any) -> Any:
+    """Decode a JSON value by a conversion entry.
+
+    Args:
+        found: The entry that applies, with the type that it was found for.
+        value: The JSON value to decode, which the decode may keep, so it is
+            given a copy.
+
+    Returns:
+        What the entry's ``decode`` gives.
+
+    Raises:
+        RecursionError: As for ``_marked_call()``.
+    """
+    return _marked_call(found.entry.decode, _copy_json(value), found.declared)
+
+
 @contextlib.contextmanager
 def _converting(model: type, field: str) -> Generator[None, None, None]:
     """Report a conversion error of ``field`` as a FieldConversionError.
@@ -2345,6 +3513,97 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
         raise FieldConversionError(model, field, err) from err
 
 
+def _holds_itself(
+    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+) -> bool:
+    """Tell whether a type contains itself, so that a value of it can nest.
+
+    The type of a value that is read has a bounded depth unless a
+    ``TypedDict``, ``NamedTuple``, or dataclass refers to itself, directly or
+    through other types. The search is iterative, so it runs on a full stack.
+    It does not enter a type that the table converts, whose members no read
+    visits and whose annotations may not resolve.
+
+    Args:
+        analyzed: Analyzed type of a field.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        Whether a structure class lies inside its own members.
+    """
+    pending: list[tuple[AnalyzedType, tuple[type[Any], ...]]] = [
+        (analyzed, ())
+    ]
+    while pending:
+        current, ancestors = pending.pop()
+        if _class_entry(current, table) is not None:
+            continue
+        children: list[AnalyzedType] = []
+        match current:
+            case OptionalType(inner) | NewTypeType(_, inner):
+                children.append(inner)
+            case CollectionType(_, item_type):
+                children.append(item_type)
+            case MappingType(value_type):
+                children.append(value_type)
+            case FixedTupleType(item_types):
+                children.extend(item_types)
+            case TypedDictType(typed_dict):
+                if typed_dict in ancestors:
+                    return True
+                ancestors = (*ancestors, typed_dict)
+                children.extend(current.keys.values())
+            case NamedTupleType(named_tuple):
+                if named_tuple in ancestors:
+                    return True
+                ancestors = (*ancestors, named_tuple)
+                children.extend(item for _, item in current.fields)
+            case DataclassType(dataclass_type):
+                if dataclass_type in ancestors:
+                    return True
+                ancestors = (*ancestors, dataclass_type)
+                children.extend(item for _, item, _ in current.fields)
+        pending.extend((child, ancestors) for child in children)
+    return False
+
+
+@contextlib.contextmanager
+def _reading(
+    model: type, field: str, analyzed: AnalyzedType
+) -> Generator[None, None, None]:
+    """Convert a value that was read, as ``_converting()`` does.
+
+    A read has no limit on depth, so a value that nests more deeply than the
+    stack takes is the type's fault only if the type contains itself. For any
+    other type the stack is the program's, and its ``RecursionError`` is raised
+    as it is, as is one that a conversion's own code raises.
+
+    Args:
+        model: Model class that owns the field.
+        field: Name of the field being read.
+        analyzed: Analyzed type of the field.
+
+    Yields:
+        ``None``, while the read runs.
+
+    Raises:
+        FieldConversionError: As for ``_converting()``, and if the read runs
+            out of stack and ``analyzed`` contains itself.
+    """
+    with _converting(model, field):
+        try:
+            yield
+        except RecursionError as err:
+            if getattr(err, _CONVERSION_RECURSION, False) or not _holds_itself(
+                analyzed, _table_of(model)
+            ):
+                raise
+            raise ValueError(
+                "The value nests more deeply than the stack takes, since "
+                "its type contains itself"
+            ) from None
+
+
 _UNCHANGEABLE_VALUES = (
     str,
     bytes,
@@ -2359,6 +3618,76 @@ _UNCHANGEABLE_VALUES = (
     uuid.UUID,
 )
 _MISSING = object()
+
+
+@contextlib.contextmanager
+def _at_key(where: str) -> Generator[None, None, None]:
+    """Name the key of a ``TypedDict`` or mapping in a conversion error.
+
+    Args:
+        where: The key, such as ``['start']``, or ``[key]`` for a key that the
+            input chose, which the message does not quote.
+
+    Yields:
+        Nothing. A ``TypeError`` or ``ValueError`` raised inside the block is
+        raised again with ``where`` before its message, but for a refusal of a
+        model's declaration and an ``EazyrestError`` other than
+        ``FieldConversionError``, which are raised as they are.
+
+    Raises:
+        TypeError: If the block raises a ``TypeError``.
+        ValueError: If the block raises a ``ValueError`` that is not a
+            ``TypeError``.
+    """
+    try:
+        yield
+    except TypeError as err:
+        if _passes_through(err):
+            raise
+        raise TypeError(f"{where}: {err}") from err
+    except ValueError as err:
+        if _passes_through(err):
+            raise
+        raise ValueError(f"{where}: {err}") from err
+
+
+def _check_mapping(
+    value: Any, conversion: TypedDictType | MappingType
+) -> None:
+    """Check that a value can be a ``TypedDict`` or mapping field's value.
+
+    Args:
+        value: JSON value read, or Python value written.
+        conversion: The field's ``TypedDict`` or mapping type.
+
+    Raises:
+        TypeError: If ``value`` is not a mapping, or has a key that is not a
+            string.
+    """
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            f"{_mapping_name(conversion)} values must be mappings, "
+            f"got {type(value).__name__}"
+        )
+    if not all(isinstance(key, str) for key in value):
+        raise TypeError(
+            f"{_mapping_name(conversion)} keys must be strings, which JSON "
+            "object keys are"
+        )
+
+
+def _mapping_name(conversion: TypedDictType | MappingType) -> str:
+    """Return the name of a ``TypedDict`` or mapping type, for messages.
+
+    Args:
+        conversion: The type.
+
+    Returns:
+        The ``TypedDict``'s name, or ``Mapping``.
+    """
+    if isinstance(conversion, TypedDictType):
+        return conversion.typed_dict.__name__
+    return "Mapping"
 
 
 class JSONProperty:
@@ -2499,12 +3828,14 @@ class JSONProperty:
             raise TypeError(_in_field(model, self.field, error)) from error
         except Exception:  # noqa: BLE001
             return
+        pending: list[type[Any]] = []
         try:
             self._checked_type(resolved)
-            _check_field_type(resolved, _table_of(model))
+            _check_field_type(resolved, _table_of(model), pending)
         except TypeError as error:
             raise TypeError(_in_field(model, self.field, error)) from error
-        self._admitted.add(model)
+        if not pending:
+            self._admitted.add(model)
 
     def _admit(self, model: type[JSONObject]) -> None:
         """Check once that a model can have this field.
@@ -2523,7 +3854,7 @@ class JSONProperty:
                 read.
         """
         if model not in self._admitted:
-            _check_field_type(self.ty, _table_of(model))
+            _check_analyzed(self.analyzed_type, _table_of(model), late=True)
             self._admitted.add(model)
 
     def _checked_type(self, resolved: Any) -> Any:
@@ -2549,6 +3880,17 @@ class JSONProperty:
             ):
                 raise
             raise FieldConversionError(self.cls, self.field, err) from err
+
+    @cached_property
+    def analyzed_type(self) -> AnalyzedType:
+        """Analyze the resolved type at first use and cache a success.
+
+        Raises:
+            TypeError: If the type cannot be analyzed, such as a mapping whose
+                keys are not strings. Nothing is cached then, so the field
+                analyzes once what it names is defined.
+        """
+        return analyze_type(self.ty)
 
     def __get__(
         self,
@@ -2579,8 +3921,8 @@ class JSONProperty:
             )
         if self._is_key_of(obj) and obj._json is None:
             return getattr(obj, "_pk_value", None)
-        ty = self.ty
         with _converting(type(obj), self.field):
+            conversion = self.analyzed_type
             self._admit(type(obj))
         if (raw := obj._json_having(self.json_field)) is _MISSING:
             raise AttributeError
@@ -2591,14 +3933,14 @@ class JSONProperty:
                 previous = _field_read.current
                 _field_read.current = (obj, self.field)
                 try:
-                    with _converting(type(obj), self.field):
-                        value = obj._from_json(raw, ty)
+                    with _reading(type(obj), self.field, conversion):
+                        value = obj._from_json(raw, conversion)
                         if not self.read_only and not isinstance(
                             value, (*_UNCHANGEABLE_VALUES, JSONObject)
                         ):
                             # Compare encodings so that alternate spellings
                             # of unchanged values do not cause writes.
-                            encoded = obj._to_json(value, ty)
+                            encoded = obj._to_json(value, conversion)
                             obj._field_snapshots[self.field] = _copy_json(
                                 encoded
                             )
@@ -2628,10 +3970,10 @@ class JSONProperty:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} is read-only"
             )
-        ty = self.ty
         with _converting(type(obj), self.field):
+            conversion = self.analyzed_type
             self._admit(type(obj))
-            return obj._to_json(value, ty)
+            return obj._to_json(value, conversion)
 
     def _apply_assignment(
         self, obj: JSONObject, value: Any, new_value: Any
@@ -2645,9 +3987,11 @@ class JSONProperty:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} has no value in the JSON"
             )
-        field_type = _classify_type(self.ty)
-        if field_type.container in (set, frozenset) and isinstance(
-            stored, list
+        analyzed = _inside_wrappers(self.analyzed_type)
+        if (
+            isinstance(analyzed, CollectionType)
+            and _READ_AS[analyzed.collection_type] in (set, frozenset)
+            and isinstance(stored, list)
         ):
             stored = _distinct_sorted(stored)
         changed = not _json_equal(stored, new_value)
@@ -2665,9 +4009,8 @@ class JSONProperty:
         # A related-object override can construct a different child from the
         # same key.
         if (
-            field_type.container is None
-            and field_type.model is not None
-            and isinstance(value, field_type.model)
+            isinstance(analyzed, RelatedType)
+            and isinstance(value, analyzed.model_type)
             and obj._uses_default_reader()
             and new_value is not None
             and not isinstance(new_value, dict)
@@ -2677,7 +4020,7 @@ class JSONProperty:
         ):
             # Keep a malformed key subject to the normal read error.
             try:
-                _related_key(field_type.model, new_value)
+                _related_key(analyzed.model_type, new_value)
             except TypeError:
                 return
             obj._field_cache[self.field] = value
@@ -2968,96 +4311,265 @@ class JSONObject:
                 write_mode=self.write_mode,
             )
 
-    def _from_json(self, value: Any, ty: type[Any]) -> Any:
+    def _from_json(self, value: Any, conversion: AnalyzedType) -> Any:
         """Convert a raw JSON value to a typed Python value.
 
         Args:
             value: Value read from JSON payload.
-            ty: Target Python type.
+            conversion: Analyzed type metadata that guides conversion.
 
         Returns:
             Converted Python value.
+
+        Raises:
+            TypeError: If ``conversion`` is a collection type and ``value`` is
+                not iterable or is a string, bytes, or dict, or if
+                ``conversion`` is a mapping type and ``value`` is not a mapping
+                with string keys.
         """
         if value is None:
             return None
-        field_type = _classify_type(ty)
-        if field_type.value_type is not ty:
-            return self._from_json(value, field_type.value_type)
-        if field_type.container is not None:
-            if not _is_collection_value(value):
-                expected = (
-                    "a collection of related objects"
-                    if field_type.model is not None
-                    else "a collection"
-                )
-                raise TypeError(
-                    f"Expected {expected}, got {type(value).__name__}"
-                )
-
-            def read_item(item: Any) -> Any:
-                if field_type.model is not None:
-                    return self.create_related(item, field_type.model)
-                return self._from_json(item, field_type.item_type)
-
-            if field_type.container in (set, frozenset):
-                return _read_collection(
-                    field_type.container, [read_item(item) for item in value]
-                )
-            items = _ordered_items(value, read_item)
-            return field_type.container(items)
-        if field_type.model is not None:
-            return self.create_related(value, field_type.model)
-        found = _conversion_of(ty, _table_of(type(self)))
+        found = _class_entry(conversion, _table_of(type(self)))
         if found is not None:
-            return found.entry.decode(_copy_json(value), found.declared)
-        literal = _literal_of(ty)
-        if literal is not None:
-            return _literal_member(literal, value)
-        return _copy_json(value)
+            return _decode_by(found, value)
+        match conversion:
+            case OptionalType(inner_type) | NewTypeType(_, inner_type):
+                return self._from_json(value, inner_type)
 
-    def _to_json(self, value: Any, ty: type[Any]) -> Any:
+            case UnionType():
+                return _copy_json(value)
+
+            case RelatedType(model_type):
+                return self.create_related(value, model_type)
+
+            case FixedTupleType(item_types):
+                items = _fixed_items(value, len(item_types), "read")
+                read_items = []
+                for index, (item, item_type) in enumerate(
+                    zip(items, item_types, strict=True)
+                ):
+                    with _at_key(f"[{index}]"):
+                        read_items.append(self._from_json(item, item_type))
+                return tuple(read_items)
+
+            case NamedTupleType(named_tuple):
+                positions = conversion.fields
+                items = _fixed_items(value, len(positions), "read")
+                read_fields = []
+                for item, (name, item_type) in zip(
+                    items, positions, strict=True
+                ):
+                    with _at_key(f"[{name!r}]"):
+                        read_fields.append(self._from_json(item, item_type))
+                return _marked_call(named_tuple, *read_fields)
+
+            case DataclassType(dataclass_type):
+                fields = conversion.fields
+                declared = {name for name, _, _ in fields}
+                if not isinstance(value, Mapping):
+                    raise TypeError(
+                        f"{dataclass_type.__name__} values must be JSON "
+                        f"objects, got {type(value).__name__}"
+                    )
+                if not set(value) <= declared:
+                    raise ValueError(
+                        f"{dataclass_type.__name__} has keys that it does not "
+                        "declare, which a dataclass cannot keep"
+                    )
+                read_data = {}
+                for name, item_type, _ in fields:
+                    if name in value:
+                        with _at_key(f"[{name!r}]"):
+                            read_data[name] = self._from_json(
+                                value[name], item_type
+                            )
+                return _marked_call(dataclass_type, **read_data)
+
+            case TypedDictType():
+                keys = conversion.keys
+                _check_mapping(value, conversion)
+                read: dict[str, Any] = {}
+                for key, item in value.items():
+                    if key not in keys:
+                        read[key] = _copy_json(item)
+                        continue
+                    with _at_key(f"[{key!r}]"):
+                        read[key] = self._from_json(item, keys[key])
+                return read
+
+            case MappingType(value_type):
+                _check_mapping(value, conversion)
+                read = {}
+                for key, item in value.items():
+                    # The input chose the key, so the message does not name it.
+                    with _at_key("[key]"):
+                        read[key] = self._from_json(item, value_type)
+                return read
+
+            case CollectionType(collection_type, item_type):
+                if not _is_collection_value(value):
+                    expected = (
+                        "a collection of related objects"
+                        if isinstance(item_type, RelatedType)
+                        else "a collection"
+                    )
+                    raise TypeError(
+                        f"Expected {expected}, got {type(value).__name__}"
+                    )
+
+                def read_item(item: Any) -> Any:
+                    if isinstance(item_type, RelatedType):
+                        return self.create_related(item, item_type.model_type)
+                    return self._from_json(item, item_type)
+
+                kind = _READ_AS[collection_type]
+                if kind in (set, frozenset):
+                    return _read_collection(
+                        kind, [read_item(item) for item in value]
+                    )
+                return kind(_ordered_items(value, read_item))
+
+            case BaseType(base_type):
+                found = _conversion_of(base_type, _table_of(type(self)))
+                if found is not None:
+                    return _decode_by(found, value)
+                literal = _literal_of(base_type)
+                if literal is not None:
+                    return _literal_member(literal, value)
+                return _copy_json(value)
+
+    def _to_json(self, value: Any, conversion: AnalyzedType) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
 
         Args:
             value: Python value to serialize.
-            ty: Declared field type.
+            conversion: Analyzed type metadata that guides conversion.
 
         Returns:
             JSON-serializable representation of ``value``.
+
+        Raises:
+            TypeError: If ``conversion`` is a collection type and ``value`` is
+                not a collection, or a mapping type and ``value`` is not a
+                mapping with string keys.
         """
         if value is None:
             return None
-        field_type = _classify_type(ty)
-        if field_type.value_type is not ty:
-            return self._to_json(value, field_type.value_type)
-        if field_type.container is not None:
-            if not _is_collection_value(value):
-                raise TypeError(
-                    "Collection field values must be collections, "
-                    f"got {type(value).__name__}"
+        found = _class_entry(conversion, _table_of(type(self)))
+        if found is not None:
+            if _encodes(value, found):
+                return _encode_by(found, value)
+            # The entry replaces the structure, so another value is written
+            # as it is, as for an entry of a leaf type.
+            return value
+        match conversion:
+            case OptionalType(inner_type) | NewTypeType(_, inner_type):
+                return self._to_json(value, inner_type)
+
+            case UnionType():
+                return value
+
+            case RelatedType():
+                return value.pk if isinstance(value, JSONObject) else value
+
+            case FixedTupleType(item_types):
+                items = _fixed_items(value, len(item_types), "write")
+                written_items = []
+                for index, (item, item_type) in enumerate(
+                    zip(items, item_types, strict=True)
+                ):
+                    with _at_key(f"[{index}]"):
+                        written_items.append(self._to_json(item, item_type))
+                return written_items
+
+            case NamedTupleType():
+                positions = conversion.fields
+                items = _fixed_items(value, len(positions), "write")
+                written_fields = []
+                for item, (name, item_type) in zip(
+                    items, positions, strict=True
+                ):
+                    with _at_key(f"[{name!r}]"):
+                        written_fields.append(self._to_json(item, item_type))
+                return written_fields
+
+            case DataclassType(dataclass_type):
+                name = dataclass_type.__name__
+                if not isinstance(value, dataclass_type):
+                    raise TypeError(
+                        f"{name} field values must be {name} instances, got "
+                        f"{type(value).__name__}"
+                    )
+                declared = {field for field, _, _ in conversion.fields}
+                if any(
+                    field.init and field.name not in declared
+                    for field in dataclasses.fields(value)
+                ):
+                    # Writing only the declared fields would drop the rest.
+                    raise TypeError(
+                        f"{type(value).__name__} has fields that {name} does "
+                        f"not declare, which a {name} field cannot write"
+                    )
+                written_data = {}
+                for field_name, item_type, _ in conversion.fields:
+                    with _at_key(f"[{field_name!r}]"):
+                        written_data[field_name] = self._to_json(
+                            getattr(value, field_name), item_type
+                        )
+                return written_data
+
+            case TypedDictType():
+                keys = conversion.keys
+                _check_mapping(value, conversion)
+                written: dict[str, Any] = {}
+                for key, item in value.items():
+                    if key in keys:
+                        with _at_key(f"[{key!r}]"):
+                            written[key] = self._to_json(item, keys[key])
+                    else:
+                        # An undeclared key is written as it is.
+                        written[key] = item
+                return written
+
+            case MappingType(value_type):
+                _check_mapping(value, conversion)
+                written = {}
+                for key, item in value.items():
+                    with _at_key("[key]"):
+                        written[key] = self._to_json(item, value_type)
+                return written
+
+            case CollectionType(collection_type, item_type):
+                if not _is_collection_value(value):
+                    raise TypeError(
+                        "Collection field values must be collections, "
+                        f"got {type(value).__name__}"
+                    )
+                if _READ_AS[collection_type] in (set, frozenset):
+                    return _distinct_sorted(
+                        self._to_json(arg, item_type) for arg in value
+                    )
+                if isinstance(value, AbstractSet):
+                    raise TypeError(
+                        "A set has no order to write as a sequence. Give a "
+                        "list or a tuple, or declare the field as a set"
+                    )
+                return _ordered_items(
+                    value, lambda arg: self._to_json(arg, item_type)
                 )
-            if field_type.container in (set, frozenset):
-                return _distinct_sorted(
-                    self._to_json(arg, field_type.item_type) for arg in value
-                )
-            if isinstance(value, AbstractSet):
-                raise TypeError(
-                    "A set has no order to write as a sequence. Give a "
-                    "list or a tuple, or declare the field as a set"
-                )
-            return _ordered_items(
-                value, lambda arg: self._to_json(arg, field_type.item_type)
-            )
-        if field_type.model is not None:
-            return value.pk if isinstance(value, JSONObject) else value
-        found = _conversion_of(ty, _table_of(type(self)))
-        # A subclass of the key reads as the key's type, such as a plain
-        # datetime for a subclass of datetime, which must write back.
-        if found is not None and _is_instance(value, found.key):
-            return found.entry.encode(value, found.declared)
-        if _literal_of(ty) is not None and isinstance(value, enum.Enum):
-            return value.value
-        return value
+
+            case BaseType(base_type):
+                found = _conversion_of(base_type, _table_of(type(self)))
+                # A subclass of the key reads as the key's type, such as a
+                # plain datetime for a subclass of datetime, which must write
+                # back.
+                if found is not None and _is_instance(value, found.key):
+                    return _encode_by(found, value)
+                if _literal_of(base_type) is not None and isinstance(
+                    value, enum.Enum
+                ):
+                    return value.value
+                return value
 
     def delete(
         self, *, request_options: Mapping[str, Any] | None = None
@@ -3442,11 +4954,12 @@ class JSONObject:
                 if name in self._pending_updates:
                     payload[name] = self._pending_updates[name]
             elif not prop.read_only and name in current:
-                ty = prop.ty
                 with _converting(type(self), field):
+                    conversion = prop.analyzed_type
                     prop._admit(type(self))
+                with _reading(type(self), field, conversion):
                     payload[name] = self._to_json(
-                        self._from_json(current[name], ty), ty
+                        self._from_json(current[name], conversion), conversion
                     )
         return payload
 
@@ -3479,12 +4992,18 @@ class JSONObject:
         if prop is not None:
             name = prop.json_field
             if old is None and hasattr(self, "_pk_value"):
-                backing[name] = self._to_json(self._pk_value, prop.ty)
+                backing[name] = self._to_json(
+                    self._pk_value, prop.analyzed_type
+                )
             if name in backing and name in payload:
                 current = self._from_json(
-                    self._pending_updates.get(name, backing[name]), prop.ty
+                    self._pending_updates.get(name, backing[name]),
+                    prop.analyzed_type,
                 )
-                if self._from_json(payload[name], prop.ty) != current:
+                if (
+                    self._from_json(payload[name], prop.analyzed_type)
+                    != current
+                ):
                     raise ValueError(
                         "Incoming JSON primary key does not match this object"
                     )
@@ -3500,14 +5019,13 @@ class JSONObject:
                 default_reader
                 and name in backing
                 and name not in self._pending_updates
+                and isinstance(
+                    _inside_wrappers(descriptor.analyzed_type),
+                    RelatedType,
+                )
+                and _same_representation(((backing[name], payload[name]),))
             ):
-                field_type = _classify_type(descriptor.ty)
-                if (
-                    field_type.model is not None
-                    and field_type.container is None
-                    and _same_representation(((backing[name], payload[name]),))
-                ):
-                    continue
+                continue
             stale.append(field)
         self._json = backing | self._readable_json(payload)
         if old is None:
@@ -3660,7 +5178,7 @@ class JSONObject:
                 result[prop.json_field] = self._json[prop.json_field]
             elif hasattr(self, "_pk_value"):
                 result[prop.json_field] = self._to_json(
-                    self._pk_value, prop.ty
+                    self._pk_value, prop.analyzed_type
                 )
         self._replace_json(result)
         self._json_is_partial = False
@@ -4147,8 +5665,16 @@ class JSONObject:
             prop, JSONProperty
         ):
             raise ValueError(f"{cls.__name__}.{name} is not a JSON field")
-        field_type = _classify_type(prop.ty)
-        model = field_type.model
+        analyzed = _inside_wrappers(prop.analyzed_type)
+        collection = isinstance(analyzed, CollectionType)
+        related = (
+            analyzed.item_type
+            if isinstance(analyzed, CollectionType)
+            else analyzed
+        )
+        model = (
+            related.model_type if isinstance(related, RelatedType) else None
+        )
         if model is None:
             raise ValueError(
                 f"{cls.__name__}.{name} is not a related-object field"
@@ -4165,7 +5691,7 @@ class JSONObject:
             raise PrefetchNotSupported(
                 f"{cls.__name__}.{name} needs an integer or text key"
             )
-        return prop, model, field_type.container is not None
+        return prop, model, collection
 
     @classmethod
     def _checked_prefetch_batch_size(cls) -> int | None:

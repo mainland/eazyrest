@@ -31,13 +31,14 @@ Base.register_api(API(BASE))
 
 @json_object
 class Labeled(Base):
-    """A model with ordered sequences of plain values."""
+    """A model with sequences of plain values and a fixed-length tuple."""
 
     class_url = "/labeled/"
     id: int
     labels: list[str]
     codes: tuple[int, ...]
     queue: deque[str]
+    pair: tuple[int, int]
     grid: list[list[str]]
 
 
@@ -49,6 +50,7 @@ def loaded(mode: str = "lazy") -> Labeled:
             "labels": ["x"],
             "codes": [1],
             "queue": ["x"],
+            "pair": [1, 2],
             "grid": [["x"]],
         },
         write_mode=mode,  # type: ignore[arg-type]
@@ -165,3 +167,9 @@ def test_a_set_put_into_a_nested_sequence_in_place_is_refused_by_save(
         ):
             obj.save()
         assert mocker.call_count == 0
+
+
+def test_a_set_for_a_fixed_length_tuple_is_refused() -> None:
+    """A fixed-length tuple keeps its own message."""
+    with pytest.raises(FieldConversionError, match="Fixed-length"):
+        loaded().pair = {1, 2}  # type: ignore[assignment]

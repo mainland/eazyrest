@@ -15,6 +15,7 @@ import enum
 import math
 import re
 import sys
+import types
 import typing
 import uuid
 import weakref
@@ -23,6 +24,7 @@ from collections.abc import (
     Collection,
     Iterable,
     Mapping,
+    MutableMapping,
     MutableSequence,
     MutableSet,
     Sequence,
@@ -36,6 +38,14 @@ import isodate
 
 from ._aliases import _expand_aliases, _names_by_string
 from .dateparse import parse_datetime, parse_duration
+
+_typing_extensions: types.ModuleType | None
+try:
+    import typing_extensions as _typing_extensions_module
+except ImportError:  # pragma: no cover
+    _typing_extensions = None
+else:
+    _typing_extensions = _typing_extensions_module
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -595,6 +605,8 @@ _OWN_TYPES: frozenset[type[Any]] = frozenset(
         MutableSequence,
         AbstractSet,
         MutableSet,
+        Mapping,
+        MutableMapping,
     }
 )
 """Types that eazyrest converts itself, which cannot key a conversion.
@@ -677,14 +689,16 @@ def _check_entry(owner: type[Any], key: Any, entry: Any) -> None:
             f"{owner.__name__}.conversions has the key {key.__name__}, a "
             f"NewType of {final!r}, which is not a class"
         )
-    # An entry encodes the instances of its key, so isinstance() must work.
-    try:
-        isinstance(None, final)
-    except TypeError:
-        raise TypeError(
-            f"{owner.__name__}.conversions has the key {key!r}, whose "
-            "instances cannot be recognized with isinstance()"
-        ) from None
+    if not _is_typed_dict(final):
+        # An entry encodes the instances of its key, so isinstance() must
+        # work. A TypedDict's entry encodes any mapping instead.
+        try:
+            isinstance(None, final)
+        except TypeError:
+            raise TypeError(
+                f"{owner.__name__}.conversions has the key {key!r}, whose "
+                "instances cannot be recognized with isinstance()"
+            ) from None
     try:
         own_type = key in _OWN_TYPES
     except TypeError:
@@ -713,6 +727,21 @@ def _is_class(ty: Any) -> bool:
         ``list[int]`` is not.
     """
     return isinstance(ty, type)
+
+
+def _is_typed_dict(ty: Any) -> bool:
+    """Return whether a type is a ``TypedDict`` class.
+
+    Args:
+        ty: Type to test.
+
+    Returns:
+        Whether ``ty`` is a ``TypedDict``, from ``typing`` or
+        ``typing_extensions``.
+    """
+    if _typing_extensions is not None:
+        return bool(_typing_extensions.is_typeddict(ty))
+    return typing.is_typeddict(ty)  # pragma: no cover
 
 
 def _final_supertype(ty: Any) -> Any:

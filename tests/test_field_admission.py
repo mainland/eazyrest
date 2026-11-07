@@ -7,12 +7,13 @@ knows, so it is refused wherever it appears.
 """
 
 import collections.abc
+import dataclasses
 import enum
 import ipaddress
 import pathlib
 import typing
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple, TypedDict
 
 import pytest
 
@@ -54,6 +55,49 @@ _REFUSED: dict[str, Any] = {
     "new_type_of_bytes": typing.NewType("Blob", bytes),
 }
 
+
+class Holding(TypedDict):
+    """``TypedDict`` that is the vehicle for a nested member."""
+
+    inner: Any
+
+
+def _in_typed_dict(ty: Any) -> Any:
+    """Return a ``TypedDict`` that has a key of a type.
+
+    Args:
+        ty: Type of the key.
+
+    Returns:
+        The ``TypedDict``.
+    """
+    return typing.cast(Any, TypedDict)("Holding", {"inner": ty})
+
+
+def _in_named_tuple(ty: Any) -> Any:
+    """Return a ``NamedTuple`` that has a field of a type.
+
+    Args:
+        ty: Type of the field.
+
+    Returns:
+        The ``NamedTuple``.
+    """
+    return NamedTuple("Holding", [("inner", ty)])
+
+
+def _in_dataclass(ty: Any) -> Any:
+    """Return a dataclass that has a field of a type.
+
+    Args:
+        ty: Type of the field.
+
+    Returns:
+        The dataclass.
+    """
+    return dataclasses.make_dataclass("Holding", [("inner", ty)])
+
+
 _PLACES: dict[str, Callable[[Any], Any]] = {
     "root": lambda ty: ty,
     "optional": lambda ty: ty | None,
@@ -62,6 +106,9 @@ _PLACES: dict[str, Callable[[Any], Any]] = {
     "fixed_tuple": lambda ty: tuple[int, ty],  # type: ignore[valid-type]
     "union": lambda ty: int | ty,
     "new_type": lambda ty: typing.NewType("Wrapped", ty),
+    "typed_dict": _in_typed_dict,
+    "dataclass": _in_dataclass,
+    "named_tuple": _in_named_tuple,
 }
 
 
@@ -188,6 +235,58 @@ def test_the_bare_typing_alias_is_refused_as_the_class_is() -> None:
             _model(spelling)
 
 
+def test_a_late_member_with_no_conversion_is_refused_when_first_used() -> None:
+    """A member that names a class defined later is checked then."""
+
+    @dataclasses.dataclass
+    class Waiting:
+        inner: "LaterPlain"  # type: ignore[name-defined]  # noqa: F821
+
+    model = _model(Waiting)
+    obj = model(json={"id": 1, "value": {"inner": 1}})
+    globals()["LaterPlain"] = Plain
+    try:
+        with pytest.raises(
+            FieldConversionError, match="Plain has no conversion"
+        ):
+            _ = obj.value
+    finally:
+        del globals()["LaterPlain"]
+
+
+def test_a_subclass_with_an_entry_reads_a_late_member_its_base_refuses() -> (
+    None
+):
+    """The base's decision about an inherited field is not the subclass's."""
+
+    @dataclasses.dataclass
+    class Waiting:
+        inner: "LaterAddress"  # type: ignore[name-defined]  # noqa: F821
+
+    base = _model(Waiting)
+    child: Any = json_object(
+        type(
+            "Child",
+            (base,),
+            {
+                "__module__": __name__,
+                "conversions": {ipaddress.IPv4Address: _ADDRESS},
+            },
+        )
+    )
+    globals()["LaterAddress"] = ipaddress.IPv4Address
+    try:
+        value = child(json={"id": 1, "value": {"inner": "10.0.0.1"}}).value
+        with pytest.raises(
+            FieldConversionError, match="IPv4Address has no conversion"
+        ):
+            _ = base(json={"id": 1, "value": {"inner": "10.0.0.1"}}).value
+    finally:
+        del globals()["LaterAddress"]
+
+    assert value.inner == ipaddress.IPv4Address("10.0.0.1")
+
+
 def test_an_enum_with_an_entry_of_its_own_may_have_any_values() -> None:
     """A conversion of the enum says how its members read."""
     own = Conversion(
@@ -237,3 +336,38 @@ def test_an_inherited_field_follows_the_conversions_of_its_subclass() -> None:
         del globals()["Later"]
 
     assert address == ipaddress.IPv4Address("10.0.0.1")
+
+
+def test_a_grandchild_reads_a_late_member_as_its_parent_does() -> None:
+    """A grandchild with its parent's conversions shares its decision."""
+
+    @dataclasses.dataclass
+    class Waiting:
+        inner: "LaterGrandchild"  # type: ignore[name-defined]  # noqa: F821
+
+    base = _model(Waiting)
+    child: Any = json_object(
+        type(
+            "Child",
+            (base,),
+            {
+                "__module__": __name__,
+                "conversions": {ipaddress.IPv4Address: _ADDRESS},
+            },
+        )
+    )
+    grandchild: Any = json_object(
+        type("Grandchild", (child,), {"__module__": __name__})
+    )
+    globals()["LaterGrandchild"] = ipaddress.IPv4Address
+    try:
+        json = {"id": 1, "value": {"inner": "10.0.0.1"}}
+        read = grandchild(json=json).value
+        with pytest.raises(
+            FieldConversionError, match="IPv4Address has no conversion"
+        ):
+            _ = base(json=json).value
+    finally:
+        del globals()["LaterGrandchild"]
+
+    assert read.inner == ipaddress.IPv4Address("10.0.0.1")
