@@ -56,11 +56,13 @@ from urllib.parse import quote
 import requests
 
 from ._conversion import (
+    DEFAULT_CONVERSIONS,
     Conversion,
     _check_member_values,
     _conversion_of,
     _decode_enum,
     _final_supertype,
+    _Found,
     _is_instance,
     _keeps_members,
     _names_member_value,
@@ -633,6 +635,24 @@ def _check_admitted(ty: Any, table: Mapping[Any, Conversion]) -> None:
         return
     for member in members:
         _check_admitted(member, table)
+
+
+def _is_default_enum_entry(found: _Found | None) -> bool:
+    """Return whether a found conversion is eazyrest's own conversion of enums.
+
+    An entry that a model's ``conversions`` sets for ``enum.Enum`` replaces it,
+    and decides for itself what a member writes, so its members are not checked
+    as eazyrest's own writes are.
+
+    Args:
+        found: What ``_conversion_of()`` found for a type, or ``None``.
+
+    Returns:
+        Whether ``found`` is the default conversion of ``enum.Enum``.
+    """
+    return found is not None and found.entry is DEFAULT_CONVERSIONS.get(
+        enum.Enum
+    )
 
 
 def _read_collection(kind: type[Any], items: list[Any]) -> Any:
@@ -2147,6 +2167,12 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
             for option in typing.get_args(scalar):
                 value = option
                 if isinstance(option, enum.Enum):
+                    # An entry of its own for the enum decides what a member
+                    # writes, so only the default conversion is checked.
+                    if not _is_default_enum_entry(
+                        _conversion_of(type(option), table)
+                    ):
+                        continue
                     value = option.value
                     if value is None:
                         raise TypeError(
@@ -2155,23 +2181,25 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
                             "which every field reads as no value"
                         )
                 _check_member_values("A Literal", (value,))
-        elif isinstance(scalar, type) and issubclass(scalar, enum.Enum):
-            _check_member_values(
-                scalar.__name__,
-                (member.value for member in scalar),
-            )
-            for member in scalar:
-                if member.value is None:
-                    raise TypeError(
-                        f"The member {member.name} of "
-                        f"{scalar.__name__} has the value None, which "
-                        "every field reads as no value, so the member "
-                        "would never be read. Give it another value, or "
-                        "leave it out and declare the field optional."
-                    )
         elif field_type.model is None:
             found = _conversion_of(scalar, table)
-            if found is None:
+            if _is_default_enum_entry(found):
+                assert found is not None
+                _check_member_values(
+                    found.declared.__name__,
+                    (member.value for member in found.declared),
+                )
+                for member in found.declared:
+                    if member.value is None:
+                        raise TypeError(
+                            f"The member {member.name} of "
+                            f"{found.declared.__name__} has the value None, "
+                            "which every field reads as no value, so the "
+                            "member would never be read. Give it another "
+                            "value, or leave it out and declare the field "
+                            "optional."
+                        )
+            elif found is None:
                 _check_admitted(scalar, table)
         return
     if field_type.container in (set, frozenset):

@@ -372,7 +372,8 @@ boolean and a number name different values.
 
 Enum members must have values that JSON can carry. A member whose value is
 `None` would never be read because every field reads JSON null as `None`.
-Declaring a field of such an enum raises `TypeError`.
+Declaring a field of such an enum raises `TypeError`, unless the model's
+`conversions` has an entry for the enum.
 
 A JSON value that an enum lacks, such as a status that the server added after
 the client was written, raises `FieldConversionError`. Python calls an enum's

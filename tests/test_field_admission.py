@@ -7,6 +7,7 @@ knows, so it is refused wherever it appears.
 """
 
 import collections.abc
+import enum
 import ipaddress
 import pathlib
 import typing
@@ -133,6 +134,24 @@ def test_the_message_names_the_class_and_the_two_remedies() -> None:
     assert "Plain has no conversion" in message
     assert "Annotate Any" in message
     assert "register a Conversion" in message
+
+
+class Pair(enum.Enum):
+    """Enum whose member values are tuples, which JSON does not have."""
+
+    ORIGIN = (0, 0)
+
+
+def test_an_enum_with_an_entry_of_its_own_may_have_any_values() -> None:
+    """A conversion of the enum says how its members read."""
+    own = Conversion(
+        decode=lambda value, cls: cls(tuple(value)),
+        encode=lambda value, cls: list(value.value),
+    )
+
+    model = _model(Pair, {Pair: own})
+
+    assert model(json={"id": 1, "value": [0, 0]}).value is Pair.ORIGIN
 
 
 def test_the_bare_typing_alias_is_refused_as_the_class_is() -> None:
