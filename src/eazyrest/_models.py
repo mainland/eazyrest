@@ -589,6 +589,7 @@ _READ_AS: Mapping[Any, type[Any]] = {
     set: set,
     frozenset: frozenset,
 }
+_MAPPING_TYPES = (dict, Mapping, MutableMapping)
 
 
 def _is_collection_value(value: Any) -> bool:
@@ -638,8 +639,19 @@ class CollectionType:
     item_type: AnalyzedType
 
 
+@dataclass(frozen=True)
+class MappingType:
+    """Type metadata for a JSON object whose values all have one type.
+
+    ``dict[str, T]`` and ``Mapping[str, T]`` read and write a JSON object
+    whose values convert as ``T``.
+    """
+
+    value_type: AnalyzedType
+
+
 AnalyzedType: TypeAlias = (
-    BaseType | RelatedType | OptionalType | CollectionType
+    BaseType | RelatedType | OptionalType | CollectionType | MappingType
 )
 
 
@@ -648,7 +660,9 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
 
     A named type alias, such as one that the ``type`` statement creates,
     analyzes as the type it stands for, and so does a bare alias from
-    ``typing``, such as ``typing.List``, which analyzes as ``list``.
+    ``typing``, such as ``typing.List``, which analyzes as ``list``. A mapping
+    with string keys, such as ``dict[str, T]``, analyzes as structure whose
+    values eazyrest converts.
 
     Args:
         ty: Declared field type.
@@ -658,7 +672,9 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
 
     Raises:
         TypeError: If ``ty`` holds a named type alias that refers to itself, or
-            whose type parameters cannot be substituted. A string in a named
+            whose type parameters cannot be substituted. Also raised for a
+            mapping whose keys are not strings, whose JSON form would read them
+            as strings, and for a model inside a mapping. A string in a named
             type alias that names nothing in the alias's module raises one that
             says the annotations cannot be resolved.
         NameError: If ``ty`` holds a named type alias whose value names a class
@@ -710,7 +726,46 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
             collection_type=cast(type[Any], ty_origin), item_type=item_type
         )
 
+    if (
+        ty_origin in _MAPPING_TYPES
+        and len(ty_args) == 2
+        and ty_args[0] in (str, Any)
+    ):
+        value_type = analyze_type(ty_args[1])
+        _check_no_models(value_type, ty)
+        return MappingType(value_type)
+
+    _check_json_form(ty, ty_origin)
+    _check_is_type(ty, ty_origin)
     return BaseType(ty)
+
+
+def _check_is_type(ty: Any, ty_origin: Any) -> None:
+    """Refuse an annotation that is not a type, which would pass JSON through.
+
+    A function, a module, an instance, a value, a special form such as
+    ``LiteralString``, ``Never``, ``Self``, or ``Final``, and a ``TypeVar``
+    name no type that eazyrest converts. Python can also evaluate a field's
+    annotation to a method of the class, when a method shares the name of the
+    annotation's type. A bare ``None`` passes, since it stands for ``NoneType``
+    inside a parameterized type, and so does ``Literal[...]``.
+
+    Args:
+        ty: Declared type, which eazyrest would otherwise pass through.
+        ty_origin: ``typing.get_origin(ty)``.
+
+    Raises:
+        TypeError: If ``ty`` is not a class, ``None``, or ``Literal[...]``.
+    """
+    if isinstance(ty, type) or ty is None or ty_origin is Literal:
+        return
+    raise TypeError(
+        f"{ty!r} is not a type, so eazyrest cannot convert a field that it "
+        "annotates, whose JSON would pass through unconverted. Annotate a "
+        "class, such as int or datetime.datetime, or Any to keep any JSON. "
+        "A method or an attribute of the class that has the type's name can "
+        "hide it, so annotate such a type by a name that is not shadowed."
+    )
 
 
 _RAW_JSON_CLASSES: frozenset[Any] = frozenset(
@@ -897,6 +952,56 @@ def _check_prefetched_class(
             f"{model_type.__name__}.{hook}() returned an object of "
             f"{type(obj).__name__} for {owner.__name__}.{field}, which is "
             f"not a {model_type.__name__}"
+        )
+
+
+def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
+    """Refuse a model inside a ``TypedDict`` or a mapping.
+
+    Reading a related object inside such a value would need its own rules,
+    for its API, for reloads, and for prefetch, which a later release may
+    add.
+
+    Args:
+        analyzed: Analyzed type of a value that ``container`` holds.
+        container: The ``TypedDict`` or mapping type, for the message.
+
+    Raises:
+        TypeError: If ``analyzed`` holds a related model.
+    """
+    match analyzed:
+        case RelatedType(model_type):
+            name = getattr(container, "__name__", repr(container))
+            raise TypeError(
+                f"{name} holds the model {model_type.__name__}, which "
+                "eazyrest does not convert inside a TypedDict or a mapping. "
+                "Annotate the model's primary key type instead."
+            )
+        case OptionalType(inner):
+            _check_no_models(inner, container)
+        case CollectionType(_, item_type):
+            _check_no_models(item_type, container)
+        case MappingType(value_type):
+            _check_no_models(value_type, container)
+
+
+def _check_json_form(ty: Any, ty_origin: Any) -> None:
+    """Refuse a type whose JSON form eazyrest cannot read as the type.
+
+    A mapping with keys other than strings has string keys in JSON.
+
+    Args:
+        ty: Declared type, which eazyrest would otherwise pass through.
+        ty_origin: ``typing.get_origin(ty)``.
+
+    Raises:
+        TypeError: If ``ty`` is such a type.
+    """
+    if ty_origin in _MAPPING_TYPES:
+        raise TypeError(
+            f"{ty!r} is a mapping whose keys are not strings, whose JSON form "
+            "eazyrest would read as another type. Annotate its JSON form, "
+            "such as dict[str, Any]."
         )
 
 
@@ -2376,18 +2481,6 @@ def _literal_member(
     return _copy_json(value)
 
 
-def _check_declared_scalar(ty: Any) -> None:
-    """Refuse an annotation that cannot name a field type."""
-    origin = typing.get_origin(ty)
-    if origin is typing.Literal:
-        return
-    if origin is None and not isinstance(ty, type) and _supertype(ty) is None:
-        raise TypeError(
-            f"{ty!r} is not a type, so eazyrest cannot convert a field "
-            "that it annotates. Annotate a class, or Any to keep the JSON."
-        )
-
-
 def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
     """Check enum members, the hashability of set items, and the conversion.
 
@@ -2418,6 +2511,8 @@ def _check_analyzed(
     match analyzed:
         case OptionalType(inner_type):
             _check_analyzed(inner_type, table)
+        case MappingType(value_type):
+            _check_analyzed(value_type, table)
         case RelatedType():
             return
         case CollectionType(collection_type, item_type):
@@ -2430,7 +2525,6 @@ def _check_analyzed(
                     )
             _check_analyzed(item_type, table)
         case BaseType(base_type):
-            _check_declared_scalar(base_type)
             if (literal := _literal_of(base_type)) is not None:
                 # As for an enum, a conversion of its own decides what a member
                 # writes, so only eazyrest's conversion of enums is checked.
@@ -2732,6 +2826,37 @@ def json_object(
     return wrap(cls)
 
 
+@contextlib.contextmanager
+def _at_key(where: str) -> Generator[None, None, None]:
+    """Name the key of a mapping in a conversion error.
+
+    Args:
+        where: The key, such as ``[key]`` for a key that the input chose, which
+            the message does not quote.
+
+    Yields:
+        Nothing. A ``TypeError`` or ``ValueError`` raised inside the block is
+        raised again with ``where`` before its message, but for a refusal of a
+        model's declaration and an ``EazyrestError`` other than
+        ``FieldConversionError``, which are raised as they are.
+
+    Raises:
+        TypeError: If the block raises a ``TypeError``.
+        ValueError: If the block raises a ``ValueError`` that is not a
+            ``TypeError``.
+    """
+    try:
+        yield
+    except TypeError as err:
+        if _passes_through(err):
+            raise
+        raise TypeError(f"{where}: {err}") from err
+    except ValueError as err:
+        if _passes_through(err):
+            raise
+        raise ValueError(f"{where}: {err}") from err
+
+
 def _at_position(err: FieldConversionError, index: int) -> Exception:
     """Add an item's position to the cause of a field's conversion error.
 
@@ -2802,6 +2927,8 @@ def _unhashable_item(analyzed: AnalyzedType) -> str | None:
             if kind in (frozenset, tuple):
                 return _unhashable_item(item_type)
             item: Any = kind
+        case MappingType():
+            item = dict
         case RelatedType(model_type):
             item = model_type
         case BaseType(base_type):
@@ -2854,6 +2981,26 @@ def _set_order_number(token: str) -> int | float:
     """
     number = float(token)
     return int(number) if number.is_integer() else number
+
+
+def _check_mapping(value: Any) -> None:
+    """Check that a value can be a mapping field's value.
+
+    Args:
+        value: JSON value read, or Python value written.
+
+    Raises:
+        TypeError: If ``value`` is not a mapping, or has a key that is not a
+            string.
+    """
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            f"Mapping values must be mappings, got {type(value).__name__}"
+        )
+    if not all(isinstance(key, str) for key in value):
+        raise TypeError(
+            "Mapping keys must be strings, which JSON object keys are"
+        )
 
 
 class JSONProperty:
@@ -3615,7 +3762,9 @@ class JSONObject:
 
         Raises:
             TypeError: If ``conversion`` is a collection type and ``value`` is
-                not iterable or is a string, bytes, or dict.
+                not iterable or is a string, bytes, or dict, if ``conversion``
+                is a mapping type and ``value`` is not a mapping with string
+                keys, or if ``conversion`` is not a supported analyzed type.
         """
         if value is None:
             return value
@@ -3641,6 +3790,17 @@ class JSONObject:
 
             case RelatedType(model_type):
                 return self._create_related(value, model_type, field=field)
+
+            case MappingType(value_type):
+                _check_mapping(value)
+                read = {}
+                for key, item in value.items():
+                    # The input chose the key, so the message does not name it.
+                    with _at_key("[key]"):
+                        read[key] = self._from_json(
+                            item, value_type, field=field
+                        )
+                return read
 
             case CollectionType(collection_type, item_type):
                 if not _is_collection_value(value):
@@ -3684,7 +3844,9 @@ class JSONObject:
 
         Raises:
             TypeError: If ``conversion`` is a collection type and ``value`` is
-                not a collection.
+                not a collection. A string, bytes, or a mapping is not a
+                collection of items. Also raised if ``conversion`` is
+                ``datetime.date`` and ``value`` is a ``datetime.datetime``.
         """
         if value is None:
             return None
@@ -3694,6 +3856,14 @@ class JSONObject:
 
             case RelatedType():
                 return value.pk if isinstance(value, JSONObject) else value
+
+            case MappingType(value_type):
+                _check_mapping(value)
+                written = {}
+                for key, item in value.items():
+                    with _at_key("[key]"):
+                        written[key] = self._to_json(item, value_type)
+                return written
 
             case CollectionType(collection_type, item_type):
                 if not _is_collection_value(value):

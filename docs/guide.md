@@ -65,6 +65,32 @@ the type cannot be resolved, earlier pending writes remain available to
 `save()`. Saving a change to another field does not require resolving an
 untouched field in the stored JSON or in the response.
 
+`dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read a JSON
+object whose values all convert as `T`, as a `dict`:
+
+```python
+import datetime
+
+from eazyrest import JSONObject, json_object
+
+
+@json_object
+class Reservation(JSONObject):
+    class_url = "/reservations/"
+
+    id: int
+    holidays: dict[str, datetime.date]
+```
+
+Here each value of `reservation.holidays` is a `datetime.date`. eazyrest
+converts these types but does not validate them: as for a field, a value
+declared `int` that holds a string reads the string. An error shows a key of a
+`dict[str, T]`, which the server chose, as `[key]`. A mapping whose keys are
+not strings, such as `dict[int, str]`, or one that holds a model raises
+`TypeError`, because JSON object keys are strings, and eazyrest does not
+convert related objects inside a mapping. Annotate such a field
+`dict[str, Any]`, or the model's primary key type.
+
 A field must not replace a `JSONObject` attribute such as `url`, `json`, `pk`,
 or `save`, and `@json_object` raises `ValueError` for such a field. Use
 `field_map=` to give the JSON key another attribute name:
@@ -519,17 +545,18 @@ object, or number as the collection raises `TypeError`.
 
 A model converts field values by a table of conversions, keyed by type. The
 default table converts `datetime`, `date`, `time`, `timedelta`, `UUID`,
-`Decimal`, and enums. A field may also be a related model, a `TypedDict`, a
-`NamedTuple`, a dataclass, a collection of these, a `Literal`, `Any` or
-`object` for any JSON, or a JSON type: `str`, `int`, `float`, `bool`, and a
-bare `dict`, `list`, or `tuple`. Any other class, such as `bytes`,
-`pathlib.Path`, `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`,
-`Mapping`, or `Sequence`, their aliases in `typing`, or a class of your own,
-has no JSON form that eazyrest knows, and a field that names it raises
-`TypeError` when the class is decorated, or, for a type that is defined only
-after the class, `FieldConversionError` when the field is first used. Annotate
-such a field `Any` to keep its JSON as it is, or give a bare collection its
-items, as `set[Any]`, `frozenset[Any]`, or `Sequence[Any]`.
+`Decimal`, and enums, as [Field conversion](#field-conversion) describes. A
+field may also be a related model, a `TypedDict`, a `NamedTuple`, a dataclass,
+a collection or mapping of these, a `Literal`, `Any` or `object` for any JSON,
+or a JSON type: `str`, `int`, `float`, `bool`, and a bare `dict`, `list`, or
+`tuple`. Any other class, such as `bytes`, `pathlib.Path`, `Hashable`, `type`,
+`Callable`, a bare `set`, `frozenset`, `Mapping`, or `Sequence`, their aliases
+in `typing`, or a class of your own, has no JSON form that eazyrest knows, and
+a field that names it raises `TypeError` when the class is decorated, or, for a
+member that names something not defined yet, `FieldConversionError` when the
+field is first used. Annotate such a field `Any` to keep its JSON as it is, or
+give a bare collection its items, as `set[Any]`, `frozenset[Any]`,
+`Mapping[str, Any]`, or `Sequence[Any]`.
 
 A bare `tuple` reads as a list. eazyrest does not convert the members of a
 `TypedDict`, a `NamedTuple`, or a dataclass. Its JSON reads and writes as it
@@ -566,17 +593,18 @@ class Host(APIObject):
 `decode` reads a JSON value as the declared type, and `encode` writes a value
 of the declared type as JSON. Both receive the declared type, so one conversion
 can serve a family of types, as the default one for enums does. The conversion
-applies to a field of its type and to each item of a list, a set, or a
-sequence, so `Host.allowed` converts each item. `null` reads as `None` and
-`None` writes as `null` without a conversion, and `encode` is called only for
-instances of the type that the entry is keyed by: any other value, such as a
-string assigned to `Host.address`, is written as it is. `decode` and `encode`
-report a value that they cannot convert by raising `TypeError` or `ValueError`,
-which reaches the caller as a `FieldConversionError` that names the field, with
-the error as its cause. Their messages should not quote the value, which may be
-a secret. Any other exception is a bug in the conversion and propagates
-unchanged, and so does an error of eazyrest, such as a `ResponseShapeError` or
-a `PaginationError` that the code raises, though each is a `ValueError`.
+applies to a field of its type, to each item of a list, a set, or a sequence,
+and to each value of a mapping, so `Host.allowed` converts each item. `null`
+reads as `None` and `None` writes as `null` without a conversion, and `encode`
+is called only for instances of the type that the entry is keyed by: any other
+value, such as a string assigned to `Host.address`, is written as it is.
+`decode` and `encode` report a value that they cannot convert by raising
+`TypeError` or `ValueError`, which reaches the caller as a
+`FieldConversionError` that names the field, with the error as its cause. Their
+messages should not quote the value, which may be a secret. Any other exception
+is a bug in the conversion and propagates unchanged, and so does an error of
+eazyrest, such as a `ResponseShapeError` or a `PaginationError` that the code
+raises, though each is a `ValueError`.
 
 A class's `conversions` are merged over those of its bases, and theirs over the
 default table, so a subclass can add conversions or replace its bases'. A field
@@ -1578,11 +1606,12 @@ The `repr()` of a `Page` shows the URL that it was asked for by the same rules,
 and not the one that a redirect chose. An exception that requests raises while
 it sends, such as `requests.ConnectionError`, passes unchanged, and quotes the
 URL as requests does, with its path and query, also for the host that a
-redirect reached. A conversion error says which field and which position of it
-is invalid, and why, without the input. The error that eazyrest replaced
-remains the `__cause__`, and it can quote the value, so a logged traceback can
-still expose it. A message that your own conversion code or validator writes
-appears as written.
+redirect reached. A conversion error says which field and which key or position
+of it is invalid, and why, without the input. A mapping key that the input
+chose appears as `[key]`. The error that eazyrest replaced remains the
+`__cause__`, and it can quote the value, so a logged traceback can still expose
+it. A message that your own conversion code or validator writes appears as
+written.
 
 ## Threads
 

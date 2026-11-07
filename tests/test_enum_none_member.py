@@ -43,8 +43,9 @@ def declare(annotation: Any, **namespace: Any) -> Any:
         Status,
         Status | None,
         list[Status],
+        dict[str, Status],
     ],
-    ids=["plain", "optional", "list"],
+    ids=["plain", "optional", "list", "mapping"],
 )
 def test_the_member_is_refused_naming_the_field_and_the_member(
     annotation: Any,
@@ -65,6 +66,7 @@ def test_the_member_is_refused_naming_the_field_and_the_member(
         Literal["closed", Status.UNKNOWN],
         Literal[Status.UNKNOWN] | None,
         list[Literal[Status.UNKNOWN]],
+        dict[str, Literal[Status.UNKNOWN]],
     ],
     ids=[
         "plain",
@@ -72,6 +74,7 @@ def test_the_member_is_refused_naming_the_field_and_the_member(
         "with-a-string",
         "optional",
         "list",
+        "mapping",
     ],
 )
 def test_a_literal_holding_the_member_is_refused_naming_it(
