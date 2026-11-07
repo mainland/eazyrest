@@ -707,8 +707,24 @@ class FixedTupleType:
     item_types: tuple[AnalyzedType, ...]
 
 
+@dataclass(frozen=True)
+class NewTypeType:
+    """Type metadata for a ``NewType`` of a type that eazyrest structures.
+
+    The ``NewType``, or else its supertype, may have a conversion, which
+    replaces the supertype's structure, such as a ``tuple``'s. Without one, it
+    converts as ``inner``. A ``NewType`` of a leaf type is a ``BaseType``, and
+    one whose supertype holds a model analyzes as its supertype, so that its
+    related objects read as any other field's do.
+    """
+
+    new_type: Any
+    inner: AnalyzedType
+
+
 AnalyzedType: TypeAlias = (
     BaseType
+    | NewTypeType
     | RelatedType
     | OptionalType
     | CollectionType
@@ -773,10 +789,14 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         return BaseType(ty)
 
     if (supertype := _supertype(ty)) is not None:
-        # A NewType of a relation or a collection is the supertype for the
-        # field. One of a scalar converts by its own lookup.
+        # A NewType of a scalar converts by its own lookup. One of a type that
+        # eazyrest structures may have an entry that replaces it.
         inner = analyze_type(_without_metadata(supertype))
-        return BaseType(ty) if isinstance(inner, BaseType) else inner
+        if isinstance(inner, BaseType):
+            return BaseType(ty)
+        if _class_key(inner) is not None or not _holds_model(inner):
+            return NewTypeType(ty, inner)
+        return inner
 
     if lenient_issubclass(ty, JSONObject):
         assert issubclass(ty, JSONObject)
@@ -1239,6 +1259,24 @@ def _typed_dict_keys(ty: type[Any]) -> dict[str, AnalyzedType]:
     return keys
 
 
+def _holds_model(analyzed: AnalyzedType) -> bool:
+    """Return whether an analyzed type reads related objects.
+
+    Args:
+        analyzed: Analyzed type.
+
+    Returns:
+        Whether ``analyzed`` is a related model, or an optional or a collection
+        of one, at any depth of collections.
+    """
+    inside = _inside_wrappers(analyzed)
+    if isinstance(inside, RelatedType):
+        return True
+    return isinstance(inside, CollectionType) and _holds_model(
+        inside.item_type
+    )
+
+
 def _check_prefetched_class(
     obj: Any,
     model_type: type[Any],
@@ -1345,6 +1383,21 @@ def _unwrap_optional_type(analyzed_type: AnalyzedType) -> AnalyzedType:
         analyzed_type = analyzed_type.inner_type
 
     return analyzed_type
+
+
+def _inside_wrappers(analyzed: AnalyzedType) -> AnalyzedType:
+    """Return a type without its optional and ``NewType`` wrappers.
+
+    Args:
+        analyzed: Analyzed type metadata.
+
+    Returns:
+        The type inside any ``OptionalType`` and ``NewTypeType`` wrappers.
+    """
+    analyzed = _unwrap_optional_type(analyzed)
+    while isinstance(analyzed, NewTypeType):
+        analyzed = _unwrap_optional_type(analyzed.inner)
+    return analyzed
 
 
 def _json_identity(owner: type[Any], field: str, value: Any) -> str:
@@ -2846,8 +2899,10 @@ def _check_analyzed(
         TypeError: As ``_check_field_type()``. If ``late``, also whatever
             analyzing a member of a ``TypedDict`` raises.
     """
+    if _class_entry(analyzed, table) is not None:
+        return
     match analyzed:
-        case OptionalType(inner_type):
+        case OptionalType(inner_type) | NewTypeType(_, inner_type):
             _check_analyzed(inner_type, table, seen, late=late)
         case MappingType(value_type):
             _check_analyzed(value_type, table, seen, late=late)
@@ -3274,7 +3329,7 @@ def _without_metadata(ty: Any) -> Any:
 def _unhashable_item(analyzed: AnalyzedType) -> str | None:
     """Name the first type whose decoded value cannot be hashed."""
     match analyzed:
-        case OptionalType(inner_type):
+        case OptionalType(inner_type) | NewTypeType(_, inner_type):
             return _unhashable_item(inner_type)
         case FixedTupleType(item_types):
             for item_type in item_types:
@@ -3369,6 +3424,60 @@ def _fixed_items(value: Any, length: int, direction: str) -> list[Any]:
             f"Fixed-length values must have {length} items, got {len(value)}"
         )
     return list(value)
+
+
+def _class_key(analyzed: AnalyzedType) -> Any:
+    """Return the class whose conversion would replace a type's structure.
+
+    Args:
+        analyzed: Analyzed type.
+
+    Returns:
+        The ``TypedDict``, or the ``NewType`` of a structure, which a
+        conversion table entry may convert instead. ``None`` for any other
+        type.
+    """
+    match analyzed:
+        case TypedDictType(key):
+            return key
+        case NewTypeType(key, _):
+            return key
+    return None
+
+
+def _class_entry(
+    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+) -> _Found | None:
+    """Return the table entry that converts a class instead of its structure.
+
+    Args:
+        analyzed: Analyzed type.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        The conversion found for the type's class, if it has one.
+    """
+    key = _class_key(analyzed)
+    if key is None:
+        return None
+    return _conversion_of(key, table)
+
+
+def _encodes(value: Any, found: _Found) -> bool:
+    """Return whether a conversion encodes a value.
+
+    Args:
+        value: Value to write.
+        found: The conversion, as ``_conversion_of()`` found it.
+
+    Returns:
+        Whether ``value`` is an instance of the type that the entry is keyed
+        by. A ``TypedDict`` has no instances, so an entry keyed by one, or
+        by a ``NewType`` of one, encodes any mapping.
+    """
+    if _is_typed_dict(_final_supertype(found.key)):
+        return isinstance(value, Mapping)
+    return _is_instance(value, found.key)
 
 
 def _check_mapping(
@@ -3726,7 +3835,7 @@ class JSONProperty:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} has no value in the JSON"
             )
-        analyzed = _unwrap_optional_type(self.analyzed_type)
+        analyzed = _inside_wrappers(self.analyzed_type)
         if (
             isinstance(analyzed, CollectionType)
             and _READ_AS[analyzed.collection_type] in (set, frozenset)
@@ -4198,8 +4307,15 @@ class JSONObject:
         if value is None:
             return value
 
+        found = _class_entry(conversion, _table_of(type(self)))
+        if found is not None:
+            return found.entry.decode(_copy_json(value), found.declared)
+
         match conversion:
             case OptionalType(inner_type):
+                return self._from_json(value, inner_type, field=field)
+
+            case NewTypeType(_, inner_type):
                 return self._from_json(value, inner_type, field=field)
 
             case BaseType(base_type):
@@ -4302,12 +4418,34 @@ class JSONObject:
         """
         if value is None:
             return None
+        found = _class_entry(conversion, _table_of(type(self)))
+        if found is not None:
+            if _encodes(value, found):
+                return found.entry.encode(value, found.declared)
+            # The entry replaces the structure, so another value is written
+            # as it is, as for an entry of a leaf type.
+            return value
         match conversion:
             case OptionalType(inner_type):
+                return self._to_json(value, inner_type)
+            case NewTypeType(_, inner_type):
                 return self._to_json(value, inner_type)
 
             case RelatedType():
                 return value.pk if isinstance(value, JSONObject) else value
+
+            case BaseType(base_type):
+                found = _conversion_of(base_type, _table_of(type(self)))
+                # A subclass of the key reads as the key's type, such as a
+                # plain datetime for a subclass of datetime, which must write
+                # back.
+                if found is not None and _encodes(value, found):
+                    return found.entry.encode(value, found.declared)
+                if _literal_of(base_type) is not None and isinstance(
+                    value, enum.Enum
+                ):
+                    return value.value
+                return value
 
             case FixedTupleType(item_types):
                 items = _fixed_items(value, len(item_types), "write")
@@ -4357,19 +4495,6 @@ class JSONObject:
                 return _ordered_items(
                     value, lambda arg: self._to_json(arg, item_type)
                 )
-
-            case BaseType(base_type):
-                found = _conversion_of(base_type, _table_of(type(self)))
-                # A subclass of the key reads as the key's type, such as a
-                # plain datetime for a subclass of datetime, which must write
-                # back.
-                if found is not None and _is_instance(value, found.key):
-                    return found.entry.encode(value, found.declared)
-                if _literal_of(base_type) is not None and isinstance(
-                    value, enum.Enum
-                ):
-                    return value.value
-                return value
 
     def delete(
         self, *, request_options: Mapping[str, Any] | None = None
@@ -5008,7 +5133,7 @@ class JSONObject:
                 name in backing
                 and name not in self._pending_updates
                 and isinstance(
-                    _unwrap_optional_type(descriptor.analyzed_type),
+                    _inside_wrappers(descriptor.analyzed_type),
                     RelatedType,
                 )
                 and _same_representation(((backing[name], payload[name]),))
@@ -5705,7 +5830,7 @@ class JSONObject:
             descriptor, JSONProperty
         ):
             raise ValueError(f"{cls.__name__}.{field} is not a JSON field")
-        analyzed = _unwrap_optional_type(descriptor.analyzed_type)
+        analyzed = _inside_wrappers(descriptor.analyzed_type)
         collection = isinstance(analyzed, CollectionType)
         related = (
             analyzed.item_type

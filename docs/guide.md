@@ -656,6 +656,15 @@ because a class merges and checks its table when it is defined, and raises
 `TypeError` for a bad entry. `DEFAULT_CONVERSIONS` holds the default table, so
 an entry can reuse a default's `decode` or `encode`.
 
+An entry can also convert a class whose structure eazyrest would otherwise
+convert: a `TypedDict`. The entry replaces the structure, and eazyrest does not
+analyze the class's keys, so the entry can convert one that eazyrest refuses,
+such as a closed `TypedDict`. A `NewType` of such a class converts by its own
+entry, else by the class's. An entry for a `TypedDict` converts exactly that
+`TypedDict`, because a `TypedDict` that extends it does not have it in its MRO,
+and its `encode` is called for any mapping, because a `TypedDict` has no
+instances.
+
 Decoding accepts Unix timestamps for `datetime.datetime` fields, but encoding
 writes ISO 8601 strings. For an API that requires timestamps in requests,
 replace the `datetime` conversion:
