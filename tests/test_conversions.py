@@ -407,6 +407,23 @@ def test_subclasses_and_new_types_of_own_types_can_be_keys() -> None:
     assert price.id == 1
 
 
+def test_encode_json_converts_by_a_models_table() -> None:
+    """``encode_json(model=)`` writes a value as that model's fields do."""
+    address = ipaddress.IPv4Address("10.0.0.9")
+
+    assert encode_json([address], list[ipaddress.IPv4Address], model=Host) == [
+        "10.0.0.9"
+    ]
+    assert encode_json(WHEN, datetime.datetime, model=Event) == (
+        WHEN.timestamp()
+    )
+    assert encode_json(WHEN, datetime.datetime) == WHEN.isoformat()
+    with pytest.raises(TypeError, match="IPv4Address has no conversion"):
+        encode_json(address, ipaddress.IPv4Address)
+    with pytest.raises(TypeError, match="must be a JSONObject subclass"):
+        encode_json(1, int, model=int)  # type: ignore[arg-type]
+
+
 @dataclasses.dataclass
 class Money:
     """Dataclass whose JSON form is a string, such as ``"12 USD"``."""
@@ -557,6 +574,26 @@ def test_entries_replace_the_structure_of_classes() -> None:
     assert item.json["tagged"] == "14 EUR"
     assert item.json["point"] == "3,4"
     assert item.json["pair"] == "e=f"
+
+
+def test_an_entry_writes_other_values_as_they_are() -> None:
+    """A class entry writes a value that is not an instance as it is.
+
+    It must be JSON, as for an entry of a leaf type.
+    """
+    item = Item(json=dict(ITEM_JSON))
+
+    item.price = "15 USD"  # type: ignore[assignment]
+    item.point = "5,6"  # type: ignore[assignment]
+    # A TypedDict has no instances, so its entry encodes mappings only.
+    item.pair = "7=8"  # type: ignore[assignment]
+    assert item.json["price"] == "15 USD"
+    assert item.json["point"] == "5,6"
+    assert item.json["pair"] == "7=8"
+    assert encode_json("3 EUR", Money, model=Item) == "3 EUR"
+    with pytest.raises(FieldConversionError, match="does not encode to JSON"):
+        item.price = object()  # type: ignore[assignment]
+    assert item.json["price"] == "15 USD"
 
 
 def test_new_types_of_classes_convert_by_their_own_entry_or_the_class() -> (
@@ -828,6 +865,57 @@ def test_a_new_type_may_hold_strings_that_name_nothing() -> None:
 
     assert described.note == 2
     assert described.choice == "a"
+
+
+class _Count(TypedDict):
+    """``TypedDict`` keyed through a chain of ``NewType``s."""
+
+    n: int
+
+
+# mypy refuses a NewType of a TypedDict, which Python allows.
+_CountId = NewType("_CountId", _Count)  # type: ignore[valid-newtype]
+_CountRef = NewType("_CountRef", _CountId)
+
+
+def test_a_new_type_of_a_typed_dict_converts_by_its_entry() -> None:
+    """An entry keyed by a ``NewType`` of a ``TypedDict`` encodes mappings.
+
+    A ``TypedDict`` has no instances, so its entry encodes any mapping,
+    through a chain of ``NewType``s too.
+    """
+
+    class CountBase(JSONObject):
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            _CountId: Conversion(
+                decode=lambda value, cls: {"n": int(value)},
+                encode=lambda value, cls: str(value["n"]),
+            )
+        }
+
+    CountBase.register_api(API("https://counts.example.com/"))
+
+    @json_object
+    class Tally(CountBase):
+        class_url = "/tallies/"
+
+        id: int
+        count: _CountRef
+
+    tally: Any = Tally(json={"id": 1, "count": "3"})
+
+    assert tally.count == {"n": 3}
+    assert (
+        encode_json(_CountRef(_CountId({"n": 4})), _CountRef, model=Tally)
+        == "4"
+    )
+    tally.count["n"] = 5
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(
+            "https://counts.example.com/tallies/1/", status_code=204
+        )
+        tally.save()
+    assert patch.last_request.json() == {"count": "5"}
 
 
 def test_enum_members_are_not_read_across_booleans_and_numbers() -> None:

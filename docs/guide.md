@@ -1456,11 +1456,6 @@ configuration but not its adapters, so pass the adapter arguments again when
 you call it. If the base URL or adapter arguments prevent the reset, the
 existing session keeps its mounted adapters.
 
-Request paths are relative to the base URL's path, including paths that start
-with a slash. For example, a client based at `https://example.com/v1/` requests
-`/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
-different host. `api.resolve_url(uri)` returns the resolved URL as text.
-
 Use the client as a context manager to ensure the session is closed:
 
 ```python
@@ -1477,6 +1472,50 @@ Supported methods:
 - `patch()`
 - `put()`
 - `delete()`
+
+### Request bodies
+
+`API.post()`, `patch()`, and `put()` pass `json=` to requests, which writes it
+with `json.dumps()`, so a body must already be JSON. A `datetime` or a model in
+it raises `TypeError` before anything is sent. To write Python values as fields
+write them, describe the body with a `TypedDict` and encode it with
+`encode_json()`:
+
+```python
+import datetime
+
+from typing import TypedDict
+
+from eazyrest import encode_json
+
+
+class Extension(TypedDict, total=False):
+    duration: datetime.timedelta
+    until: datetime.datetime
+
+
+body = encode_json({"duration": datetime.timedelta(hours=2)}, Extension)
+api.post("/reservations/1/extend/", json=body)
+```
+
+`encode_json(value, annotation)` returns the JSON value that a field annotated
+`annotation` writes, so `body` is `{"duration": "PT2H"}`. Any field annotation
+works, such as `datetime.datetime` for a query parameter or `list[Extension]`
+for a list. It converts by the default conversion table. Pass `model=` to
+convert by a model's table instead, as that model's fields would, such as
+`encode_json(body, Extension, model=Reservation)` for an API whose models
+declare their own `conversions`. A value that does not encode to JSON raises an
+error that names its key: a `TypeError` for a type that JSON lacks, such as a
+model under a key annotated `int`, and a `ValueError` for a float that is not
+finite or an integer of more than 4300 digits. A set, a frozenset, or a view of
+a dict's keys given for a sequence annotation such as `list[str]` raises
+`TypeError` saying that a set has no order to write, as an assignment does.
+Under `set[str]` it returns the items sorted.
+
+Request paths are relative to the base URL's path, including paths that start
+with a slash. For example, a client based at `https://example.com/v1/` requests
+`/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
+different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
 ### Limits
 
