@@ -159,6 +159,9 @@ the hook. `cls.api` continues to return the registered API.
   optional fields and collections.
 - A `Literal` field matches enum values and plain members before it tries each
   enum's fallback rule.
+- A field typed as a subclass of a type that converts, such as a subclass of
+  `datetime`, converts as that type, and a `NewType` as its supertype, where
+  0.9.0 read their JSON values unchanged.
 - An integral float reads as the corresponding integer for a flag combination.
   A literal of flag members observes the flag's boundary and fallback.
 - Duration parsing accepts Django's day-and-clock form and reads Python's

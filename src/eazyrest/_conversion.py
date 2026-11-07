@@ -33,7 +33,9 @@ _ONE_MINUTE = datetime.timedelta(minutes=1)
 class Conversion:
     """How to read and write one Python type's JSON form.
 
-    Each function receives the value and its declared type.
+    Each function receives the declared type as well as the value, so that
+    one conversion serves a family of types, such as every enum. The fields
+    are keyword arguments, so that later versions can add fields.
     """
 
     decode: Callable[[Any, type[Any]], Any]
@@ -42,8 +44,10 @@ class Conversion:
 
     encode: Callable[[Any, type[Any]], Any]
     """Write a value of the declared type as JSON. It is called only for
-    instances of the declared type, so any other value, such as a string
-    assigned to a ``datetime`` field, is written as it is."""
+    instances of the type that the entry is keyed by, so a plain
+    ``datetime`` read from a field declared as a subclass of ``datetime``
+    writes back. Any other value, such as a string assigned to a
+    ``datetime`` field, is written as it is."""
 
 
 _UUID_TEXT = re.compile(
@@ -569,7 +573,9 @@ _TABLES: weakref.WeakKeyDictionary[type[Any], Mapping[Any, Conversion]] = (
 def _table_of(cls: type[Any]) -> Mapping[Any, Conversion]:
     """Return a class's conversion table.
 
-    The table is the default one, updated by the ``conversions`` of ``cls``.
+    The table is the default one, updated by the ``conversions`` mapping of
+    each class in ``cls``'s MRO, from its last base to ``cls`` itself, so a
+    subclass's entries replace its bases'.
 
     Args:
         cls: Model class.
@@ -581,12 +587,29 @@ def _table_of(cls: type[Any]) -> Mapping[Any, Conversion]:
     if table is not None:
         return table
     merged: dict[Any, Conversion] = dict(DEFAULT_CONVERSIONS)
-    own = getattr(cls, "conversions", None)
-    if own is not None:
+    for base in reversed(cls.__mro__):
+        own = vars(base).get("conversions")
+        if own is None:
+            continue
         merged.update(own)
     table = MappingProxyType(merged)
     _TABLES[cls] = table
     return table
+
+
+def _supertype(ty: Any) -> Any:
+    """Return the supertype of a ``NewType``.
+
+    Args:
+        ty: Declared type.
+
+    Returns:
+        The type that ``ty`` was made from, or ``None`` if ``ty`` is not a
+        ``NewType``.
+    """
+    if isinstance(ty, type):
+        return None
+    return getattr(ty, "__supertype__", None)
 
 
 class _Found(NamedTuple):
@@ -609,8 +632,10 @@ def _conversion_of(
 ) -> _Found | None:
     """Return the conversion for a declared type, if it has one.
 
-    An entry for exactly ``ty`` comes first, and an enum converts by the
-    ``Enum`` entry.
+    An entry for exactly ``ty`` comes first. A class then converts by the
+    entry of the nearest class in its MRO, so an enum converts by the
+    ``Enum`` entry unless it has one of its own, and a ``NewType`` without
+    an entry converts as its supertype.
 
     Args:
         ty: Declared type of a field or item.
@@ -627,8 +652,29 @@ def _conversion_of(
     except TypeError:
         # An unhashable annotation has no entry.
         return None
+    supertype = _supertype(ty)
+    if supertype is not None:
+        return _conversion_of(supertype, table)
     if not isinstance(ty, type):
         return None
-    if issubclass(ty, enum.Enum):
-        return _Found(table[enum.Enum], ty, enum.Enum)
+    for base in ty.__mro__[1:]:
+        if base in table:
+            return _Found(table[base], ty, base)
     return None
+
+
+def _is_instance(value: Any, ty: Any) -> bool:
+    """Return whether a value is an instance of a declared type.
+
+    Args:
+        value: Value to write.
+        ty: Declared type, which may be a ``NewType``.
+
+    Returns:
+        Whether ``value`` is an instance of ``ty``, or of a ``NewType``'s
+        supertype.
+    """
+    supertype = _supertype(ty)
+    if supertype is not None:
+        return _is_instance(value, supertype)
+    return isinstance(ty, type) and isinstance(value, ty)

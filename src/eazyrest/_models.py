@@ -60,8 +60,10 @@ from ._conversion import (
     _check_member_values,
     _conversion_of,
     _decode_enum,
+    _is_instance,
     _keeps_members,
     _names_member_value,
+    _supertype,
     _table_of,
 )
 from ._errors import (
@@ -1987,7 +1989,7 @@ def _check_declared_scalar(ty: Any) -> None:
     origin = typing.get_origin(ty)
     if origin is typing.Literal:
         return
-    if origin is None and not isinstance(ty, type):
+    if origin is None and not isinstance(ty, type) and _supertype(ty) is None:
         raise TypeError(
             f"{ty!r} is not a type, so eazyrest cannot convert a field "
             "that it annotates. Annotate a class, or Any to keep the JSON."
@@ -2748,7 +2750,11 @@ class JSONObject:
     conversions: ClassVar[Mapping[Any, Conversion]] = MappingProxyType({})
     """Conversions of field types, keyed by the type they convert.
 
-    A field converts by the entry for exactly its type, if the class has one.
+    A class's entries are merged over its bases', and theirs over the default
+    ones for ``datetime``, ``date``, ``time``, ``timedelta``, ``UUID``,
+    ``Decimal``, and enums. A field type converts by the entry for exactly that
+    type, else by the entry of the nearest class in its MRO, else, for a
+    ``NewType``, as its supertype.
     """
 
     _api_override: _AnyAPI | None
@@ -3082,7 +3088,9 @@ class JSONObject:
         if field_type.model is not None:
             return value.pk if isinstance(value, JSONObject) else value
         found = _conversion_of(ty, _table_of(type(self)))
-        if found is not None and isinstance(value, ty):
+        # A subclass of the key reads as the key's type, such as a plain
+        # datetime for a subclass of datetime, which must write back.
+        if found is not None and _is_instance(value, found.key):
             return found.entry.encode(value, found.declared)
         if typing.get_origin(ty) is typing.Literal and isinstance(
             value, enum.Enum

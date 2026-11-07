@@ -10,7 +10,7 @@ import uuid
 from collections.abc import (
     Mapping,
 )
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NewType
 
 import pytest
 
@@ -27,6 +27,44 @@ ADDRESS = Conversion(
     decode=lambda value, cls: cls(value),
     encode=lambda value, cls: str(value),
 )
+
+
+def _timestamp(value: Any, cls: type[Any]) -> float:
+    """Encode a datetime as a Unix timestamp.
+
+    Args:
+        value: The datetime.
+        cls: The declared type.
+
+    Returns:
+        Seconds since the epoch.
+    """
+    del cls
+    return float(value.timestamp())
+
+
+TIMESTAMP = Conversion(
+    decode=lambda value, cls: datetime.datetime.fromtimestamp(
+        value, datetime.UTC
+    ),
+    encode=_timestamp,
+)
+
+
+class Stamp(datetime.datetime):
+    """Subclass of ``datetime``, with no conversion of its own."""
+
+
+class Level(enum.IntEnum):
+    """Enum whose members are also ints."""
+
+    LOW = 1
+
+
+UserId = NewType("UserId", int)
+Start = NewType("Start", datetime.datetime)
+Address = NewType("Address", ipaddress.IPv4Address)
+Cents = NewType("Cents", int)
 
 
 class TableBase(JSONObject):
@@ -49,14 +87,45 @@ class Host(TableBase):
     id: int
     address: ipaddress.IPv4Address
     allowed: list[ipaddress.IPv4Address]
+    alias: Address
     when: datetime.datetime
+    stamp: Stamp
+    level: Level
+    user: UserId
+    start: Start
 
+
+class TimestampBase(TableBase):
+    """Base that replaces the default ``datetime`` conversion."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        datetime.datetime: TIMESTAMP
+    }
+
+
+@json_object
+class Event(TimestampBase):
+    """Model whose datetimes are timestamps, and addresses still convert."""
+
+    class_url = "/events/"
+
+    id: int
+    when: datetime.datetime
+    address: ipaddress.IPv4Address
+
+
+WHEN = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
 
 HOST_JSON: dict[str, Any] = {
     "id": 1,
     "address": "10.0.0.1",
     "allowed": ["10.0.0.2"],
+    "alias": "10.0.0.5",
     "when": "2026-01-02T03:04:05Z",
+    "stamp": "2026-01-02T03:04:05Z",
+    "level": 1,
+    "user": 7,
+    "start": "2026-01-02T03:04:05Z",
 }
 
 
@@ -69,6 +138,47 @@ def test_table_entries_convert_wherever_their_type_appears() -> None:
 
     host.allowed = [ipaddress.IPv4Address("10.0.0.6")]
     assert host.json["allowed"] == ["10.0.0.6"]
+
+
+def test_lookup_follows_the_mro_and_new_types() -> None:
+    """A subclass, an enum, and a ``NewType`` convert by their nearest entry.
+
+    A subclass of ``datetime`` converts as a ``datetime`` and reads a plain
+    one. A ``NewType`` of a type with an entry converts by that entry, and
+    one of a JSON scalar reads as the scalar.
+    """
+    host = Host(json=dict(HOST_JSON))
+
+    assert host.stamp == WHEN
+    assert type(host.stamp) is datetime.datetime
+    assert host.level is Level.LOW
+    assert host.user == 7
+    assert host.start == WHEN
+    assert host.alias == ipaddress.IPv4Address("10.0.0.5")
+
+
+def test_subclass_entries_replace_their_bases() -> None:
+    """A subclass's entry replaces the default, and keeps its bases' others."""
+    event = Event(json={"id": 1, "when": WHEN.timestamp(), "address": "::"})
+
+    assert event.when == WHEN
+    event.when = WHEN
+    assert event.json["when"] == WHEN.timestamp()
+    event.address = ipaddress.IPv4Address("10.0.0.7")
+    assert event.json["address"] == "10.0.0.7"
+    # The base class keeps the default datetime conversion.
+    assert Host(json=dict(HOST_JSON)).when == WHEN
+
+
+def test_encode_is_called_only_for_instances_of_the_type() -> None:
+    """A value of another type is written as it is."""
+    host = Host(json=dict(HOST_JSON))
+
+    host.address = "10.0.0.8"  # type: ignore[assignment]
+    host.when = "2026-01-02"  # type: ignore[assignment]
+
+    assert host.json["address"] == "10.0.0.8"
+    assert host.json["when"] == "2026-01-02"
 
 
 def test_default_table_is_public_and_read_only() -> None:
@@ -90,6 +200,43 @@ def test_conversion_fields_are_keywords() -> None:
     """``Conversion`` takes no positional arguments, so it can gain fields."""
     with pytest.raises(TypeError, match="positional"):
         Conversion(ADDRESS.decode, ADDRESS.encode)  # type: ignore[call-arg]
+
+
+def test_subclasses_and_new_types_of_own_types_can_be_keys() -> None:
+    """An ``IntEnum`` and a ``NewType`` of ``int`` key their own entries.
+
+    Neither entry changes how a plain ``int`` or ``bool`` field converts.
+    """
+
+    class Base(JSONObject):
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            Level: Conversion(
+                decode=lambda value, cls: cls[value],
+                encode=lambda value, cls: value.name,
+            ),
+            Cents: Conversion(
+                decode=lambda value, cls: round(value * 100),
+                encode=lambda value, cls: value / 100,
+            ),
+        }
+
+    Base.register_api(API("https://keys.example.com/"))
+
+    @json_object
+    class Price(Base):
+        class_url = "/prices/"
+
+        id: int
+        level: Level
+        amount: Cents
+        flag: bool
+
+    price = Price(json={"id": 1, "level": "LOW", "amount": 1.25, "flag": True})
+
+    assert price.level is Level.LOW
+    assert price.amount == 125
+    assert price.flag is True
+    assert price.id == 1
 
 
 def test_enum_members_are_not_read_across_booleans_and_numbers() -> None:

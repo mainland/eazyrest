@@ -558,9 +558,17 @@ of the declared type as JSON. Both receive the declared type, so one conversion
 can serve a family of types, as the default one for enums does. The conversion
 applies to a field of its type and to each item of a list, a set, or a
 sequence, so `Host.allowed` converts each item. `null` reads as `None` and
-`None` writes as `null` without a conversion.
+`None` writes as `null` without a conversion, and `encode` is called only for
+instances of the type that the entry is keyed by: any other value, such as a
+string assigned to `Host.address`, is written as it is.
 
-A field type converts by the entry for exactly that type. `DEFAULT_CONVERSIONS`
+A class's `conversions` are merged over those of its bases, and theirs over the
+default table, so a subclass can add conversions or replace its bases'. A field
+type converts by the entry for exactly that type, else by the entry of the
+nearest class in its MRO, so a subclass of `datetime.datetime` converts as a
+`datetime`, and reads a plain `datetime`, which writes back, unless it has an
+entry of its own. A `NewType` converts by its own entry, or else as its
+supertype. A `NewType` of a collection is not converted. `DEFAULT_CONVERSIONS`
 holds the default table, so an entry can reuse a default's `decode` or
 `encode`.
 
