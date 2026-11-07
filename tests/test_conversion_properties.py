@@ -25,6 +25,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, NamedTuple, Optional
 
+import pytest
 import requests_mock
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -33,6 +34,7 @@ from typing_extensions import TypedDict
 from eazyrest import (
     API,
     Conversion,
+    FieldConversionError,
     JSONObject,
     json_object,
 )
@@ -208,6 +210,7 @@ def _optional(node: Node) -> Node:
         node.hashable,
         False,
         (("", node),),
+        node.bad,
     )
 
 
@@ -219,6 +222,53 @@ _FROZENSET: Any = frozenset
 _DICT: Any = dict
 _TYPED_DICT: Any = TypedDict
 _NAMED_TUPLE: Any = NamedTuple
+
+Bad = Callable[[str], st.SearchStrategy[Any]]
+
+
+def _bad_items(bad: Bad | None) -> Bad | None:
+    """Return a strategy for lists that hold at least one bad item.
+
+    Args:
+        bad: Strategy over the marker for one bad item, or ``None``.
+
+    Returns:
+        The strategy over the marker, or ``None`` if items cannot be bad.
+    """
+    if bad is None:
+        return None
+    return lambda marker: st.lists(bad(marker), min_size=1, max_size=2)
+
+
+def _bad_values(bad: Bad | None) -> Bad | None:
+    """Return a strategy for mappings whose value, under a chosen key, is bad.
+
+    The key holds the marker too, because the input chooses it.
+
+    Args:
+        bad: Strategy over the marker for one bad value, or ``None``.
+
+    Returns:
+        The strategy over the marker, or ``None`` if values cannot be bad.
+    """
+    if bad is None:
+        return None
+    return lambda marker: st.dictionaries(
+        st.just(f"key-{marker}"), bad(marker), min_size=1
+    )
+
+
+def _bad_key(key: str, bad: Bad) -> Bad:
+    """Return a strategy for TypedDict values whose declared key is bad.
+
+    Args:
+        key: The declared key.
+        bad: Strategy over the marker for its bad value.
+
+    Returns:
+        The strategy over the marker.
+    """
+    return lambda marker: st.fixed_dictionaries({key: bad(marker)})
 
 
 def _container(kind: str, node: Node) -> Node:
@@ -240,6 +290,7 @@ def _container(kind: str, node: Node) -> Node:
             False,
             node.kind == "leaf",
             children,
+            _bad_items(node.bad),
         )
     if kind == "tuple":
         return Node(
@@ -249,6 +300,7 @@ def _container(kind: str, node: Node) -> Node:
             node.hashable,
             False,
             children,
+            _bad_items(node.bad),
         )
     if kind == "set":
         return Node(
@@ -266,6 +318,7 @@ def _container(kind: str, node: Node) -> Node:
         False,
         False,
         children,
+        _bad_values(node.bad),
     )
 
 
@@ -290,7 +343,10 @@ def _typed_dict(draw: st.DrawFn, children: st.SearchStrategy[Node]) -> Node:
     values = st.fixed_dictionaries(
         {}, optional={key: node.values for key, node in nodes}
     )
-    return Node(cls, values, "typeddict", False, False, nodes)
+    bad = next(
+        (_bad_key(key, node.bad) for key, node in nodes if node.bad), None
+    )
+    return Node(cls, values, "typeddict", False, False, nodes, bad)
 
 
 _STRUCTURE_NAMES = (f"Structure{n}" for n in itertools.count())
@@ -443,3 +499,30 @@ def test_writes_are_json_that_reads_back(data: st.DataObject) -> None:
     assert read == value
     rewritten = _encode(read, node.annotation)
     assert model(json={"id": 1, "value": rewritten}).value == value
+
+
+_BAD_NODES = NODES.filter(lambda node: node.bad is not None)
+
+
+@_SETTINGS
+@given(st.data(), st.text(alphabet="XYZ0123456789", min_size=6, max_size=10))
+def test_errors_never_quote_the_input(
+    data: st.DataObject, marker: str
+) -> None:
+    """An unreadable value raises without quoting it or the keys it chose.
+
+    The input holds the marker in a value that cannot be read, and in the
+    key of a mapping, which the input chooses. The error's message names the
+    model, the field, and the declared keys, but quotes neither.
+    """
+    node = data.draw(_BAD_NODES)
+    assert node.bad is not None
+    bad = data.draw(node.bad(marker))
+    model = _model(node.annotation)
+    obj = model(json={"id": 1, "value": bad})
+
+    with pytest.raises(FieldConversionError) as info:
+        _ = obj.value
+
+    assert marker not in str(info.value)
+    assert str(info.value).startswith("Generated.value: ")
