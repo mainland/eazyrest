@@ -162,6 +162,12 @@ the hook. `cls.api` continues to return the registered API.
 - A field typed as a subclass of a type that converts, such as a subclass of
   `datetime`, converts as that type, and a `NewType` as its supertype, where
   0.9.0 read their JSON values unchanged.
+- `from_json()` and `to_json()` are no longer override points. Declare a
+  model's `conversions` instead, mapping each type to a `Conversion` that
+  decodes and encodes it, as the guide's Custom field conversion section shows.
+  A class that still overrides either method with 0.9.0's `ty` parameter, as
+  `from_json(self, value, ty)`, raises `TypeError` when it is defined, since
+  the override would never be called.
 - `conversions` is a `JSONObject` attribute, so a model with a field of that
   name raises `ValueError` when it is decorated, and a class variable, method,
   or property of that name raises `TypeError` when the class is defined. Give

@@ -1811,6 +1811,46 @@ def _check_hook_signatures(cls: type[JSONObject]) -> None:
             )
 
 
+def _check_removed_methods(cls: type[JSONObject]) -> None:
+    """Refuse an override of a conversion method that 1.0 removed.
+
+    ``from_json(self, value, conversion)`` and ``to_json(cls, value,
+    conversion)`` were the alphas' override points, and ``from_json(self,
+    value, ty)`` and ``to_json(self, value, ty)`` were 0.9.0's. eazyrest no
+    longer calls any of them, so an override would be skipped without a word. A
+    method of either name that takes neither a ``conversion`` nor a ``ty``
+    parameter is the class's own.
+
+    Args:
+        cls: Class being defined.
+
+    Raises:
+        TypeError: If the class defines one of the methods with a
+            ``conversion`` or ``ty`` parameter.
+    """
+    for name in ("from_json", "to_json"):
+        # A mixin's method is found as the class's own would be.
+        owner = next(
+            (base for base in cls.__mro__ if name in vars(base)), None
+        )
+        method = None if owner is None else vars(owner)[name]
+        if isinstance(method, (classmethod, staticmethod)):
+            method = method.__func__
+        if not callable(method):
+            continue
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            continue
+        if "conversion" in parameters or "ty" in parameters:
+            assert owner is not None
+            raise TypeError(
+                f"{owner.__name__}.{name}() is no longer called. Declare the "
+                "conversions of the class's types in its conversions, as the "
+                "guide's Custom field conversion section shows."
+            )
+
+
 def _class_url_of(cls: type[JSONObject]) -> str:
     """Return the URL of a model's collection.
 
@@ -2583,13 +2623,13 @@ class JSONProperty:
             raise AttributeError
         else:
             if self.field not in obj._field_cache:
-                # Keep both conversion hooks' call signatures. A nested read
-                # gets its own field and restores this one before returning.
+                # Keep create_related()'s call signature. A nested read gets
+                # its own field and restores this one before returning.
                 previous = _field_read.current
                 _field_read.current = (obj, self.field)
                 try:
                     with _converting(type(obj), self.field):
-                        value = obj.from_json(raw, ty)
+                        value = obj._from_json(raw, ty)
                         # A related object saves its own changes. A read-only
                         # value cannot be sent, so a change made to it in place
                         # is not tracked, and it would otherwise make every
@@ -2603,7 +2643,7 @@ class JSONProperty:
                             # the JSON keeps a different spelling of the same
                             # value, such as "Z" for "+00:00", from counting as
                             # a change.
-                            encoded = obj.to_json(value, ty)
+                            encoded = obj._to_json(value, ty)
                             obj._field_snapshots[self.field] = _copy_json(
                                 encoded
                             )
@@ -2643,7 +2683,7 @@ class JSONProperty:
             )
         ty = self.ty
         with _converting(type(obj), self.field):
-            return obj.to_json(value, ty)
+            return obj._to_json(value, ty)
 
     def _apply_assignment(
         self, obj: JSONObject, value: Any, new_value: Any
@@ -2674,13 +2714,12 @@ class JSONProperty:
             # decoded value, even if its encoding equals the stored JSON.
             obj._forget_fields([self.field])
 
-        # An encoder override can write a different key, and a decoder
-        # override can construct a different child from the same key.
+        # A related-object override can construct a different child from the
+        # same key.
         if (
             field_type.container is None
             and field_type.model is not None
             and isinstance(value, field_type.model)
-            and type(obj).to_json is JSONObject.to_json
             and obj._uses_default_reader()
             and new_value is not None
             and not isinstance(new_value, dict)
@@ -2821,10 +2860,13 @@ class JSONObject:
         Raises:
             TypeError: If the class's ``conversions`` or a base's has a bad
                 entry, such as one keyed by a model, if two decorated
-                ancestors of the class are not subclasses of one another, or if
-                it assigns ``api``, which ``register_api()`` sets.
+                ancestors of the class are not subclasses of one another, if
+                the class overrides ``from_json()`` or ``to_json()`` with the
+                alphas' signature, which is no longer called, or if it
+                assigns ``api``, which ``register_api()`` sets.
         """
         super().__init_subclass__(**kwargs)
+        _check_removed_methods(cls)
         _check_api_attribute(cls, TypeError)
         _check_hook_signatures(cls)
 
@@ -3040,7 +3082,7 @@ class JSONObject:
                 write_mode=self.write_mode,
             )
 
-    def from_json(self, value: Any, ty: type[Any]) -> Any:
+    def _from_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a raw JSON value to a typed Python value.
 
         Args:
@@ -3055,7 +3097,7 @@ class JSONObject:
 
         field_type = _classify_type(ty)
         if field_type.value_type is not ty:
-            return self.from_json(value, field_type.value_type)
+            return self._from_json(value, field_type.value_type)
 
         if field_type.container is not None:
             if not _is_collection_value(value):
@@ -3071,7 +3113,7 @@ class JSONObject:
             def read_item(item: Any) -> Any:
                 if field_type.model is not None:
                     return self.create_related(item, field_type.model)
-                return self.from_json(item, field_type.item_type)
+                return self._from_json(item, field_type.item_type)
 
             if field_type.container in (set, frozenset):
                 return _read_collection(
@@ -3091,7 +3133,7 @@ class JSONObject:
         # object's JSON without recording an update.
         return _copy_json(value)
 
-    def to_json(self, value: Any, ty: type[Any]) -> Any:
+    def _to_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
 
         Args:
@@ -3105,7 +3147,7 @@ class JSONObject:
             return None
         field_type = _classify_type(ty)
         if field_type.value_type is not ty:
-            return self.to_json(value, field_type.value_type)
+            return self._to_json(value, field_type.value_type)
         if field_type.container is not None:
             if not _is_collection_value(value):
                 raise TypeError(
@@ -3114,7 +3156,7 @@ class JSONObject:
                 )
             if field_type.container in (set, frozenset):
                 return _distinct_sorted(
-                    self.to_json(arg, field_type.item_type) for arg in value
+                    self._to_json(arg, field_type.item_type) for arg in value
                 )
             if isinstance(value, AbstractSet):
                 raise TypeError(
@@ -3122,7 +3164,7 @@ class JSONObject:
                     "list or a tuple, or declare the field as a set"
                 )
             return _ordered_items(
-                value, lambda arg: self.to_json(arg, field_type.item_type)
+                value, lambda arg: self._to_json(arg, field_type.item_type)
             )
         if field_type.model is not None:
             return value.pk if isinstance(value, JSONObject) else value
@@ -3470,11 +3512,8 @@ class JSONObject:
         self._pending_updates[json_field] = value
 
     def _uses_default_reader(self) -> bool:
-        """Return whether field reads use the built-in conversion methods."""
-        return (
-            type(self).from_json is JSONObject.from_json
-            and type(self).create_related is JSONObject.create_related
-        )
+        """Return whether field reads use the built-in create_related()."""
+        return type(self).create_related is JSONObject.create_related
 
     def _queue_in_place_changes(self, *, replacing: str | None = None) -> None:
         """Queue changed encodings only after every value can be prepared.
@@ -3743,8 +3782,8 @@ class JSONObject:
                 continue
             ty = descriptor.ty
             with _converting(type(self), field):
-                payload[descriptor.json_field] = self.to_json(
-                    self.from_json(json[descriptor.json_field], ty), ty
+                payload[descriptor.json_field] = self._to_json(
+                    self._from_json(json[descriptor.json_field], ty), ty
                 )
         write_only = self._write_only_keys()
         payload.update(
@@ -3786,12 +3825,12 @@ class JSONObject:
         if prop is not None:
             name = prop.json_field
             if old is None and hasattr(self, "_pk_value"):
-                backing[name] = self.to_json(self._pk_value, prop.ty)
+                backing[name] = self._to_json(self._pk_value, prop.ty)
             if name in backing and name in payload:
-                current = self.from_json(
+                current = self._from_json(
                     self._pending_updates.get(name, backing[name]), prop.ty
                 )
-                if self.from_json(payload[name], prop.ty) != current:
+                if self._from_json(payload[name], prop.ty) != current:
                     raise ValueError(
                         "Incoming JSON primary key does not match this object"
                     )
@@ -4011,7 +4050,9 @@ class JSONObject:
             if self._json is not None and prop.json_field in self._json:
                 result[prop.json_field] = self._json[prop.json_field]
             elif hasattr(self, "_pk_value"):
-                result[prop.json_field] = self.to_json(self._pk_value, prop.ty)
+                result[prop.json_field] = self._to_json(
+                    self._pk_value, prop.ty
+                )
         self._replace_json(result, partial=False)
         if hasattr(self, "_pk_value"):
             del self._pk_value

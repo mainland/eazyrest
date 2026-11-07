@@ -251,10 +251,6 @@ a field that the object's JSON lacks raises `AttributeError` too, and a lazy
 object sends its `GET` before it raises. Call `refresh()` first to load the
 detail, and assign the field after it.
 
-With the default conversion methods, assigning a related object to a single
-related field keeps that object and its unsaved changes. If the server returns
-a different key or an embedded record, the field reads the returned value.
-
 Use `obj.update_from_json(payload)` to apply a full or partial server record,
 for example one received over a websocket. The object copies the payload. Its
 members replace pending writes to the same fields. Other pending writes
@@ -494,8 +490,8 @@ Repeated reads of a converted field return the same Python object. A PATCH
 response keeps that object when its JSON has the same representation, including
 the types of values and the sharing of lists or dictionaries. A change from `7`
 to `7.0` makes an `Any` field read as a float. A refresh clears cached fields.
-A model that overrides `from_json()` or `create_related()` decodes fields again
-after a PATCH because its reader can also use other fields.
+A model that overrides `create_related()` decodes fields again after a PATCH
+because its reader can also use other fields.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, call `save()`. An eager write
@@ -505,21 +501,6 @@ discards them.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
-
-For an API that expects timestamp writes, override the model's encoder:
-
-```python
-import datetime
-
-from eazyrest import JSONObject
-
-
-class TimestampObject(JSONObject):
-    def to_json(self, value, ty):
-        if ty is datetime.datetime and isinstance(value, datetime.datetime):
-            return value.timestamp()
-        return super().to_json(value, ty)
-```
 
 ## Custom field conversion
 
@@ -579,6 +560,25 @@ some integers differently, key the entry by a `NewType`, such as
 because a class merges and checks its table when it is defined, and raises
 `TypeError` for a bad entry. `DEFAULT_CONVERSIONS` holds the default table, so
 an entry can reuse a default's `decode` or `encode`.
+
+Decoding accepts Unix timestamps for `datetime.datetime` fields, but encoding
+writes ISO 8601 strings. For an API that requires timestamps in requests,
+replace the `datetime` conversion:
+
+```python
+import datetime
+
+from eazyrest import Conversion, JSONObject, parse_datetime
+
+
+class TimestampObject(JSONObject):
+    conversions = {
+        datetime.datetime: Conversion(
+            decode=lambda value, cls: parse_datetime(value),
+            encode=lambda value, cls: value.timestamp(),
+        ),
+    }
+```
 
 ## Collections
 
