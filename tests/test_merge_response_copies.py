@@ -128,7 +128,7 @@ class Team(JSONObject):
             current["members"][0]["name"] = resp.headers["Member-Name"]
             if isinstance(current["members"], deque):
                 current["members"].append(9)
-        return super().merge_response(resp, current, sent)
+        return super().merge_response(resp, current, sent, **kwargs)
 
 
 Member.register_api(api)

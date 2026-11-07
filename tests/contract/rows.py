@@ -29,6 +29,7 @@ class User(Base):
     name: str
 
 
+@json_object
 class Admin(User):
     """A subclass that keeps User's key."""
 

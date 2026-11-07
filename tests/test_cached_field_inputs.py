@@ -30,7 +30,7 @@ def save_cyclic_field() -> None:
 
     class Cyclic(Parent):
         @classmethod
-        def object_json(cls, payload: Any) -> Any:
+        def object_json(cls, payload: Any, **kwargs: Any) -> Any:
             items: list[Any] = []
             items.append(items)
             return {**payload, "raw": items}
@@ -66,7 +66,7 @@ def test_patch_replaces_changed_aliases_in_an_ordinary_field(
 
     class Joined(Parent):
         @classmethod
-        def object_json(cls, payload: Any) -> Any:
+        def object_json(cls, payload: Any, **kwargs: Any) -> Any:
             if shared:
                 payload["raw"][1] = payload["raw"][0]
             return payload

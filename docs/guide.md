@@ -1,5 +1,87 @@
 # Guide
 
+## Defining models
+
+Model classes inherit from `JSONObject` and are decorated with `@json_object`
+so annotated fields are mapped to JSON-backed descriptors.
+
+```python
+from eazyrest import JSONObject, json_object
+
+
+@json_object
+class User(JSONObject):
+    class_url = "/users/"
+
+    id: int
+    name: str
+```
+
+A decorated subclass keeps the fields and primary key of its base. Set `pk=` on
+the subclass to choose another key. The former key then behaves as an ordinary
+field on instances of the subclass. A model can inherit from a chain of
+decorated classes and from undecorated mixins. A class that inherits from two
+independent decorated models raises `TypeError` at its definition.
+
+The decorator also accepts options for common API naming differences:
+
+```python
+@json_object(
+    pk="uuid",
+    field_map={"created_at": "createdAt"},
+    exclude={"display_label"},
+)
+class User(JSONObject):
+    class_url = "/users/"
+
+    uuid: str
+    created_at: str
+    display_label: str
+```
+
+Override a collection, detail, merge, or bulk lookup hook with a method that
+accepts `**kwargs` so future keyword arguments can reach it. Forward them when
+calling the corresponding base hook. The class checks an override when it is
+defined, including one inherited from a mixin. The error names the owner and
+the hook. The bulk lookup hook also receives the query client as `api=`.
+
+Use `field_map=` when the Python attribute name should differ from the JSON
+key. Use `exclude=` for annotated attributes that should not become JSON-backed
+fields. An attribute annotated with `ClassVar`, such as
+`class_url: ClassVar[str]`, is a class attribute and never becomes a field.
+`@json_object` raises `ValueError` if `pk=` names neither a field declared on
+the class nor the primary key that it inherits, if a `field_map=` key names no
+field declared on the class, or if `exclude=` names an attribute that the class
+does not annotate, so a misspelled option does not go unnoticed. It also raises
+`ValueError` if two fields, including inherited ones, map to the same JSON key,
+because each field caches its own value and assigning one would leave the other
+stale.
+
+A field must not replace a `JSONObject` attribute such as `url`, `json`, `pk`,
+or `save`, and `@json_object` raises `ValueError` for such a field. Use
+`field_map=` to give the JSON key another attribute name:
+
+```python
+@json_object(field_map={"resource_url": "url"})
+class User(JSONObject):
+    class_url = "/users/"
+
+    id: int
+    resource_url: str
+```
+
+A class attribute of a subclass that has the name of an inherited field, such
+as a property, a method, a plain value, or `None`, hides the field's
+descriptor, which the library reads. A decorated subclass raises `TypeError`
+naming the class and the field when it is defined. An undecorated one raises it
+the first time it is used, by making an instance, a query, or `create()`,
+before any request. Declare the field again in the subclass with an annotation
+to replace it, or rename the attribute.
+
+Reading a field resolves its own annotation. A type imported only for type
+checking can remain undefined until a field annotated with it is read or
+assigned.
+
 ## Loading and caching
 
 You can construct an object from a primary key or from an already-loaded JSON
@@ -102,16 +184,9 @@ a field that the object's JSON lacks raises `AttributeError` too, and a lazy
 object sends its `GET` before it raises. Call `refresh()` first to load the
 detail, and assign the field after it.
 
-Override `object_json(payload)` to extract a single object from an envelope.
-For example, return `payload["item"]` for a response of the form
+Override `object_json(payload, **kwargs)` to extract a single object from an
+envelope. For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
-
-Reading a field resolves its own annotation. A type imported only for type
-checking can remain undefined until a field annotated with it is read or
-assigned.
-
-An attribute annotated with `ClassVar` belongs to the model class. The
-decorator leaves it available under its declared name.
 
 With the default conversion methods, assigning a related object to a single
 related field keeps that object and its unsaved changes. If the server returns
@@ -314,6 +389,14 @@ in a different order leaves the field unchanged. A set's item type must have a
 hash. A known unhashable item type is refused at decoration, and a forward
 reference is checked when it resolves.
 
+A field has no default. A default in the class body, as in
+`name: str = "anonymous"`, raises `TypeError` naming the class and the field
+when the class is decorated, since no read applies it and the field raises
+`AttributeError` when the JSON lacks it. An optional annotation, as in
+`name: str | None`, admits a JSON `null`, and does not change the read of a
+field that the JSON lacks. A class that is no `JSONObject` subclass raises
+`TypeError` when `@json_object` decorates it.
+
 Repeated reads of a converted field return the same Python object. A PATCH
 response keeps that object when its JSON has the same representation, including
 the types of values and the sharing of lists or dictionaries. A change from `7`
@@ -372,9 +455,9 @@ both before any request. Prefetched related objects may be shared by identity
 across parent objects in the same batch, similar to Django's
 `prefetch_related()`.
 
-Override `collection_items(payload)` to return the items of a collection
-envelope. Override `collection_items_from_response(resp)` when the items depend
-on headers. Each item must be a mapping with string keys.
+Override `collection_items(payload, **kwargs)` to return the items of a
+collection envelope. Override `collection_items_from_response(resp)` when the
+items depend on headers. Each item must be a mapping with string keys.
 
 ## Prefetching related objects
 
@@ -413,10 +496,11 @@ size is not an `int`, `True` among them, and `ValueError` if it is below 1.
 `None` reads the whole collection as one batch.
 
 Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
-`all()` to load their keys together. Implement `bulk_get_by_pks(pks, *, api)`
-on the related model and return a mapping of the loaded objects. Its values are
-matched by their own primary keys. Parents in the same batch share the loaded
-object for a common key. Embedded objects already have their data.
+`all()` to load their keys together. Implement
+`bulk_get_by_pks(pks, *, api, **kwargs)` on the related model and return a
+mapping of the loaded objects. Its values are matched by their own primary
+keys. Parents in the same batch share the loaded object for a common key.
+Embedded objects already have their data.
 
 For example, a service that accepts one query parameter for each key can
 implement the related model's hook as follows.
