@@ -36,7 +36,6 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cached_property
-from threading import local
 from types import MappingProxyType
 from typing import (
     Any,
@@ -267,15 +266,6 @@ PrefetchFields: TypeAlias = str | Sequence[str] | None
 """Related field names requested for explicit prefetch."""
 
 _api_registry: dict[type[JSONObject], API] = {}
-
-
-class _FieldRead(local):
-    """The model and field whose synchronous conversion is in progress."""
-
-    current: tuple[JSONObject, str] | None = None
-
-
-_field_read = _FieldRead()
 
 
 @dataclass(frozen=True)
@@ -2623,37 +2613,27 @@ class JSONProperty:
             raise AttributeError
         else:
             if self.field not in obj._field_cache:
-                # Keep create_related()'s call signature. A nested read gets
-                # its own field and restores this one before returning.
-                previous = _field_read.current
-                _field_read.current = (obj, self.field)
-                try:
-                    with _converting(type(obj), self.field):
-                        value = obj._from_json(raw, ty)
-                        # A related object saves its own changes. A read-only
-                        # value cannot be sent, so a change made to it in place
-                        # is not tracked, and it would otherwise make every
-                        # later write fail.
-                        if not self.read_only and not isinstance(
-                            value, (*_UNCHANGEABLE_VALUES, JSONObject)
-                        ):
-                            # The caller can change this value in place. Record
-                            # its encoding, so that save() can detect the
-                            # change. Encoding the value rather than copying
-                            # the JSON keeps a different spelling of the same
-                            # value, such as "Z" for "+00:00", from counting as
-                            # a change.
-                            encoded = obj._to_json(value, ty)
-                            obj._field_snapshots[self.field] = _copy_json(
-                                encoded
-                            )
-                        # Cache the value only once its encoding is known, so
-                        # that a field whose value cannot be encoded fails on
-                        # every read, rather than returning a value whose
-                        # changes save() would miss.
-                        obj._field_cache[self.field] = value
-                finally:
-                    _field_read.current = previous
+                with _converting(type(obj), self.field):
+                    value = obj._from_json(raw, ty, field=self.field)
+                    # A related object saves its own changes. A read-only value
+                    # cannot be sent, so a change made to it in place is not
+                    # tracked, and it would otherwise make every later write
+                    # fail.
+                    if not self.read_only and not isinstance(
+                        value, (*_UNCHANGEABLE_VALUES, JSONObject)
+                    ):
+                        # The caller can change this value in place. Record its
+                        # encoding, so that save() can detect the change.
+                        # Encoding the value rather than copying the JSON keeps
+                        # a different spelling of the same value, such as "Z"
+                        # for "+00:00", from counting as a change.
+                        encoded = obj._to_json(value, ty)
+                        obj._field_snapshots[self.field] = _copy_json(encoded)
+                    # Cache the value only once its encoding is known, so that
+                    # a field whose value cannot be encoded fails on every
+                    # read, rather than returning a value whose changes save()
+                    # would miss.
+                    obj._field_cache[self.field] = value
             return obj._field_cache[self.field]
 
     def __set__(self, obj: JSONObject, value: Any) -> None:
@@ -2720,7 +2700,6 @@ class JSONProperty:
             field_type.container is None
             and field_type.model is not None
             and isinstance(value, field_type.model)
-            and obj._uses_default_reader()
             and new_value is not None
             and not isinstance(new_value, dict)
             and _same_representation(
@@ -3049,13 +3028,53 @@ class JSONObject:
         """
         self._refuse_copy()
 
-    def create_related(self, arg: Any, ty: type[T]) -> T:
+    def _set_prefetched_related(
+        self,
+        prefetched_related: Mapping[str, Mapping[Any, JSONObject]],
+    ) -> None:
+        """Attach prefetched related-object mappings to this instance.
+
+        Args:
+            prefetched_related: Mapping from each prefetched field name to the
+                related objects loaded for it, keyed by their canonical key,
+                the ``int`` or the text that is sent for it.
+        """
+        # Copy the outer mapping so each parent can drop an entire prefetched
+        # field cache independently while still sharing the related objects.
+        self._prefetched_related = dict(prefetched_related)
+
+    def _forget_fields(self, fields: Iterable[str] | None = None) -> None:
+        """Drop the cached state of fields, so the next read decodes anew.
+
+        Args:
+            fields: Python attribute names of the fields to drop, or ``None``
+                for every field.
+        """
+        if fields is None:
+            self._field_cache.clear()
+            self._field_snapshots.clear()
+            self._prefetched_related.clear()
+            return
+
+        for field in fields:
+            self._field_cache.pop(field, None)
+            self._field_snapshots.pop(field, None)
+            self._prefetched_related.pop(field, None)
+
+    def _create_related(
+        self,
+        arg: Any,
+        ty: type[T],
+        *,
+        field: str | None = None,
+    ) -> T:
         """Create a related object from embedded JSON or a foreign key.
 
         Args:
             arg: Either a JSON mapping for eager object creation or a primary
                 key value for lazy lookup.
             ty: Related ``JSONObject`` subclass type.
+            field: Optional owning field name for prefetch lookup.
 
         Returns:
             Instance of ``ty``.
@@ -3071,23 +3090,29 @@ class JSONObject:
             )
         else:
             key = _related_key(ty, arg)
-            reading = _field_read.current
-            if reading is not None and reading[0] is self:
-                found = self._prefetched_related.get(reading[1], {}).get(key)
-                if isinstance(found, ty):
-                    return found
+            if field is not None and field in self._prefetched_related:
+                prefetched = self._prefetched_related[field].get(key)
+                if prefetched is not None:
+                    return cast(T, prefetched)
             return ty(
                 pk=key,
                 api=self._api_override,
                 write_mode=self.write_mode,
             )
 
-    def _from_json(self, value: Any, ty: type[Any]) -> Any:
+    def _from_json(
+        self,
+        value: Any,
+        ty: type[Any],
+        *,
+        field: str | None = None,
+    ) -> Any:
         """Convert a raw JSON value to a typed Python value.
 
         Args:
             value: Value read from JSON payload.
             ty: Target Python type.
+            field: Optional owning field name for prefetch lookup.
 
         Returns:
             Converted Python value.
@@ -3097,7 +3122,7 @@ class JSONObject:
 
         field_type = _classify_type(ty)
         if field_type.value_type is not ty:
-            return self._from_json(value, field_type.value_type)
+            return self._from_json(value, field_type.value_type, field=field)
 
         if field_type.container is not None:
             if not _is_collection_value(value):
@@ -3112,8 +3137,10 @@ class JSONObject:
 
             def read_item(item: Any) -> Any:
                 if field_type.model is not None:
-                    return self.create_related(item, field_type.model)
-                return self._from_json(item, field_type.item_type)
+                    return self._create_related(
+                        item, field_type.model, field=field
+                    )
+                return self._from_json(item, field_type.item_type, field=field)
 
             if field_type.container in (set, frozenset):
                 return _read_collection(
@@ -3122,7 +3149,7 @@ class JSONObject:
             items = _ordered_items(value, read_item)
             return field_type.container(items)
         if field_type.model is not None:
-            return self.create_related(value, field_type.model)
+            return self._create_related(value, field_type.model, field=field)
         found = _conversion_of(ty, _table_of(type(self)))
         if found is not None:
             return found.entry.decode(value, found.declared)
@@ -3178,39 +3205,6 @@ class JSONObject:
         ):
             return value.value
         return value
-
-    def _set_prefetched_related(
-        self,
-        prefetched_related: Mapping[str, Mapping[Any, JSONObject]],
-    ) -> None:
-        """Attach prefetched related-object mappings to this instance.
-
-        Args:
-            prefetched_related: Mapping from each prefetched field name to the
-                related objects loaded for it, keyed by their canonical key,
-                the ``int`` or the text that is sent for it.
-        """
-        # Copy the outer mapping so each parent can drop an entire prefetched
-        # field cache independently while still sharing the related objects.
-        self._prefetched_related = dict(prefetched_related)
-
-    def _forget_fields(self, fields: Iterable[str] | None = None) -> None:
-        """Drop the cached state of fields, so the next read decodes anew.
-
-        Args:
-            fields: Python attribute names of the fields to drop, or ``None``
-                for every field.
-        """
-        if fields is None:
-            self._field_cache.clear()
-            self._field_snapshots.clear()
-            self._prefetched_related.clear()
-            return
-
-        for field in fields:
-            self._field_cache.pop(field, None)
-            self._field_snapshots.pop(field, None)
-            self._prefetched_related.pop(field, None)
 
     def delete(
         self, *, request_options: Mapping[str, Any] | None = None
@@ -3511,10 +3505,6 @@ class JSONObject:
         """
         self._pending_updates[json_field] = value
 
-    def _uses_default_reader(self) -> bool:
-        """Return whether field reads use the built-in create_related()."""
-        return type(self).create_related is JSONObject.create_related
-
     def _queue_in_place_changes(self, *, replacing: str | None = None) -> None:
         """Queue changed encodings only after every value can be prepared.
 
@@ -3613,7 +3603,6 @@ class JSONObject:
         """
         result = self._readable_json(result)
         pending = {} if clear_pending else self._pending_updates
-        default_reader = self._uses_default_reader()
         stale = []
         for field in (
             self._field_cache.keys() | self._prefetched_related.keys()
@@ -3622,8 +3611,7 @@ class JSONObject:
             old = self._working_value(name)
             new = pending.get(name, result.get(name, _MISSING))
             if (
-                not default_reader
-                or old is _MISSING
+                old is _MISSING
                 or new is _MISSING
                 or not _same_representation(((old, new),))
             ):
@@ -3836,19 +3824,14 @@ class JSONObject:
                     )
 
         stale = []
-        default_reader = self._uses_default_reader()
         for field in (
             self._field_cache.keys() | self._prefetched_related.keys()
         ):
             descriptor: JSONProperty = getattr(type(self), field)
             name = descriptor.json_field
-            if default_reader and name not in payload:
+            if name not in payload:
                 continue
-            if (
-                default_reader
-                and name in backing
-                and name not in self._pending_updates
-            ):
+            if name in backing and name not in self._pending_updates:
                 field_type = _classify_type(descriptor.ty)
                 if (
                     field_type.model is not None

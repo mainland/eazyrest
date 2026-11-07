@@ -490,8 +490,6 @@ Repeated reads of a converted field return the same Python object. A PATCH
 response keeps that object when its JSON has the same representation, including
 the types of values and the sharing of lists or dictionaries. A change from `7`
 to `7.0` makes an `Any` field read as a float. A refresh clears cached fields.
-A model that overrides `create_related()` decodes fields again after a PATCH
-because its reader can also use other fields.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, call `save()`. An eager write
