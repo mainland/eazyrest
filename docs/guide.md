@@ -120,13 +120,24 @@ when it is defined. Put shared fields on one decorated base class instead.
 Undecorated base classes, which declare no fields, can be mixed in freely, for
 example to share hooks such as `collection_items()`.
 
+A subclass of a decorated model that sets its own `conversions` must be
+decorated too. The fields that it inherits were checked against its base's
+conversions, and what a field's type may be depends on the conversions of the
+model that owns it, so decorating the subclass checks them against its own. An
+undecorated subclass that sets `conversions`, or inherits from one that does,
+raises `TypeError` the first time it is used, naming the class and saying to
+decorate it. Making an instance, a query, and `create()` all use it. The error
+cannot come when the class is defined, because the decorator runs after the
+class exists. A base class that sets `conversions` and has no decorated
+ancestor, as a model's own base class usually does, is not refused.
+
 A class attribute of a subclass that has the name of an inherited field, such
 as a property, a method, a plain value, or `None`, hides the field's
 descriptor, which the library reads. A decorated subclass raises `TypeError`
 naming the class and the field when it is defined. An undecorated one raises it
-the first time it is used, by making an instance, a query, or `create()`,
-before any request. Declare the field again in the subclass with an annotation
-to replace it, or rename the attribute.
+the first time it is used, in the same places, before any request. Declare the
+field again in the subclass with an annotation to replace it, or rename the
+attribute.
 
 Use `read_only=` for returned values that ordinary writes must omit, such as
 computed values and file URLs. These fields remain readable and usable in
@@ -467,9 +478,6 @@ a type. On Python 3.14 and later, a method with the name of a field's type, as
 a method `date` beside a field `created: date`, makes the annotation evaluate
 to the method, and the class is refused for the same reason. Annotate the type
 by a name that the class does not shadow, such as `datetime.date`.
-
-If an annotation names a class that has yet to be defined, the field retries
-when it is first used.
 
 A field has no default. A default in the class body, as in
 `name: str = "anonymous"`, raises `TypeError` naming the class and the field

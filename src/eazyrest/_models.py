@@ -156,16 +156,60 @@ class FieldConversionError(EazyrestError, TypeError, ValueError):
 
 _RAISED_AS_IS = "_eazyrest_raised_as_is"
 _USABLE_CLASSES: weakref.WeakSet[type] = weakref.WeakSet()
+"""Classes that passed ``_require_decorated()``, so it checks each once."""
 
 
-def _check_inherited_fields(cls: type[JSONObject]) -> None:
-    """Check the inherited descriptors on first use of an undecorated model."""
+def _require_decorated(cls: type) -> None:
+    """Refuse a model class that sets conversions and is not decorated.
+
+    An undecorated subclass of a decorated model keeps the descriptors of its
+    base, whose types were checked against the base's conversions. What a
+    field's type may be depends on the conversions of the model that owns it,
+    so a subclass that sets its own ``conversions`` must be decorated, which
+    checks the inherited fields against them. ``__init_subclass__`` runs before
+    the decorator, so the class is refused when it is first used, not when it
+    is defined.
+
+    Args:
+        cls: Model class that an operation uses.
+
+    Raises:
+        TypeError: If ``cls`` is not decorated, has a decorated ancestor, and
+            sets ``conversions`` itself or inherits them from a class that is
+            not an ancestor of that decorated class, such as a mixin. Also if a
+            class attribute of ``cls`` hides a field that the ancestor
+            declares.
+    """
     if cls in _USABLE_CLASSES:
         return
-    if "_json_fields" not in vars(cls):
-        _refuse_hidden_fields(
-            cls, getattr(cls, "_json_fields", ()), frozenset()
-        )
+    decorated = next(
+        (base for base in cls.__mro__ if "_json_fields" in vars(base)), None
+    )
+    if decorated is None or decorated is cls:
+        # With no decorated ancestor no field was checked against another
+        # table, and a decorated class checked its own.
+        _USABLE_CLASSES.add(cls)
+        return
+    _refuse_hidden_fields(
+        cls, getattr(decorated, "_json_fields", ()), frozenset()
+    )
+    # Every class that contributes to the table but not to the decorated
+    # ancestor's, whether it comes before the ancestor in the MRO or after it.
+    undecorated = [
+        base for base in cls.__mro__ if base not in decorated.__mro__
+    ]
+    for base in undecorated:
+        if "conversions" in vars(base):
+            error = TypeError(
+                f"{cls.__name__} is not decorated, and "
+                f"{base.__name__} sets conversions, which the fields that "
+                f"{cls.__name__} inherits were not checked against. Decorate "
+                f"{cls.__name__} with @json_object."
+            )
+            # A conversion reports the error as a plain TypeError, as
+            # decorating the class would, not as the conversion of a value.
+            setattr(error, _RAISED_AS_IS, True)
+            raise error
     _USABLE_CLASSES.add(cls)
 
 
@@ -3156,7 +3200,7 @@ class JSONObject:
         if json is not None and not isinstance(json, _OwnedJSON):
             _check_names_mapping(json, "json")
         # A class's api can be assigned after the class is defined.
-        _check_inherited_fields(type(self))
+        _require_decorated(type(self))
         _check_api_attribute(type(self), UsageError)
         self._api_override = None if api is None else _as_client(api)
         if write_mode is None:
@@ -4399,7 +4443,7 @@ class JSONObject:
             Newly created object instance.
         """
         _check_files(files)
-        _check_inherited_fields(cls)
+        _require_decorated(cls)
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
         values = _query_params(
@@ -4731,7 +4775,7 @@ class JSONObject:
             RedirectError: If the response is a redirect that was not followed.
             PaginationError: If ``url`` has another origin.
         """
-        _check_inherited_fields(cls)
+        _require_decorated(cls)
         options = _checked_request_options(request_options, "query")
         query = _query_params(params, kwargs)
         if url is not None and query:
@@ -5082,6 +5126,7 @@ class JSONObject:
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """
+        _require_decorated(cls)
         return cls.filter(
             prefetch=prefetch, api=api, request_options=request_options
         )
@@ -5194,6 +5239,7 @@ class JSONObject:
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """
+        _require_decorated(cls)
         query = _query_params(params, kwargs)
         results = cls.filter(
             prefetch=prefetch,
@@ -5252,6 +5298,7 @@ class JSONObject:
             PaginationError: If a next-page link of the lookup leads to another
                 origin, or to a page that was already read.
         """
+        _require_decorated(cls)
         # Check the options for both requests before sending either.
         _checked_request_options(request_options, "query")
         _checked_request_options(request_options, "write")
