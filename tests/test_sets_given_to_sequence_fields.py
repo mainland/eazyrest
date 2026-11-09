@@ -31,7 +31,7 @@ Base.register_api(API(BASE))
 
 @json_object
 class Labeled(Base):
-    """A model with ordered sequences of plain values."""
+    """A model with sequences of plain values, a fixed tuple, and a set."""
 
     class_url = "/labeled/"
     id: int
@@ -39,6 +39,7 @@ class Labeled(Base):
     codes: tuple[int, ...]
     queue: deque[str]
     grid: list[list[str]]
+    labelset: set[str]
 
 
 def loaded(mode: str = "lazy") -> Labeled:
@@ -50,6 +51,7 @@ def loaded(mode: str = "lazy") -> Labeled:
             "codes": [1],
             "queue": ["x"],
             "grid": [["x"]],
+            "labelset": ["x"],
         },
         write_mode=mode,  # type: ignore[arg-type]
     )
@@ -149,3 +151,10 @@ def test_a_list_and_a_tuple_for_a_sequence_keep_their_order() -> None:
     assert obj.json["codes"] == [3, 1, 2]
     obj.grid = [["b", "a"], ["c"]]
     assert obj.json["grid"] == [["b", "a"], ["c"]]
+
+
+def test_a_set_field_writes_its_items_sorted() -> None:
+    """A field declared as a set takes a set and sorts it."""
+    obj = loaded()
+    obj.labelset = {"b", "d", "a", "c"}
+    assert obj.json["labelset"] == ["a", "b", "c", "d"]

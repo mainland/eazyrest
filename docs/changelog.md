@@ -49,3 +49,4 @@ newer.
 - Ordered fields convert their items on reads and assignments. A set given to
   an ordered field raises `FieldConversionError`, including when it is given to
   a nested sequence.
+- A set field writes distinct items in a fixed order.

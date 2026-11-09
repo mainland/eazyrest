@@ -111,6 +111,19 @@ def row(
     return register
 
 
+@row("field-declarations")
+def collections_of_values_admitted(world: World) -> None:
+    @json_object
+    class Values(Base):
+        id: int
+        items: list[int]
+        tags: set[str]
+
+    obj = Values(json={"id": 1, "items": [1, 2], "tags": ["a"]})
+    assert obj.items == [1, 2]
+    assert obj.tags == {"a"}
+
+
 OWNER = "a-single-relation"
 
 

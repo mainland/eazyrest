@@ -329,6 +329,8 @@ _READ_AS = {
     Collection: tuple,
     MutableSequence: list,
     collections.deque: collections.deque,
+    AbstractSet: frozenset,
+    MutableSet: set,
     set: set,
     frozenset: frozenset,
 }
@@ -350,6 +352,106 @@ def _is_collection_value(value: object) -> typing.TypeGuard[Iterable[Any]]:
     return isinstance(value, Iterable) and not isinstance(
         value, (str, bytes, bytearray, memoryview, Mapping)
     )
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    """Compare JSON values without equating booleans with numbers.
+
+    The comparison is iterative, so that it takes any depth that a read let
+    through. A pair of containers that it has met again is equal, so a value
+    that holds itself ends it.
+
+    Args:
+        left: First JSON value.
+        right: Second JSON value.
+
+    Returns:
+        Whether the values are equal. A boolean equals only the same boolean,
+        and dicts, lists, and tuples are compared item by item.
+    """
+    pairs = [(left, right)]
+    met: set[tuple[int, int]] = set()
+    while pairs:
+        a, b = pairs.pop()
+        if isinstance(a, bool) or isinstance(b, bool):
+            if a is not b:
+                return False
+        elif isinstance(a, dict) and isinstance(b, dict):
+            if a.keys() != b.keys():
+                return False
+            if (id(a), id(b)) not in met:
+                met.add((id(a), id(b)))
+                pairs.extend((item, b[key]) for key, item in a.items())
+        elif isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+            if len(a) != len(b):
+                return False
+            if (id(a), id(b)) not in met:
+                met.add((id(a), id(b)))
+                pairs.extend(zip(a, b, strict=True))
+        elif not bool(a == b):
+            return False
+    return True
+
+
+def _json_order(value: Any) -> tuple[int, Any]:
+    """Return a key that orders JSON values, for writing a set's items.
+
+    Every pair of JSON values compares. Numbers compare by value, and strings
+    by code point, which orders ISO 8601 dates by date. Arrays and objects
+    compare by their JSON text, with sorted keys and one spelling for equal
+    numbers, so that the order puts equal items next to each other.
+
+    Args:
+        value: JSON value.
+
+    Returns:
+        The kind of value, ranked, and a comparable form of it.
+    """
+    if value is None:
+        return (0, 0)
+    if isinstance(value, bool):
+        return (1, value)
+    if isinstance(value, (int, float)):
+        return (2, value)
+    if isinstance(value, str):
+        return (3, value)
+    text = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    normalized = json.loads(text, parse_float=_set_order_number)
+    return (
+        4,
+        json.dumps(normalized, separators=(",", ":"), ensure_ascii=False),
+    )
+
+
+def _set_order_number(token: str) -> int | float:
+    """Give equal numbers one spelling in a structured set item's sort key.
+
+    Args:
+        token: Floating-point token from Python's JSON encoder.
+
+    Returns:
+        The corresponding integer if the float is integral, or the float.
+    """
+    number = float(token)
+    return int(number) if number.is_integer() else number
+
+
+def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
+    """Return JSON values in the order of ``_json_order()`` without repeats.
+
+    Args:
+        items: JSON values, as a set's items are written.
+
+    Returns:
+        The values sorted, with each run of equal values reduced to one.
+    """
+    distinct: list[Any] = []
+    for item in sorted(items, key=_json_order):
+        if not distinct or not _json_equal(distinct[-1], item):
+            distinct.append(item)
+    return distinct
 
 
 def _ordered_items(
@@ -396,8 +498,6 @@ def _classify_type(ty: Any) -> _FieldType:
         return _FieldType(ty)
     item = args[0]
     model = item if lenient_issubclass(item, JSONObject) else None
-    if origin in (set, frozenset) and model is None:
-        return _FieldType(ty)
     if origin in (Collection, Iterable) and model is not None:
         return _FieldType(ty)
     return _FieldType(ty, model, _READ_AS[origin], item)
@@ -742,7 +842,14 @@ class JSONProperty:
             with _converting(type(obj), self.field):
                 new_value = obj.to_json(value, self.ty)
 
-            if obj.json[self.json_field] != new_value or (
+            stored = obj.json[self.json_field]
+            if _classify_type(self.ty).container in (set, frozenset):
+                if isinstance(stored, list):
+                    stored = _distinct_sorted(stored)
+                changed = not _json_equal(stored, new_value)
+            else:
+                changed = stored != new_value
+            if changed or (
                 obj.write_mode == "eager"
                 and self.json_field in obj._pending_updates
             ):
@@ -970,9 +1077,9 @@ class JSONObject:
                     f"got {type(value).__name__}"
                 )
             if field_type.container in (set, frozenset):
-                return [
+                return _distinct_sorted(
                     self.to_json(arg, field_type.item_type) for arg in value
-                ]
+                )
             if isinstance(value, AbstractSet):
                 raise TypeError(
                     "A set has no order to write as a sequence. Give a "

@@ -2,7 +2,8 @@
 
 ``Sequence``, ``MutableSequence``, ``Collection``, and ``Iterable`` read as
 sequences, so a set has no order to write to them, though a type checker
-accepts a set for a ``Collection`` or an ``Iterable``.
+accepts a set for a ``Collection`` or an ``Iterable``. A field declared as a
+set takes it.
 """
 
 from __future__ import annotations
@@ -12,8 +13,10 @@ from collections.abc import (
     Collection,
     Iterable,
     MutableSequence,
+    MutableSet,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 import pytest
@@ -41,6 +44,8 @@ class Holder(Base):
     mutable: MutableSequence[int]
     collection: Collection[int]
     iterable: Iterable[int]
+    abstract_set: AbstractSet[int]
+    mutable_set: MutableSet[int]
 
 
 JSON = {
@@ -49,6 +54,8 @@ JSON = {
     "mutable": [1],
     "collection": [1],
     "iterable": [1],
+    "abstract_set": [1],
+    "mutable_set": [1],
 }
 
 
@@ -81,6 +88,17 @@ def test_a_set_has_no_order_to_write_to_a_sequence_or_collection(
         with pytest.raises(FieldConversionError, match=rf"Holder\.{field}"):
             write(field, make())
         assert mocker.call_count == 0
+
+
+@pytest.mark.parametrize("write", WRITES.values(), ids=WRITES)
+@pytest.mark.parametrize("field", ["abstract_set", "mutable_set"])
+def test_a_set_field_takes_a_set(
+    write: Callable[[str, Any], Any], field: str
+) -> None:
+    """A field declared as a set writes its items sorted."""
+    with requests_mock.Mocker() as mocker:
+        mocker.post(BASE + "holders/", json={"id": 2})
+        write(field, {4, 2, 3, 1})
 
 
 @pytest.mark.parametrize("field", REFUSING)

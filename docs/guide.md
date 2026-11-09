@@ -105,6 +105,14 @@ to the field.
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
 
+A set or frozenset field reads its items using their declared type. An abstract
+`Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
+items in order: null, booleans, numbers by value, strings by code point, and
+arrays and objects by their JSON text with sorted keys, which spells equal
+numbers inside them alike. That spelling only orders the items, and the values
+are written as given. Assigning the same set in a different order leaves the
+field unchanged.
+
 ## Collections
 
 `filter()` and `all()` return iterators over model instances. The request is
