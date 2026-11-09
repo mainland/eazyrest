@@ -454,6 +454,31 @@ def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
     return distinct
 
 
+def _read_collection(kind: type[Any], items: list[Any]) -> Any:
+    """Build the collection that a field reads from its converted items.
+
+    Args:
+        kind: The concrete class that the field reads as.
+        items: The converted items.
+
+    Returns:
+        The collection.
+
+    Raises:
+        TypeError: If ``kind`` is a set and an item has no hash. The message is
+            eazyrest's own, since Python's differs between versions.
+    """
+    if kind in (set, frozenset):
+        for item in items:
+            try:
+                hash(item)
+            except TypeError:
+                raise TypeError(
+                    f"Set items must have a hash, got {type(item).__name__}"
+                ) from None
+    return kind(items)
+
+
 def _ordered_items(
     values: Iterable[Any], convert: Callable[[Any], Any]
 ) -> list[Any]:
@@ -501,6 +526,37 @@ def _classify_type(ty: Any) -> _FieldType:
     if origin in (Collection, Iterable) and model is not None:
         return _FieldType(ty)
     return _FieldType(ty, model, _READ_AS[origin], item)
+
+
+def _unhashable_item(ty: Any) -> str | None:
+    """Name the first type whose decoded value cannot be hashed."""
+    field_type = _classify_type(ty)
+    kind = field_type.container
+    if kind in (frozenset, tuple):
+        return _unhashable_item(field_type.item_type)
+    item = (
+        kind
+        or typing.get_origin(field_type.value_type)
+        or field_type.value_type
+    )
+    if isinstance(item, type) and cast(object, item.__hash__) is None:
+        return item.__name__
+    return None
+
+
+def _check_set_items(ty: Any, model: type[JSONObject], name: str) -> None:
+    """Refuse a set field whose declared item has no hash."""
+    field_type = _classify_type(ty)
+    if field_type.container is None:
+        return
+    if field_type.container in (set, frozenset):
+        kind = _unhashable_item(field_type.item_type)
+        if kind is not None:
+            raise TypeError(
+                f"{model.__name__}.{name}: A set holds items that have a "
+                f"hash, and {kind} has none"
+            )
+    _check_set_items(field_type.item_type, model, name)
 
 
 # An unevaluated ClassVar annotation, such as "ClassVar[int]" or
@@ -597,10 +653,7 @@ def json_object(
         """
         fields: MutableSet[str] = set()
 
-        # We only process annotations for this class *without* any annotations
-        # for superclasses, so we don't use typing.get_type_hints. We also want
-        # to delay resolving references, whereas typing.get_type_hints *does*
-        # resolve references.
+        # Install descriptors only for annotations declared on this class.
         for field, ty in get_annotations(cls).items():
             if field not in exclude and not _is_class_var(ty):
                 json_field = field_map.get(field, field)
@@ -611,6 +664,9 @@ def json_object(
                     cls, json_field, field, ty, is_primary_key=is_primary_key
                 )
 
+                # An unresolved field retries when it is first used.
+                with contextlib.suppress(NameError, AttributeError):
+                    _ = prop.ty
                 setattr(cls, field, prop)
 
                 fields.add(field)
@@ -777,7 +833,9 @@ class JSONProperty:
             if name not in module_names and not isinstance(value, JSONProperty)
         }
         localns[self.cls.__name__] = self.cls
-        return typing.get_type_hints(holder, localns=localns)[self.field]
+        resolved = typing.get_type_hints(holder, localns=localns)[self.field]
+        _check_set_items(resolved, self.cls, self.field)
+        return resolved
 
     def __get__(
         self,
@@ -1042,7 +1100,9 @@ class JSONObject:
                 return self.from_json(item, field_type.item_type)
 
             if field_type.container in (set, frozenset):
-                return field_type.container(map(read_item, value))
+                return _read_collection(
+                    field_type.container, [read_item(item) for item in value]
+                )
             items = _ordered_items(value, read_item)
             return field_type.container(items)
         if field_type.model is not None:

@@ -94,6 +94,16 @@ supplied order. A set, frozenset, or view of a dictionary's keys has no order
 to write to such a field. Assigning one, including inside a nested sequence,
 raises `FieldConversionError`.
 
+A set or frozenset field reads its items using their declared type. An abstract
+`Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
+items in order: null, booleans, numbers by value, strings by code point, and
+arrays and objects by their JSON text with sorted keys, which spells equal
+numbers inside them alike. That spelling only orders the items, and the values
+are written as given. Assigning the same set in a different order leaves the
+field unchanged. A set's item type must have a hash. A known unhashable item
+type is refused at decoration, and a forward reference is checked when it
+resolves.
+
 Repeated reads of a converted field return the same Python object. Assigning a
 different value invalidates that field after the write succeeds. A refresh
 clears cached fields, as does a successful PATCH.
@@ -104,14 +114,6 @@ to the field.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
-
-A set or frozenset field reads its items using their declared type. An abstract
-`Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
-items in order: null, booleans, numbers by value, strings by code point, and
-arrays and objects by their JSON text with sorted keys, which spells equal
-numbers inside them alike. That spelling only orders the items, and the values
-are written as given. Assigning the same set in a different order leaves the
-field unchanged.
 
 ## Collections
 
