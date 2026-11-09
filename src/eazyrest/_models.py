@@ -69,6 +69,7 @@ from ._errors import (
     ResponseShapeError,
     UsageError,
 )
+from ._protocols import Response
 from .api import (
     _REQUEST_OPTION_NAMES,
     API,
@@ -77,6 +78,7 @@ from .api import (
     _merge_request_options,
     _reusable_response_hooks,
     _ScopedAPI,
+    _takes_kwargs,
 )
 from .write_mode import WriteMode, validate_write_mode
 
@@ -167,29 +169,6 @@ class APIDescriptor:
                 return _api_registry[cls]
 
         raise UsageError(f"No API registered for {objtype.__name__}")
-
-
-def _takes_kwargs(method: Any) -> bool:
-    """Return whether a method has a ``**kwargs`` parameter.
-
-    Args:
-        method: Method to inspect, also a ``classmethod`` or ``staticmethod``
-            object.
-
-    Returns:
-        Whether it takes any keyword argument. A callable whose signature
-        cannot be read, such as a builtin, is taken to.
-    """
-    if isinstance(method, (classmethod, staticmethod)):
-        method = method.__func__
-    try:
-        parameters = inspect.signature(method).parameters
-    except (TypeError, ValueError):
-        return True
-    return any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
 
 
 def _check_hook_signatures(cls: type[JSONObject]) -> None:
@@ -3064,7 +3043,7 @@ class JSONObject:
 
     @classmethod
     def _object_from_response(
-        cls, payload: Any, resp: requests.Response
+        cls, payload: Any, resp: Response
     ) -> dict[str, Any]:
         """Return the mapping extracted by the model's single-object hook.
 
@@ -3114,7 +3093,7 @@ class JSONObject:
 
     def merge_response(
         self,
-        resp: requests.Response,
+        resp: Response,
         current: Mapping[str, Any],
         sent: Mapping[str, Any],
         **kwargs: Any,
@@ -3292,7 +3271,7 @@ class JSONObject:
 
     @classmethod
     def collection_items_from_response(
-        cls, resp: requests.Response, *, api: _Client, **kwargs: Any
+        cls, resp: Response, *, api: _Client, **kwargs: Any
     ) -> Iterable[Any]:
         """Extract items from the response, including its headers when needed.
 

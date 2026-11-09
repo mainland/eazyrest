@@ -8,10 +8,11 @@ import math
 import re
 import string
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import requests
 
+from ._protocols import Response
 from ._urls import Source, _read_url, _shown
 
 if TYPE_CHECKING:
@@ -117,7 +118,7 @@ class APIError(EazyrestError, requests.HTTPError):
     """The response's JSON body, or ``None`` if the body is not JSON."""
 
     def __init__(
-        self, message: str, *, response: requests.Response, data: object
+        self, message: str, *, response: Response, data: object
     ) -> None:
         """Describe a failed request.
 
@@ -126,7 +127,8 @@ class APIError(EazyrestError, requests.HTTPError):
             response: Response whose status reports the failure.
             data: The response's JSON body, or ``None``.
         """
-        super().__init__(message, response=response)
+        # requests types response= as its own Response, but stores any value.
+        super().__init__(message, response=cast(requests.Response, response))
         self.data = data
 
 
@@ -169,7 +171,7 @@ class ResponseShapeError(EazyrestError, TypeError, ValueError):
     test it before use."""
 
     def __init__(
-        self, *args: object, response: requests.Response | None = None
+        self, *args: object, response: Response | None = None
     ) -> None:
         """Describe a response that is refused.
 
@@ -178,7 +180,7 @@ class ResponseShapeError(EazyrestError, TypeError, ValueError):
             response: The response whose JSON is refused, if one is in scope.
         """
         super().__init__(*args)
-        self.response = response
+        self.response = cast("requests.Response | None", response)
 
 
 class UsageError(EazyrestError, RuntimeError):
@@ -236,7 +238,7 @@ def _is_unfollowed_redirect(status_code: int) -> bool:
     return 300 <= status_code < 400
 
 
-def _response_name(resp: requests.Response) -> str:
+def _response_name(resp: Response) -> str:
     """Name a response by its method and the URL its source permits."""
     name: object = getattr(resp, "_asked_name", None)
     if isinstance(name, str):
@@ -322,9 +324,7 @@ def _json_depth(value: object, limit: int | None = None) -> int:
     return depth
 
 
-def _response_json(
-    resp: requests.Response, max_depth: int | None = None
-) -> Any:
+def _response_json(resp: Response, max_depth: int | None = None) -> Any:
     """Read a response as JSON, retaining a refused response for the caller.
 
     Args:
@@ -439,7 +439,7 @@ def _declared_charset(content_type: str) -> str | None:
     return None
 
 
-def _body_text(resp: requests.Response) -> str:
+def _body_text(resp: Response) -> str:
     """Decode a response's body strictly, as JSON is exchanged.
 
     JSON that systems exchange is UTF-8, by RFC 8259, section 8.1, and a body
@@ -451,7 +451,7 @@ def _body_text(resp: requests.Response) -> str:
     server sends reaches the codec registry.
 
     Args:
-        resp: requests.Response whose body is decoded.
+        resp: Response whose body is decoded.
 
     Returns:
         The body as text. An initial byte order mark is dropped from a body
@@ -479,9 +479,7 @@ _SHOWN_LENGTH = 40
 shows, for text that a server chose."""
 
 
-def _api_error(
-    resp: requests.Response, max_depth: int | None = None
-) -> APIError:
+def _api_error(resp: Response, max_depth: int | None = None) -> APIError:
     """Return the exception for a response whose status reports a failure.
 
     Args:
