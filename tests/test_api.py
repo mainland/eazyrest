@@ -27,6 +27,7 @@ from eazyrest import (
     API,
     APIError,
     JSONObject,
+    LimitExceeded,
     RedirectError,
     ResponseShapeError,
 )
@@ -719,6 +720,45 @@ def test_api_redirect_guard_keeps_response_hooks(
         api.get("/users/1", **kwargs)
 
     assert seen == [302]
+
+
+def test_redirect_guard_without_a_budget_checks_only_redirects(
+    requests_mock: Any,
+) -> None:
+    """The guard's hooks check origins even without a budget.
+
+    ``API`` passes each request's budget, which also limits the body of a
+    redirect, as ``api.get()`` shows. Hooks made without one, for a request
+    sent through the session directly, still refuse an unsafe redirect but
+    leave the body alone.
+    """
+    api = API("https://example.com/v1/")
+    api.max_response_bytes = 10
+    requests_mock.get(
+        "https://example.com/v1/a",
+        status_code=302,
+        headers={"Location": "/v1/b"},
+        text="x" * 100,
+    )
+    requests_mock.get("https://example.com/v1/b", json={"id": 1})
+    requests_mock.get(
+        "https://example.com/v1/elsewhere",
+        status_code=302,
+        headers={"Location": "https://evil.example.net/"},
+    )
+    evil = requests_mock.get("https://evil.example.net/", json={})
+
+    with pytest.raises(LimitExceeded):
+        api.get("a")
+
+    url = "https://example.com/v1/a"
+    resp = api.session.get(url, hooks=api._guard_redirects(url, None))
+    assert resp.json() == {"id": 1}
+
+    url = "https://example.com/v1/elsewhere"
+    with pytest.raises(RedirectError, match="redirect_origins"):
+        api.session.get(url, hooks=api._guard_redirects(url, None))
+    assert not evil.called
 
 
 # Origins of the generated redirect chains: the API's own, one that the API

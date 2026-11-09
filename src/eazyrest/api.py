@@ -1299,9 +1299,9 @@ class API:
         self,
         url: str,
         hooks: dict[str, Any] | None,
-        follow: bool,
-        name: str,
-        state: _Budget,
+        follow: bool = True,
+        name: str | None = None,
+        state: _Budget | None = None,
     ) -> dict[str, Any]:
         """Add a final hook that checks each redirect before following it.
 
@@ -1322,9 +1322,15 @@ class API:
         def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
             """Refuse a redirect that is not safe to follow."""
             if not follow:
-                if resp.is_redirect:
+                if resp.is_redirect and state is not None:
                     state.unfollowed = resp
                 return
+            request_name = name
+            if request_name is None:
+                asked = _shown(
+                    _read_url(url, self.session), Source.CALLER, quoted=False
+                )
+                request_name = f"{resp.request.method} {asked}"
             try:
                 target = self.session.get_redirect_target(resp)
                 if not target:
@@ -1338,20 +1344,21 @@ class API:
                 elif all(
                     _origin_matches(item.origin, allowed) for item in prepared
                 ):
-                    state.check_time(resp)
-                    state.read_body(resp)
+                    if state is not None:
+                        state.check_time(resp)
+                        state.read_body(resp)
                     return
                 else:
                     resp.close()
                     raise RedirectError(
-                        f"{name} was redirected with status "
+                        f"{request_name} was redirected with status "
                         f"{resp.status_code} to another origin, so it was not "
                         "followed. The response of this error holds the "
                         "Location header. Add its origin to "
                         "API.redirect_origins to follow it.",
                         response=resp,
                     )
-            raise _unquotable_redirect(resp, problem, name) from None
+            raise _unquotable_redirect(resp, problem, request_name) from None
 
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,
