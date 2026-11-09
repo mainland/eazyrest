@@ -639,6 +639,21 @@ generator that a hook returns. A hook sends its requests through its `api`
 argument, which is the query's `api=` or its scoped client. A hook that sends
 them through `cls.api` ignores the query's `api=` and `request_options=`.
 
+For example, an API that returns singleton responses in a "result" field and
+collection responses in a "results" field should define a new base class
+derived from `JSONObject` with the following overrides:
+
+```python
+@classmethod
+def collection_items(cls, payload, *, api, **kwargs):
+    return payload["results"]
+
+
+@classmethod
+def object_json(cls, payload, **kwargs):
+    return payload["result"]
+```
+
 Each item must be a mapping with string keys.
 
 ## Write modes

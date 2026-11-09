@@ -20,6 +20,7 @@ from ._models import (
     JSONObject,
     json_object,
 )
+from ._protocols import Request, Response
 from .api import API
 from .dateparse import parse_datetime, parse_duration
 from .write_mode import WriteMode
@@ -43,6 +44,8 @@ __all__ = [
     "PaginationError",
     "PrefetchNotSupported",
     "RedirectError",
+    "Request",
+    "Response",
     "ResponseShapeError",
     "UsageError",
     "WriteMode",

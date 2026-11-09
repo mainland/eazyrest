@@ -40,6 +40,7 @@ from eazyrest import (
     MultipleObjectsReturned,
     PrefetchNotSupported,
     RedirectError,
+    Response,
     ResponseShapeError,
     UsageError,
     WriteMode,
@@ -3832,7 +3833,7 @@ def test_merge_response_can_be_overridden(requests_mock: Any) -> None:
 
         def merge_response(
             self,
-            resp: requests.Response,
+            resp: Response,
             current: Mapping[str, Any],
             sent: Mapping[str, Any],
             **kwargs: Any,
@@ -3968,7 +3969,7 @@ def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
     class Wrapped(User):
         @classmethod
         def collection_items_from_response(
-            cls, resp: requests.Response, **kwargs: Any
+            cls, resp: Response, **kwargs: Any
         ) -> list[Any]:
             return list(resp.json()[resp.headers["Items"]])
 
@@ -3991,7 +3992,7 @@ def test_class_api_is_the_registered_api_inside_a_hook(
     class Probe(User):
         @classmethod
         def collection_items_from_response(
-            cls, resp: requests.Response, *, api: _Client, **kwargs: Any
+            cls, resp: Response, *, api: _Client, **kwargs: Any
         ) -> Iterable[Any]:
             seen.append(("response", cls.api, api))
             return super().collection_items_from_response(
