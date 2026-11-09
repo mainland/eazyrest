@@ -7,8 +7,7 @@ from typing import Any
 import pytest
 import requests
 
-from eazyrest import API, JSONObject, json_object
-from eazyrest._models import _Client
+from eazyrest import API, Client, JSONObject, json_object
 
 BASE = "https://example.com/v1/"
 
@@ -64,7 +63,7 @@ def test_checked_request_options_reach_requests_made_by_the_collection_hook(
     class Rows(Note):
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: _Client, **kwargs: Any
+            cls, payload: Any, *, api: Client, **kwargs: Any
         ) -> Any:
             return api.get(payload["next"]).json()
 
@@ -166,7 +165,7 @@ def test_collection_hook_uses_current_header_values(
     class Rows(Note):
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: _Client, **kwargs: Any
+            cls, payload: Any, *, api: Client, **kwargs: Any
         ) -> Any:
             headers["X-Trace"] = "second"
             return api.get(payload["next"]).json()

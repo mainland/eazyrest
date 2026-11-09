@@ -20,7 +20,7 @@ from ._models import (
     JSONObject,
     json_object,
 )
-from ._protocols import Request, Response
+from ._protocols import Client, Request, Response
 from .api import API
 from .dateparse import parse_datetime, parse_duration
 from .write_mode import WriteMode
@@ -34,6 +34,7 @@ except PackageNotFoundError:  # pragma: no cover - only without metadata
 __all__ = [
     "API",
     "APIError",
+    "Client",
     "DoesNotExist",
     "EazyrestError",
     "FieldConversionError",

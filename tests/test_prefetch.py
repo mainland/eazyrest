@@ -7,8 +7,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from eazyrest import API, JSONObject, WriteMode, json_object
-from eazyrest._models import _api_registry, _Client
+from eazyrest import API, Client, JSONObject, WriteMode, json_object
+from eazyrest._models import _api_registry
 
 
 class Base(JSONObject):
@@ -29,7 +29,7 @@ class Member(Base):
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: _Client, **kwargs: Any
+        cls, pks: set[Any], *, api: Client, **kwargs: Any
     ) -> dict[Any, Member]:
         """Load all the distinct member keys in one GET."""
         response = api.get(cls.class_url, params={"slug": sorted(pks)})

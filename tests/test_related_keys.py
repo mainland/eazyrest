@@ -8,10 +8,10 @@ import pytest
 
 from eazyrest import (
     API,
+    Client,
     JSONObject,
     json_object,
 )
-from eazyrest._models import _Client
 
 
 class RelatedBase(JSONObject):
@@ -35,7 +35,7 @@ class Writer(RelatedBase):
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: _Client | None = None, **kwargs: Any
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
     ) -> dict[Any, Writer]:
         """Return a writer for each key, after recording the keys."""
         hook_calls.append(set(pks))
