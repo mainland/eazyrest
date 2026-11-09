@@ -19,9 +19,11 @@ from requests.structures import CaseInsensitiveDict
 
 from ._errors import RedirectError, _api_error, _is_failure
 from ._urls import (
+    Source,
     _check_uri_type,
     _is_absolute,
     _read_url,
+    _shown,
     _unreadable_error,
     _uri_text,
 )
@@ -592,6 +594,14 @@ class API:
             _drop_response_hooks(err.response, err.request)
             raise
         _drop_response_hooks(resp)
+        # A returned response can come from a redirect or a replacement hook.
+        # Only show the supplied path when that is the path in the response.
+        returned = _read_url(resp.url)
+        if _shown(returned, Source.CONFIG) == _shown(reading, Source.CONFIG):
+            displayed = _shown(reading, Source.CALLER, quoted=False)
+        else:
+            displayed = _shown(returned, Source.SERVER, quoted=False)
+        resp._asked_url = displayed  # type: ignore[attr-defined]
         if write and 300 <= resp.status_code < 400:
             resp.close()
             raise RedirectError(

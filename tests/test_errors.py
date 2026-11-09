@@ -27,6 +27,7 @@ from eazyrest import (
     UsageError,
     json_object,
 )
+from eazyrest._errors import _response_json
 
 
 @pytest.mark.parametrize(
@@ -149,7 +150,9 @@ def test_failed_request_raises_api_error_with_its_body(
     assert error.response.status_code == 400
     assert error.data == (None if isinstance(body, str) else body)
     message = str(error)
-    assert message.startswith("400 Client Error: None for POST")
+    assert message.startswith(
+        "400 Client Error: None for POST https://example.com/v1/users/"
+    )
     assert "secret" not in message
     assert "'x'" not in message
     if names is None:
@@ -542,3 +545,37 @@ def test_a_response_shape_error_pickles_with_its_response(
 def test_a_response_shape_error_may_have_no_response() -> None:
     """An error from decoded JSON in a hook holds none."""
     assert ResponseShapeError("not one object").response is None
+
+
+def test_error_messages_of_a_url_without_credentials_show_its_path(
+    requests_mock: Any,
+) -> None:
+    """A URL that has no user and password shows its path and a marker."""
+    api = API("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/x?a=b", status_code=500)
+
+    with pytest.raises(APIError) as raised:
+        api.get("/x?a=b")
+
+    assert "for GET https://example.com/v1/x?..." in str(raised.value)
+
+
+def test_caller_url_shows_a_marker_for_its_query_in_each_message(
+    requests_mock: Any,
+) -> None:
+    """A request that no redirect reached shows its origin and path.
+
+    A query shows as ``?...``.
+    """
+    api = API("https://api.test/")
+    requests_mock.get("https://api.test/a", status_code=403)
+    requests_mock.get("https://api.test/b", content=b"not json")
+
+    with pytest.raises(APIError) as failed:
+        api.get("a?key=GIVEN")
+    with pytest.raises(ResponseShapeError) as shaped:
+        _response_json(api.get("b?key=GIVEN"))
+    assert str(failed.value).endswith("for GET https://api.test/a?...")
+    assert str(shaped.value).startswith(
+        "The response to GET https://api.test/b?..., with status 200"
+    )

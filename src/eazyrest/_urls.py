@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import enum
 from typing import NamedTuple
 from urllib.parse import unquote_to_bytes, urlparse, urlsplit
 
@@ -31,6 +32,45 @@ class _ServerURL(NamedTuple):
         if self.host is None or self.port is None:
             return None
         return self.scheme, self.host, self.port
+
+    @property
+    def origin_text(self) -> str:
+        """What a message quotes of an HTTP or HTTPS URL that it refuses.
+
+        The text is built from the parts of the reading and not from the URL's
+        text, so it holds no user, password, path, query, or fragment. It is
+        ``scheme://host``, with ``:port`` unless the port is the scheme's
+        default, and the host in brackets if it is an IPv6 address. Only an
+        HTTP or HTTPS URL has an origin, so this is meaningful only if
+        ``is_http`` is true.
+        """
+        host = self.host or ""
+        if ":" in host:
+            host = f"[{host}]"
+        if self.port != _DEFAULT_PORTS.get(self.scheme):
+            host = f"{host}:{self.port}"
+        return f"{self.scheme}://{host}"
+
+
+class Source(enum.Enum):
+    """Where a URL came from, which decides what a message shows of it."""
+
+    CALLER = "caller"
+    """A URL passed to a request method, or an object's URL that eazyrest
+    builds from the base URL, the class URL, and a key. A message shows its
+    origin and path, and ``?...`` for a query."""
+    CONFIG = "config"
+    """The base URL. A message shows its origin and path. No message shows an
+    entry of ``API.redirect_origins``, which can hold a credential."""
+    SERVER = "server"
+    """A URL of which any part a response chose: a ``Location``, the URL that a
+    redirect reached, a next-page or previous-page link, or a URL read from a
+    body. A message shows its origin."""
+
+
+UNREADABLE = "<unreadable URL>"
+"""What a message says for a URL that requests cannot prepare or send, or that
+is not an HTTP or HTTPS URL, whatever its text."""
 
 
 def _attempt(
@@ -87,13 +127,54 @@ def _unreadable_error(
     reading, failure = _attempt(text, session)
     if reading is not None and not reading.sendable:
         failure = requests.exceptions.InvalidSchema
+    named = _shown(None, Source.CALLER)
     if failure is requests.exceptions.MissingSchema:
-        return failure("Invalid URL: no scheme was supplied")
+        return failure(f"Invalid URL {named}: no scheme was supplied")
     if failure is requests.exceptions.InvalidSchema:
-        return failure("Invalid URL: no connection adapter was found")
+        return failure(
+            f"Invalid URL {named}: no connection adapter was found for its "
+            "scheme"
+        )
     return requests.exceptions.InvalidURL(
-        "Invalid URL: requests cannot parse it"
+        f"Invalid URL {named}: requests cannot parse it"
     )
+
+
+def _shown(
+    url: _ServerURL | None, source: Source, *, quoted: bool = True
+) -> str:
+    """Return what a message quotes of a URL.
+
+    The text is built from the parts of requests' reading, which holds only
+    printable ASCII because requests percent-encodes a path and a query, so it
+    never holds the URL's user or password, or the text of a URL that requests
+    reads differently.
+
+    Args:
+        url: The reading, from ``_read_url()``, or ``None``.
+        source: Where the URL came from. A server's URL shows its origin, a
+            configured URL its origin and path, and a caller's URL its origin
+            and path, with ``?...`` in place of a query.
+        quoted: Whether to quote the text with ``repr()``, as a message does
+            for a URL inside a sentence. A name that follows a method, as in
+            ``GET https://example.com/items``, is not quoted.
+
+    Returns:
+        The text, or ``UNREADABLE`` for ``None``, for a URL whose scheme is not
+        HTTP or HTTPS, and for text that is not printable ASCII. That phrase is
+        never quoted.
+    """
+    if url is None or not url.is_http:
+        return UNREADABLE
+    text = url.origin_text
+    if source is not Source.SERVER:
+        parts = urlsplit(url.url)
+        text += parts.path
+        if source is Source.CALLER and parts.query:
+            text += "?..."
+    if not text.isascii() or not text.isprintable() or " " in text:
+        return UNREADABLE
+    return repr(text) if quoted else text
 
 
 def _origin(text: str) -> _Origin | None:
