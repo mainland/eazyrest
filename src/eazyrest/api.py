@@ -656,7 +656,13 @@ class _Budget:
         The body is read into the response, so ``resp.content`` and
         ``resp.json()`` use it as if requests had read it. A request keeps the
         body of each redirect in ``resp.history``, so the bodies of one request
-        count against one size limit.
+        count against one size limit. The length that a response declares
+        refuses its body before it is read only when the body has no content
+        coding, so that the length counts decoded bytes. It is not checked for
+        a response that has no body, a 1xx, 204, or 304 response or the
+        response to a ``HEAD`` request, which may declare the length of the
+        entity that it describes. A session hook can send a ``HEAD`` request
+        while a request of the API is in flight.
 
         Args:
             resp: Response sent with ``stream=True``, whose body is unread.
@@ -673,6 +679,33 @@ class _Budget:
         allowed = (
             None if self.max_bytes is None else self.max_bytes - self.held
         )
+        # A response without a body, by its status or its request, may still
+        # declare the length of the entity that it describes, as a 304 does.
+        # urllib3 reads no body for it, whatever it declares.
+        declared = (
+            ""
+            if resp.status_code < 200
+            or resp.status_code in (204, 304)
+            or resp.request.method == "HEAD"
+            else resp.headers.get("Content-Length", "")
+        )
+        # Content-Length counts the bytes as sent, which are the bytes that the
+        # limit counts only when the body has no content coding. Without its
+        # leading zeros, a length longer than the limit's has more digits than
+        # int() reads quickly, and str.isdigit() also accepts digits that int()
+        # refuses.
+        if (
+            allowed is not None
+            and resp.headers.get("Content-Encoding", "identity")
+            .strip()
+            .lower()
+            == "identity"
+            and declared.isascii()
+            and declared.isdigit()
+        ):
+            digits = declared.lstrip("0") or "0"
+            if len(digits) > len(str(allowed)) or int(digits) > allowed:
+                self._too_large(resp)
 
         raw = resp.raw
         read = getattr(raw, "read1", None) or raw.read
@@ -841,6 +874,23 @@ class API:
     """Seconds available for one request, or ``None`` for no deadline."""
 
     max_response_bytes: int | None = 16 * 1024 * 1024
+    """Greatest size of the response bodies of one request, or ``None``.
+
+    The limit covers all the bodies that one request reads, decompressed, those
+    of the redirects that requests follows, of the 401 challenges that an
+    authentication handler answers, and the final one, which requests keeps in
+    ``resp.history``, so one request never holds more than the limit in total.
+    A challenge and a final body that together exceed it raise
+    ``LimitExceeded``, though each is within it alone. A larger body raises
+    ``LimitExceeded`` as soon as it is seen to be too large, before it is
+    decoded. The adapter reads each body before any response hook runs, so an
+    authentication handler such as ``requests.auth.HTTPDigestAuth`` cannot read
+    a challenge's body past the limit. A request sent with ``stream=True``,
+    which reads its own body, is limited only in the bodies of redirects,
+    followed or not, of a challenge, and of a failed response, which eazyrest
+    reads.
+    """
+
     trailing_slash: bool = True
     """Whether object URLs end with a slash, as in ``/users/1/``.
 

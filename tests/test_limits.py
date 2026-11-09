@@ -46,6 +46,38 @@ def test_large_response_raises(requests_mock: Any, declared: bool) -> None:
     assert info.value.limit == "max_response_bytes"
 
 
+@pytest.mark.parametrize(
+    ("declared", "raises"),
+    [("\u00b2", False), ("9" * 5000, True)],
+    ids=["superscript-digit", "huge"],
+)
+def test_odd_content_lengths_are_read_safely(
+    requests_mock: Any, declared: str, raises: bool
+) -> None:
+    """A length that ``int()`` would refuse, or read slowly, is handled.
+
+    A superscript digit is a digit to ``str.isdigit()`` but not to ``int()``,
+    and a length of thousands of digits exceeds ``int()``'s limit.
+
+    Args:
+        declared: The ``Content-Length`` header.
+        raises: Whether the length exceeds the limit.
+    """
+    api = API("https://example.com/")
+    api.max_response_bytes = 100
+    requests_mock.get(
+        "https://example.com/odd",
+        content=b"{}",
+        headers={"Content-Length": declared},
+    )
+
+    if raises:
+        with pytest.raises(LimitExceeded, match="max_response_bytes"):
+            api.get("/odd")
+    else:
+        assert api.get("/odd").json() == {}
+
+
 def test_response_within_limit_is_read(requests_mock: Any) -> None:
     """A body no larger than the limit reads as usual."""
     api = API("https://example.com/")
@@ -455,6 +487,80 @@ def test_chunked_body_is_limited_after_decoding(
     api.max_response_bytes = len(body) - 1
     with pytest.raises(LimitExceeded, match="max_response_bytes"):
         api.get("/items")
+
+
+@pytest.mark.parametrize(
+    ("method", "status"), [("GET", 204), ("GET", 304), ("HEAD", 200)]
+)
+def test_response_without_a_body_may_declare_a_length_over_the_limit(
+    local_server: Callable[[Any], str], method: str, status: int
+) -> None:
+    """A 204, a 304, or a ``HEAD`` response has no body, so its length is free.
+
+    Such a response may carry the ``Content-Length`` of the entity that it
+    describes.
+
+    Args:
+        method: Request method.
+        status: Status code of the response.
+    """
+
+    def handle(handler: Any) -> None:
+        handler.send_response(status)
+        handler.send_header("Content-Length", "1000")
+        handler.end_headers()
+
+    base_url = local_server(handle)
+    api = API(base_url)
+    api.max_response_bytes = 100
+
+    send = api.session.head if method == "HEAD" else api.session.get
+    resp = api._send(method, send, "/x")
+
+    assert resp.status_code == status
+    assert resp.content == b""
+
+
+def test_a_head_that_a_session_hook_sends_may_declare_a_length_over_the_limit(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A hook that learns the size of a download is not refused for it.
+
+    The adapter bounds every response that it reads while a request of the API
+    is in flight, and the response to a ``HEAD`` request declares the length of
+    the entity that it describes, which has no body here.
+    """
+
+    def handle(handler: Any) -> None:
+        if handler.command == "HEAD":
+            handler.send_response(200)
+            handler.send_header("Content-Length", "1000")
+            handler.end_headers()
+            return
+        body = b"{}"
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    base_url = local_server(handle)
+    api = API(base_url)
+    api.max_response_bytes = 100
+    sizes: list[str] = []
+
+    def learn_size(resp: Any, **kwargs: Any) -> Any:
+        """Ask for the size of a download from a response hook."""
+        if resp.request.method == "GET":
+            sizes.append(
+                api.session.head(base_url + "big").headers["Content-Length"]
+            )
+        return resp
+
+    api.session.hooks["response"].append(learn_size)
+
+    assert api.get("/item").status_code == 200
+    assert sizes == ["1000"]
 
 
 def test_truncated_response_keeps_requests_exception_type(
