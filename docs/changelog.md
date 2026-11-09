@@ -49,3 +49,7 @@ newer.
 - Ordered fields convert their items on reads and assignments. A set given to
   an ordered field raises `FieldConversionError`, including when it is given to
   a nested sequence.
+- A set field writes distinct items in a fixed order. Its items must have a
+  hash, and the decorator checks an item type that it can resolve. Equal
+  numbers inside an array or object item, as `1` and `1.0`, count as equal when
+  the items are ordered and made distinct, and the values are sent as given.

@@ -12,8 +12,10 @@ from collections.abc import (
     Collection,
     Iterable,
     MutableSequence,
+    MutableSet,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 import pytest
@@ -41,6 +43,8 @@ class Holder(Base):
     mutable: MutableSequence[int]
     collection: Collection[int]
     iterable: Iterable[int]
+    abstract_set: AbstractSet[int]
+    mutable_set: MutableSet[int]
 
 
 JSON = {
@@ -49,6 +53,8 @@ JSON = {
     "mutable": [1],
     "collection": [1],
     "iterable": [1],
+    "abstract_set": [1],
+    "mutable_set": [1],
 }
 
 
@@ -88,3 +94,14 @@ def test_a_list_is_taken_by_a_sequence_or_collection(field: str) -> None:
     """A list is the order to write, so it is taken."""
     holder = loaded()
     setattr(holder, field, [4, 2, 3, 1])
+
+
+@pytest.mark.parametrize(
+    ("field", "kind"), [("abstract_set", frozenset), ("mutable_set", set)]
+)
+def test_a_set_field_takes_a_set(field: str, kind: type) -> None:
+    """An abstract set reads as its corresponding concrete set type."""
+    obj = loaded()
+    assert type(getattr(obj, field)) is kind
+    setattr(obj, field, {3, 1, 2})
+    assert obj.json[field] == [1, 2, 3]
