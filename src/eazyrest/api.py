@@ -564,6 +564,7 @@ class _Budget:
             streamed: Whether the caller reads the final response body.
         """
         self.max_bytes = max_bytes
+        self.held = 0
         self.total_timeout = total_timeout
         self.deadline = (
             None if total_timeout is None else time.monotonic() + total_timeout
@@ -653,19 +654,25 @@ class _Budget:
         """Read a streamed response's body within the budget.
 
         The body is read into the response, so ``resp.content`` and
-        ``resp.json()`` use it as if requests had read it.
+        ``resp.json()`` use it as if requests had read it. A request keeps the
+        body of each redirect in ``resp.history``, so the bodies of one request
+        count against one size limit.
 
         Args:
             resp: Response sent with ``stream=True``, whose body is unread.
 
         Raises:
-            LimitExceeded: If the request has run out of time.
+            LimitExceeded: If the body, with the bodies read before it, is
+                larger than the limit, or reading it passes the deadline. The
+                response is closed first.
         """
         # requests marks a body that it has not read with False.
         if getattr(resp, "_content", None) is not False:
             return
 
-        allowed = self.max_bytes
+        allowed = (
+            None if self.max_bytes is None else self.max_bytes - self.held
+        )
 
         raw = resp.raw
         read = getattr(raw, "read1", None) or raw.read
@@ -699,6 +706,7 @@ class _Budget:
             raise error_type(err, request=resp.request, response=resp) from err
         self.check_time(resp)
 
+        self.held += size
         resp._content = b"".join(chunks)
         resp._content_consumed = True  # type: ignore[attr-defined]
         release = getattr(raw, "release_conn", None)
@@ -716,6 +724,13 @@ class _Budget:
         """
         resp.close()
         where = self.request
+        if self.held:
+            raise LimitExceeded(
+                "max_response_bytes",
+                f"The response to {where}, with the {self.held} bytes of "
+                f"bodies that the request read before it, is larger than "
+                f"{self.max_bytes} bytes",
+            )
         raise LimitExceeded(
             "max_response_bytes",
             f"The response to {where} is larger than {self.max_bytes} bytes",

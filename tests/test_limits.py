@@ -110,6 +110,46 @@ def test_large_redirect_body_raises(requests_mock: Any) -> None:
     assert not after.called
 
 
+@pytest.mark.parametrize(
+    ("sizes", "raises"),
+    [([40, 40, 20], False), ([40, 40, 21], True), ([60, 60], True)],
+    ids=["at-limit", "final-body-over", "redirect-bodies-over"],
+)
+def test_bodies_of_one_request_share_the_size_limit(
+    requests_mock: Any, sizes: list[int], raises: bool
+) -> None:
+    """The bodies of a request, redirects included, total at most the limit.
+
+    Requests keeps each redirect's body in ``resp.history``, so a limit on each
+    body alone would let one request hold it once per redirect.
+
+    Args:
+        sizes: Body sizes of the redirects and then the final response.
+        raises: Whether the bodies together exceed the limit.
+    """
+    api = API("https://example.com/")
+    api.max_response_bytes = 100
+    *redirects, last = sizes
+    for hop, size in enumerate(redirects):
+        requests_mock.get(
+            f"https://example.com/hop{hop}",
+            status_code=307,
+            headers={"Location": f"/hop{hop + 1}"},
+            content=b"x" * size,
+        )
+    requests_mock.get(
+        f"https://example.com/hop{len(redirects)}", content=b"y" * last
+    )
+
+    if raises:
+        with pytest.raises(LimitExceeded, match="max_response_bytes"):
+            api.get("/hop0")
+    else:
+        resp = api.get("/hop0")
+        held = sum(len(hop.content) for hop in (*resp.history, resp))
+        assert held == 100
+
+
 @pytest.fixture
 def local_server() -> Iterator[Callable[[Any], str]]:
     """Serve requests with a handler function on a local port.
@@ -265,6 +305,31 @@ def test_digest_challenge_within_the_limit_is_answered(
 
     assert resp.status_code == 200
     assert resp.history[0].content == b"x" * 100
+
+
+def test_challenge_and_final_bodies_share_the_size_limit(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A challenge's body counts with the final body against the limit."""
+
+    def handle(handler: Any) -> None:
+        if "Authorization" in handler.headers:
+            handler.send_response(200)
+            handler.send_header("Content-Length", "60")
+            handler.end_headers()
+            handler.wfile.write(b"x" * 60)
+        else:
+            _digest_challenge(handler, b"x" * 60)
+
+    api = API(local_server(handle))
+    api.session.auth = requests.auth.HTTPDigestAuth("user", "dummy")
+    api.max_response_bytes = 100
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/x")
+
+    api.max_response_bytes = 120
+    assert api.get("/x").content == b"x" * 60
 
 
 def test_slow_digest_challenge_hits_total_timeout(

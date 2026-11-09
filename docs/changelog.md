@@ -13,6 +13,10 @@ the hook. `cls.api` continues to return the registered API.
 - `API()` and `reset_session()` use the base URL scheme that requests reads
   when mounting a configured adapter. A base URL that requests cannot prepare
   raises `MissingSchema` or `InvalidURL`.
+- One request can hold up to 16 MiB of decoded response bodies by default.
+  Redirects and authentication challenges share the limit with the final
+  response. Set `API.max_response_bytes` to change or disable it. Bounded body
+  reads preserve Requests' transport exceptions.
 - A request has a five-minute deadline by default. Set `API.total_timeout` to
   change it or to `None` to disable it.
 - A response whose JSON contains a nonfinite number raises
