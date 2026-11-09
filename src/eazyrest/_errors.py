@@ -189,7 +189,7 @@ class UsageError(EazyrestError, RuntimeError):
 
 
 class LimitExceeded(EazyrestError):
-    """Raised when an API request exceeds its time limit."""
+    """Raised when an API request exceeds its size or time limit."""
 
     limit: str
     """Name of the ``API`` attribute that sets the exceeded limit."""

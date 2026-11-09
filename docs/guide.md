@@ -561,6 +561,16 @@ the type cannot be resolved, earlier pending writes remain available to
 `save()`. Saving a change to another field does not require resolving an
 untouched field in the stored JSON or in the response.
 
+## Response size
+
+The default adapters bound the decoded bytes of all bodies held by a request.
+The bodies of redirects and authentication challenges count toward the same
+limit as the final response. Set `API.max_response_bytes` to a byte count or to
+`None` to disable the 16 MiB default. A declared `Content-Length` refuses a
+body before it is read only when the body has no content coding, because the
+limit counts decoded bytes. A successful streamed response leaves its body to
+the caller. A size violation closes the response and raises `LimitExceeded`.
+
 ## Request deadlines
 
 `API.total_timeout` defaults to 300 seconds. Each request caps its socket

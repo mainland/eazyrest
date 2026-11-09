@@ -468,6 +468,7 @@ class _Budget:
 
     def __init__(
         self,
+        max_bytes: int | None,
         total_timeout: float | None,
         request: str = "The request",
         streamed: bool = False,
@@ -475,10 +476,13 @@ class _Budget:
         """Start the deadline for the initiating request.
 
         Args:
+            max_bytes: Greatest decoded size of the bodies held by the request.
             total_timeout: Seconds available, or ``None`` for no deadline.
             request: Display name for errors raised while sending the request.
             streamed: Whether the caller reads the final response body.
         """
+        self.max_bytes = max_bytes
+        self.held = 0
         self.total_timeout = total_timeout
         self.deadline = (
             None if total_timeout is None else time.monotonic() + total_timeout
@@ -565,25 +569,75 @@ class _Budget:
             )
 
     def read_body(self, resp: requests.Response) -> None:
-        """Read the response body, checking the deadline between reads.
+        """Read a streamed response's body within the budget.
+
+        The body is read into the response, so ``resp.content`` and
+        ``resp.json()`` use it as if requests had read it. A request keeps the
+        body of each redirect in ``resp.history``, so the bodies of one request
+        count against one size limit. The length that a response declares
+        refuses its body before it is read only when the body has no content
+        coding, so that the length counts decoded bytes. It is not checked for
+        a response that has no body, a 1xx, 204, or 304 response or the
+        response to a ``HEAD`` request, which may declare the length of the
+        entity that it describes. A session hook can send a ``HEAD`` request
+        while a request of the API is in flight.
 
         Args:
-            resp: Response with the body to read.
+            resp: Response sent with ``stream=True``, whose body is unread.
 
         Raises:
-            LimitExceeded: If the request has run out of time.
+            LimitExceeded: If the body, with the bodies read before it, is
+                larger than the limit, or reading it passes the deadline. The
+                response is closed first.
         """
+        # requests marks a body that it has not read with False.
         if getattr(resp, "_content", None) is not False:
             return
+
+        allowed = (
+            None if self.max_bytes is None else self.max_bytes - self.held
+        )
+        # A response without a body, by its status or its request, may still
+        # declare the length of the entity that it describes, as a 304 does.
+        # urllib3 reads no body for it, whatever it declares.
+        declared = (
+            ""
+            if resp.status_code < 200
+            or resp.status_code in (204, 304)
+            or resp.request.method == "HEAD"
+            else resp.headers.get("Content-Length", "")
+        )
+        # Content-Length counts the bytes as sent, which are the bytes that the
+        # limit counts only when the body has no content coding. Without its
+        # leading zeros, a length longer than the limit's has more digits than
+        # int() reads quickly, and str.isdigit() also accepts digits that int()
+        # refuses.
+        if (
+            allowed is not None
+            and resp.headers.get("Content-Encoding", "identity")
+            .strip()
+            .lower()
+            == "identity"
+            and declared.isascii()
+            and declared.isdigit()
+        ):
+            digits = declared.lstrip("0") or "0"
+            if len(digits) > len(str(allowed)) or int(digits) > allowed:
+                self._too_large(resp)
+
         raw = resp.raw
         read = getattr(raw, "read1", None) or raw.read
         chunks = []
+        size = 0
         try:
             while True:
                 self.check_time(resp)
                 chunk = read(_READ_SIZE, decode_content=True)
                 if not chunk:
                     break
+                size += len(chunk)
+                if allowed is not None and size > allowed:
+                    self._too_large(resp)
                 chunks.append(chunk)
         except (ProtocolError, DecodeError, ReadTimeoutError, SSLError) as err:
             if isinstance(err, ReadTimeoutError):
@@ -603,15 +657,39 @@ class _Budget:
             raise error_type(err, request=resp.request, response=resp) from err
         self.check_time(resp)
 
+        self.held += size
         resp._content = b"".join(chunks)
         resp._content_consumed = True  # type: ignore[attr-defined]
         release = getattr(raw, "release_conn", None)
         if release is not None:
             release()
 
+    def _too_large(self, resp: requests.Response) -> None:
+        """Close a response whose body is too large, and raise.
+
+        Args:
+            resp: Response whose body exceeds the limit.
+
+        Raises:
+            LimitExceeded: Always.
+        """
+        resp.close()
+        where = self.request
+        if self.held:
+            raise LimitExceeded(
+                "max_response_bytes",
+                f"The response to {where}, with the {self.held} bytes of "
+                f"bodies that the request read before it, is larger than "
+                f"{self.max_bytes} bytes",
+            )
+        raise LimitExceeded(
+            "max_response_bytes",
+            f"The response to {where} is larger than {self.max_bytes} bytes",
+        )
+
 
 class _HTTPAdapter(requests.adapters.HTTPAdapter):
-    """Read a response within its deadline before response hooks run."""
+    """Read response bodies within the request limits before hooks run."""
 
     def send(
         self,
@@ -642,7 +720,7 @@ class _HTTPAdapter(requests.adapters.HTTPAdapter):
             The response.
 
         Raises:
-            LimitExceeded: If reading the body passes the deadline.
+            LimitExceeded: If reading the body exceeds the size or time limit.
         """
         budget = _request_budget.get()
         resp = super().send(request, stream, timeout, verify, cert, proxies)
@@ -729,6 +807,24 @@ class API:
 
     session: requests.Session
     """Session object for API requests."""
+
+    max_response_bytes: int | None = 16 * 1024 * 1024
+    """Greatest size of the response bodies of one request, or ``None``.
+
+    The limit covers all the bodies that one request reads, decompressed, those
+    of the redirects that requests follows, of the 401 challenges that an
+    authentication handler answers, and the final one, which requests keeps in
+    ``resp.history``, so one request never holds more than the limit in total.
+    A challenge and a final body that together exceed it raise
+    ``LimitExceeded``, though each is within it alone. A larger body raises
+    ``LimitExceeded`` as soon as it is seen to be too large, before it is
+    decoded. The adapter reads each body before any response hook runs, so an
+    authentication handler such as ``requests.auth.HTTPDigestAuth`` cannot read
+    a challenge's body past the limit. A request sent with ``stream=True``,
+    which reads its own body, is limited only in the bodies of redirects,
+    followed or not, of a challenge, and of a failed response, which eazyrest
+    reads.
+    """
 
     total_timeout: float | None = 300.0
     """Seconds available for one request, or ``None`` for no deadline."""
@@ -1009,7 +1105,9 @@ class API:
         if no_follow:
             options["allow_redirects"] = False
         streamed = bool(options.get("stream"))
-        state = _Budget(self.total_timeout, name, streamed)
+        state = _Budget(
+            self.max_response_bytes, self.total_timeout, name, streamed
+        )
         options["stream"] = True
         options["timeout"] = state.timeout(options.get("timeout"))
         options["hooks"] = self._guard_redirects(
@@ -1056,9 +1154,9 @@ class API:
         self,
         url: str,
         hooks: dict[str, Any] | None,
-        follow: bool,
-        name: str,
-        state: _Budget,
+        follow: bool = True,
+        name: str | None = None,
+        state: _Budget | None = None,
     ) -> dict[str, Any]:
         """Add a final hook that checks each redirect before following it.
 
@@ -1077,9 +1175,15 @@ class API:
         def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
             """Close a response whose target cannot be followed safely."""
             if not follow:
-                if resp.is_redirect:
+                if resp.is_redirect and state is not None:
                     state.unfollowed = resp
                 return
+            request_name = name
+            if request_name is None:
+                asked = _shown(
+                    _read_url(url, self.session), Source.CALLER, quoted=False
+                )
+                request_name = f"{resp.request.method} {asked}"
             try:
                 target = self.session.get_redirect_target(resp)
                 if not target:
@@ -1093,20 +1197,21 @@ class API:
                 elif all(
                     _origin_matches(item.origin, allowed) for item in prepared
                 ):
-                    state.check_time(resp)
-                    state.read_body(resp)
+                    if state is not None:
+                        state.check_time(resp)
+                        state.read_body(resp)
                     return
                 else:
                     resp.close()
                     raise RedirectError(
-                        f"{name} was redirected with status "
+                        f"{request_name} was redirected with status "
                         f"{resp.status_code} to another origin, so it was not "
                         "followed. The response of this error holds the "
                         "Location header. Add its origin to "
                         "API.redirect_origins to follow it.",
                         response=resp,
                     )
-            raise _unquotable_redirect(resp, problem, name) from None
+            raise _unquotable_redirect(resp, problem, request_name) from None
 
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,

@@ -43,7 +43,7 @@ def test_the_time_that_remains_is_the_deadline_less_the_clock(
     clock: _Clock, elapsed: float
 ) -> None:
     """The one method gives the same time to every reader."""
-    budget = _Budget(10.0)
+    budget = _Budget(None, 10.0)
     clock.now = elapsed
 
     remaining = budget.remaining()
@@ -54,7 +54,7 @@ def test_the_time_that_remains_is_the_deadline_less_the_clock(
 
 def test_a_budget_without_a_deadline_has_no_time_that_remains() -> None:
     """The request has no limit."""
-    assert _Budget(None).remaining() is None
+    assert _Budget(None, None).remaining() is None
 
 
 @pytest.mark.parametrize("elapsed", ELAPSED)
@@ -62,7 +62,7 @@ def test_a_timeout_is_cut_to_the_time_that_remains(
     clock: _Clock, elapsed: float
 ) -> None:
     """The socket timeout never reaches 0, which would not wait at all."""
-    budget = _Budget(10.0)
+    budget = _Budget(None, 10.0)
     clock.now = elapsed
 
     assert budget.timeout(None) == pytest.approx(max(10.0 - elapsed, 0.001))
@@ -75,7 +75,7 @@ def test_the_deadline_is_reached_when_no_time_remains(
     clock: _Clock, elapsed: float
 ) -> None:
     """The check raises exactly when the time that remains is used up."""
-    budget = _Budget(10.0)
+    budget = _Budget(None, 10.0)
     clock.now = elapsed
 
     if elapsed >= 10.0:

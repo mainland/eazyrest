@@ -1,7 +1,8 @@
-"""Tests for the request deadline."""
+"""Tests for the request deadline and response size limit."""
 
 from __future__ import annotations
 
+import gzip
 import http.server
 import threading
 import time
@@ -13,13 +14,15 @@ import requests
 from requests_mock import ANY as requests_mock_ANY
 from urllib3.util import Timeout
 
-from eazyrest import API, LimitExceeded
+from eazyrest import API, LimitExceeded, RedirectError
 from eazyrest.api import _Budget
 
 
 def test_limit_defaults() -> None:
-    """The request deadline defaults to five minutes."""
-    assert API("https://example.com/").total_timeout == 300.0
+    """A request defaults to five minutes and 16 MiB of response bodies."""
+    api = API("https://example.com/")
+    assert api.max_response_bytes == 16 * 1024 * 1024
+    assert api.total_timeout == 300.0
 
 
 @pytest.fixture
@@ -51,6 +54,31 @@ def local_server() -> Iterator[Callable[[Any], str]]:
     for server in servers:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+@pytest.mark.parametrize("limit", [1, 2])
+def test_response_size_limit_counts_decoded_bytes(
+    local_server: Callable[[Any], str], encoding: str, limit: int
+) -> None:
+    """The limit counts decoded bytes even when the declared length differs."""
+    plain = b"ok"
+    wire = gzip.compress(plain) if encoding == "gzip" else plain
+
+    def serve(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Encoding", encoding)
+        handler.send_header("Content-Length", f"{len(wire):04d}")
+        handler.end_headers()
+        handler.wfile.write(wire)
+
+    with API(local_server(serve)) as api:
+        api.max_response_bytes = limit
+        if limit < len(plain):
+            with pytest.raises(LimitExceeded, match="max_response_bytes"):
+                api.get("/")
+        else:
+            assert api.get("/").content == plain
 
 
 def test_trickling_body_hits_total_timeout(
@@ -203,7 +231,7 @@ def test_urllib3_timeout_parts_are_capped_by_the_time_remaining(
         connect: Connect timeout of the request.
         read: Read timeout of the request.
     """
-    capped = _Budget(total).timeout(Timeout(connect=connect, read=read))
+    capped = _Budget(None, total).timeout(Timeout(connect=connect, read=read))
 
     assert capped.connect_timeout == pytest.approx(
         min(connect, total), abs=0.1
@@ -224,7 +252,7 @@ def test_unset_urllib3_timeout_parts_wait_for_the_time_remaining(
     Args:
         timeout: Timeout with a part that waits without a limit.
     """
-    capped = _Budget(0.5).timeout(timeout)
+    capped = _Budget(None, 0.5).timeout(timeout)
 
     assert capped.connect_timeout is not None
     assert 0 < capped.connect_timeout <= 0.5
@@ -313,7 +341,7 @@ def test_slow_unfollowed_streamed_redirect_hits_total_timeout(
 
 def test_each_part_of_a_timeout_pair_is_capped() -> None:
     """A ``(connect, read)`` pair is reduced to the remaining budget."""
-    assert _Budget(5.0).timeout((9.0, 9.0)) == pytest.approx(
+    assert _Budget(None, 5.0).timeout((9.0, 9.0)) == pytest.approx(
         (5.0, 5.0), abs=0.5
     )
 
@@ -332,10 +360,10 @@ def test_total_timeout_caps_request_timeout(
         expected: Timeout with the remaining time, about 5 seconds, as its
             cap.
     """
-    budget = _Budget(5.0)
+    budget = _Budget(None, 5.0)
 
     assert budget.timeout(timeout) == pytest.approx(expected, abs=0.5)
-    assert _Budget(None).timeout(timeout) == timeout
+    assert _Budget(None, None).timeout(timeout) == timeout
 
 
 def test_the_api_sends_no_head_request() -> None:
@@ -414,3 +442,412 @@ def test_total_timeout_error_names_the_method_of_the_request(
 
     plain = url.replace("user:dummy-pass@", "")
     assert f"{method.upper()} {plain}refused took" in str(raised.value)
+
+
+def test_redirect_guard_without_a_budget_checks_only_redirects(
+    requests_mock: Any,
+) -> None:
+    """The guard's hooks check origins even without a budget.
+
+    ``API`` passes each request's budget, which also limits the body of a
+    redirect, as ``api.get()`` shows. Hooks made without one, for a request
+    sent through the session directly, still refuse an unsafe redirect but
+    leave the body alone.
+    """
+    api = API("https://example.com/v1/")
+    api.max_response_bytes = 10
+    requests_mock.get(
+        "https://example.com/v1/a",
+        status_code=302,
+        headers={"Location": "/v1/b"},
+        text="x" * 100,
+    )
+    requests_mock.get("https://example.com/v1/b", json={"id": 1})
+    requests_mock.get(
+        "https://example.com/v1/elsewhere",
+        status_code=302,
+        headers={"Location": "https://evil.example.net/"},
+    )
+    evil = requests_mock.get("https://evil.example.net/", json={})
+
+    with pytest.raises(LimitExceeded):
+        api.get("a")
+
+    url = "https://example.com/v1/a"
+    resp = api.session.get(url, hooks=api._guard_redirects(url, None))
+    assert resp.json() == {"id": 1}
+
+    url = "https://example.com/v1/elsewhere"
+    with pytest.raises(RedirectError, match="redirect_origins"):
+        api.session.get(url, hooks=api._guard_redirects(url, None))
+    assert not evil.called
+
+
+def test_a_body_of_exactly_the_limit_is_read(requests_mock: Any) -> None:
+    """A body of exactly ``max_response_bytes`` bytes is not too large."""
+    body = b'{"id": 1}'
+    requests_mock.get("https://edges.example.com/v1/" + "x", content=body)
+    api = API("https://edges.example.com/v1/")
+    api.max_response_bytes = len(body)
+
+    assert api.get("x").json() == {"id": 1}
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_large_response_raises(requests_mock: Any, declared: bool) -> None:
+    """A body larger than ``max_response_bytes`` raises before decoding.
+
+    Args:
+        declared: Whether the response declares its length.
+    """
+    api = API("https://example.com/")
+    api.max_response_bytes = 100
+    headers = {"Content-Length": "200"} if declared else {}
+    requests_mock.get(
+        "https://example.com/big", content=b"x" * 200, headers=headers
+    )
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as info:
+        api.get("/big")
+
+    assert info.value.limit == "max_response_bytes"
+
+
+@pytest.mark.parametrize(
+    ("declared", "raises"),
+    [("\u00b2", False), ("9" * 5000, True)],
+    ids=["superscript-digit", "huge"],
+)
+def test_odd_content_lengths_are_read_safely(
+    requests_mock: Any, declared: str, raises: bool
+) -> None:
+    """A length that ``int()`` would refuse, or read slowly, is handled.
+
+    A superscript digit is a digit to ``str.isdigit()`` but not to ``int()``,
+    and a length of thousands of digits exceeds ``int()``'s limit.
+
+    Args:
+        declared: The ``Content-Length`` header.
+        raises: Whether the length exceeds the limit.
+    """
+    api = API("https://example.com/")
+    api.max_response_bytes = 100
+    requests_mock.get(
+        "https://example.com/odd",
+        content=b"{}",
+        headers={"Content-Length": declared},
+    )
+
+    if raises:
+        with pytest.raises(LimitExceeded, match="max_response_bytes"):
+            api.get("/odd")
+    else:
+        assert api.get("/odd").json() == {}
+
+
+def test_response_within_limit_is_read(requests_mock: Any) -> None:
+    """A body no larger than the limit reads as usual."""
+    api = API("https://example.com/")
+    api.max_response_bytes = 9
+    requests_mock.get("https://example.com/ok", json={"a": 1})
+
+    assert api.get("/ok").json() == {"a": 1}
+
+
+def test_streamed_response_is_not_limited(requests_mock: Any) -> None:
+    """A request that streams reads its own body, without the size limit."""
+    api = API("https://example.com/")
+    api.max_response_bytes = 10
+    requests_mock.get("https://example.com/big", content=b"x" * 200)
+
+    resp = api.get("/big", stream=True)
+
+    assert resp.raw.read() == b"x" * 200
+
+
+@pytest.mark.parametrize("status", [500, 302])
+def test_streamed_request_bounds_the_bodies_eazyrest_reads(
+    requests_mock: Any, status: int
+) -> None:
+    """A streamed request still bounds a failure's and a redirect's body.
+
+    eazyrest reads a failure's body for the error, and requests reads a
+    redirect's before it follows it, whatever ``stream`` is.
+
+    Args:
+        status: Status of the response with the large body.
+    """
+    api = API("https://example.com/")
+    api.max_response_bytes = 10
+    requests_mock.get(
+        "https://example.com/big",
+        status_code=status,
+        content=b"x" * 200,
+        headers={"Location": "https://example.com/ok"},
+    )
+    requests_mock.get("https://example.com/ok", content=b"y" * 200)
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/big", stream=True)
+
+
+def test_large_redirect_body_raises(requests_mock: Any) -> None:
+    """A redirect's body counts too, because requests reads it."""
+    api = API("https://example.com/")
+    api.max_response_bytes = 100
+    requests_mock.get(
+        "https://example.com/a",
+        status_code=302,
+        headers={"Location": "/b"},
+        content=b"x" * 200,
+    )
+    after = requests_mock.get("https://example.com/b", json={})
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/a")
+
+    assert not after.called
+
+
+@pytest.mark.parametrize(
+    ("sizes", "raises"),
+    [([40, 40, 20], False), ([40, 40, 21], True), ([60, 60], True)],
+    ids=["at-limit", "final-body-over", "redirect-bodies-over"],
+)
+def test_bodies_of_one_request_share_the_size_limit(
+    requests_mock: Any, sizes: list[int], raises: bool
+) -> None:
+    """The bodies of a request, redirects included, total at most the limit.
+
+    Requests keeps each redirect's body in ``resp.history``, so a limit on each
+    body alone would let one request hold it once per redirect.
+
+    Args:
+        sizes: Body sizes of the redirects and then the final response.
+        raises: Whether the bodies together exceed the limit.
+    """
+    api = API("https://example.com/")
+    api.max_response_bytes = 100
+    *redirects, last = sizes
+    for hop, size in enumerate(redirects):
+        requests_mock.get(
+            f"https://example.com/hop{hop}",
+            status_code=307,
+            headers={"Location": f"/hop{hop + 1}"},
+            content=b"x" * size,
+        )
+    requests_mock.get(
+        f"https://example.com/hop{len(redirects)}", content=b"y" * last
+    )
+
+    if raises:
+        with pytest.raises(LimitExceeded, match="max_response_bytes"):
+            api.get("/hop0")
+    else:
+        resp = api.get("/hop0")
+        held = sum(len(hop.content) for hop in (*resp.history, resp))
+        assert held == 100
+
+
+def test_digest_challenge_body_obeys_the_size_limit(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A 401 challenge larger than ``max_response_bytes`` raises.
+
+    ``HTTPDigestAuth`` reads the challenge's body in a response hook, so the
+    adapter must bound it first.
+    """
+    api = API(local_server(lambda h: _digest_challenge(h, b"x" * 5000)))
+    api.session.auth = requests.auth.HTTPDigestAuth("user", "dummy")
+    api.max_response_bytes = 1000
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/x")
+
+
+def test_digest_challenge_within_the_limit_is_answered(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A challenge within the limits is answered as usual."""
+    api = API(local_server(lambda h: _digest_challenge(h, b"x" * 100)))
+    api.session.auth = requests.auth.HTTPDigestAuth("user", "dummy")
+    api.max_response_bytes = 1000
+
+    resp = api.get("/x")
+
+    assert resp.status_code == 200
+    assert resp.history[0].content == b"x" * 100
+
+
+def test_challenge_and_final_bodies_share_the_size_limit(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A challenge's body counts with the final body against the limit."""
+
+    def handle(handler: Any) -> None:
+        if "Authorization" in handler.headers:
+            handler.send_response(200)
+            handler.send_header("Content-Length", "60")
+            handler.end_headers()
+            handler.wfile.write(b"x" * 60)
+        else:
+            _digest_challenge(handler, b"x" * 60)
+
+    api = API(local_server(handle))
+    api.session.auth = requests.auth.HTTPDigestAuth("user", "dummy")
+    api.max_response_bytes = 100
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/x")
+
+    api.max_response_bytes = 120
+    assert api.get("/x").content == b"x" * 60
+
+
+def test_streamed_success_is_left_unread_by_the_adapter(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A successful response that the caller streams is not read early."""
+
+    def ok(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "500")
+        handler.end_headers()
+        handler.wfile.write(b"x" * 500)
+
+    api = API(local_server(ok))
+    api.max_response_bytes = 10
+
+    with api.get("/x", stream=True) as resp:
+        assert resp.raw.read() == b"x" * 500
+
+
+def test_unfollowed_streamed_redirect_body_obeys_the_size_limit(
+    local_server: Callable[[Any], str],
+) -> None:
+    """Requests reads an unfollowed redirect's body, so the limit applies."""
+    api = API(local_server(lambda h: _redirect(h, b"x" * 5000)))
+    api.max_response_bytes = 1000
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/x", stream=True, allow_redirects=False)
+
+
+def test_unfollowed_streamed_redirect_within_the_limit_is_returned(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A small unfollowed redirect comes back with its body read."""
+    api = API(local_server(lambda h: _redirect(h, b"x" * 100)))
+    api.max_response_bytes = 1000
+
+    resp = api.get("/x", stream=True, allow_redirects=False)
+
+    assert resp.status_code == 302
+    assert resp.content == b"x" * 100
+
+
+@pytest.mark.parametrize("compress", [False, True])
+def test_chunked_body_is_limited_after_decoding(
+    local_server: Callable[[Any], str], compress: bool
+) -> None:
+    """A chunked or compressed body counts its decoded size.
+
+    Args:
+        compress: Whether the body is sent gzip-compressed.
+    """
+    body = b"[" + b"0," * 5000 + b"0]"
+
+    def send(handler: Any) -> None:
+        data = gzip.compress(body) if compress else body
+        handler.protocol_version = "HTTP/1.1"
+        handler.send_response(200)
+        handler.send_header("Transfer-Encoding", "chunked")
+        handler.send_header("Connection", "close")
+        if compress:
+            handler.send_header("Content-Encoding", "gzip")
+        handler.end_headers()
+        for start in range(0, len(data), 1000):
+            chunk = data[start : start + 1000]
+            handler.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+        handler.wfile.write(b"0\r\n\r\n")
+
+    api = API(local_server(send))
+    assert len(api.get("/items").json()) == 5001
+
+    api.max_response_bytes = len(body) - 1
+    with pytest.raises(LimitExceeded, match="max_response_bytes"):
+        api.get("/items")
+
+
+@pytest.mark.parametrize(
+    ("method", "status"), [("GET", 204), ("GET", 304), ("HEAD", 200)]
+)
+def test_response_without_a_body_may_declare_a_length_over_the_limit(
+    local_server: Callable[[Any], str], method: str, status: int
+) -> None:
+    """A 204, a 304, or a ``HEAD`` response has no body, so its length is free.
+
+    Such a response may carry the ``Content-Length`` of the entity that it
+    describes.
+
+    Args:
+        method: Request method.
+        status: Status code of the response.
+    """
+
+    def handle(handler: Any) -> None:
+        handler.send_response(status)
+        handler.send_header("Content-Length", "1000")
+        handler.end_headers()
+
+    base_url = local_server(handle)
+    api = API(base_url)
+    api.max_response_bytes = 100
+
+    send = api.session.head if method == "HEAD" else api.session.get
+    resp = api._send(method, send, "/x")
+
+    assert resp.status_code == status
+    assert resp.content == b""
+
+
+def test_a_head_that_a_session_hook_sends_may_declare_a_length_over_the_limit(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A hook that learns the size of a download is not refused for it.
+
+    The adapter bounds every response that it reads while a request of the API
+    is in flight, and the response to a ``HEAD`` request declares the length of
+    the entity that it describes, which has no body here.
+    """
+
+    def handle(handler: Any) -> None:
+        if handler.command == "HEAD":
+            handler.send_response(200)
+            handler.send_header("Content-Length", "1000")
+            handler.end_headers()
+            return
+        body = b"{}"
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    base_url = local_server(handle)
+    api = API(base_url)
+    api.max_response_bytes = 100
+    sizes: list[str] = []
+
+    def learn_size(resp: Any, **kwargs: Any) -> Any:
+        """Ask for the size of a download from a response hook."""
+        if resp.request.method == "GET":
+            sizes.append(
+                api.session.head(base_url + "big").headers["Content-Length"]
+            )
+        return resp
+
+    api.session.hooks["response"].append(learn_size)
+
+    assert api.get("/item").status_code == 200
+    assert sizes == ["1000"]
