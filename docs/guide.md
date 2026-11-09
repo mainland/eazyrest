@@ -530,6 +530,17 @@ defined, including one inherited from a mixin. The error names the owner and
 the hook. The collection and bulk lookup hooks also receive the query client as
 `api=`.
 
+The hooks are typed by two protocols rather than by requests' classes, so that
+a later 1.x release can send requests with another HTTP library without
+changing them. `api` is a `Client`, which has the request methods, `base_url`,
+`resolve_url()`, `json()`, and the limits, and a response is a `Response`. At
+run time `api` is an `API`, or a view of one if the query has
+`request_options=`, and a response is a `requests.Response`. Annotate an
+override's parameters with the protocols, because an override that annotates
+them `API` or `requests.Response` fails type checking. Cast them to use
+anything else. The query methods, `create()`, and the model constructor take a
+`Client` as `api=`, so a hook can pass its `api` on.
+
 A model field may name the model itself, including a model declared inside a
 function. In a string annotation, other names resolve in the model's module and
 then among its class attributes. This lets a field name a nested enum. Fields

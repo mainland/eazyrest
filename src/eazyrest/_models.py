@@ -69,13 +69,15 @@ from ._errors import (
     ResponseShapeError,
     UsageError,
 )
-from ._protocols import Response
+from ._protocols import Client, Response
 from .api import (
     _REQUEST_OPTION_NAMES,
     API,
+    _as_client,
     _check_final_response,
     _check_mergeable_options,
     _merge_request_options,
+    _registered_api,
     _reusable_response_hooks,
     _ScopedAPI,
     _takes_kwargs,
@@ -298,18 +300,14 @@ class _Query:
     def choose(
         cls,
         model: type[JSONObject],
-        api: _Client | None,
+        api: Client | None,
         options: Mapping[str, Any] | None = None,
     ) -> _Query:
         """Select an explicit client or the model's registered API."""
         _check_api_attribute(model, UsageError)
-        if api is not None and not isinstance(api, API | _ScopedAPI):
-            raise TypeError(
-                "eazyrest sends requests only through an API, not "
-                f"{type(api).__name__}"
-            )
-        base = model.api if api is None else api
-        return cls(api, base).with_options(options)
+        given = None if api is None else _as_client(api)
+        base = model.api if given is None else given
+        return cls(given, base).with_options(options)
 
     def with_options(self, options: Mapping[str, Any] | None) -> _Query:
         """Scope this query's requests after checking its arguments."""
@@ -2158,7 +2156,7 @@ class JSONObject:
         self,
         *,
         json: Mapping[str, Any] | None = None,
-        api: _Client | None = None,
+        api: Client | None = None,
         write_mode: WriteMode | None = None,
         **kwargs: Any,
     ) -> None:
@@ -2177,7 +2175,7 @@ class JSONObject:
             _check_names_mapping(json, "json")
         _check_inherited_fields(type(self))
         _check_api_attribute(type(self), UsageError)
-        self._api_override = api
+        self._api_override = None if api is None else _as_client(api)
         if write_mode is None:
             try:
                 write_mode = self.api.default_write_mode
@@ -2890,10 +2888,12 @@ class JSONObject:
         Args:
             api: API that this class, and any subclass that registers none of
                 its own, uses by default.
+
+        Raises:
+            TypeError: If ``api`` is not an ``API``, as for the ``api=``
+                argument of a query or a model.
         """
-        if not isinstance(api, API):
-            raise TypeError("eazyrest sends requests only through an API")
-        _api_registry[cls] = api
+        _api_registry[cls] = _registered_api(api)
 
     def _request_api(self) -> _Client:
         """Return the API that this object's own requests go through.
@@ -3180,7 +3180,7 @@ class JSONObject:
     def create(
         cls: type[Self],
         *,
-        api: _Client | None = None,
+        api: Client | None = None,
         files: Mapping[str, Any] | None = None,
         fields: Mapping[str, Any] | None = None,
         request_options: Mapping[str, Any] | None = None,
@@ -3248,7 +3248,7 @@ class JSONObject:
 
     @classmethod
     def collection_items(
-        cls, payload: Any, *, api: _Client, **kwargs: Any
+        cls, payload: Any, *, api: Client, **kwargs: Any
     ) -> Iterable[Any]:
         """Return the items of a decoded collection response.
 
@@ -3271,7 +3271,7 @@ class JSONObject:
 
     @classmethod
     def collection_items_from_response(
-        cls, resp: Response, *, api: _Client, **kwargs: Any
+        cls, resp: Response, *, api: Client, **kwargs: Any
     ) -> Iterable[Any]:
         """Extract items from the response, including its headers when needed.
 
@@ -3287,7 +3287,7 @@ class JSONObject:
 
     @classmethod
     def _collection_objects(
-        cls, items: object, api: _Client | None
+        cls, items: object, api: Client | None
     ) -> Iterable[Self]:
         """Construct each result after validating it as a JSON object."""
         if not _is_collection_value(items):
@@ -3301,7 +3301,7 @@ class JSONObject:
 
     @classmethod
     def _collection_object(
-        cls, index: int, item: object, api: _Client | None
+        cls, index: int, item: object, api: Client | None
     ) -> Self:
         """Construct the model at a position in the collection."""
         if not isinstance(item, Mapping) or not all(
@@ -3316,7 +3316,7 @@ class JSONObject:
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: _Client, **kwargs: Any
+        cls, pks: set[Any], *, api: Client, **kwargs: Any
     ) -> Mapping[Any, Self]:
         """Return the objects named by these keys using the supplied API."""
         raise PrefetchNotSupported(f"{cls.__name__} does not support prefetch")
@@ -3436,7 +3436,7 @@ class JSONObject:
         url: str | None = None,
         *,
         prefetch: str | Sequence[str] | None = None,
-        api: _Client | None = None,
+        api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
@@ -3484,7 +3484,7 @@ class JSONObject:
         cls: type[Self],
         *,
         prefetch: str | Sequence[str] | None = None,
-        api: _Client | None = None,
+        api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
     ) -> Iterable[Self]:
         """Return all objects for this resource type.
@@ -3511,7 +3511,7 @@ class JSONObject:
         cls: type[Self],
         *,
         prefetch: str | Sequence[str] | None = None,
-        api: _Client | None = None,
+        api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
@@ -3563,7 +3563,7 @@ class JSONObject:
         cls: type[Self],
         defaults: Mapping[str, Any] | None = None,
         *,
-        api: _Client | None = None,
+        api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,

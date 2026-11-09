@@ -38,7 +38,7 @@ from ._errors import (
     _response_json,
     _response_name,
 )
-from ._protocols import Response
+from ._protocols import Client, Response
 from ._urls import (
     Source,
     _base_origins,
@@ -1733,3 +1733,47 @@ class _ScopedAPI:
             Validated HTTP response.
         """
         return self._send(self._api.delete, uri, args, kwargs)
+
+
+def _as_client(api: Client) -> API | _ScopedAPI:
+    """Return a client that a hook or a caller passed back to eazyrest.
+
+    ``API`` and its scoped view are the only clients there are so far, so every
+    ``Client`` that eazyrest passes to a hook is one of them.
+
+    Args:
+        api: Client that a hook or a caller passed to eazyrest.
+
+    Returns:
+        ``api``.
+
+    Raises:
+        TypeError: If ``api`` is neither an ``API`` nor a scoped view of one.
+    """
+    if not isinstance(api, API | _ScopedAPI):
+        raise TypeError(
+            "eazyrest sends requests only through an API, not "
+            f"{type(api).__name__}"
+        )
+    return api
+
+
+def _registered_api(api: Client) -> API:
+    """Return an ``API`` that a class registers.
+
+    Args:
+        api: The client to register.
+
+    Returns:
+        ``api``.
+
+    Raises:
+        TypeError: If ``api`` is not an ``API``. A scoped view is not, since
+            the registry holds the one ``API`` that sends requests.
+    """
+    if not isinstance(api, API):
+        raise TypeError(
+            "eazyrest sends requests only through an API, not "
+            f"{type(api).__name__}"
+        )
+    return api

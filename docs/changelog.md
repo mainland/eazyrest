@@ -191,13 +191,17 @@ the hook. `cls.api` continues to return the registered API.
   subclass that overrides a hook without accepting extra keywords raises
   `TypeError`. The same holds for `API.raise_for_response()`, also when the
   override comes from a mixin.
-- Annotate a hook's response as `eazyrest.Response`. The protocols `Response`
-  and `Request` type the responses that `raise_for_response()`, `API.json()`,
-  `merge_response()`, and `collection_items_from_response()` receive by what
-  eazyrest guarantees of any HTTP library's response. `API` still returns a
-  `requests.Response`. An override annotated `requests.Response` fails type
-  checking. Cast the response to use requests' other members, such as `ok` or
-  `links`.
+- Annotate a hook's response as `eazyrest.Response` and its client as
+  `eazyrest.Client`. The protocols `Response` and `Request` type the responses
+  that `raise_for_response()`, `API.json()`, `merge_response()`, and
+  `collection_items_from_response()` receive by what eazyrest guarantees of any
+  HTTP library's response. `Client` types the `api` that the collection and
+  bulk lookup hooks receive. `API` still returns a `requests.Response`. An
+  override annotated `requests.Response` or `API` fails type checking. Cast the
+  response to use requests' other members, such as `ok` or `links`.
+- `register_api()` requires an `API`. An `api=` argument accepts an `API` or
+  the scoped client passed to a query hook. A test double that implements only
+  the `Client` protocol raises `TypeError`.
 - An annotation that resolves to a value such as a function raises `TypeError`
   when the model is decorated. The error names the field.
 - Reading an ordinary field whose dotted annotation names a missing attribute

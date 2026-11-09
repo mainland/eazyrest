@@ -9,7 +9,16 @@ from typing import Any, cast
 import pytest
 from requests.structures import CaseInsensitiveDict
 
-from eazyrest import API, APIError, LimitExceeded, NotFound, Response
+from eazyrest import (
+    API,
+    APIError,
+    Client,
+    JSONObject,
+    LimitExceeded,
+    NotFound,
+    Response,
+    json_object,
+)
 
 
 class _Request:
@@ -119,3 +128,64 @@ def test_json_reads_only_the_protocol() -> None:
     assert api.json(_Response([1], url="https://example.com/v1/")) == [1]
     with pytest.raises(LimitExceeded, match="max_json_depth"):
         api.json(_Response([[1]], url="https://example.com/v1/"))
+
+
+class _NotAnAPI:
+    """A client that is not an ``API``, with the URL and limits of one."""
+
+    base_url = "https://example.com/v1/"
+    max_pages = None
+    max_items = None
+
+
+def test_api_is_a_client() -> None:
+    """``API`` satisfies ``Client``, which mypy checks here."""
+    client: Client = API("https://example.com/v1/")
+
+    assert client.resolve_url("items/") == "https://example.com/v1/items/"
+
+
+def test_hooks_receive_a_client_they_can_pass_back(requests_mock: Any) -> None:
+    """A hook's ``api`` goes back to the constructor and the query methods."""
+    seen: list[Client] = []
+
+    @json_object
+    class Item(JSONObject):
+        class_url = "/items/"
+
+        id: int
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> list[Any]:
+            seen.append(api)
+            return [cls(json=item, api=api).json for item in payload]
+
+    api = API("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/items/", json=[{"id": 1}])
+
+    assert [item.id for item in Item.filter(api=api)] == [1]
+    assert seen == [api]
+
+
+def test_only_an_api_sends_requests() -> None:
+    """A client that is not an ``API`` is refused where it would be used."""
+
+    @json_object
+    class Item(JSONObject):
+        class_url = "/items/"
+
+        id: int
+
+    other: Any = _NotAnAPI()
+    with pytest.raises(TypeError, match="only through an API, not _NotAnAPI"):
+        Item(json={"id": 1}, api=other)
+    with pytest.raises(TypeError, match="only through an API, not _NotAnAPI"):
+        Item.filter(api=other)
+    with pytest.raises(TypeError, match="only through an API, not _NotAnAPI"):
+        Item.create(id=1, api=other)
+    with pytest.raises(TypeError, match="only through an API, not _NotAnAPI"):
+        Item.register_api(other)
+    with pytest.raises(TypeError, match="only through an API, not NoneType"):
+        Item.register_api(None)  # type: ignore[arg-type]

@@ -8,8 +8,8 @@ from typing import Any
 import pytest
 import requests
 
-from eazyrest import API, JSONObject, RedirectError, json_object
-from eazyrest._models import _checked_request_options, _Client
+from eazyrest import API, Client, JSONObject, RedirectError, json_object
+from eazyrest._models import _checked_request_options
 
 BASE = "https://example.com/v1/"
 
@@ -117,7 +117,7 @@ def test_checked_request_options_reach_requests_made_by_the_collection_hook(
     class Rows(Note):
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: _Client, **kwargs: Any
+            cls, payload: Any, *, api: Client, **kwargs: Any
         ) -> Any:
             return api.get(payload["next"]).json()
 
@@ -245,7 +245,7 @@ def test_collection_hook_uses_current_header_values(
     class Rows(Note):
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: _Client, **kwargs: Any
+            cls, payload: Any, *, api: Client, **kwargs: Any
         ) -> Any:
             headers["X-Trace"] = "second"
             return api.get(payload["next"]).json()
@@ -278,7 +278,7 @@ def test_hook_that_does_not_follow_a_redirect_gets_it_back(
 
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: _Client, **kwargs: Any
+            cls, payload: Any, *, api: Client, **kwargs: Any
         ) -> Any:
             statuses.append(
                 api.get("/moved/", allow_redirects=False).status_code
