@@ -782,6 +782,9 @@ class StatusObject(JSONObject):
         return {**current, **sent}
 ```
 
+An empty list or a list containing several objects raises `ResponseShapeError`
+with the response attached. A failed save keeps its pending updates.
+
 Call `refresh()` to discard unsaved local changes and force the next read to
 reload object state from the API.
 
@@ -929,22 +932,6 @@ todos = Todo.filter(api=user_api, completed=False)
 
 ## HTTP errors
 
-The API raises `NotFound` for a 404 and `APIError` for other 4xx or 5xx
-responses. Both derive from `requests.HTTPError`. A lazy load that receives a
-404 can also be caught with `DoesNotExist`. Read the original response from
-`error.response` and its parsed JSON body from `error.data`. A non-JSON error
-body leaves `data` as `None`.
-
-The message gives the request method, status and reason phrase. For a JSON
-object it lists up to ten sorted member names, excluding `detail`. Each name
-and the reason phrase are limited to forty characters before escaping. A model
-read or write that receives malformed JSON raises `ResponseShapeError`. A
-detail response can hold an object or a list containing one object. An empty
-list or a list containing several objects raises `ResponseShapeError` with the
-response attached. A failed save keeps its pending updates. If a creation hook
-raises `ResponseShapeError` without a response, `create()` attaches the POST
-response so the caller can inspect what the server created.
-
 The client decodes JSON as UTF-8 unless the response declares UTF-16 or UTF-32,
 with an optional BE or LE suffix. Charset names are case-insensitive. Invalid
 text or a Content-Type longer than 4 KiB raises `ResponseShapeError` on a model
@@ -993,6 +980,10 @@ class DRFAPI(API):
             raise DRFAPIError(str(err), response=resp, data=err.data) from None
 ```
 
+The message of an HTTP error names the request's URL. A URL that the caller
+gave shows the origin and path, with `?...` if it has a query, and without
+credentials or a fragment. A URL that a server gave shows only the origin.
+
 ## Errors
 
 eazyrest raises a subclass of `EazyrestError` for each condition in the list
@@ -1002,6 +993,12 @@ too:
 
 - `FieldConversionError`, a `TypeError` and a `ValueError`, for a value that a
   field cannot convert.
+- `APIError`, a `requests.HTTPError`, for a response whose status reports a
+  failure, and its subclass `NotFound` for a 404. `data` holds the complete
+  parsed JSON body. The message gives the request, the status, and its reason
+  phrase, cut to 40 characters. For a JSON object body, it lists the first ten
+  member names in sorted order, excluding `detail`, and counts any remaining
+  names. Each name is cut to 40 characters.
 - `DoesNotExist` and `MultipleObjectsReturned`, for a lookup that expects one
   object. `NotFound` is also a `DoesNotExist`.
 - `PrefetchNotSupported`, for a prefetch of a model without

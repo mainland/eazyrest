@@ -32,7 +32,7 @@ def failure(status: int, reason: str) -> APIError:
 def test_a_reason_phrase_that_fits_is_shown_whole() -> None:
     """The message holds the status and the phrase."""
     error = failure(400, "Bad Request")
-    assert str(error).startswith("400 Client Error: Bad Request for GET")
+    assert str(error).startswith("400 Client Error: Bad Request for GET ")
 
 
 def test_a_phrase_of_exactly_40_characters_is_shown_whole() -> None:

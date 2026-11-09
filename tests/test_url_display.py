@@ -20,6 +20,7 @@ import requests
 from requests_mock import ANY
 
 from eazyrest import API, APIError, NotFound
+from eazyrest._errors import _response_json
 
 PASSWORD = "PWSENT"
 USER = "USERMARK"
@@ -142,6 +143,46 @@ def _api(base: str = "https://h.test/", **attributes: Any) -> API:
 # --- URLs that the caller gave -------------------------------------------
 
 
+def _caller_status(status: int) -> Callable[[Any], object]:
+    """Return a case for a failed request that the caller named.
+
+    Args:
+        status: Status of the response.
+
+    Returns:
+        The case's driver.
+    """
+
+    def run(mock: Any) -> object:
+        """Send a request that fails with the status.
+
+        Args:
+            mock: The ``requests_mock`` fixture.
+
+        Returns:
+            The error.
+        """
+        mock.get(ANY, status_code=status, reason="Boom")
+        return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
+
+    return run
+
+
+def _caller_not_json(mock: Any) -> object:
+    """Decode a body that is no JSON.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, text="nope")
+    api = _api()
+    resp = api.get(_url("h.test", "CALLERPATH"))
+    return _caught(lambda: _response_json(resp))
+
+
 def _caller_unpreparable(url: str) -> Callable[[Any], object]:
     """Return a case for a URL that requests cannot send.
 
@@ -182,6 +223,13 @@ def _caller_resolution(mock: Any) -> object:
 
 
 CALLER_CASES = {
+    "caller-server-error": Case(
+        _caller_status(500), shows=("CALLERPATH", "?..."), hides=(HOST,)
+    ),
+    "caller-not-found": Case(
+        _caller_status(404), shows=("CALLERPATH", "?...")
+    ),
+    "caller-body-is-no-json": Case(_caller_not_json, shows=("CALLERPATH",)),
     "caller-scheme-without-adapter": Case(
         _caller_unpreparable(
             f"ftp://{USER}:{PASSWORD}@{HOST}/x?token={QUERY}#{FRAGMENT}"
@@ -208,8 +256,28 @@ CALLER_CASES = {
 }
 
 
+# --- URLs that the configuration holds -----------------------------------
+
+
+def _config_failure(mock: Any) -> object:
+    """Fail a request that is relative to the base URL.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, status_code=500, reason="Boom")
+    base = _url("h.test", "CONFIGPATH", query=False)
+    return _caught(lambda: _api(base).get("item"))
+
+
+CONFIG_CASES = {"config-failure": Case(_config_failure, shows=("CONFIGPATH",))}
+
 CASES: dict[str, tuple[str, Case]] = {
     **{name: ("caller", case) for name, case in CALLER_CASES.items()},
+    **{name: ("config", case) for name, case in CONFIG_CASES.items()},
 }
 
 
