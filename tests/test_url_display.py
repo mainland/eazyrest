@@ -184,6 +184,20 @@ def _caller_not_json(mock: Any) -> object:
     return _caught(lambda: _response_json(resp))
 
 
+def _caller_too_large(mock: Any) -> object:
+    """Read a body larger than the limit.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, text="abcdefgh")
+    api = _api(max_response_bytes=2)
+    return _caught(lambda: api.get(_url("h.test", "CALLERPATH")))
+
+
 def _caller_out_of_time(mock: Any) -> object:
     """Send a request that outlasts the total timeout.
 
@@ -336,6 +350,9 @@ CALLER_CASES = {
         _caller_status(404), shows=("CALLERPATH", "?...")
     ),
     "caller-body-is-no-json": Case(_caller_not_json, shows=("CALLERPATH",)),
+    "caller-body-too-large": Case(
+        _caller_too_large, shows=("CALLERPATH", "?...")
+    ),
     "caller-out-of-time": Case(
         _caller_out_of_time, shows=("CALLERPATH", "?...")
     ),

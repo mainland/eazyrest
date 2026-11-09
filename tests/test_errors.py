@@ -1131,6 +1131,45 @@ def test_http_error_after_a_redirect_names_the_url_asked_for(
     assert raised.value.response.url == f"https://files.test/o{_SIGNED}"
 
 
+def test_size_limit_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """The response that a redirect reached is named by the URL asked for."""
+    api = _download_api(requests_mock)
+    api.max_response_bytes = 4
+    requests_mock.get("https://files.test/o", content=b"0123456789")
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as raised:
+        api.get("dl/")
+
+    assert str(raised.value).startswith(
+        "The response to GET https://api.test/dl/ is larger than 4 bytes"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_size_limit_of_a_second_redirect_names_the_url_that_was_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A second redirect's body is named by the URL that was asked for."""
+    api = _download_api(requests_mock)
+    api.max_response_bytes = 4
+    requests_mock.get(
+        "https://files.test/o",
+        status_code=302,
+        headers={"Location": f"https://files.test/p{_SIGNED}"},
+        content=b"0123456789",
+    )
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as raised:
+        api.get("dl/")
+
+    assert str(raised.value).startswith(
+        "The response to GET https://api.test/dl/ is larger than 4 bytes"
+    )
+    _assert_unsigned(raised.value)
+
+
 def test_total_timeout_after_a_redirect_names_the_url_asked_for(
     requests_mock: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1362,6 +1401,30 @@ def test_error_after_an_authentication_hook_names_the_url_asked_for(
     _assert_no_signature(raised.value)
 
 
+def test_size_limit_of_a_redirected_response_names_the_url_asked_for(
+    redirecting_server: Callable[[Callable[[Any], None]], str],
+) -> None:
+    """The adapter names the URL that was asked for, not the target."""
+
+    def large(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "100")
+        handler.end_headers()
+        handler.wfile.write(b"x" * 100)
+
+    base = redirecting_server(large)
+    api = API(base)
+    api.max_response_bytes = 10
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as raised:
+        api.get("dl")
+
+    assert str(raised.value).startswith(
+        f"The response to GET {base}dl is larger than 10 bytes"
+    )
+    _assert_unsigned(raised.value)
+
+
 def test_total_timeout_of_a_redirected_response_names_the_url_asked_for(
     redirecting_server: Callable[[Callable[[Any], None]], str],
 ) -> None:
@@ -1387,6 +1450,29 @@ def test_total_timeout_of_a_redirected_response_names_the_url_asked_for(
         f"GET {base}dl took at least 0.2 seconds"
     )
     _assert_unsigned(raised.value)
+
+
+def test_size_limit_of_a_caller_url_shows_a_marker_for_its_query(
+    redirecting_server: Callable[[Callable[[Any], None]], str],
+) -> None:
+    """The adapter names the caller's URL, with ?... for a query."""
+
+    def large(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "100")
+        handler.end_headers()
+        handler.wfile.write(b"x" * 100)
+
+    base = redirecting_server(large)
+    api = API(base)
+    api.max_response_bytes = 10
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as raised:
+        api.get("o?CALLERQ=1")
+
+    assert str(raised.value).startswith(
+        f"The response to GET {base}o?... is larger than 10 bytes"
+    )
 
 
 def _resend_with_a_new_token(

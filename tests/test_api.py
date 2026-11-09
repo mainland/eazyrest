@@ -1263,10 +1263,10 @@ def test_total_timeout_caps_request_timeout(
     """
     from eazyrest.api import _Budget
 
-    budget = _Budget(5.0)
+    budget = _Budget(None, 5.0)
 
     assert budget.timeout(timeout) == pytest.approx(expected, abs=0.5)
-    assert _Budget(None).timeout(timeout) == timeout
+    assert _Budget(None, None).timeout(timeout) == timeout
 
 
 def test_scoped_client_sends_its_options_with_every_request(

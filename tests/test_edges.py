@@ -203,7 +203,7 @@ def test_a_time_offset_has_fewer_than_sixty_minutes(text: str) -> None:
 
 def test_each_part_of_a_timeout_pair_is_capped() -> None:
     """A ``(connect, read)`` pair is reduced to the remaining budget."""
-    assert _Budget(5.0).timeout((9.0, 9.0)) == pytest.approx(
+    assert _Budget(None, 5.0).timeout((9.0, 9.0)) == pytest.approx(
         (5.0, 5.0), abs=0.5
     )
 

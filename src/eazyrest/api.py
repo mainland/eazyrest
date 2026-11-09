@@ -550,6 +550,7 @@ class _Budget:
 
     def __init__(
         self,
+        max_bytes: int | None,
         total_timeout: float | None,
         request: str = "The request",
         streamed: bool = False,
@@ -557,10 +558,12 @@ class _Budget:
         """Start the deadline for the initiating request.
 
         Args:
+            max_bytes: Greatest decoded size of the bodies held by the request.
             total_timeout: Seconds available, or ``None`` for no deadline.
             request: Display name for errors raised while sending the request.
             streamed: Whether the caller reads the final response body.
         """
+        self.max_bytes = max_bytes
         self.total_timeout = total_timeout
         self.deadline = (
             None if total_timeout is None else time.monotonic() + total_timeout
@@ -647,25 +650,36 @@ class _Budget:
             )
 
     def read_body(self, resp: requests.Response) -> None:
-        """Read the response body, checking the deadline between reads.
+        """Read a streamed response's body within the budget.
+
+        The body is read into the response, so ``resp.content`` and
+        ``resp.json()`` use it as if requests had read it.
 
         Args:
-            resp: Response with the body to read.
+            resp: Response sent with ``stream=True``, whose body is unread.
 
         Raises:
             LimitExceeded: If the request has run out of time.
         """
+        # requests marks a body that it has not read with False.
         if getattr(resp, "_content", None) is not False:
             return
+
+        allowed = self.max_bytes
+
         raw = resp.raw
         read = getattr(raw, "read1", None) or raw.read
         chunks = []
+        size = 0
         try:
             while True:
                 self.check_time(resp)
                 chunk = read(_READ_SIZE, decode_content=True)
                 if not chunk:
                     break
+                size += len(chunk)
+                if allowed is not None and size > allowed:
+                    self._too_large(resp)
                 chunks.append(chunk)
         except (ProtocolError, DecodeError, ReadTimeoutError, SSLError) as err:
             if isinstance(err, ReadTimeoutError):
@@ -691,9 +705,25 @@ class _Budget:
         if release is not None:
             release()
 
+    def _too_large(self, resp: requests.Response) -> None:
+        """Close a response whose body is too large, and raise.
+
+        Args:
+            resp: Response whose body exceeds the limit.
+
+        Raises:
+            LimitExceeded: Always.
+        """
+        resp.close()
+        where = self.request
+        raise LimitExceeded(
+            "max_response_bytes",
+            f"The response to {where} is larger than {self.max_bytes} bytes",
+        )
+
 
 class _HTTPAdapter(requests.adapters.HTTPAdapter):
-    """Read a response within its deadline before response hooks run."""
+    """Read response bodies within the request limits before hooks run."""
 
     def send(
         self,
@@ -728,7 +758,8 @@ class _HTTPAdapter(requests.adapters.HTTPAdapter):
             The response.
 
         Raises:
-            LimitExceeded: If reading the body passes the deadline.
+            LimitExceeded: If the response body is larger than the limit, or
+                the request has run out of time.
         """
         budget = _request_budget.get()
         resp = super().send(request, stream, timeout, verify, cert, proxies)
@@ -794,6 +825,7 @@ class API:
     total_timeout: float | None = 300.0
     """Seconds available for one request, or ``None`` for no deadline."""
 
+    max_response_bytes: int | None = 16 * 1024 * 1024
     trailing_slash: bool = True
     """Whether object URLs end with a slash, as in ``/users/1/``.
 
@@ -1140,7 +1172,9 @@ class API:
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
-        budget = _Budget(self.total_timeout, name, streamed)
+        budget = _Budget(
+            self.max_response_bytes, self.total_timeout, name, streamed
+        )
         kwargs["stream"] = True
         kwargs["timeout"] = budget.timeout(kwargs.get("timeout"))
 
@@ -1283,6 +1317,8 @@ class API:
                 allowed, or the final response is a redirect that is not
                 followed and requests raises ``ValueError`` or ``UnicodeError``
                 while it prepares the next request for it.
+            LimitExceeded: If the request exceeds ``total_timeout``, or the
+                response exceeds ``max_response_bytes``.
             requests.RequestException: If the request fails to send, as
                 ``requests.ConnectionError`` does.
             TypeError: If ``uri`` is neither ``str`` nor ``bytes``, ``headers``
@@ -1309,6 +1345,7 @@ class API:
             APIError: As for ``get()``.
             RedirectError: If the response is a redirect, since the request
                 follows none, and as for ``get()``.
+            LimitExceeded: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.
@@ -1332,6 +1369,7 @@ class API:
             APIError: As for ``get()``.
             RedirectError: If the response is a redirect, since the request
                 follows none, and as for ``get()``.
+            LimitExceeded: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.
@@ -1353,6 +1391,7 @@ class API:
             APIError: As for ``get()``.
             RedirectError: If the response is a redirect, since the request
                 follows none, and as for ``get()``.
+            LimitExceeded: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.
@@ -1376,6 +1415,7 @@ class API:
             APIError: As for ``get()``.
             RedirectError: If the response is a redirect, since the request
                 follows none, and as for ``get()``.
+            LimitExceeded: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.
