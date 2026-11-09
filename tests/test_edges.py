@@ -176,6 +176,16 @@ def test_an_assigned_value_changed_later_is_sent_again(
     ]
 
 
+def test_a_body_of_exactly_the_limit_is_read(requests_mock: Any) -> None:
+    """A body of exactly ``max_response_bytes`` bytes is not too large."""
+    body = b'{"id": 1}'
+    requests_mock.get(BASE + "x", content=body)
+    api = API(BASE)
+    api.max_response_bytes = len(body)
+
+    assert api.get("x").json() == {"id": 1}
+
+
 @json_object
 class Shop(EdgeBase):
     """Model with a time field."""

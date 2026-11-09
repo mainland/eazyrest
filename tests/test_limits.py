@@ -46,6 +46,26 @@ def test_large_response_raises(requests_mock: Any, declared: bool) -> None:
     assert info.value.limit == "max_response_bytes"
 
 
+def test_response_within_limit_is_read(requests_mock: Any) -> None:
+    """A body no larger than the limit reads as usual."""
+    api = API("https://example.com/")
+    api.max_response_bytes = 9
+    requests_mock.get("https://example.com/ok", json={"a": 1})
+
+    assert api.get("/ok").json() == {"a": 1}
+
+
+def test_streamed_response_is_not_limited(requests_mock: Any) -> None:
+    """A request that streams reads its own body, without the size limit."""
+    api = API("https://example.com/")
+    api.max_response_bytes = 10
+    requests_mock.get("https://example.com/big", content=b"x" * 200)
+
+    resp = api.get("/big", stream=True)
+
+    assert resp.raw.read() == b"x" * 200
+
+
 @pytest.mark.parametrize("status", [500, 302])
 def test_streamed_request_bounds_the_bodies_eazyrest_reads(
     requests_mock: Any, status: int
@@ -233,6 +253,20 @@ def test_digest_challenge_body_obeys_the_size_limit(
         api.get("/x")
 
 
+def test_digest_challenge_within_the_limit_is_answered(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A challenge within the limits is answered as usual."""
+    api = API(local_server(lambda h: _digest_challenge(h, b"x" * 100)))
+    api.session.auth = requests.auth.HTTPDigestAuth("user", "dummy")
+    api.max_response_bytes = 1000
+
+    resp = api.get("/x")
+
+    assert resp.status_code == 200
+    assert resp.history[0].content == b"x" * 100
+
+
 def test_slow_digest_challenge_hits_total_timeout(
     local_server: Callable[[Any], str],
 ) -> None:
@@ -246,6 +280,24 @@ def test_slow_digest_challenge_hits_total_timeout(
         api.get("/x")
 
     assert time.monotonic() - started < 2
+
+
+def test_streamed_success_is_left_unread_by_the_adapter(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A successful response that the caller streams is not read early."""
+
+    def ok(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "500")
+        handler.end_headers()
+        handler.wfile.write(b"x" * 500)
+
+    api = API(local_server(ok))
+    api.max_response_bytes = 10
+
+    with api.get("/x", stream=True) as resp:
+        assert resp.raw.read() == b"x" * 500
 
 
 def _redirect(handler: Any, body: bytes, pause: float = 0.0) -> None:
@@ -278,6 +330,19 @@ def test_unfollowed_streamed_redirect_body_obeys_the_size_limit(
 
     with pytest.raises(LimitExceeded, match="max_response_bytes"):
         api.get("/x", stream=True, allow_redirects=False)
+
+
+def test_unfollowed_streamed_redirect_within_the_limit_is_returned(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A small unfollowed redirect comes back with its body read."""
+    api = API(local_server(lambda h: _redirect(h, b"x" * 100)))
+    api.max_response_bytes = 1000
+
+    resp = api.get("/x", stream=True, allow_redirects=False)
+
+    assert resp.status_code == 302
+    assert resp.content == b"x" * 100
 
 
 def test_slow_unfollowed_streamed_redirect_hits_total_timeout(
