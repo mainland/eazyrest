@@ -4701,6 +4701,24 @@ def test_get_or_create_sends_reserved_names(requests_mock: Any) -> None:
     }
 
 
+def test_field_missing_from_full_object_raises_once(
+    requests_mock: Any,
+) -> None:
+    """A field that the loaded object lacks raises without loading again."""
+    detail = requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 1, "completed": False},
+    )
+    todo = Todo(id=1)
+
+    with pytest.raises(AttributeError, match="no attribute 'title'"):
+        _ = todo.title
+    with pytest.raises(AttributeError, match="no attribute 'title'"):
+        _ = todo.title
+
+    assert detail.call_count == 1
+
+
 def test_prefetch_of_field_that_is_not_related_raises() -> None:
     """``prefetch=`` names a related-object field, checked before a request."""
     with pytest.raises(ValueError, match="not a related-object field"):
@@ -6240,6 +6258,69 @@ def test_full_save_checks_the_api_of_an_existing_object(
         del Base.api
     assert not requests_mock.called
     assert record._pending_updates == {"name": "new"}
+
+
+@json_object
+class Address(ModelBase):
+    """Model without a key, as a nested serializer without an id sends."""
+
+    street: str
+    city: str
+
+
+@json_object
+class AddressWithTags(ModelBase):
+    """Model without a key that has a list field."""
+
+    street: str
+    city: str
+    tags: list[str]
+
+
+def test_an_object_without_a_key_merges_json_from_a_push(
+    requests_mock: Any,
+) -> None:
+    """It has no key to compare, so the payload merges as it is."""
+    address = Address(json={"street": "1 Main St"})
+
+    address.update_from_json({"city": "Z"})
+
+    assert address.city == "Z"
+    assert address.street == "1 Main St"
+    assert address.json == {"street": "1 Main St", "city": "Z"}
+    assert requests_mock.call_count == 0
+
+
+def test_a_partial_object_without_a_key_never_loads_or_queues_changes(
+    requests_mock: Any,
+) -> None:
+    """A missing field raises ``AttributeError`` and nothing is queued."""
+    address = AddressWithTags(json={"street": "1 Main St", "tags": ["a"]})
+    address.update_from_json({"street": "2 Main St"})
+    address._json_is_partial = True
+    address.tags.append("b")
+
+    with pytest.raises(AttributeError, match="missing"):
+        _ = address.city
+
+    assert requests_mock.request_history == []
+    assert address.json == {"street": "2 Main St", "tags": ["a"]}
+    assert address._pending_updates == {}
+
+
+def test_an_object_without_a_key_has_no_key_and_no_url(
+    requests_mock: Any,
+) -> None:
+    """It reads its JSON, has the key ``None``, and cannot be addressed."""
+    address = Address(json={"street": "1 Main St", "city": "X"})
+
+    assert address.street == "1 Main St"
+    assert address.pk is None
+    with pytest.raises(ValueError, match="has no primary-key field"):
+        _ = address.url
+    with pytest.raises(AttributeError, match="has no primary-key field"):
+        address.pk = 1
+    assert requests_mock.call_count == 0
 
 
 def test_decorating_a_model_resolves_each_field_once(

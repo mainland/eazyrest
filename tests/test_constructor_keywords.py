@@ -13,6 +13,7 @@ from functools import cached_property
 from typing import Any, ClassVar
 
 import pytest
+import requests_mock
 
 from eazyrest import API, JSONObject, json_object
 
@@ -24,6 +25,16 @@ class Base(JSONObject):
 
 
 Base.register_api(API(BASE))
+
+
+@json_object
+class Todo(Base):
+    """A model with a title and a flag."""
+
+    class_url = "/todos/"
+    id: int
+    title: str
+    done: bool
 
 
 @json_object
@@ -52,6 +63,38 @@ class Region(Base):
     def remember(self, note: str) -> None:
         """Keep a public attribute of the program's own."""
         self.note = note
+
+
+@pytest.mark.parametrize("reply", [{}, {"done": False}])
+def test_a_field_that_json_lacks_is_missing_only_when_its_keyword_comes(
+    reply: dict[str, Any],
+) -> None:
+    """Eager keywords write in turn, so a later one can fail after a write.
+
+    The first write's response can supply the field that the later keyword
+    needs.
+    """
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(BASE + "todos/1/", [{"json": reply}, {"json": {}}])
+        if reply:
+            Todo(
+                json={"id": 1, "title": "old"},
+                write_mode="eager",
+                title="new",
+                done=True,
+            )
+        else:
+            with pytest.raises(AttributeError, match="'done' is missing"):
+                Todo(
+                    json={"id": 1, "title": "old"},
+                    write_mode="eager",
+                    title="new",
+                    done=True,
+                )
+        sent = [r.json() for r in mocker.request_history]
+    assert sent == (
+        [{"title": "new"}, {"done": True}] if reply else [{"title": "new"}]
+    )
 
 
 NAMES: dict[str, Callable[[Region], Any]] = {

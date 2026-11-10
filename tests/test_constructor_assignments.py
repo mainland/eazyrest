@@ -64,35 +64,3 @@ def test_constructor_refuses_bad_keywords_before_any_request(
         with pytest.raises(error):
             Note(write_mode=mode, **kwargs)
         assert http.call_count == 0
-
-
-@pytest.mark.parametrize("reply", [{}, {"tags": []}])
-def test_a_field_that_json_lacks_is_missing_only_when_its_keyword_comes(
-    reply: dict[str, Any],
-) -> None:
-    """Eager keywords write in turn, so a later one can fail after a write.
-
-    The first write's response can supply the field that the later keyword
-    needs.
-    """
-    with requests_mock.Mocker() as http:
-        http.patch(URL, [{"json": reply}, {"json": {}}])
-        if reply:
-            Note(
-                json={"id": 1, "title": "old"},
-                write_mode="eager",
-                title="new",
-                tags=["one"],
-            )
-        else:
-            with pytest.raises(AttributeError, match="tags"):
-                Note(
-                    json={"id": 1, "title": "old"},
-                    write_mode="eager",
-                    title="new",
-                    tags=["one"],
-                )
-        sent = [r.json() for r in http.request_history]
-    assert sent == (
-        [{"title": "new"}, {"tags": ["one"]}] if reply else [{"title": "new"}]
-    )

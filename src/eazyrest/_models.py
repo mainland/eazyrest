@@ -3464,6 +3464,37 @@ def _check_removed_methods(cls: type[JSONObject]) -> None:
             )
 
 
+def _pk_property_of(cls: type[JSONObject]) -> JSONProperty | None:
+    """Return the property of a model's primary key.
+
+    Args:
+        cls: Model class.
+
+    Returns:
+        The property, or ``None`` for a model without a key field.
+    """
+    return getattr(cls, "_pk", None)
+
+
+def _missing_field_error(
+    obj: JSONObject, field: str, json_field: str
+) -> AttributeError:
+    """Return the error for a field that an object's loaded JSON lacks.
+
+    Args:
+        obj: Object that was read.
+        field: Python attribute name.
+        json_field: JSON key that the object's JSON lacks.
+
+    Returns:
+        The ``AttributeError`` to raise.
+    """
+    return AttributeError(
+        f"'{type(obj).__name__}' object has no attribute '{field}': "
+        f"JSON field '{json_field}' is missing"
+    )
+
+
 def _class_url_of(cls: type[JSONObject]) -> str:
     """Return the URL of a model's collection.
 
@@ -5184,7 +5215,7 @@ class JSONProperty:
             conversion = self.analyzed_type
             self._admit(type(obj))
         if (raw := obj._json_having(self.json_field)) is _MISSING:
-            raise AttributeError
+            raise _missing_field_error(obj, self.field, self.json_field)
         else:
             if self.field not in obj._field_cache:
                 with _reading(type(obj), self.field, conversion):
@@ -5262,11 +5293,8 @@ class JSONProperty:
         if self.write_only:
             obj._update_json_field(self.json_field, _copy_json(new_value))
             return
-        stored = obj._json_having(self.json_field)
-        if stored is _MISSING:
-            raise AttributeError(
-                f"{type(obj).__name__}.{self.field} has no value in the JSON"
-            )
+
+        stored = obj._json_with_field(self.json_field, self.field)
         analyzed = _inside_wrappers(self.analyzed_type)
         if (
             isinstance(analyzed, CollectionType)
@@ -5523,9 +5551,12 @@ class JSONObject:
         self._json_is_partial = False
         if self._json is not None:
             self._json = self._readable_json(self._json)
+        elif _pk_property_of(type(self)) is None:
+            # An object without a key has no URL, so nothing to load.
+            self._json = {}
 
         # Other assignments may load the object, so its key comes first.
-        primary = getattr(type(self), "_pk", None)
+        primary = _pk_property_of(type(self))
         keys = {"pk"} if primary is None else {"pk", primary.field}
         # Check every name and convert every value before the first request,
         # as an assignment converts a value before it loads the object, so that
@@ -6340,7 +6371,7 @@ class JSONObject:
         if not files:
             return {"json": wire}
         form = {name: _form_value(name, value) for name, value in wire.items()}
-        key_property: JSONProperty | None = getattr(cls, "_pk", None)
+        key_property = _pk_property_of(cls)
         key_names = (
             frozenset()
             if key_property is None
@@ -6799,8 +6830,14 @@ class JSONObject:
 
     @property
     def pk(self) -> Any:
-        """Return this object's primary key value."""
-        value = type(self)._pk.__get__(self, type(self))
+        """Return this object's primary key value.
+
+        A model without a key field has the key ``None``.
+        """
+        pk_property: JSONProperty | None = getattr(type(self), "_pk", None)
+        if pk_property is None:
+            return None
+        value = pk_property.__get__(self, type(self))
         return value.pk if isinstance(value, JSONObject) else value
 
     @pk.setter
@@ -6809,10 +6846,19 @@ class JSONObject:
 
         Args:
             value: Primary-key value or nested ``JSONObject`` used as key.
+
+        Raises:
+            AttributeError: If the model has no key field.
         """
+        pk_property: JSONProperty | None = getattr(type(self), "_pk", None)
+        if pk_property is None:
+            raise AttributeError(
+                f"{type(self).__name__} has no primary-key field. Declare "
+                "one, or name it with json_object(pk=...)."
+            )
         # Delegate to the class-installed descriptor instead of shadowing the
         # class variable on this instance.
-        type(self)._pk.__set__(self, value)
+        pk_property.__set__(self, value)
 
     @property
     def url(self) -> str:
@@ -6822,9 +6868,18 @@ class JSONObject:
             Relative URL for this object. It ends with ``/`` unless the API's
             ``trailing_slash`` is ``False``.
 
+        Raises:
+            ValueError: If the primary key is empty or a dot segment, or the
+                class has no primary-key field.
+
         A subclass that overrides this property must return a ``str``. A
         request that reads it raises ``TypeError`` for any other result.
         """
+        if getattr(type(self), "_pk", None) is None:
+            raise ValueError(
+                f"{type(self).__name__} has no primary-key field, so it has "
+                "no URL."
+            )
         pk = self.pk
         pk_text = str(pk)
         if pk is None or pk_text in ("", ".", ".."):
@@ -6983,12 +7038,31 @@ class JSONObject:
         if (
             value is _MISSING
             and self._json_is_partial
-            and hasattr(type(self), "_pk")
+            and _pk_property_of(type(self)) is not None
         ):
             # The partial payload from update_from_json() does not say whether
             # the server has this field, so load the full object.
             self._load_json()
             value = self._working_value(json_field)
+
+        return value
+
+    def _json_with_field(self, json_field: str, field: str) -> Any:
+        """Return a field's working value after checking that it has one.
+
+        Args:
+            json_field: JSON key to look for.
+            field: Python attribute name used in the error message.
+
+        Returns:
+            The field's value in the working JSON.
+
+        Raises:
+            AttributeError: If the loaded JSON does not contain ``json_field``.
+        """
+        value = self._json_having(json_field)
+        if value is _MISSING:
+            raise _missing_field_error(self, field, json_field)
 
         return value
 
