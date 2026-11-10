@@ -153,6 +153,20 @@ checked like any other slot.
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
 
+A model without a primary-key field can be read on its own, as in
+`Entry(json=item)` for each item of an endpoint's collection. Its objects are
+read-only values with the key `None` and no `url`, so they never load. You read
+their fields, related fields, and `json`, and merge JSON into them with
+`update_from_json()`. Giving field values to the constructor or assigning a
+field raises `UsageError`, as do `save()`, `refresh()`, and `delete()`, even
+`save()` with nothing pending, because there is nothing to address. `create()`
+and `get_or_create()` raise `UsageError` too, before sending anything. To add
+such an object, post to the endpoint with the API and build the object from the
+response with `json=`. `url` raises `ValueError`. It cannot be the type of a
+field, also inside an optional, a collection, or a `NewType`, and such a field
+raises `TypeError`. Declare nested JSON that has no key as a `TypedDict` or a
+dataclass instead, or declare the key field.
+
 Collection queries construct model instances as the results are iterated. Use
 `list(Model.filter(...))` to retain the results for indexing or reuse.
 
@@ -254,7 +268,9 @@ on a missing field, give `json=` every field that a keyword names, or build the
 object from its key, so that it loads.
 
 Field assignments use lazy mode by default. Call `obj.save()` to send pending
-changes in one PATCH. `obj.refresh()` discards them. Set
+changes in one PATCH. `obj.refresh()` discards them. An object that has no URL
+cannot reload, so `refresh()` raises `ValueError` before it discards anything.
+That is the case for an object whose key is empty, `.`, or `..`. Set
 `API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to send
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.

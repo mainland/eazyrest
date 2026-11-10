@@ -127,7 +127,9 @@ the hook. `cls.api` continues to return the registered API.
 - A relative request URI keeps the base path. Remove a repeated base path from
   model collection URLs. Byte URIs are decoded as UTF-8.
 - An object URL percent-encodes the primary key. An empty key or a dot segment
-  has no URL. Read `absolute_url` for the fully resolved URL.
+  has no URL, and `refresh()` raises `ValueError` for such an object, where
+  0.9.0 reset it without an error. Read `absolute_url` for the fully resolved
+  URL.
 - `all()` and `filter()` return iterables of model instances.
 - `get_or_create()` applies `defaults` only when creating an object.
 - `object_json()` extracts a single object from detail and write responses. The
@@ -141,6 +143,12 @@ the hook. `cls.api` continues to return the registered API.
 - Assignments now queue changes until `save()` by default. Select eager mode
   for immediate writes. An eager assignment also sends a matching pending
   value.
+- `create()` and `get_or_create()` on a model without a primary-key field raise
+  `UsageError` before sending anything. 0.9.0 created such an object, and its
+  `get_or_create()` returned one that matched if there was one. Look an object
+  up with `get()` or `filter()`, which still work on such a model, and to add
+  one, post to the endpoint with the API and build the object from the
+  response's JSON with `json=`.
 - `json` returns a new mapping on each call with pending assignments over the
   server's JSON. In 0.9.0 it returned the object's own mapping. Assign fields
   to change the object. Nested values still belong to the object.
@@ -543,6 +551,18 @@ the hook. `cls.api` continues to return the registered API.
 
 ## New features
 
+- A model without a primary-key field can be read on its own, for example from
+  each item of an endpoint with `Entry(json=item)`. Its objects are read-only
+  values with the key `None` and no URL. Giving field values to the
+  constructor, assigning a field, and calling `save()`, `refresh()`,
+  `delete()`, `create()`, or `get_or_create()` raise `UsageError`, and `url`
+  raises `ValueError`. Such an object never loads, so reading a field that its
+  JSON lacks raises `AttributeError`. To add one, post with the API and build
+  the object from the response with `json=`. Using such a model as the type of
+  a field, alone or inside an optional, a collection, or a `NewType`, raises
+  `TypeError`, when the class is defined or, for a class defined later, when
+  the field is first used. Declare nested JSON without a key as a `TypedDict`
+  or a dataclass.
 - Named type aliases, including `typing_extensions.TypeAliasType` and the
   `type` statement.
 - `json_schema()`, the JSON schema of what a model reads or writes.

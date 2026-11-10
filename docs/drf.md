@@ -245,6 +245,20 @@ hyperlinks depending on the serializer. Primary keys and embedded objects work
 naturally with `JSONObject` annotations. A hyperlink reads as a `str`, as the
 section on [absolute URLs](#use-absolute-urls-for-hyperlinked-apis) explains.
 
+A nested serializer without an `id`, such as one for an address, is declared as
+a `TypedDict` or a dataclass, not as a `JSONObject`. A model without a
+primary-key field has no URL to load from or save to, so it cannot be the type
+of a field. Such a field raises `TypeError`, whether the type stands alone or
+is an optional, a collection, or a `NewType`. A model without a key field can
+still be read on its own, for example from the items of an endpoint, as in
+`Entry(json=item)`. Its objects are read-only values with the key `None`. They
+read their fields from their JSON. Giving field values to the constructor,
+assigning a field, and calling `save()`, `refresh()`, or `delete()` raise
+`UsageError`, as does `create()` or `get_or_create()`, which have nothing to
+create. Post to the endpoint with the API and build the object from the
+response with `json=`. Such an object never loads, so reading a field that its
+JSON lacks raises `AttributeError`.
+
 A common serializer reads a relation nested and writes it as a primary key
 under another name:
 

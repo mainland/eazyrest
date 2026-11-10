@@ -1690,6 +1690,10 @@ def _without_metadata(ty: Any) -> Any:
     return typing.get_type_hints(holder, include_extras=False)["value"]
 
 
+class _KeylessFieldTypeError(TypeError):
+    """A model without a primary-key field is the type of a field."""
+
+
 class _PydanticMetadataError(TypeError):
     """``Annotated`` metadata that is for Pydantic, which eazyrest ignores."""
 
@@ -1742,11 +1746,14 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
     Raises:
         TypeError: If ``ty`` holds a named type alias that refers to itself, or
             whose type parameters cannot be substituted. Also raised for a
-            mapping whose keys are not strings, whose JSON form would read them
-            as strings, for a model inside a mapping, for a union that holds a
-            ``TypedDict``, and for a ``TypedDict`` that is parameterized. A
-            closed ``TypedDict`` raises when its keys are first analyzed, since
-            a conversion may replace it.
+            model without a primary-key field, which cannot be the type of a
+            field, whether alone or inside an optional, a collection, or a
+            ``NewType``. Also raised for a mapping whose keys are not strings,
+            whose JSON form would read them as strings, for a model inside a
+            mapping, for a union that holds a ``TypedDict``, and for a
+            ``TypedDict`` that is parameterized. A closed ``TypedDict`` raises
+            when its keys are first analyzed, since a conversion may replace
+            it.
         NameError: If ``ty`` holds a named type alias whose value names a class
             that is not defined yet. Evaluating the value raises whatever the
             name raises, so an attribute of a module that does not have it yet
@@ -1796,6 +1803,27 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
 
     if lenient_issubclass(ty, JSONObject):
         assert issubclass(ty, JSONObject)
+        if _pk_property_of(ty) is None:
+            if "_json_fields" not in vars(ty):
+                # Only json_object() declares a class's fields, and it does so
+                # on the class itself. A subclass inherits the attribute from a
+                # decorated base, so look in the class's own namespace. A class
+                # that it has not decorated has no key field either, and
+                # decorating it is not enough if it still declares none, so the
+                # message says both.
+                raise _KeylessFieldTypeError(
+                    f"{ty.__name__} must be decorated with @json_object, "
+                    "which declares its fields, before it can be the type of "
+                    "a field. Its decorator also needs a primary-key field, "
+                    "which the class declares or json_object(pk=...) names. "
+                    "Declare nested JSON without a key as a TypedDict or a "
+                    "dataclass instead."
+                )
+            raise _KeylessFieldTypeError(
+                f"{ty.__name__} has no primary-key field, so it cannot be "
+                "the type of a field. Declare nested JSON as a TypedDict or "
+                f"a dataclass, or declare the key field of {ty.__name__}."
+            )
         return RelatedType(ty)
 
     if ty is tuple:
@@ -2403,6 +2431,28 @@ def _holds_model(analyzed: AnalyzedType) -> bool:
     return isinstance(inside, CollectionType) and _holds_model(
         inside.item_type
     )
+
+
+def _check_related_class(value: JSONObject, model_type: type[Any]) -> None:
+    """Refuse a related object that is not of the relation's model.
+
+    Writing the key of an object of another model would name a resource of the
+    wrong collection.
+
+    Args:
+        value: Object written as a relation.
+        model_type: Model that the relation's field names.
+
+    Raises:
+        TypeError: If ``value``'s class is neither ``model_type`` nor a
+            subclass of it. The field's name is added where the conversion
+            runs.
+    """
+    if not isinstance(value, model_type):
+        raise TypeError(
+            f"A relation to {model_type.__name__} cannot take an object of "
+            f"{type(value).__name__}, which is another model"
+        )
 
 
 def _class_key(analyzed: AnalyzedType) -> Any:
@@ -4523,6 +4573,72 @@ def _json_schema_of(
     raise TypeError(f"Unsupported analyzed type {type(analyzed).__name__}")
 
 
+def _pk_property_of(cls: type[JSONObject]) -> JSONProperty | None:
+    """Return the property of a model's primary key.
+
+    Args:
+        cls: Model class.
+
+    Returns:
+        The property, or ``None`` for a model without a key field.
+    """
+    return getattr(cls, "_pk", None)
+
+
+def _missing_field_error(
+    obj: JSONObject, field: str, json_field: str
+) -> AttributeError:
+    """Return the error for a field that an object's loaded JSON lacks.
+
+    Args:
+        obj: Object that was read.
+        field: Python attribute name.
+        json_field: JSON key that the object's JSON lacks.
+
+    Returns:
+        The ``AttributeError`` to raise.
+    """
+    return AttributeError(
+        f"'{type(obj).__name__}' object has no attribute '{field}': "
+        f"JSON field '{json_field}' is missing"
+    )
+
+
+def _refuse_keyless_assignment(cls: type[JSONObject]) -> None:
+    """Refuse a field value for an object of a model without a key.
+
+    Args:
+        cls: Model class.
+
+    Raises:
+        UsageError: If ``cls`` has no primary-key field. Such an object is a
+            value read from JSON, which nothing can address to write.
+    """
+    if _pk_property_of(cls) is None:
+        raise UsageError(
+            f"{cls.__name__} has no primary-key field, so it is a read-only "
+            "value. Build it with json=."
+        )
+
+
+def _refuse_keyless_request(cls: type[JSONObject], verb: str) -> None:
+    """Refuse a request that needs an object of a model without a key.
+
+    Args:
+        cls: Model class.
+        verb: What the request would do, such as ``"save"``.
+
+    Raises:
+        UsageError: If ``cls`` has no primary-key field, so its objects have
+            nothing to address.
+    """
+    if _pk_property_of(cls) is None:
+        raise UsageError(
+            f"{cls.__name__} has no primary-key field, so it has nothing to "
+            f"{verb}."
+        )
+
+
 class JSONProperty:
     """Descriptor that maps a typed class attribute to a JSON field."""
 
@@ -4764,7 +4880,7 @@ class JSONProperty:
             conversion = self.analyzed_type
             self._admit(type(obj))
         if (raw := obj._json_having(self.json_field)) is _MISSING:
-            raise AttributeError
+            raise _missing_field_error(obj, self.field, self.json_field)
         else:
             if self.field not in obj._field_cache:
                 # A nested read gets its own field and restores this one before
@@ -4819,7 +4935,12 @@ class JSONProperty:
 
         Returns:
             The encoding of ``value``, as plain JSON.
+
+        Raises:
+            UsageError: If the model has no primary-key field, so that its
+                objects are read-only values.
         """
+        _refuse_keyless_assignment(type(obj))
         if self.read_only:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} is read-only"
@@ -5015,11 +5136,18 @@ class JSONObject:
             write_mode: Per-object override of the API's default write mode.
                 Without a registered API, the default is lazy.
             **kwargs: Field values, typically including the primary key.
+
+        Raises:
+            UsageError: If field values are given for a model without a
+                primary-key field. Its objects are read-only values, built with
+                ``json=``.
         """
         if json is not None and not isinstance(json, _OwnedJSON):
             _check_names_mapping(json, "json")
         _require_decorated(type(self))
         _check_api_attribute(type(self), UsageError)
+        if kwargs:
+            _refuse_keyless_assignment(type(self))
         self._api_override = None if api is None else _as_client(api)
         if write_mode is None:
             try:
@@ -5041,9 +5169,12 @@ class JSONObject:
 
         if self._json is not None:
             self._json = self._readable_json(self._json)
+        elif _pk_property_of(type(self)) is None:
+            # An object without a key has no URL, so nothing to load.
+            self._json = {}
 
         # Other assignments may load the object, so its key comes first.
-        primary = getattr(type(self), "_pk", None)
+        primary = _pk_property_of(type(self))
         keys = {"pk"} if primary is None else {"pk", primary.field}
         assignments: list[tuple[str, Any, JSONProperty | None, Any]] = []
         for name in sorted(kwargs, key=lambda name: name not in keys):
@@ -5412,8 +5543,11 @@ class JSONObject:
             case UnionType():
                 return _checked_json(value)
 
-            case RelatedType():
-                return value.pk if isinstance(value, JSONObject) else value
+            case RelatedType(model_type):
+                if isinstance(value, JSONObject):
+                    _check_related_class(value, model_type)
+                    return value.pk
+                return value
 
             case FixedTupleType(item_types):
                 items = _fixed_items(value, len(item_types), "write")
@@ -5530,7 +5664,11 @@ class JSONObject:
         Args:
             request_options: Transport options for the DELETE, such as
                 headers or query parameters.
+
+        Raises:
+            UsageError: If the model has no primary-key field.
         """
+        _refuse_keyless_request(type(self), "delete")
         options = self._write_request_options(request_options)
         self._request_api().delete(_object_url(self), **options)
 
@@ -5880,8 +6018,13 @@ class JSONObject:
                 a request even when there are no pending field changes.
             request_options: Transport options for the write. The model
                 supplies the request body and consumes the response.
+
+        Raises:
+            UsageError: If the model has no primary-key field, even when
+                nothing is pending.
         """
         _check_files(files)
+        _refuse_keyless_request(type(self), "save")
         options = self._write_request_options(request_options)
         self._queue_in_place_changes()
         if full:
@@ -5994,7 +6137,19 @@ class JSONObject:
             self._pending_updates.pop(name, None)
 
     def refresh(self) -> None:
-        """Discard pending changes and reload on the next field read."""
+        """Discard pending changes and reload on the next field read.
+
+        Raises:
+            UsageError: If the model has no key field, so that the object has
+                nothing to reload.
+            ValueError: If the object has no URL to reload from, because its
+                primary key is empty or a dot segment. Nothing is discarded
+                then.
+        """
+        _refuse_keyless_request(type(self), "refresh")
+        # An object without a URL cannot reload, so refuse before discarding
+        # its state.
+        _object_url(self)
         # Store value of primary key
         self._pk_value = self.pk
         self._pending_updates.clear()
@@ -6035,8 +6190,14 @@ class JSONObject:
 
     @property
     def pk(self) -> Any:
-        """Return this object's primary key value."""
-        value = type(self)._pk.__get__(self, type(self))
+        """Return this object's primary key value.
+
+        A model without a key field has the key ``None``.
+        """
+        pk_property = _pk_property_of(type(self))
+        if pk_property is None:
+            return None
+        value = pk_property.__get__(self, type(self))
         return value.pk if isinstance(value, JSONObject) else value
 
     @pk.setter
@@ -6045,8 +6206,17 @@ class JSONObject:
 
         Args:
             value: Primary-key value or nested ``JSONObject`` used as key.
+
+        Raises:
+            AttributeError: If the model has no key field.
         """
-        type(self)._pk.__set__(self, value)
+        pk_property = _pk_property_of(type(self))
+        if pk_property is None:
+            raise AttributeError(
+                f"{type(self).__name__} has no primary-key field. Declare "
+                "one, or name it with json_object(pk=...)."
+            )
+        pk_property.__set__(self, value)
 
     @property
     def url(self) -> str:
@@ -6055,9 +6225,18 @@ class JSONObject:
         Returns:
             Resource URL, ending in ``/`` unless the API omits it.
 
+        Raises:
+            ValueError: If the primary key is empty or a dot segment, or the
+                class has no primary-key field.
+
         A subclass that overrides this property must return a ``str``. A
         request that reads it raises ``TypeError`` for any other result.
         """
+        if _pk_property_of(type(self)) is None:
+            raise ValueError(
+                f"{type(self).__name__} has no primary-key field, so it has "
+                "no URL."
+            )
         _check_api_attribute(type(self), UsageError)
         pk = self.pk
         text = str(pk)
@@ -6119,7 +6298,7 @@ class JSONObject:
         if (
             value is _MISSING
             and self._json_is_partial
-            and hasattr(type(self), "_pk")
+            and _pk_property_of(type(self)) is not None
         ):
             self._load_json()
             value = self._working_value(name)
@@ -6440,9 +6619,15 @@ class JSONObject:
 
         Returns:
             Newly created object instance.
+
+        Raises:
+            UsageError: If the model has no primary-key field, so there is
+                nothing to create. Post with the API and build the object with
+                ``json=`` instead.
         """
         _check_files(files)
         _require_decorated(cls)
+        _refuse_keyless_request(cls, "create")
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
         values = _query_params(
@@ -7108,11 +7293,14 @@ class JSONObject:
             object was created.
 
         Raises:
+            UsageError: If the model has no primary-key field, so there is
+                nothing to create. No request is sent.
             MultipleObjectsReturned: If lookup matches multiple objects.
             PaginationError: If a next-page link of the lookup leads to another
                 origin, or to a page that was already read.
         """
         _require_decorated(cls)
+        _refuse_keyless_request(cls, "create")
         query = _query_params(params, kwargs)
         options = _checked_request_options(request_options, "query")
         lookup: dict[str, Any] = {"api": api, "params": query}
