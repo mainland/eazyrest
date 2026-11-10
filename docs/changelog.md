@@ -7,6 +7,9 @@ newer.
 
 - `reset_session()` keeps the session's headers, cookies, and query parameters,
   which 0.9.0 dropped. A reset that raises leaves the session as it was.
+- Requests send `Accept: application/json`, where 0.9.0 sent requests' `*/*`.
+  Set `api.session.headers["Accept"]` for a server that answers JSON only to
+  another type.
 - The second positional argument of `API()` is `proxy`, not `pool_connections`.
   Pass connection-pool settings, and other `requests.adapters.HTTPAdapter`
   arguments such as `max_retries=`, as keyword arguments.

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -71,3 +71,19 @@ def test_api_mounts_adapter_with_retries() -> None:
         api.session.get_adapter("https://example.com/users/"),
     )
     assert adapter.max_retries.total == 3
+
+
+def test_requests_accept_json(requests_mock: Any) -> None:
+    """A request asks for JSON, also after the session is reset."""
+    api = API("https://example.com/")
+    requests_mock.get("https://example.com/a", json={})
+
+    api.get("/a")
+    api.reset_session()
+    api.get("/a")
+    api.get("/a", headers={"Accept": "text/csv"})
+
+    accepts = [
+        request.headers["Accept"] for request in requests_mock.request_history
+    ]
+    assert accepts == ["application/json", "application/json", "text/csv"]
