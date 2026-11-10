@@ -15,7 +15,7 @@ from typing import Any, ClassVar
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, JSONObject, UsageError, json_object
 
 BASE = "https://constructor-keywords.example/"
 
@@ -95,6 +95,19 @@ def test_a_field_that_json_lacks_is_missing_only_when_its_keyword_comes(
     assert sent == (
         [{"title": "new"}, {"done": True}] if reply else [{"title": "new"}]
     )
+
+
+def test_a_keyless_model_refuses_a_keyword_before_any_other_check() -> None:
+    """The refusal of a keyword for a model without a key comes first."""
+
+    @json_object
+    class Entry(Base):
+        """A model without a key."""
+
+        name: str
+
+    with pytest.raises(UsageError):
+        Entry(name="a")
 
 
 NAMES: dict[str, Callable[[Region], Any]] = {

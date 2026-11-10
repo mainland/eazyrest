@@ -173,8 +173,10 @@ class ResponseShapeError(EazyrestError, TypeError, ValueError):
 class UsageError(EazyrestError, RuntimeError):
     """Raised when eazyrest is used in a way it does not support.
 
-    For example, a model has no registered API, or a lazy related collection
-    is iterated a second time.
+    For example, a model has no registered API, declares no ``class_url``, or
+    has no primary-key field and is asked to write or load, a page that cannot
+    read other pages is asked for one, or a ``write_options()`` block ends
+    while a later block of the object is still open.
     """
 
 

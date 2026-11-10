@@ -281,6 +281,17 @@ JSON body, in a form field of a write with `files=`, in a value inside `Any`,
 `list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
 from `encode_json()`. The caller's value is not changed.
 
+Call `refresh()` to discard cached JSON, converted field values, prefetched
+related objects, and pending lazy updates. The next field read reloads the
+object from the API. An object that has no URL cannot reload, so `refresh()`
+raises `ValueError` before it discards anything. That is the case for an object
+whose key is empty, `.`, or `..`.
+
+```python
+user.refresh()
+print(user.name)
+```
+
 An object built from JSON, such as an item that `filter()` returns or a related
 object embedded in another object's JSON, counts as loaded. Reading a field
 that its JSON lacks raises `AttributeError` rather than sending a request. An
@@ -1493,9 +1504,6 @@ class StatusObject(JSONObject):
 
 An empty list or a list containing several objects raises `ResponseShapeError`
 with the response attached.
-
-Call `refresh()` to discard unsaved local changes and force the next read to
-reload object state from the API.
 
 ## API client
 

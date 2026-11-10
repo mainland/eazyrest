@@ -124,7 +124,9 @@ the hook. `cls.api` continues to return the registered API.
 - A relative request URI keeps the base path. Remove a repeated base path from
   model collection URLs. Byte URIs are decoded as UTF-8.
 - An object URL percent-encodes the primary key. An empty key or a dot segment
-  has no URL. Read `absolute_url` for the fully resolved URL.
+  has no URL, and `refresh()` raises `ValueError` for such an object, where
+  0.9.0 reset it without an error. Read `absolute_url` for the fully resolved
+  URL.
 - `all()` and `filter()` return iterables of model instances.
 - `get_or_create()` applies `defaults` only when creating an object.
 - `object_json()` extracts a single object from detail and write responses. The
@@ -138,6 +140,12 @@ the hook. `cls.api` continues to return the registered API.
 - Assignments now queue changes until `save()` by default. Select eager mode
   for immediate writes. An eager assignment also sends a matching pending
   value.
+- `create()` and `get_or_create()` on a model without a primary-key field raise
+  `UsageError` before sending anything. 0.9.0 created such an object, and its
+  `get_or_create()` returned one that matched if there was one. Look an object
+  up with `get()` or `filter()`, which still work on such a model, and to add
+  one, post to the endpoint with the API and build the object from the
+  response's JSON with `json=`.
 - `json` returns a new mapping on each call with pending assignments over the
   server's JSON. In 0.9.0 it returned the object's own mapping. Assign fields
   to change the object. Nested values still belong to the object.

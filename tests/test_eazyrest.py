@@ -3966,6 +3966,8 @@ def test_url_percent_encodes_primary_key(key: str | None) -> None:
     else:
         with pytest.raises(ValueError, match="no URL"):
             _ = org.url
+        with pytest.raises(ValueError, match="no URL"):
+            org.refresh()
 
 
 def test_url_omits_trailing_slash_when_api_does(requests_mock: Any) -> None:
@@ -6260,9 +6262,25 @@ def test_full_save_checks_the_api_of_an_existing_object(
     assert record._pending_updates == {"name": "new"}
 
 
+_READ_ONLY_VALUE = (
+    "Address has no primary-key field, so it is a read-only value. Build it "
+    "with json="
+)
+
+
 @json_object
 class Address(ModelBase):
     """Model without a key, as a nested serializer without an id sends."""
+
+    street: str
+    city: str
+
+
+@json_object
+class AddressWithUrl(ModelBase):
+    """Model without a key that has a collection URL to create from."""
+
+    class_url = "/addresses/"
 
     street: str
     city: str
@@ -6289,6 +6307,109 @@ def test_an_object_without_a_key_merges_json_from_a_push(
     assert address.street == "1 Main St"
     assert address.json == {"street": "1 Main St", "city": "Z"}
     assert requests_mock.call_count == 0
+
+
+def test_fields_given_to_an_object_without_a_key_are_refused(
+    requests_mock: Any,
+) -> None:
+    """Such an object is a read-only value, built with ``json=``."""
+    with pytest.raises(UsageError, match=_READ_ONLY_VALUE):
+        Address(street="1 Main St")
+    with pytest.raises(UsageError, match=_READ_ONLY_VALUE):
+        Address(json={"street": "1 Main St"}, city="Z")
+    with pytest.raises(UsageError, match=_READ_ONLY_VALUE):
+        Address(pk=1)
+    assert Address().pk is None
+    assert Address(api=API("https://example.com/v1/")).pk is None
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+@pytest.mark.parametrize("field", ["street", "city"])
+def test_assigning_a_field_of_an_object_without_a_key_is_refused(
+    requests_mock: Any, write_mode: WriteMode, field: str
+) -> None:
+    """A field in the object's JSON and one it lacks are both refused.
+
+    Args:
+        write_mode: Write mode of the object.
+        field: Name of the assigned field.
+    """
+    address = Address(
+        json={"street": "1 Main St"},
+        api=API("https://example.com/v1/", default_write_mode=write_mode),
+    )
+
+    with pytest.raises(UsageError, match=_READ_ONLY_VALUE):
+        setattr(address, field, "x")
+    assert address.json == {"street": "1 Main St"}
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("verb", ["save", "refresh", "delete"])
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_an_object_without_a_key_has_nothing_to_save_refresh_or_delete(
+    requests_mock: Any, write_mode: WriteMode, verb: str
+) -> None:
+    """These raise always, also ``save()`` with nothing pending.
+
+    Args:
+        write_mode: Write mode of the object.
+        verb: Name of the method.
+    """
+    address = Address(
+        json={"street": "1 Main St"},
+        api=API("https://example.com/v1/", default_write_mode=write_mode),
+    )
+
+    with pytest.raises(
+        UsageError,
+        match=f"Address has no primary-key field, so it has nothing to {verb}",
+    ):
+        getattr(address, verb)()
+    assert address.json == {"street": "1 Main St"}
+    assert requests_mock.call_count == 0
+
+
+def test_saving_an_object_without_a_key_in_full_is_refused(
+    requests_mock: Any,
+) -> None:
+    """``save(full=True)`` has no URL to send to."""
+    address = Address(json={"street": "1 Main St"})
+
+    with pytest.raises(UsageError, match="nothing to save"):
+        address.save(full=True)
+    assert requests_mock.call_count == 0
+
+
+def test_creating_an_object_without_a_key_is_refused_before_a_request(
+    requests_mock: Any,
+) -> None:
+    """There is nothing to create, so no request is sent."""
+    requests_mock.post(
+        "https://example.com/v1/addresses/", json={"street": "1 Main St"}
+    )
+
+    with pytest.raises(UsageError, match="nothing to create"):
+        AddressWithUrl.create(
+            api=API("https://example.com/v1/"), street="1 Main St"
+        )
+    assert requests_mock.request_history == []
+
+
+def test_getting_or_creating_an_object_without_a_key_sends_no_request(
+    requests_mock: Any,
+) -> None:
+    """The refusal comes before the lookup, not after it finds nothing."""
+    requests_mock.get(
+        "https://example.com/v1/addresses/", json={"results": []}
+    )
+
+    with pytest.raises(UsageError, match="nothing to create"):
+        AddressWithUrl.get_or_create(
+            api=API("https://example.com/v1/"), street="1 Main St"
+        )
+    assert requests_mock.request_history == []
 
 
 def test_a_partial_object_without_a_key_never_loads_or_queues_changes(

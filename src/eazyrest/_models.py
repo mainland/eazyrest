@@ -3495,6 +3495,41 @@ def _missing_field_error(
     )
 
 
+def _refuse_keyless_assignment(cls: type[JSONObject]) -> None:
+    """Refuse a field value for an object of a model without a key.
+
+    Args:
+        cls: Model class.
+
+    Raises:
+        UsageError: If ``cls`` has no primary-key field. Such an object is a
+            value read from JSON, which nothing can address to write.
+    """
+    if _pk_property_of(cls) is None:
+        raise UsageError(
+            f"{cls.__name__} has no primary-key field, so it is a read-only "
+            "value. Build it with json=."
+        )
+
+
+def _refuse_keyless_request(cls: type[JSONObject], verb: str) -> None:
+    """Refuse a request that needs an object of a model without a key.
+
+    Args:
+        cls: Model class.
+        verb: What the request would do, such as ``"save"``.
+
+    Raises:
+        UsageError: If ``cls`` has no primary-key field, so its objects have
+            nothing to address.
+    """
+    if _pk_property_of(cls) is None:
+        raise UsageError(
+            f"{cls.__name__} has no primary-key field, so it has nothing to "
+            f"{verb}."
+        )
+
+
 def _class_url_of(cls: type[JSONObject]) -> str:
     """Return the URL of a model's collection.
 
@@ -5274,7 +5309,12 @@ class JSONProperty:
 
         Returns:
             The encoding of ``value``, as plain JSON.
+
+        Raises:
+            UsageError: If the model has no primary-key field, so that its
+                objects are read-only values.
         """
+        _refuse_keyless_assignment(type(obj))
         if self.read_only:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} is read-only"
@@ -5520,12 +5560,19 @@ class JSONObject:
                 batches assignments until ``save()``. ``"eager"`` persists each
                 assignment immediately.
             **kwargs: Field values, typically including the primary key.
+
+        Raises:
+            UsageError: If field values are given for a model without a
+                primary-key field. Its objects are read-only values, built with
+                ``json=``.
         """
         if json is not None and not isinstance(json, _OwnedJSON):
             _check_names_mapping(json, "json")
         # A class's api can be assigned after the class is defined.
         _require_decorated(type(self))
         _check_api_attribute(type(self), UsageError)
+        if kwargs:
+            _refuse_keyless_assignment(type(self))
         self._api_override = None if api is None else _as_client(api)
         if write_mode is None:
             try:
@@ -6157,7 +6204,11 @@ class JSONObject:
                 cannot set the body or enable response streaming, and are
                 merged over the options of an enclosing ``write_options()``
                 block.
+
+        Raises:
+            UsageError: If the model has no primary-key field.
         """
+        _refuse_keyless_request(type(self), "delete")
         options = self._write_request_options(request_options)
         self._request_api().delete(_object_url(self), **options)
 
@@ -6451,6 +6502,9 @@ class JSONObject:
         A cached value comes from a read or an assignment, and both load the
         object first, so the updates are made to the object that the server
         has.
+
+        Every caller has refused an object of a model without a key, which is a
+        read-only value that can never be written, before it asks.
         """
         changes = {}
         snapshots = {}
@@ -6662,6 +6716,8 @@ class JSONObject:
                 ``write_options()`` block.
 
         Raises:
+            UsageError: If the model has no primary-key field, even when
+                nothing is pending.
             TypeError: If ``files`` is not a mapping of string names, or
                 ``request_options`` is not a mapping, sets the body, or streams
                 the response, its ``headers`` or ``hooks`` are not mappings of
@@ -6673,6 +6729,7 @@ class JSONObject:
             FieldConversionError: If a field's value cannot be converted.
         """
         _check_files(files)
+        _refuse_keyless_request(type(self), "save")
         options = self._write_request_options(request_options)
         self._queue_in_place_changes()
         if full:
@@ -6805,7 +6862,20 @@ class JSONObject:
             self._pending_updates.pop(name, None)
 
     def refresh(self) -> None:
-        """Discard pending changes and reload on the next field read."""
+        """Mark this object stale and discard pending local updates.
+
+        Raises:
+            UsageError: If the model has no key field, so that the object has
+                nothing to reload, or the model declares no ``class_url``.
+
+            ValueError: If the object has no URL to reload from, because its
+                primary key is empty or a dot segment. Nothing is discarded
+                then.
+        """
+        _refuse_keyless_request(type(self), "refresh")
+        # An object without a URL cannot reload, so refuse before discarding
+        # its state.
+        _object_url(self)
         # Store value of primary key
         self._pk_value = self.pk
         self._pending_updates.clear()
@@ -7144,9 +7214,15 @@ class JSONObject:
 
         Returns:
             Newly created object instance.
+
+        Raises:
+            UsageError: If the model has no primary-key field, so there is
+                nothing to create. Post with the API and build the object with
+                ``json=`` instead.
         """
         _check_files(files)
         _require_decorated(cls)
+        _refuse_keyless_request(cls, "create")
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
         values = _query_params(
@@ -8136,6 +8212,8 @@ class JSONObject:
             object was created.
 
         Raises:
+            UsageError: If the model has no primary-key field, so there is
+                nothing to create. No request is sent.
             MultipleObjectsReturned: If lookup matches multiple objects.
             RedirectError: If a response is a redirect that was not followed.
             APIError: If the server returns an HTTP error status, as
@@ -8146,6 +8224,7 @@ class JSONObject:
                 origin, or to a page that was already read.
         """
         _require_decorated(cls)
+        _refuse_keyless_request(cls, "create")
         # Check the options for both requests before sending either.
         _checked_request_options(request_options, "query")
         _checked_request_options(request_options, "write")

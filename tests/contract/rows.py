@@ -19,6 +19,7 @@ from eazyrest import (
     FieldConversionError,
     JSONObject,
     ResponseShapeError,
+    UsageError,
     encode_json,
     json_object,
 )
@@ -73,6 +74,13 @@ class Colored(Base):
     class_url = "/colored/"
     id: int
     level: int
+
+
+@json_object
+class Entry(Base):
+    """A model with no key."""
+
+    name: str
 
 
 @json_object
@@ -356,7 +364,10 @@ def a_full_save_sends_an_embedded_owner_as_its_key(world: World) -> None:
     assert body["owner"] == 7
 
 
-@row("creation")
+CREATE = "creating"
+
+
+@row(CREATE)
 def a_related_object_is_posted_as_its_key(world: World) -> None:
     assert world.body(lambda: Post.create(tag=Tag(slug="a")), "POST") == {
         "tag": "a"
@@ -368,6 +379,13 @@ def a_related_object_is_posted_as_its_key(world: World) -> None:
 def related_objects_are_posted_as_keys(world: World) -> None:
     body = world.body(lambda: PPost.create(members=[PUser(id=7)]), "POST")
     assert body == {"members": [7]}
+
+
+@row(CREATE)
+def a_model_without_a_key_cannot_be_created(world: World) -> None:
+    with pytest.raises(UsageError):
+        Entry.create(name="x")
+    assert world.count == 0
 
 
 FULL = "full-saves-and-server-state"
