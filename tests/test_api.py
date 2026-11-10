@@ -1,6 +1,6 @@
 """Tests of the API client and its session."""
 
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -69,3 +69,19 @@ def test_api_reset_session_that_fails_keeps_the_old_session() -> None:
         assert api.session is old
         retire.assert_not_called()
         discard.assert_called_once_with()
+
+
+def test_requests_accept_json(requests_mock: Any) -> None:
+    """A request asks for JSON, also after the session is reset."""
+    api = API("https://example.com/")
+    requests_mock.get("https://example.com/a", json={})
+
+    api.get("/a")
+    api.reset_session()
+    api.get("/a")
+    api.get("/a", headers={"Accept": "text/csv"})
+
+    accepts = [
+        request.headers["Accept"] for request in requests_mock.request_history
+    ]
+    assert accepts == ["application/json", "application/json", "text/csv"]

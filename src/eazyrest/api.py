@@ -94,7 +94,8 @@ class API:
         parameters, hooks, and TLS settings. It does not keep connection pools
         or mounted adapters. The replaced session is closed once the new one is
         set up. A reset that raises closes the new session and leaves the
-        client's session as it was.
+        client's session as it was. A first session asks for JSON with
+        ``Accept: application/json``, which a request may override.
 
         Args:
             verify: Whether TLS certificates should be verified. If omitted,
@@ -117,6 +118,10 @@ class API:
             if old_session is not None:
                 for name in _SESSION_SETTINGS:
                     setattr(session, name, getattr(old_session, name))
+            else:
+                # A server that negotiates content, such as Django REST
+                # Framework's browsable API, would otherwise answer with HTML.
+                session.headers["Accept"] = "application/json"
 
             if verify is not None:
                 session.verify = verify
