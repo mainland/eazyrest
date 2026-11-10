@@ -548,6 +548,18 @@ the hook. `cls.api` continues to return the registered API.
 
 ## New features
 
+- A model without a primary-key field can be read on its own, for example from
+  each item of an endpoint with `Entry(json=item)`. Its objects are read-only
+  values with the key `None` and no URL. Giving field values to the
+  constructor, assigning a field, and calling `save()`, `refresh()`,
+  `delete()`, `create()`, or `get_or_create()` raise `UsageError`, and `url`
+  raises `ValueError`. Such an object never loads, so reading a field that its
+  JSON lacks raises `AttributeError`. To add one, post with the API and build
+  the object from the response with `json=`. Using such a model as the type of
+  a field, alone or inside an optional, a collection, or a `NewType`, raises
+  `TypeError`, when the class is defined or, for a class defined later, when
+  the field is first used. Declare nested JSON without a key as a `TypedDict`
+  or a dataclass.
 - Named type aliases, including `typing_extensions.TypeAliasType` and the
   `type` statement.
 - `json_schema()`, the JSON schema of what a model reads or writes.

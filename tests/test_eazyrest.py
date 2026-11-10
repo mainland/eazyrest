@@ -16,7 +16,7 @@ import sys
 import types
 import typing
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from http.cookiejar import CookieJar
 from typing import (
@@ -6293,6 +6293,233 @@ class AddressWithTags(ModelBase):
     street: str
     city: str
     tags: list[str]
+
+
+AddressAlias = NewType("AddressAlias", Address)
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        Address,
+        Optional[Address],  # noqa: UP045
+        Address | None,
+        list[Address],
+        Iterable[Address],
+        tuple[Address, ...],
+        set[Address],
+        dict[str, Address],
+        list[Address | None],
+        AddressAlias,
+        Annotated[Address, "note"],
+        "Address",
+        "list[Address]",
+    ],
+    ids=repr,
+)
+def test_a_model_without_a_key_is_refused_as_the_type_of_a_field(
+    annotation: Any,
+) -> None:
+    """A field of such a type is refused when its class is defined."""
+    with pytest.raises(
+        TypeError,
+        match=re.escape(
+            "Address has no primary-key field, so it cannot be the type of a "
+            "field. Declare nested JSON as a TypedDict or a dataclass, "
+            "or declare the key field of Address."
+        ),
+    ):
+        json_object(
+            type(
+                "Holder",
+                (ModelBase,),
+                {
+                    "__module__": __name__,
+                    "__annotations__": {"id": int, "address": annotation},
+                },
+            )
+        )
+
+
+class Undecorated(ModelBase):
+    """Model that declares a key but lacks ``@json_object``."""
+
+    class_url = "/undecorated/"
+
+    id: int
+
+
+def test_an_undecorated_model_is_refused_as_the_type_of_a_field() -> None:
+    """A model that lacks ``@json_object`` is told to use it.
+
+    The class declares a key, so a message about a missing key field would
+    mislead.
+    """
+    with pytest.raises(
+        TypeError,
+        match=re.escape(
+            "Undecorated must be decorated with @json_object, which declares "
+            "its fields, before it can be the type of a field."
+        ),
+    ):
+
+        @json_object
+        class Holder(ModelBase):
+            class_url = "/holders/"
+
+            id: int
+            member: Undecorated
+
+
+class UndecoratedAddress(Address):
+    """Subclass of a decorated model without a key, which declares one."""
+
+    id: int
+
+
+class UndecoratedAlias(Address):
+    """Subclass of a decorated model without a key, which declares nothing."""
+
+
+def test_an_undecorated_subclass_without_a_key_is_told_what_it_needs() -> None:
+    """One message names the decorator, the key, and the alternative.
+
+    Decorating the class would otherwise only change the message to one about
+    the missing key, and a class meant as nested JSON needs a value type.
+    """
+    with pytest.raises(
+        TypeError,
+        match=re.escape(
+            "UndecoratedAlias must be decorated with @json_object, which "
+            "declares its fields, before it can be the type of a field. Its "
+            "decorator also needs a primary-key field, which the class "
+            "declares or json_object(pk=...) names. Declare nested JSON "
+            "without a key as a TypedDict or a dataclass instead."
+        ),
+    ):
+
+        @json_object
+        class Holder(ModelBase):
+            class_url = "/holders/"
+
+            id: int
+            member: UndecoratedAlias
+
+
+def test_an_undecorated_subclass_is_refused_as_the_type_of_a_field() -> None:
+    """A subclass that lacks ``@json_object`` is told to use it.
+
+    Its decorated base has no key, but the subclass declares one, so a message
+    that only called it keyless would mislead.
+    """
+    with pytest.raises(
+        TypeError,
+        match=re.escape(
+            "UndecoratedAddress must be decorated with @json_object, which "
+            "declares its fields, before it can be the type of a field."
+        ),
+    ):
+
+        @json_object
+        class Holder(ModelBase):
+            class_url = "/holders/"
+
+            id: int
+            member: UndecoratedAddress
+
+
+def test_a_model_without_a_key_is_refused_when_a_later_class_is_defined(
+    requests_mock: Any,
+) -> None:
+    """A type defined after its holder is refused when it is first used.
+
+    The holder cannot resolve the name when it is defined.
+    """
+    holder = EarlyHolder(json={"id": 1, "late": {"name": "x"}, "n": 2})
+    message = "LateKeyless has no primary-key field, so it cannot be the type"
+
+    assert holder.n == 2
+    with pytest.raises(TypeError, match=message):
+        _ = holder.late
+    with pytest.raises(TypeError, match=message):
+        holder.late = LateKeyless(json={"name": "y"})
+    with pytest.raises(TypeError, match=message):
+        EarlyHolder.json_schema()
+    assert requests_mock.call_count == 0
+
+
+@json_object
+class EarlyHolder(ModelBase):
+    """Model whose field names a model without a key defined after it."""
+
+    class_url = "/early-holders/"
+
+    id: int
+    late: LateKeyless
+    n: int
+
+
+@json_object
+class LateKeyless(ModelBase):
+    """Model without a key, defined after the model that names it."""
+
+    name: str
+
+
+@json_object
+class Chapter(ModelBase):
+    """Model that refers to itself and to a model defined after it."""
+
+    class_url = "/chapters/"
+
+    id: int
+    parent: Chapter | None
+    children: list[Chapter]
+    book: Book
+
+
+@json_object
+class Book(ModelBase):
+    """Model that refers back to the model that refers to it."""
+
+    class_url = "/books/"
+
+    id: int
+    chapters: list[Chapter]
+
+
+def test_models_with_keys_may_refer_to_themselves_and_each_other() -> None:
+    """A key that exists is found while a class is being defined."""
+    chapter = Chapter(
+        json={
+            "id": 2,
+            "parent": {"id": 1, "parent": None, "children": [], "book": 5},
+            "children": [3],
+            "book": {"id": 5, "chapters": [1, 2]},
+        }
+    )
+
+    assert chapter.parent is not None
+    assert chapter.parent.id == 1
+    assert [child.pk for child in chapter.children] == [3]
+    assert [item.pk for item in chapter.book.chapters] == [1, 2]
+
+    @json_object
+    class Node(ModelBase):
+        class_url = "/nodes/"
+
+        id: int
+        next: Node | None
+
+    assert (
+        Node(json={"id": 1, "next": {"id": 2, "next": None}}).next is not None
+    )
+
+
+def test_encoding_a_model_without_a_key_as_an_annotation_is_refused() -> None:
+    """``encode_json()`` reads an annotation as a field does."""
+    with pytest.raises(TypeError, match="Address has no primary-key field"):
+        encode_json([], list[Address])
 
 
 def test_an_object_without_a_key_merges_json_from_a_push(

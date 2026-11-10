@@ -302,6 +302,20 @@ a field that the object's JSON lacks raises `AttributeError` too, and a lazy
 object sends its `GET` before it raises. Call `refresh()` first to load the
 detail, and assign the field after it.
 
+A model without a primary-key field can be read on its own, as in
+`Entry(json=item)` for each item of an endpoint's collection. Its objects are
+read-only values with the key `None` and no `url`, so they never load. You read
+their fields, related fields, and `json`, and merge JSON into them with
+`update_from_json()`. Giving field values to the constructor or assigning a
+field raises `UsageError`, as do `save()`, `refresh()`, and `delete()`, even
+`save()` with nothing pending, because there is nothing to address. `create()`
+and `get_or_create()` raise `UsageError` too, before sending anything. To add
+such an object, post to the endpoint with the API and build the object from the
+response with `json=`. `url` raises `ValueError`. It cannot be the type of a
+field, also inside an optional, a collection, or a `NewType`, and such a field
+raises `TypeError`. Declare nested JSON that has no key as a `TypedDict` or a
+dataclass instead, or declare the key field.
+
 Use `obj.update_from_json(payload)` to apply a full or partial server record,
 for example one received over a websocket. The object copies the payload. Its
 members replace pending writes to the same fields. Other pending writes

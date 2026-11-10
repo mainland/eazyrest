@@ -981,6 +981,10 @@ AnalyzedType: TypeAlias = (
 )
 
 
+class _KeylessFieldTypeError(TypeError):
+    """A model without a primary-key field is the type of a field."""
+
+
 class _PydanticMetadataError(TypeError):
     """``Annotated`` metadata that is for Pydantic, which eazyrest ignores."""
 
@@ -1033,13 +1037,16 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
     Raises:
         TypeError: If ``ty`` holds a named type alias that refers to itself, or
             whose type parameters cannot be substituted. Also raised for a
-            mapping whose keys are not strings, whose JSON form would read them
-            as strings, for a model inside a mapping, for a union that holds a
-            ``TypedDict``, and for a ``TypedDict`` that is parameterized. A
-            closed ``TypedDict`` raises when its keys are first analyzed, since
-            a conversion may replace it. A string in a named type alias that
-            names nothing in the alias's module raises one that says the
-            annotations cannot be resolved.
+            model without a primary-key field, which cannot be the type of a
+            field, whether alone or inside an optional, a collection, or a
+            ``NewType``. Also raised for a mapping whose keys are not strings,
+            whose JSON form would read them as strings, for a model inside a
+            mapping, for a union that holds a ``TypedDict``, and for a
+            ``TypedDict`` that is parameterized. A closed ``TypedDict`` raises
+            when its keys are first analyzed, since a conversion may replace
+            it. A string in a named type alias that names nothing in the
+            alias's module raises one that says the annotations cannot be
+            resolved.
         NameError: If ``ty`` holds a named type alias whose value names a class
             that is not defined yet. Evaluating the value raises whatever the
             name raises, so an attribute of a module that does not have it yet
@@ -1089,6 +1096,27 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
 
     if lenient_issubclass(ty, JSONObject):
         assert issubclass(ty, JSONObject)
+        if _pk_property_of(ty) is None:
+            if "_json_fields" not in vars(ty):
+                # Only json_object() declares a class's fields, and it does so
+                # on the class itself. A subclass inherits the attribute from a
+                # decorated base, so look in the class's own namespace. A class
+                # that it has not decorated has no key field either, and
+                # decorating it is not enough if it still declares none, so the
+                # message says both.
+                raise _KeylessFieldTypeError(
+                    f"{ty.__name__} must be decorated with @json_object, "
+                    "which declares its fields, before it can be the type of "
+                    "a field. Its decorator also needs a primary-key field, "
+                    "which the class declares or json_object(pk=...) names. "
+                    "Declare nested JSON without a key as a TypedDict or a "
+                    "dataclass instead."
+                )
+            raise _KeylessFieldTypeError(
+                f"{ty.__name__} has no primary-key field, so it cannot be "
+                "the type of a field. Declare nested JSON as a TypedDict or "
+                f"a dataclass, or declare the key field of {ty.__name__}."
+            )
         return RelatedType(ty)
 
     if ty is tuple:
@@ -2093,6 +2121,28 @@ def _holds_model(analyzed: AnalyzedType) -> bool:
     return isinstance(inside, CollectionType) and _holds_model(
         inside.item_type
     )
+
+
+def _check_related_class(value: JSONObject, model_type: type[Any]) -> None:
+    """Refuse a related object that is not of the relation's model.
+
+    Writing the key of an object of another model would name a resource of the
+    wrong collection.
+
+    Args:
+        value: Object written as a relation.
+        model_type: Model that the relation's field names.
+
+    Raises:
+        TypeError: If ``value``'s class is neither ``model_type`` nor a
+            subclass of it. The field's name is added where the conversion
+            runs.
+    """
+    if not isinstance(value, model_type):
+        raise TypeError(
+            f"A relation to {model_type.__name__} cannot take an object of "
+            f"{type(value).__name__}, which is another model"
+        )
 
 
 def _check_prefetched_class(
@@ -6084,8 +6134,11 @@ class JSONObject:
                 return cls._encode_value(value, inner_type)
             case NewTypeType(_, inner_type):
                 return cls._encode_value(value, inner_type)
-            case RelatedType():
-                return value.pk if isinstance(value, JSONObject) else value
+            case RelatedType(model_type):
+                if isinstance(value, JSONObject):
+                    _check_related_class(value, model_type)
+                    return value.pk
+                return value
 
             case BaseType(base_type):
                 found = _conversion_of(base_type, _table_of(cls))
