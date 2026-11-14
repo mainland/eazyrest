@@ -1,33 +1,61 @@
-"""Cache retention follows the raw input supplied to each field."""
+"""Cache retention follows raw field inputs and relation reads."""
 
 import struct
 import subprocess
 import sys
 from collections import deque
 from collections.abc import Callable, Collection, Iterator
-from typing import Any, Literal
+from dataclasses import dataclass
+from typing import Any, ClassVar, Literal
 
 import pytest
 import requests_mock
 
-from eazyrest import API, Client, FieldConversionError, JSONObject, json_object
+from eazyrest import (
+    API,
+    Client,
+    Conversion,
+    FieldConversionError,
+    JSONObject,
+    json_object,
+)
 
 ROOT = "https://cache.example/"
 URL = ROOT + "parents/1/"
 
 
-@json_object
-class Child(JSONObject):
-    """A related object."""
+API_ROOT = "https://cache.example/"
+PARENT_URL = f"{API_ROOT}parents/1/"
+CHILD_URL = f"{API_ROOT}children/7/"
 
-    class_url = "children/"
-    id: int
+
+@dataclass(frozen=True)
+class WireKind:
+    """The type of the raw input supplied to a decoder."""
+
     name: str
 
 
 @json_object
+class Child(JSONObject):
+    """A related object with observable raw and converted fields."""
+
+    class_url = "children/"
+    conversions: ClassVar[dict[type[WireKind], Conversion]] = {
+        WireKind: Conversion(
+            decode=lambda value, _: WireKind(type(value).__name__),
+            encode=lambda value, _: 7 if value.name == "int" else 7.0,
+        ),
+    }
+    id: int
+    name: str
+    raw: Any
+    decoded: WireKind
+
+
+@json_object
 class Parent(JSONObject):
-    """A parent with a field that exposes raw types and sharing."""
+    """A model combining ordinary fields and keyed relations."""
 
     class_url = "parents/"
     id: int
@@ -44,67 +72,71 @@ def parent_from(
     """Construct a partial set of fields with the same loaded parent key."""
     return Parent(
         json={"id": 1, "name": "old", **fields},
-        api=API(ROOT),
+        api=API(API_ROOT),
         write_mode=mode,
     )
 
 
-def save_cyclic_field() -> None:
-    """Save a scalar while the response hook returns an equivalent cycle."""
-
-    class Cyclic(Parent):
-        @classmethod
-        def object_json(cls, payload: Any, **kwargs: Any) -> Any:
-            items: list[Any] = []
-            items.append(items)
-            return {**payload, "raw": items}
-
+def save_cyclic_field(kind: str) -> None:
+    """Save a scalar while the retained caller data still contains a cycle."""
     items: list[Any] = []
     items.append(items)
-    parent = Cyclic(
-        json={"id": 1, "name": "old", "raw": items},
-        api=API(ROOT),
-        write_mode="lazy",
-    )
+    if kind == "ordinary":
+        parent = parent_from(raw=items, child={"id": 7})
+    else:
+        parent = parent_from(child={"id": 7, "raw": items})
+    child = parent.child
     with requests_mock.Mocker() as http:
-        http.patch(URL, json={"id": 1, "name": "new"})
+        http.patch(PARENT_URL, status_code=204)
         parent.name = "new"
         parent.save()
         assert http.call_count == 1
         assert http.last_request.json() == {"name": "new"}
-    stored = parent.json["raw"]
+    assert parent.name == "new"
+    assert parent.child is child
+    stored = (
+        parent.json["raw"] if kind == "ordinary" else parent.child.json["raw"]
+    )
     assert stored[0] is stored
 
 
-def test_scalar_patch_returns_with_an_unchanged_cycle() -> None:
-    """Bound the traversal of a cycle after the mocked write succeeds."""
-    subprocess.run([sys.executable, __file__], check=True, timeout=10)
+@pytest.mark.parametrize("kind", ["ordinary", "embedded"])
+def test_scalar_patch_returns_with_an_unchanged_cycle(kind: str) -> None:
+    """Bound a regression that can hang after the mocked write succeeds."""
+    subprocess.run(
+        [sys.executable, __file__, kind],
+        check=True,
+        capture_output=True,
+        timeout=10,
+    )
 
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_patch_replaces_changed_aliases_in_an_ordinary_field(
     shared: bool,
 ) -> None:
-    """A response hook may split or join references within a field."""
+    """A merge hook may split or join two references in a field's raw graph."""
 
+    @json_object
     class Joined(Parent):
-        @classmethod
-        def object_json(cls, payload: Any, **kwargs: Any) -> Any:
+        """Restore a shared list from a response that carries two entries."""
+
+        def merge_response(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = super().merge_response(*args, **kwargs)
             if shared:
-                payload["raw"][1] = payload["raw"][0]
-            return payload
+                result["raw"][1] = result["raw"][0]
+            return result
 
     first: list[Any] = []
     second = [] if shared else first
     parent = Joined(
         json={"id": 1, "name": "old", "raw": [first, second]},
-        api=API(ROOT),
-        write_mode="lazy",
+        api=API(API_ROOT),
     )
     previous = parent.raw
     assert (previous[0] is previous[1]) is not shared
     with requests_mock.Mocker() as http:
-        http.patch(URL, json={"id": 1, "name": "new", "raw": [[], []]})
+        http.patch(PARENT_URL, json={"raw": [[], []]})
         parent.name = "new"
         parent.save()
     current = parent.raw
@@ -188,14 +220,14 @@ def test_nested_relation_after_an_unrelated_patch(
             "name": "old",
             "nested": {"id": 1, "many": carrier([7, 8])},
         },
-        api=API(ROOT),
+        api=API(API_ROOT),
     )
     if carrier is list:
         assert [child.pk for child in outer.nested.many] == [7, 8]
 
     with requests_mock.Mocker() as http:
-        http.patch(f"{ROOT}outer/2/", status_code=204)
-        http.put(URL, status_code=204)
+        http.patch(f"{API_ROOT}outer/2/", status_code=204)
+        http.put(PARENT_URL, status_code=204)
         outer.name = "new"
         outer.save()
         assert http.last_request.json() == {"name": "new"}
@@ -359,7 +391,7 @@ def test_eager_response_embedding_replaces_the_assigned_key() -> None:
     parent = parent_from(mode="eager", child={"id": 8, "name": "before"})
     assigned = Child(json={"id": 7, "name": "assigned"})
     with requests_mock.Mocker() as http:
-        http.patch(URL, json={"child": {"id": 7, "name": "server"}})
+        http.patch(PARENT_URL, json={"child": {"id": 7, "name": "server"}})
         parent.child = assigned
         assert http.last_request.json() == {"child": 7}
     assert parent.child is not assigned
@@ -385,19 +417,19 @@ def test_eager_comparison_failure_preserves_backing_state() -> None:
                 result["child"] = BrokenRecord(id=7)
             return result
 
-    parent = BrokenResponse(id=1, write_mode="eager", api=API(ROOT))
+    parent = BrokenResponse(id=1, write_mode="eager", api=API(API_ROOT))
     parent.update_from_json({"child": 8, "raw": 42})
     assert parent.raw == 42
     assigned = Child(id=7)
     with requests_mock.Mocker() as http:
-        http.patch(URL, json={"broken": True, "raw": 3})
+        http.patch(PARENT_URL, json={"broken": True, "raw": 3})
         with pytest.raises(RuntimeError, match="Cannot inspect"):
             parent.child = assigned
         assert parent.json == {"id": 1, "child": 8, "raw": 42}
         assert parent.raw == 42
         assert http.call_count == 1
 
-        http.patch(URL, status_code=204)
+        http.patch(PARENT_URL, status_code=204)
         parent.child = assigned
         assert parent.child is assigned
         assert http.call_count == 2
@@ -446,4 +478,4 @@ def test_graph_comparison_preserves_raw_representation() -> None:
 
 
 if __name__ == "__main__":
-    save_cyclic_field()
+    save_cyclic_field(sys.argv[1])
