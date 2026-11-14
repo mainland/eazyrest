@@ -1,9 +1,9 @@
 """Tests of which field types a model admits.
 
 A field type is admitted if an entry of the model's conversions converts it, or
-it is a relation, a ``Literal``, ``Any`` or ``object``, a JSON primitive, or a
-bare ``dict`` or ``list``. Any other class has no JSON form that eazyrest
-knows, so it is refused wherever it appears.
+it is a relation, a supported structure, a ``Literal``, ``Any`` or ``object``,
+a JSON primitive, or a bare ``dict`` or ``list``. Any other class has no JSON
+form that eazyrest knows, so it is refused wherever it appears.
 """
 
 import collections.abc
@@ -75,18 +75,6 @@ def _in_typed_dict(ty: Any) -> Any:
     return typing.cast(Any, TypedDict)("Holding", {"inner": ty})
 
 
-def _in_named_tuple(ty: Any) -> Any:
-    """Return a ``NamedTuple`` that has a field of a type.
-
-    Args:
-        ty: Type of the field.
-
-    Returns:
-        The ``NamedTuple``.
-    """
-    return NamedTuple("Holding", [("inner", ty)])
-
-
 def _in_dataclass(ty: Any) -> Any:
     """Return a dataclass that has a field of a type.
 
@@ -97,6 +85,18 @@ def _in_dataclass(ty: Any) -> Any:
         The dataclass.
     """
     return dataclasses.make_dataclass("Holding", [("inner", ty)])
+
+
+def _in_named_tuple(ty: Any) -> Any:
+    """Return a ``NamedTuple`` that has a field of a type.
+
+    Args:
+        ty: Type of the field.
+
+    Returns:
+        The ``NamedTuple``.
+    """
+    return NamedTuple("Holding", [("inner", ty)])
 
 
 _PLACES: dict[str, Callable[[Any], Any]] = {
@@ -184,16 +184,6 @@ def test_the_message_names_the_class_and_the_two_remedies() -> None:
     assert "register a Conversion" in message
 
 
-def test_raw_json_of_any_is_kept_as_it_is() -> None:
-    """A field annotated Any reads the supplied JSON."""
-
-    @json_object
-    class Holder(JSONObject):
-        value: Any
-
-    assert Holder(json={"value": [1, {"a": None}]}).value == [1, {"a": None}]
-
-
 _ADMITTED: dict[str, Any] = {
     "any": Any,
     "object": object,
@@ -246,6 +236,45 @@ class Mixed(enum.Enum):
     FLAG = True
 
 
+_NOT_SCALARS: dict[str, Any] = {
+    "literal_bytes": typing.Literal[b"x"],
+    "literal_with_bytes": typing.Literal["a", b"x"],
+    "literal_of_member_with_tuple": typing.Literal[Pair.ORIGIN],
+    "enum_with_tuples": Pair,
+}
+
+
+@pytest.mark.parametrize("place", sorted(_PLACES))
+@pytest.mark.parametrize("name", sorted(_NOT_SCALARS))
+def test_a_literal_or_enum_with_a_value_that_is_no_json_scalar_is_refused(
+    name: str, place: str
+) -> None:
+    """Such a value has no JSON reading, so the field is refused.
+
+    Args:
+        name: Which type.
+        place: Where it appears.
+    """
+    hint = _PLACES[place](_NOT_SCALARS[name])
+
+    # A union that holds a type that converts has its own refusal first.
+    message = r"not a JSON scalar" if place != "union" else r"Holder\.value: "
+    with pytest.raises(TypeError, match=message):
+        _model(hint)
+
+
+def test_an_enum_with_an_entry_of_its_own_may_have_any_values() -> None:
+    """A conversion of the enum says how its members read."""
+    own = Conversion(
+        decode=lambda value, cls: cls(tuple(value)),
+        encode=lambda value, cls: list(value.value),
+    )
+
+    model = _model(Pair, {Pair: own})
+
+    assert model(json={"id": 1, "value": [0, 0]}).value is Pair.ORIGIN
+
+
 @pytest.mark.parametrize(
     "hint",
     [
@@ -271,6 +300,16 @@ def test_the_bare_typing_alias_is_refused_as_the_class_is() -> None:
     for spelling in (typing.Hashable, collections.abc.Hashable):
         with pytest.raises(TypeError, match="Hashable has no conversion"):
             _model(spelling)
+
+
+def test_raw_json_of_any_is_kept_as_it_is() -> None:
+    """A field annotated ``Any`` reads what the server sent."""
+    model = _model(Any)
+
+    assert model(json={"id": 1, "value": [1, {"a": None}]}).value == [
+        1,
+        {"a": None},
+    ]
 
 
 def test_a_late_member_with_no_conversion_is_refused_when_first_used() -> None:
@@ -325,18 +364,6 @@ def test_a_subclass_with_an_entry_reads_a_late_member_its_base_refuses() -> (
     assert value.inner == ipaddress.IPv4Address("10.0.0.1")
 
 
-def test_an_enum_with_an_entry_of_its_own_may_have_any_values() -> None:
-    """A conversion of the enum says how its members read."""
-    own = Conversion(
-        decode=lambda value, cls: cls(tuple(value)),
-        encode=lambda value, cls: list(value.value),
-    )
-
-    model = _model(Pair, {Pair: own})
-
-    assert model(json={"id": 1, "value": [0, 0]}).value is Pair.ORIGIN
-
-
 def test_an_inherited_field_follows_the_conversions_of_its_subclass() -> None:
     """A subclass keeps a field that its own entry admits, not a sibling."""
 
@@ -382,6 +409,49 @@ def test_encode_json_refuses_a_class_with_no_conversion() -> None:
         encode_json(ipaddress.IPv4Address("10.0.0.1"), ipaddress.IPv4Address)
 
 
+def test_a_key_of_a_class_with_no_conversion_is_still_refused() -> None:
+    """A primary key of such a class is refused, as it was."""
+    body = {"__module__": __name__, "__annotations__": {"id": Plain}}
+
+    with pytest.raises(TypeError):
+        json_object(type("Keyed", (JSONObject,), body))
+
+
+def test_a_subclass_with_other_conversions_keeps_its_inherited_key() -> None:
+    """The copied field is still the key: equality, hash, and url work."""
+
+    @json_object
+    class Parent(JSONObject):
+        class_url = "/items/"
+
+        id: int
+
+    child: Any = json_object(
+        type(
+            "Child",
+            (Parent,),
+            {
+                "__module__": __name__,
+                "class_url": "/children/",
+                "conversions": {ipaddress.IPv4Address: _ADDRESS},
+            },
+        )
+    )
+    api = API(BASE)
+    Parent.register_api(api)
+    child.register_api(api)
+
+    first = child(json={"id": 1})
+    same = child(json={"id": 1})
+    other = child(json={"id": 2})
+
+    assert first.pk == 1
+    assert first == same
+    assert hash(first) == hash(same)
+    assert first != other
+    assert first.url == "/children/1/"
+
+
 def test_a_grandchild_reads_a_late_member_as_its_parent_does() -> None:
     """A grandchild with its parent's conversions shares its decision."""
 
@@ -415,11 +485,3 @@ def test_a_grandchild_reads_a_late_member_as_its_parent_does() -> None:
         del globals()["LaterGrandchild"]
 
     assert read.inner == ipaddress.IPv4Address("10.0.0.1")
-
-
-def test_a_key_of_a_class_with_no_conversion_is_still_refused() -> None:
-    """A primary key of such a class is refused, as it was."""
-    body = {"__module__": __name__, "__annotations__": {"id": Plain}}
-
-    with pytest.raises(TypeError):
-        json_object(type("Keyed", (JSONObject,), body))

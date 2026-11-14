@@ -7,12 +7,12 @@ import dataclasses
 import pickle
 import sys
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, Conversion, JSONObject, json_object
 
 BASE = "https://copies.example/"
 api = API(BASE)
@@ -27,28 +27,78 @@ class Keyed(JSONObject):
     name: str
 
 
-@json_object
+@json_object(write_only={"secret"})
 class Account(JSONObject):
-    """A model with a list that changes in place."""
+    """A model with a write-only field and a list that changes in place."""
 
     class_url = "/accounts/"
     id: int
     name: str
     tags: list[str]
+    secret: str
+
+
+@json_object
+class Keyless(JSONObject):
+    """A model without a key."""
+
+    name: str
 
 
 @json_object
 class Member(JSONObject):
-    """A model with a relation to its own model."""
+    """A model with a set relation to its own model."""
 
     class_url = "/members/"
     id: int
-    friend: Member
+    friends: set[Member]
+
+
+@dataclasses.dataclass(frozen=True)
+class Code:
+    """A frozen dataclass that a conversion decodes to."""
+
+    text: str
+
+
+@dataclasses.dataclass
+class Row(dict[str, Any]):
+    """A dataclass that subclasses ``dict``."""
+
+    label: str = ""
+
+
+class Index(dict[Code, int]):
+    """A dict keyed by a frozen dataclass, which a conversion builds."""
+
+
+@json_object
+class Decoded(JSONObject):
+    """A model with fields that read as three shapes of decoded value."""
+
+    class_url = "/decoded/"
+    conversions: ClassVar[dict[type, Conversion]] = {
+        Index: Conversion(
+            decode=lambda value, cls: Index(
+                {Code(key): n for key, n in value.items()}
+            ),
+            encode=lambda value, cls: {
+                key.text: n for key, n in value.items()
+            },
+        )
+    }
+
+    id: int
+    primary: Code
+    codes: frozenset[Code]
+    by_code: Index
+    row: Row
 
 
 Keyed.register_api(api)
 Member.register_api(api)
 Account.register_api(api)
+Decoded.register_api(api)
 
 
 def keyed() -> Keyed:
@@ -58,13 +108,17 @@ def keyed() -> Keyed:
     return obj
 
 
+def keyless() -> Keyless:
+    """Return an object without a key."""
+    return Keyless(json={"name": "a"})
+
+
 def cycle() -> Member:
     """Return an object that holds another that holds it."""
-    first = Member(json={"id": 1, "friend": 2})
-    second = Member(json={"id": 2, "friend": 1})
-    first.friend = second
-    second.friend = first
-    assert first.friend.friend is first
+    first = Member(json={"id": 1, "friends": [2]})
+    second = Member(json={"id": 2, "friends": [1]})
+    first.friends = {second}
+    second.friends = {first}
     return first
 
 
@@ -80,11 +134,35 @@ def with_a_pending_update() -> Keyed:
     return obj
 
 
+def with_decoded_values() -> Decoded:
+    """Return an object that has read three shapes of value.
+
+    They are a dict keyed by a dataclass, a set that shares a dataclass with a
+    field, and a dataclass that is a ``dict``.
+    """
+    obj = Decoded(
+        json={
+            "id": 1,
+            "primary": {"text": "x"},
+            "codes": [{"text": "x"}, {"text": "y"}],
+            "by_code": {"x": 1},
+            "row": {"label": "a"},
+        }
+    )
+    assert obj.primary == Code("x")
+    assert obj.codes == {Code("x"), Code("y")}
+    assert obj.by_code == {Code("x"): 1}
+    assert obj.row.label == "a"
+    return obj
+
+
 OBJECTS: dict[str, Callable[[], Any]] = {
     "keyed": keyed,
+    "keyless": keyless,
     "cycle": cycle,
     "api given": given_an_api,
     "pending update": with_a_pending_update,
+    "decoded values": with_decoded_values,
 }
 
 ATTEMPTS: dict[str, Callable[[Any], Any]] = {
@@ -145,6 +223,26 @@ def test_a_refused_copy_leaves_the_object_as_it_was(
     assert obj.json == json_before
 
 
+def test_an_object_built_from_the_json_is_separate_from_its_original() -> None:
+    """``Model(json=obj.json)`` gives the object that a copy used to."""
+    original = with_a_pending_update()
+    rebuilt = Keyed(json=original.json)
+    assert rebuilt == original
+    assert rebuilt is not original
+    assert rebuilt.name == "b"
+    rebuilt.name = "c"
+    assert original.name == "b"
+
+
+def test_an_object_made_without_its_constructor_has_no_key() -> None:
+    """No default key stands in for the one that the constructor builds."""
+    bare = Keyed.__new__(Keyed)
+    with pytest.raises(AttributeError):
+        _ = bare.pk
+    with pytest.raises(AttributeError):
+        _ = hash(bare)
+
+
 HOLDERS: dict[str, Callable[[Any], Any]] = {
     "list": lambda obj: [obj],
     "dict": lambda obj: {"a": obj},
@@ -170,14 +268,14 @@ def test_a_shallow_copy_of_a_container_does_not_reach_the_object_it_holds(
 
 
 def test_json_of_an_object_drops_what_it_does_not_hold() -> None:
-    """Working JSON includes assignments and omits unqueued in-place edits."""
+    """A write-only value and a change in place are not in ``obj.json``."""
     original = Account(json={"id": 1, "name": "a", "tags": ["x"]})
-    original.name = "new"
+    original.secret = "s3"
     original.tags.append("y")
     twin = Account(json=original.json)
-    assert twin.json == {"id": 1, "name": "new", "tags": ["x"]}
+    assert twin.json == {"id": 1, "name": "a", "tags": ["x"]}
     assert twin.tags == ["x"]
-    assert not twin._pending_updates
+    assert "secret" not in twin.json
 
 
 def test_json_of_a_partial_object_builds_an_object_that_is_not_partial() -> (
@@ -192,7 +290,7 @@ def test_json_of_a_partial_object_builds_an_object_that_is_not_partial() -> (
         )
         made = Account.create(name="n")
         twin = Account(json=made.json)
-        with pytest.raises(AttributeError):
+        with pytest.raises(AttributeError, match="missing"):
             _ = twin.tags
         assert made.tags == ["t"]
 

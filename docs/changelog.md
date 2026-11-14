@@ -187,6 +187,13 @@ the hook. `cls.api` continues to return the registered API.
 - `save()` and `delete()` accept transport options in `request_options=`.
   Replace `obj.delete(headers=h)` with
   `obj.delete(request_options={"headers": h})`.
+- During `create()`, the object that `merge_response()` is called on is not the
+  object that `create()` returns, and it has no key. Its `pk`, `url`, and
+  `hash()` raise `UsageError`, and so does `==` with another object of its
+  model. `v1.0.0a5` called the hook on the returned object, so a hook that kept
+  something on `self`, such as an `ETag`, or read `self.pk`, no longer works
+  for `create()`. Keep what is needed in the JSON that the hook returns, and
+  read the key from the response.
 - Model queries accept transport options in `request_options=`. To send a wire
   parameter with that name, pass it in `params=`.
 - `create(request_options=...)` sets transport options for the POST. Use
@@ -821,6 +828,17 @@ the hook. `cls.api` continues to return the registered API.
   that the query passed to the hook, where `v1.0.0a5` kept the options on every
   object that the hook built. An object that uses another client is left as it
   is.
+- Two objects of one model with the same known primary key are equal, where
+  0.9.0 compared them by identity, so a set or dict of them keeps one. The key
+  is the one that the object has from construction, given or read from the JSON
+  that built it. Two spellings of one `UUID` are one key, and two `str` keys
+  that differ in case are two keys. A key of type `int` or `str` refuses a
+  value of another JSON type where it is given, with `FieldConversionError`, so
+  `User(id="1")`, `User(id=1.0)`, and `User(id=True)` raise, and so does a
+  related object that a read builds from the server's JSON, with an error that
+  names the relation field. Give the key in its field's type. A refresh leaves
+  the key, the hash, and the `url` as they were. The alpha also accepted some
+  keys that a load would then replace, changing the object's hash.
 - A primary key is a `str`, an `int`, or a `UUID`, alone or inside `T | None`,
   `Annotated`, or a `NewType`. Any other key raises `TypeError` when the class
   is decorated, naming the field and the types that a key may be. 0.9.0

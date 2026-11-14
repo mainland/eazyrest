@@ -6862,7 +6862,10 @@ class JSONObject:
 
     Every object of a model with a key field has its key from construction,
     given to the constructor or read from its JSON, and a constructor without
-    one raises.
+    one raises. Objects compare by key, as Django models do. Two objects of
+    exactly the same model are equal if they have the same key, built as the
+    scalar that is sent for it, and they hash alike. An object of a model
+    without a key field equals only itself.
 
     The key never changes. Another spelling of a ``UUID`` key, such as its
     uppercase text, is the same key and is taken. A key of type ``int`` or
@@ -7212,6 +7215,64 @@ class JSONObject:
                 container that holds one, is refused.
         """
         self._refuse_copy()
+
+    def __eq__(self, other: object) -> bool:
+        """Return whether another object is this object's resource.
+
+        Two objects are equal if they are the same object, or are of exactly
+        the same model and have the same canonical key. A subclass is not equal
+        to its base. The API, the JSON, and the field values are not compared.
+
+        The canonical key is the key that the object was built with, as the
+        scalar that is sent for it: the text of a ``str`` key, the integer of
+        an ``int`` key, and the lowercase hyphenated text of a ``UUID`` key. So
+        two spellings of one ``UUID`` are one key, and two ``str`` keys that
+        differ in case are two. Equal objects have the same ``url``, unless
+        their class overrides ``url``.
+
+        An object of a model without a key field equals only itself. Comparing
+        sends no request and never reads ``url``.
+
+        Args:
+            other: Object to compare with.
+
+        Returns:
+            Whether the objects are equal, or ``NotImplemented`` if ``other``
+            is not a model object.
+
+        Raises:
+            UsageError: For the object that ``merge_response()`` reads during
+                ``create()``, which has no key yet.
+        """
+        if not isinstance(other, JSONObject):
+            return NotImplemented
+        if self is other:
+            return True
+        if (
+            type(self) is not type(other)
+            or _pk_property_of(type(self)) is None
+        ):
+            return False
+        return bool(self._key == other._key)
+
+    def __hash__(self) -> int:
+        """Return a hash that agrees with equality.
+
+        The hash is that of the model and the canonical key, which never
+        changes. A spelling of the same key does not change it, and server
+        state that names another key is refused. An object of a model without a
+        key field hashes by identity. Hashing sends no request.
+
+        Returns:
+            The hash.
+
+        Raises:
+            UsageError: For the object that ``merge_response()`` reads during
+                ``create()``, which has no key yet.
+        """
+        if _pk_property_of(type(self)) is None:
+            return object.__hash__(self)
+        return hash((type(self), self._key))
 
     def __repr__(self) -> str:
         """Return the class and primary key without sending a request.

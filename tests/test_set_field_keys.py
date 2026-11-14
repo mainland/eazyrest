@@ -1,6 +1,9 @@
-"""A set field's keys are distinct as stored."""
+"""A set field's keys are distinct, as stored and as queried."""
 
 from __future__ import annotations
+
+from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import pytest
 import requests_mock
@@ -33,6 +36,14 @@ Tag.register_api(api)
 Item.register_api(api)
 
 
+def mocked_query(**params: Any) -> str:
+    """Run a filter and return the decoded query that it sent."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(requests_mock.ANY, json=[])
+        list(Item.filter(**params))
+    return unquote(urlsplit(mocker.request_history[0].url).query)
+
+
 @pytest.mark.parametrize("field", ["tags", "frozen", "numbers"])
 def test_a_repeated_stored_key_is_not_a_change(field: str) -> None:
     """Assigning a set field its own value sends nothing."""
@@ -52,3 +63,14 @@ def test_another_set_is_still_a_change() -> None:
         mocker.patch("https://sets.example/items/1/", json={})
         item.save()
     assert mocker.request_history[0].json() == {"tags": ["b"]}
+
+
+def test_a_set_field_is_queried_by_its_distinct_keys_sorted() -> None:
+    """A repeated key, or two objects of one key, is sent once."""
+    assert (
+        mocked_query(tags=[Tag(slug="b"), Tag(slug="a"), Tag(slug="b")])
+        == "tags=a&tags=b"
+    )
+    assert mocked_query(numbers=[3, 1, 3, 2]) == (
+        "numbers=1&numbers=2&numbers=3"
+    )

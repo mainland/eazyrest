@@ -80,9 +80,8 @@ def test_a_uuid_key_reads_each_of_four_spellings(text: str) -> None:
     assert Doc(json={"id": text}).pk == TARGET
     assert Doc(json={"id": text}).url == f"/docs/{CANONICAL}/"
     holder = Holder(json={"id": 1, "doc": text, "docs": [text]})
-    assert holder.doc is not None
-    assert holder.doc.pk == TARGET
-    assert [doc.pk for doc in holder.docs] == [TARGET]
+    assert holder.doc == Doc(id=TARGET)
+    assert holder.docs == [Doc(id=TARGET)]
     with requests_mock.Mocker() as mocker:
         mocker.get(requests_mock.ANY, json=[])
         list(Doc.filter(id=text))

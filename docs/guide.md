@@ -520,22 +520,6 @@ text in a parameter that takes one value is sent, as in
 `Todo.filter(title="")`, which sends `title=`, and django-filter reads it as no
 filter, so the query matches every object.
 
-A query that compares the key of the model itself, whether by `id` or `pk`,
-alone or with a value suffix, as in `User.filter(id=7)`,
-`User.filter(pk__in=[7, 8])`, or `User.get_or_create(id=7)`, builds each value
-as a key is built, so `"7"` for an `int` key raises `FieldConversionError`
-naming the field before any request. The key is named by `pk`, which is sent as
-`pk`, or by its field's Python name, which is sent under the field's JSON key.
-The JSON key, such as `postId` for a field `id`, is an ordinary name, sent as
-given, but it and its value suffixes (`exact`, `in`, `range`, `gt`, `gte`,
-`lt`, `lte`) compare the key. Two parameters that compare the key the same way,
-as in `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`,
-`filter(pk=7, postId=8)`, or `filter(pk__gt=7, postId__gt=8)`, raise
-`ValueError` naming both, and so do two parameters that are sent under one
-name, as in `filter(id=7, postId=8)`. An object of the model itself, as in
-`User.filter(pk=user)`, is sent as its key, and an object of another model
-raises `FieldConversionError`.
-
 A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
 field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
 `range`, `gt`, `gte`, `lt`, and `lte` compare values of the field, so each
@@ -1298,7 +1282,12 @@ JSON body, in a form field of a write with `files=`, in a value inside `Any`,
 `list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
 from `encode_json()`. The caller's value is not changed.
 
-### A key from construction
+## Equality by key
+
+Objects compare by key. Two objects are equal if they are of exactly the same
+model, so a subclass does not equal its base, and they have the same canonical
+key. The API and the fields are not compared. Comparing never sends a request,
+and comparing with a value that is not a model object is `False`.
 
 Every object of a model that declares a key field has its key from construction
 to the end of its life. The key is given to the constructor, as `User(id=1)` or
@@ -1345,7 +1334,73 @@ as it is, before any conversion of the field: the text of a `str` key, the
 integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
 subclass of `str`, `int`, or `UUID` gives the plain value. The canonical key is
 what `create()`, a relation, a query, and a full save send for the key, so it
-is the key as the server names the resource.
+is the key as the server names the resource, and these laws follow:
+
+- Equal objects have the same `url`, unless their class overrides `url`. Two
+  spellings of one `UUID`, such as its uppercase and its lowercase text, are
+  one key.
+- Keys that are written differently are different keys, so `str` keys `"A"` and
+  `"a"` differ. A key whose type is `int` or `str` has one JSON type, and a
+  value of another type raises `FieldConversionError` where it is given, as
+  `"not-a-uuid"` does for a `UUID` key. So `User(id="1")`, `User(id=1.0)`, and
+  `User(id=True)` raise for an `int` key, because a `bool` is not an `int`,
+  since the two encode differently. A related object that a read builds from
+  the server's JSON is checked the same way, and the error names the relation
+  field, as in `Post.owner`. A related object that the program gives to a
+  relation is checked the same way, whether it is assigned, saved, given to
+  `create()`, or used in a query or a lookup such as `owner__in`, and so is one
+  that `save(full=True)` reads from the object's own JSON. The relation's model
+  builds its key, so an object whose key that model would not read raises
+  `FieldConversionError` naming the relation field before any request. A key
+  that the program gives to a relation as it is, as in `post.owner = 7` or
+  `filter(owner=7)`, is built the same way, so `"7"`, `True`, or `1.5` given
+  for an `int` key raises `FieldConversionError` naming the relation field
+  before any request, and so does a mapping, which a relation never takes for
+  the related object. That holds for a bare value of a lookup on a relation,
+  such as `filter(owner__in=[7])`. A query that compares the key of the model
+  itself, whether by `id` or `pk`, alone or with a value suffix, as in
+  `User.filter(id=7)`, `User.filter(pk__in=[7, 8])`, or
+  `User.get_or_create(id=7)`, builds each value the same way, so `"7"` for an
+  `int` key raises `FieldConversionError` naming the field before any request.
+  The key is named by `pk`, which is sent as `pk`, or by its field's Python
+  name, which is sent under the field's JSON key. The JSON key, such as
+  `postId` for a field `id`, is an ordinary name, sent as given, but it and its
+  value suffixes (`exact`, `in`, `range`, `gt`, `gte`, `lt`, `lte`) compare the
+  key. Two parameters that compare the key the same way, as in
+  `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`, `filter(pk=7, postId=8)`,
+  or `filter(pk__gt=7, postId__gt=8)`, raise `ValueError` naming both, and so
+  do two parameters that are sent under one name, as in
+  `filter(id=7, postId=8)`. An object of the model itself, as in
+  `User.filter(pk=user)`, is sent as its key, and an object of another model
+  raises `FieldConversionError`. A path through a relation, such as
+  `owner__name` or `owner__id`, compares something that the class does not
+  know, so its value is sent as given, with no check, except that a related
+  object in it is sent as its key, and its first segment is sent under the
+  relation's JSON key. Give the key in its field's type, as the server returns
+  it.
+
+An object of a model without a key field equals only itself.
+
+An object hashes by its model and canonical key, so objects that are equal are
+one member of a set or one key of a dict. An object of a model without a key
+field hashes by identity.
+
+### When the hash changes
+
+An object's hash never changes, so a set or dict that holds it keeps finding
+it. The hash is that of the model and its canonical key, and nothing changes
+the canonical key:
+
+- The program cannot change it, as [Equality by key](#equality-by-key) says.
+- Server state that names another canonical key is refused on every path. A
+  load, a write's response, and `update_from_json()` raise
+  `ResponseShapeError`, which is a `ValueError`, before they change anything. A
+  write's response that is refused leaves the pending updates, as any
+  `ResponseShapeError` from a write does, although the server may have applied
+  them. That includes a payload or response that holds `null` or a key that the
+  field cannot convert.
+- A spelling of the same key, such as the uppercase text of a `UUID` key, is
+  the same key and is taken.
 
 ### What a key may be
 
@@ -1451,6 +1506,20 @@ model that is not defined yet, or to a model whose key names a class that is
 not, does not stop its owner from being built. Reading the relation raises the
 error of the undefined name instead, and once the name is defined the relation
 reads.
+
+### Differences from Django
+
+Django models also compare and hash by primary key. A Django model keyed by a
+one-to-one relation has the column value as its `pk`, such as `user_id`, and an
+eazyrest model declares that value as its key, as `Profile` above does. Django
+does not refuse a change of the key. Its documentation says that the primary
+key field is read-only, and that if you change the value of the primary key on
+an existing object and then save it, a new object is created alongside the old
+one. `save()` updates the row that has the new key, so a key that another row
+has overwrites that row. Django REST framework makes an automatic or
+non-editable key read-only and ignores it in a request. eazyrest refuses the
+assignment of another key instead, so no write can create or overwrite the
+resource at another key by accident.
 
 ## Custom field conversion
 

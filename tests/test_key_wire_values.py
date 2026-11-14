@@ -218,13 +218,13 @@ def test_a_key_given_as_a_subclass_gives_the_plain_key(
 ) -> None:
     """The key is the plain value, however a subclass of its type prints.
 
-    The URL and the key that ``pk`` reads both use it.
+    The URL, the key that ``pk`` reads, and equality all use it.
     """
     obj = model(id=given)
 
     assert obj.url == f"{model.class_url}{wire}/"
     assert type(obj.pk) is plain
-    assert obj.pk == model(json={"id": wire}).pk
+    assert obj == model(json={"id": wire})
 
 
 def test_a_query_sends_the_plain_key_of_a_subclass(requests_mock: Any) -> None:
@@ -315,45 +315,6 @@ def test_embedded_key_that_does_not_convert_raises_for_the_relation() -> None:
         _ = cover.doc
 
 
-def test_the_write_schema_of_a_relation_takes_the_key_that_it_sends(
-    requests_mock: Any,
-) -> None:
-    """A relation is written as the related model's built key."""
-    posted = requests_mock.post("https://wire.example/covers/", json={})
-    validator = jsonschema.Draft202012Validator(
-        Cover.json_schema("write"),
-        format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
-    )
-
-    Cover.create(id=1, doc=U.hex.upper())
-
-    validator.validate(posted.last_request.json())
-    assert posted.last_request.json() == {"id": 1, "doc": str(U)}
-    assert Cover.json_schema("write")["properties"]["doc"] == {
-        "type": "string",
-        "format": "uuid",
-    }
-
-
-@json_object(field_map={"id": "recordId"}, write_map={"id": "inputId"})
-class Record(WireBase):
-    """Model whose key is read and written under other JSON keys."""
-
-    class_url = "/records/"
-
-    id: int
-    name: str
-
-
-@json_object
-class MaybeKeyed(WireBase):
-    """Model whose key is annotated as optional."""
-
-    class_url = "/maybe/"
-
-    id: int | None
-
-
 def test_create_refuses_a_key_of_another_json_type_before_the_request(
     requests_mock: Any,
 ) -> None:
@@ -385,7 +346,51 @@ def test_create_sends_a_key_of_the_right_type(requests_mock: Any) -> None:
     item = Item.create(id=1)
 
     assert posted.last_request.json() == {"id": 1}
-    assert item.pk == 1
+    assert item == Item(id=1)
+
+
+@json_object(field_map={"id": "recordId"}, read_only={"id"})
+class FixedRecord(WireBase):
+    """Model whose key is read-only and read under another JSON key."""
+
+    class_url = "/fixed-records/"
+
+    id: int
+    name: str
+
+
+@json_object(field_map={"id": "recordId"}, write_map={"id": "inputId"})
+class Record(WireBase):
+    """Model whose key is read and written under other JSON keys."""
+
+    class_url = "/records/"
+
+    id: int
+    name: str
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        pytest.param({"id": 7}, id="field"),
+        pytest.param({"pk": 7}, id="pk"),
+        pytest.param({"fields": {"recordId": 7}}, id="json-key"),
+    ],
+)
+def test_create_refuses_a_read_only_key_under_any_name(
+    requests_mock: Any, given: dict[str, Any]
+) -> None:
+    """Each name of a read-only key is refused before the request.
+
+    Args:
+        given: The keyword arguments of ``create()``.
+    """
+    posted = requests_mock.post("https://wire.example/fixed-records/", json={})
+
+    with pytest.raises(AttributeError, match=r"FixedRecord\.id is read-only"):
+        FixedRecord.create(**given)
+
+    assert not posted.called
 
 
 @pytest.mark.parametrize(
@@ -413,6 +418,61 @@ def test_create_builds_the_key_under_any_name_before_the_request(
     assert not posted.called
 
 
+@pytest.mark.parametrize(
+    "given",
+    [
+        pytest.param({"id": 7}, id="field"),
+        pytest.param({"pk": 7}, id="pk"),
+        pytest.param({"fields": {"recordId": 7}}, id="json-key"),
+        pytest.param({"fields": {"inputId": 7}}, id="write-key"),
+    ],
+)
+def test_create_sends_the_key_under_its_write_key_and_keeps_it(
+    requests_mock: Any, given: dict[str, Any]
+) -> None:
+    """The key is sent under its write key, and kept under its JSON key.
+
+    A response that holds no object leaves the object the key that was sent, so
+    it has its URL.
+
+    Args:
+        given: The keyword arguments of ``create()``.
+    """
+    posted = requests_mock.post("https://wire.example/records/", json={})
+
+    record = Record.create(name="a", **given)
+
+    assert posted.last_request.json() == {"inputId": 7, "name": "a"}
+    assert record.pk == 7
+    assert record.url == "/records/7/"
+    assert record.json == {"recordId": 7, "name": "a"}
+
+
+@json_object(
+    field_map={"id": "recordId"},
+    write_map={"id": "inputId", "legacy": "recordId"},
+)
+class Legacy(WireBase):
+    """Model whose key's JSON key is the write key of another field."""
+
+    class_url = "/legacy/"
+
+    id: int
+    legacy: int
+
+
+def test_create_refuses_a_name_of_the_key_that_another_field_writes(
+    requests_mock: Any,
+) -> None:
+    """A raw name that two fields answer to names neither."""
+    posted = requests_mock.post("https://wire.example/legacy/", json={})
+
+    with pytest.raises(TypeError, match=r"recordId.*key id.*legacy"):
+        Legacy.create(fields={"recordId": 7})
+
+    assert not posted.called
+
+
 def test_create_and_a_full_save_send_one_spelling_of_a_uuid_key(
     requests_mock: Any,
 ) -> None:
@@ -427,6 +487,15 @@ def test_create_and_a_full_save_send_one_spelling_of_a_uuid_key(
     assert posted.last_request.json() == {"id": canonical}
     assert put.last_request.json() == {"id": canonical}
     assert doc.url == f"/docs/{canonical}/"
+
+
+@json_object
+class MaybeKeyed(WireBase):
+    """Model whose key is annotated as optional."""
+
+    class_url = "/maybe/"
+
+    id: int | None
 
 
 @pytest.mark.parametrize(
@@ -465,3 +534,23 @@ def test_the_write_schema_takes_what_create_and_a_full_save_send(
     for sent in (posted.last_request.json(), put.last_request.json()):
         validator.validate(sent)
     assert not validator.is_valid({"id": None})
+
+
+def test_the_write_schema_of_a_relation_takes_the_key_that_it_sends(
+    requests_mock: Any,
+) -> None:
+    """A relation is written as the related model's built key."""
+    posted = requests_mock.post("https://wire.example/covers/", json={})
+    validator = jsonschema.Draft202012Validator(
+        Cover.json_schema("write"),
+        format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+    )
+
+    Cover.create(id=1, doc=U.hex.upper())
+
+    validator.validate(posted.last_request.json())
+    assert posted.last_request.json() == {"id": 1, "doc": str(U)}
+    assert Cover.json_schema("write")["properties"]["doc"] == {
+        "type": "string",
+        "format": "uuid",
+    }
