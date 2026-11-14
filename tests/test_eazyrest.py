@@ -331,6 +331,17 @@ class SetTeam(ModelBase):
 
 
 @json_object
+class NamedSetTeam(ModelBase):
+    """Model with a set of related users and a plain field."""
+
+    class_url = "/named-set-teams/"
+
+    id: int
+    members: set[User]
+    name: str
+
+
+@json_object
 class Event(ModelBase):
     """Model with a datetime field used to verify caching."""
 
@@ -8632,6 +8643,28 @@ def test_a_load_that_spells_a_uuid_key_another_way_keeps_the_url(
         == url
         == "/token-owners/12345678-1234-5678-1234-567812345678/"
     )
+
+
+def test_objects_of_a_model_without_a_key_equal_only_themselves(
+    requests_mock: Any,
+) -> None:
+    """A keyless model compares and hashes by identity, and never fails."""
+    address = Address(json={"street": "1 Main St"})
+    twin = Address(json={"street": "1 Main St"})
+
+    assert address == address  # noqa: PLR0124
+    assert address != twin
+    assert hash(address) == hash(address)
+    assert len({address, twin}) == 2
+    assert requests_mock.call_count == 0
+
+
+def test_a_model_object_is_not_equal_to_a_value_that_is_not_a_model() -> None:
+    """Comparing with a value that is not a model defers to the other side."""
+    user = User(id=1)
+
+    assert user.__eq__(1) is NotImplemented
+    assert user.__eq__({"id": 1}) is NotImplemented
 
 
 @json_object(write_only={"password"})
