@@ -508,8 +508,8 @@ def test_set_rechecks_reordering_with_custom_prefetched_equality() -> None:
         members: set[BulkChild]  # type: ignore[assignment]
 
     with requests_mock.Mocker() as http:
-        http.get(f"{ROOT}parents/", json=[{"id": 1, "members": [7, 8]}])
-        parent = next(SetParent.filter(api=API(ROOT), prefetch="members"))
+        http.get(f"{API_ROOT}parents/", json=[{"id": 1, "members": [7, 8]}])
+        parent = next(SetParent.filter(api=API(API_ROOT), prefetch="members"))
         before = parent.members
         assert {(type(member), member.pk) for member in before} == {
             (EquivalentChild, 7),

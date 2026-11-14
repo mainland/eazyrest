@@ -286,6 +286,17 @@ class Entry(Base):
 
 
 @json_object
+class Shelf(Base):
+    """Relations to a model with a UUID key."""
+
+    class_url = "/shelves/"
+    id: int
+    cover: Optional[Doc]
+    papers: list[Doc]
+    docset: set[Doc]
+
+
+@json_object
 class Labeled(Base):
     """Sequences of plain values, a fixed-length tuple, and a set."""
 
@@ -974,13 +985,148 @@ def a_uuid_key_refuses_a_spelling_outside_the_four_forms(
             raises(world, FieldConversionError, call, "Doc.id")
 
 
+SHELF: dict[str, Any] = {
+    "id": 1,
+    "cover": LOWER,
+    "papers": [LOWER],
+    "docset": [LOWER],
+}
+
+
+def shelf(**over: Any) -> Shelf:
+    """Return a shelf read from JSON with the given keys replaced."""
+    return Shelf(json={**SHELF, **over})
+
+
+@row(BUILD)
+def a_uuid_key_of_a_relation_is_sent_in_its_canonical_form(
+    world: World,
+) -> None:
+    for text in (UP, UC, f"{{{UP}}}", f"urn:uuid:{UP}"):
+        values: list[tuple[str, Any]] = [
+            ("cover", text),
+            ("papers", [text]),
+            ("docset", {text}),
+        ]
+        for field, value in values:
+            body = world.body(
+                lambda: Shelf.create(**{field: value}),
+                "POST",
+            )
+            assert body == {field: [LOWER] if field != "cover" else LOWER}
+
+
+@row(BUILD)
+def a_uuid_key_of_a_relation_refuses_a_spelling_outside_the_four_forms(
+    world: World,
+) -> None:
+    digits = U.hex
+    for text in (
+        "0x" + digits[2:],
+        "+" + digits[1:],
+        digits[:15] + "_" + digits[16:],
+        "-".join(digits[i : i + 4] for i in range(0, 32, 4)),
+        " " + digits[1:],
+        digits[:-1] + "\n",
+        digits[:-1] + chr(0xFF17),
+    ):
+        given: list[tuple[str, Any, str]] = [
+            ("cover", text, "Shelf.cover"),
+            ("papers", [text], "Shelf.papers"),
+            ("docset", {text}, "Shelf.docset"),
+        ]
+        for field, value, bare in given:
+            refuses_assignment(world, shelf(), field, value, bare)
+            raises(
+                world,
+                FieldConversionError,
+                lambda: Shelf.create(**{field: value}),
+                bare,
+            )
+            for call in queries(Shelf, **{field: value}):
+                raises(world, FieldConversionError, call, bare)
+            obj = shelf(**{field: value})
+            raises(
+                world,
+                FieldConversionError,
+                lambda: getattr(obj, field),
+                bare,
+            )
+
+
+def shelf_field(obj: Shelf, field: str) -> Any:
+    """Return the object that a shelf's relation holds, or its only item."""
+    value = getattr(obj, field)
+    return value if field == "cover" else next(iter(value))
+
+
+@row(BUILD)
+def a_relation_keeps_its_objects_when_assigned_its_own_value(
+    world: World,
+) -> None:
+    for text in (UP, UC):
+        for field in ("cover", "papers", "docset"):
+            obj = shelf(cover=text, papers=[text], docset=[text])
+            held = shelf_field(obj, field)
+            setattr(obj, field, getattr(obj, field))
+            assert shelf_field(obj, field) is held
+            before = world.count
+            obj.save()
+            assert world.count == before
+
+
+@row(BUILD)
+def a_relation_keeps_its_objects_when_the_server_spells_the_key_otherwise(
+    world: World,
+) -> None:
+    mine = Doc(id=U)
+    obj = shelf(cover=str(uuid.uuid4()))
+    obj.cover = mine
+    world.mocker.patch("https://rows.example/shelves/1/", json={"cover": UP})
+    obj.save()
+    assert obj.cover is mine
+    partial = Shelf(id=1)
+    partial.update_from_json({"cover": LOWER})
+    held = partial.cover
+    world.mocker.get(
+        "https://rows.example/shelves/1/",
+        json={"id": 1, "cover": UP, "papers": [], "docset": []},
+    )
+    assert partial.papers == []
+    assert partial.cover is held
+
+
 @row(BUILD)
 def a_bad_uuid_refused(world: World) -> None:
     for value in ("not-a-uuid", 7):
         raises(world, FieldConversionError, lambda: Doc(id=value), "Doc.id")
 
 
+@row(BUILD)
+def a_model_without_a_key_refused(world: World) -> None:
+    raises(world, UsageError, lambda: Entry(name="x"))
+
+
 EQ = "equality-hashing-and-copies"
+
+
+@row(EQ)
+def another_class_is_not_equal(world: World) -> None:
+    assert User(id=7) != Admin(id=7)
+
+
+@row(EQ)
+def a_str_key_is_case_sensitive(world: World) -> None:
+    assert Tag(slug="A") != Tag(slug="a")
+
+
+@row(EQ)
+def a_model_with_no_key_is_equal_only_to_itself(world: World) -> None:
+    entry = Entry(json={"name": "x"})
+    same = entry
+    assert entry == same
+    assert entry != Entry(json={"name": "x"})
+    assert hash(entry) == object.__hash__(entry)
 
 
 def assert_copy_refused(
@@ -1756,6 +1902,17 @@ def another_set_is_sent_sorted(world: World) -> None:
 
 
 @row(SET)
+def a_list_assigned_to_a_set_field_is_deduplicated(world: World) -> None:
+    for field in SETS:
+        obj = post()
+        sent = patch_after(
+            world, obj, lambda p: setattr(p, field, [tag("c"), tag("c")])
+        )
+        assert sent == {field: ["c"]}
+        assert type(getattr(obj, field)) is FORM[field]
+
+
+@row(SET)
 def a_tuple_assigned_to_a_set_field_reads_as_the_declared_type(
     world: World,
 ) -> None:
@@ -1771,6 +1928,12 @@ def an_added_member_is_sent_sorted(world: World) -> None:
     assert patch_after(world, obj, lambda p: p.tagset.add(tag("c"))) == {
         "tagset": ["a", "b", "c"]
     }
+
+
+@row(SET)
+def a_new_object_of_a_present_key_sends_nothing(world: World) -> None:
+    obj = post()
+    assert patch_after(world, obj, lambda p: p.tagset.add(tag("a"))) is None
 
 
 @row(SET)
@@ -1807,6 +1970,16 @@ def a_saved_set_change_is_not_sent_again(world: World) -> None:
     before = world.count
     obj.save()
     assert world.count == before
+
+
+@row(SET)
+def members_of_one_key_are_sent_once(world: World) -> None:
+    obj = post(watchers=[])
+    both = {User(id=7), Admin(id=7)}
+    assert patch_after(world, obj, lambda p: setattr(p, "watchers", both)) == {
+        "watchers": [7]
+    }
+    assert len(obj.watchers) == 2
 
 
 @row(SET)
@@ -3259,12 +3432,15 @@ def a_batch_size_that_no_batch_can_have_is_refused(world: World) -> None:
         ):
             PPost.prefetch_batch_size = size  # type: ignore[assignment]
             for call in calls:
-                with pytest.raises(exc, match="prefetch_batch_size of PPost"):
-                    call()
-        assert world.count == 0
+                raises(world, exc, call, "prefetch_batch_size", "PPost")
         # An empty prefetch has no batches, so its size is never checked.
         world.mocker.get(requests_mock.ANY, json=[])
         assert list(PPost.all(prefetch=[])) == []
+        world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}])
+        PPost.prefetch_batch_size = None
+        hook_calls.clear()
+        assert [p.pk for p in PPost.filter(prefetch="owner")] == [1]
+        assert hook_calls == [{7}]
     finally:
         PPost.prefetch_batch_size = saved
 
