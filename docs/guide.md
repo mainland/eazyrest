@@ -161,12 +161,16 @@ assignment, a lookup, a prefetch, both schemas, and a write that sends the
 field. The object's other fields still read and write, and the field reads once
 the name is defined.
 
-### A key from construction
+## Equality by key
+
+Objects compare by key. Two objects are equal if they are of exactly the same
+model, so a subclass does not equal its base, and they have the same canonical
+key. The API and the fields are not compared. Comparing never sends a request,
+and comparing with a value that is not a model object is `False`.
 
 Every object of a model that declares a key field has its key from construction
-to the end of its life. The object that `create()` passes to `merge_response()`
-is the exception, since it has no key yet. The key is given to the constructor,
-as `User(id=1)` or `User(pk=1)`, or read from the object's JSON, as
+to the end of its life. The key is given to the constructor, as `User(id=1)` or
+`User(pk=1)`, or read from the object's JSON, as
 `User(json={"id": 1, "name": "Ada"})` does. A constructor without a key raises,
 before any request:
 
@@ -213,7 +217,74 @@ as it is, before any conversion of the field: the text of a `str` key, the
 integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
 subclass of `str`, `int`, or `UUID` gives the plain value. The canonical key is
 what `create()`, a relation, a query, and a full save send for the key, so it
-is the key as the server names the resource.
+is the key as the server names the resource, and these laws follow:
+
+- Equal objects have the same `url`, unless their class overrides `url` or
+  their APIs differ in `trailing_slash`. Two spellings of one `UUID`, such as
+  its uppercase and its lowercase text, are one key.
+- Keys that are written differently are different keys, so `str` keys `"A"` and
+  `"a"` differ. A key whose type is `int` or `str` has one JSON type, and a
+  value of another type raises `FieldConversionError` where it is given, as
+  `"not-a-uuid"` does for a `UUID` key. So `User(id="1")`, `User(id=1.0)`, and
+  `User(id=True)` raise for an `int` key, because a `bool` is not an `int`,
+  since the two encode differently. A related object that a read builds from
+  the server's JSON is checked the same way, and the error names the relation
+  field, as in `Post.owner`. A related object that the program gives to a
+  relation is checked the same way, whether it is assigned, saved, given to
+  `create()`, or used in a query or a lookup such as `owner__in`, and so is one
+  that `save(full=True)` reads from the object's own JSON. The relation's model
+  builds its key, so an object whose key that model would not read raises
+  `FieldConversionError` naming the relation field before any request. A key
+  that the program gives to a relation as it is, as in `post.owner = 7` or
+  `filter(owner=7)`, is built the same way, so `"7"`, `True`, or `1.5` given
+  for an `int` key raises `FieldConversionError` naming the relation field
+  before any request, and so does a mapping, which a relation never takes for
+  the related object. That holds for a bare value of a lookup on a relation,
+  such as `filter(owner__in=[7])`. A query that compares the key of the model
+  itself, whether by `id` or `pk`, alone or with a value suffix, as in
+  `User.filter(id=7)`, `User.filter(pk__in=[7, 8])`, or
+  `User.get_or_create(id=7)`, builds each value the same way, so `"7"` for an
+  `int` key raises `FieldConversionError` naming the field before any request.
+  The key is named by `pk`, which is sent as `pk`, or by its field's Python
+  name, which is sent under the field's JSON key. The JSON key, such as
+  `postId` for a field `id`, is an ordinary name, sent as given, but it and its
+  value suffixes (`exact`, `in`, `range`, `gt`, `gte`, `lt`, `lte`) compare the
+  key. Two parameters that compare the key the same way, as in
+  `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`, `filter(pk=7, postId=8)`,
+  or `filter(pk__gt=7, postId__gt=8)`, raise `ValueError` naming both, and so
+  do two parameters that are sent under one name, as in
+  `filter(id=7, postId=8)`. An object of the model itself, as in
+  `User.filter(pk=user)`, is sent as its key, and an object of another model
+  raises `FieldConversionError`. A path through a relation, such as
+  `owner__name` or `owner__id`, compares something that the class does not
+  know, so its value is sent as given, and its type is not checked against a
+  field. A value that no parameter takes, such as `None`, or a collection for
+  `owner__id`, still raises `ValueError`. A related object given for a path is
+  sent as its key, and the path's first segment is sent under the relation's
+  JSON key. Give the key in its field's type, as the server returns it.
+
+An object of a model without a key field equals only itself.
+
+An object hashes by its model and canonical key, so objects that are equal are
+one member of a set or one key of a dict. An object of a model without a key
+field hashes by identity.
+
+### When the hash changes
+
+An object's hash never changes, so a set or dict that holds it keeps finding
+it. The hash is that of the model and its canonical key, and nothing changes
+the canonical key:
+
+- The program cannot change it, as [Equality by key](#equality-by-key) says.
+- Server state that names another canonical key is refused on every path. A
+  load, a write's response, and `update_from_json()` raise
+  `ResponseShapeError`, which is a `ValueError`, before they change anything. A
+  write's response that is refused leaves the pending updates, as any
+  `ResponseShapeError` from a write does, although the server may have applied
+  them. That includes a payload or response that holds `null` or a key that the
+  field cannot convert.
+- A spelling of the same key, such as the uppercase text of a `UUID` key, is
+  the same key and is taken.
 
 ### What a key may be
 
@@ -319,6 +390,20 @@ not, does not stop its owner from being built. Reading the relation raises the
 error of the undefined name instead, and once the name is defined the relation
 reads.
 
+### Differences from Django
+
+Django models also compare and hash by primary key. A Django model keyed by a
+one-to-one relation has the column value as its `pk`, such as `user_id`, and an
+eazyrest model declares that value as its key, as `Profile` above does. Django
+does not refuse a change of the key. Its documentation says that the primary
+key field is read-only, and that if you change the value of the primary key on
+an existing object and then save it, a new object is created alongside the old
+one. `save()` updates the row that has the new key, so a key that another row
+has overwrites that row. Django REST framework makes an automatic or
+non-editable key read-only and ignores it in a request. eazyrest refuses the
+assignment of another key instead, so no write can create or overwrite the
+resource at another key by accident.
+
 ## Loading and caching
 
 You can construct an object from a primary key or from an already-loaded JSON
@@ -343,18 +428,24 @@ deep copy of the mapping's entries. It copies plain dicts and lists
 recursively. Other Python values follow their own `copy.deepcopy()` behavior,
 which can share values.
 
-You may give constructor fields in any order. eazyrest sets the primary key
-before assigning a field that may need to load the object. Before the first
-request, the constructor also checks the stored container in `json=` for each
-relation collection whose keyword assignment compares its items.
+Objects compare by key and hash by key, with the rules and the cases that
+[Equality by key](#equality-by-key) describes.
 
-A field assignment converts the value before it loads a missing record. A
-conversion error leaves the object unloaded. A valid value assigned to a field
-that the loaded record omits raises `AttributeError` naming the field.
-
-Constructor keywords follow the same assignment rules. The constructor checks
-their names and encodes their values before applying them. Constructor keywords
-that name a field or `pk` bypass a model's `__setattr__()` override.
+Other keyword arguments to the constructor are applied as assignments are,
+after the primary key is set, but no keyword that names a field, the key
+included, passes through the model's `__setattr__()`, which is no hook:
+`@json_object` replaces one on the class that it decorates, and an undecorated
+subclass that defines it sees an assignment and does not see such a keyword.
+`User(id=1, name="Ada")` therefore loads user 1 and queues a change to its
+name, and in eager mode it also sends a `PATCH`. Use `create()` to create a new
+object. An object needs its key from construction, so `User()` and
+`User(name="Ada")` raise `TypeError`, as [Equality by key](#equality-by-key)
+says. The constructor checks every name and converts every value before its
+first request, as an assignment converts a value before it loads, so a keyword
+that is refused, such as a misspelled field, a read-only field, or a value that
+cannot convert, leaves no `GET` or `PATCH` behind it. Before the first request,
+the constructor also checks the stored container in `json=` for each relation
+collection whose keyword assignment compares its items.
 
 The keywords are then assigned in the order that they are given, and in eager
 mode each sends its own `PATCH`. A field that `json=` lacks is found missing
@@ -495,18 +586,6 @@ response with `json=`. `url` raises `ValueError`. It cannot be the type of a
 field, also inside an optional, a collection, or a `NewType`, and such a field
 raises `TypeError`. Declare nested JSON that has no key as a `TypedDict` or a
 dataclass instead, or declare the key field.
-
-Creation also keeps sent JSON fields that the response omits. Extra request
-parameters are sent but only declared fields from the request become part of
-the returned object. A creation response with only the key can therefore leave
-the object partial. Reading a missing field loads the detail record. The result
-must hold the new object's key, or `create()` raises `ResponseShapeError` after
-the `POST`, with the response as its `response`. It raises the same error, with
-the response, for a body that is not one JSON object, an empty list or a list
-of several objects among them, and for a response that names another key than
-the one that the request sent, as `save()` does. A response that names no key
-takes the key that was sent. The resource may exist in each case, so the
-response is the only record of it.
 
 ## Resource URLs
 
@@ -1556,22 +1635,6 @@ integer, raises `TypeError` naming `prefetch=`, and a field named twice raises
 by identity across parent objects in the same batch, similar to Django's
 `prefetch_related()`.
 
-A query that compares the key of the model itself, whether by `id` or `pk`,
-alone or with a value suffix, as in `User.filter(id=7)`,
-`User.filter(pk__in=[7, 8])`, or `User.get_or_create(id=7)`, builds each value
-as a key is built, so `"7"` for an `int` key raises `FieldConversionError`
-naming the field before any request. The key is named by `pk`, which is sent as
-`pk`, or by its field's Python name, which is sent under the field's JSON key.
-The JSON key, such as `postId` for a field `id`, is an ordinary name, sent as
-given, but it and its value suffixes (`exact`, `in`, `range`, `gt`, `gte`,
-`lt`, `lte`) compare the key. Two parameters that compare the key the same way,
-as in `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`,
-`filter(pk=7, postId=8)`, or `filter(pk__gt=7, postId__gt=8)`, raise
-`ValueError` naming both, and so do two parameters that are sent under one
-name, as in `filter(id=7, postId=8)`. An object of the model itself, as in
-`User.filter(pk=user)`, is sent as its key, and an object of another model
-raises `FieldConversionError`.
-
 ## Prefetching related objects
 
 Related fields are lazy by default. If a JSON payload stores a related object
@@ -1623,6 +1686,19 @@ others use a comma-separated parameter such as `?id__in=1,2`, which
 `cls.filter(id__in=pks, api=api)` sends, or a dedicated bulk endpoint. Put that
 API-specific shape in `bulk_get_by_pks()`.
 
+Prefetch works for single related-object fields and typed related collections.
+Embedded related objects do not need prefetching, because `eazyrest` only
+bulk-loads primary-key-style values. When the same related primary key appears
+more than once in a prefetch batch, parent objects share the same related
+instance. A parent finds a returned object by the key that the object holds,
+compared as `==` compares keys, so the dictionary's own keys do not matter, and
+a `UUID` key matches in any spelling. A `str` key that differs in case, such as
+`"A"` for `"a"`, is another key, and its object loads on its own unless the
+method returned it. One that is not an instance of the related model, or of a
+subclass of it that keeps the related model's key, raises `TypeError` that
+names the hook, the model, the field, and the class returned, since a parent
+would otherwise read an object of another resource.
+
 Related objects inherit their parent's write mode, including when they are
 prefetched. A prefetched object is shared by the parents in its batch, so it
 takes the write mode that they have when the batch is loaded. Changing one
@@ -1649,9 +1725,6 @@ is not a related-object field, they raise `ValueError`, also before sending a
 request. A query without `api=` whose prefetch names a related model with no
 registered API raises `UsageError`, also before sending a request, since the
 bulk lookup goes through that model's API.
-
-Reading an embedded related object sends no bulk request for it. If
-`bulk_get_by_pks()` omits a key, that object loads on demand.
 
 ## Response-shape hooks
 
@@ -2070,6 +2143,25 @@ response with no body, such as `204 No Content`, and a body that holds only
 some fields, such as only the changed ones, therefore leave the other fields as
 they were. A field that the server computes, such as a modification time, keeps
 its old value unless the body holds it. Call `refresh()` to reload it.
+
+`create()` works the same way, starting from the JSON-backed fields that it
+sent. An extra keyword argument that is not a field, such as a write-only
+password, is sent but not kept. If a field is in neither the payload nor the
+body, as when the body holds only the new primary key, reading it loads the
+object. The result must hold the new object's key, or `create()` raises
+`ResponseShapeError` after the `POST`, with the response as its `response`. It
+raises the same error, with the response, for a body that is not one JSON
+object, an empty list or a list of several objects among them, and for a
+response that names another key than the one that the request sent, as `save()`
+does. A response that names no key takes the key that was sent. The resource
+may exist in each case, so the response is the only record of it. There is no
+object until the response names its key, so `create()` calls `merge_response()`
+on an object of the class that has no key and no JSON, which only that call
+sees. The hook may use its `api` and the class's other hooks, but its `pk`, its
+key field, `url`, and `hash()` raise `UsageError`, and so does `==` with
+another object of its model. The object is not the one that `create()` returns,
+so what the hook keeps on it, such as an `ETag`, is lost. Keep what is needed
+in the JSON that the hook returns.
 
 `merge_response()` computes the new JSON, and an API whose write responses hold
 something else, such as a status message, can override it on a shared base

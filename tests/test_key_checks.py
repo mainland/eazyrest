@@ -281,6 +281,15 @@ def test_update_from_json_keeps_the_key_of_a_singleton_that_has_one() -> None:
         me.update_from_json({"id": 8, "name": "Grace"})
 
 
+@json_object
+class Item(KeyBase):
+    """Model keyed by an ``int``."""
+
+    class_url = "/items/"
+
+    id: int
+
+
 @pytest.mark.parametrize("key_type", [Slug, Code, Slug | None])
 def test_a_key_of_a_str_or_int_subclass_is_refused_with_its_remedy(
     key_type: Any,

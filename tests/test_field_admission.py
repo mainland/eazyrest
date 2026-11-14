@@ -1,9 +1,9 @@
 """Tests of which field types a model admits.
 
 A field type is admitted if an entry of the model's conversions converts it, or
-it is a relation, a ``Literal``, ``Any`` or ``object``, a JSON primitive, or a
-bare ``dict`` or ``list``. Any other class has no JSON form that eazyrest
-knows, so it is refused wherever it appears.
+it is a relation, a supported structure, a ``Literal``, ``Any`` or ``object``,
+a JSON primitive, or a bare ``dict`` or ``list``. Any other class has no JSON
+form that eazyrest knows, so it is refused wherever it appears.
 """
 
 import collections.abc
@@ -236,6 +236,33 @@ class Mixed(enum.Enum):
     FLAG = True
 
 
+_NOT_SCALARS: dict[str, Any] = {
+    "literal_bytes": typing.Literal[b"x"],
+    "literal_with_bytes": typing.Literal["a", b"x"],
+    "literal_of_member_with_tuple": typing.Literal[Pair.ORIGIN],
+    "enum_with_tuples": Pair,
+}
+
+
+@pytest.mark.parametrize("place", sorted(_PLACES))
+@pytest.mark.parametrize("name", sorted(_NOT_SCALARS))
+def test_a_literal_or_enum_with_a_value_that_is_no_json_scalar_is_refused(
+    name: str, place: str
+) -> None:
+    """Such a value has no JSON reading, so the field is refused.
+
+    Args:
+        name: Which type.
+        place: Where it appears.
+    """
+    hint = _PLACES[place](_NOT_SCALARS[name])
+
+    # A union that holds a type that converts has its own refusal first.
+    message = r"not a JSON scalar" if place != "union" else r"Holder\.value: "
+    with pytest.raises(TypeError, match=message):
+        _model(hint)
+
+
 def test_an_enum_with_an_entry_of_its_own_may_have_any_values() -> None:
     """A conversion of the enum says how its members read."""
     own = Conversion(
@@ -276,13 +303,13 @@ def test_the_bare_typing_alias_is_refused_as_the_class_is() -> None:
 
 
 def test_raw_json_of_any_is_kept_as_it_is() -> None:
-    """A field annotated Any reads the supplied JSON."""
+    """A field annotated ``Any`` reads what the server sent."""
+    model = _model(Any)
 
-    @json_object
-    class Holder(JSONObject):
-        value: Any
-
-    assert Holder(json={"value": [1, {"a": None}]}).value == [1, {"a": None}]
+    assert model(json={"id": 1, "value": [1, {"a": None}]}).value == [
+        1,
+        {"a": None},
+    ]
 
 
 def test_a_late_member_with_no_conversion_is_refused_when_first_used() -> None:
@@ -388,6 +415,41 @@ def test_a_key_of_a_class_with_no_conversion_is_still_refused() -> None:
 
     with pytest.raises(TypeError):
         json_object(type("Keyed", (JSONObject,), body))
+
+
+def test_a_subclass_with_other_conversions_keeps_its_inherited_key() -> None:
+    """The copied field is still the key: equality, hash, and url work."""
+
+    @json_object
+    class Parent(JSONObject):
+        class_url = "/items/"
+
+        id: int
+
+    child: Any = json_object(
+        type(
+            "Child",
+            (Parent,),
+            {
+                "__module__": __name__,
+                "class_url": "/children/",
+                "conversions": {ipaddress.IPv4Address: _ADDRESS},
+            },
+        )
+    )
+    api = API(BASE)
+    Parent.register_api(api)
+    child.register_api(api)
+
+    first = child(json={"id": 1})
+    same = child(json={"id": 1})
+    other = child(json={"id": 2})
+
+    assert first.pk == 1
+    assert first == same
+    assert hash(first) == hash(same)
+    assert first != other
+    assert first.url == "/children/1/"
 
 
 def test_a_grandchild_reads_a_late_member_as_its_parent_does() -> None:

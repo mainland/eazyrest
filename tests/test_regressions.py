@@ -387,6 +387,35 @@ def test_read_only_fields_are_omitted_from_full_updates(
     assert b"upload" in requests_mock.last_request.body
 
 
+@json_object(
+    read_only={"id", "stamp"},
+    field_map={"id": "recordId"},
+    write_map={"id": "inputId"},
+)
+class Record(MockedBase):
+    """A server-keyed record with a computed stamp."""
+
+    class_url = "/records/"
+    id: int
+    name: str
+    stamp: int
+
+
+def test_server_fields_are_readable_and_load_by_key(
+    requests_mock: Any,
+) -> None:
+    """The initial key identifies the resource whose fields are read."""
+    server = {"recordId": 7, "name": "old", "stamp": 2}
+    requests_mock.get("https://mocked.example/records/7/", json=server)
+    record = Record(id=7)
+    assert record.pk == 7
+    assert record.stamp == 2
+    assert record.json == server
+    with pytest.raises(AttributeError, match=r"Record\.stamp is read-only"):
+        record.stamp = 3
+    assert requests_mock.call_count == 1
+
+
 def test_read_only_value_changed_in_place_is_not_sent(
     requests_mock: Any,
 ) -> None:

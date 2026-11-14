@@ -73,6 +73,31 @@ BODY = {
     "note": "",
 }
 
+VALUES: dict[str, Callable[[], dict[str, Any]]] = {
+    "a list": lambda: {"labels": ["a", "b"]},
+    "a tuple": lambda: {"labels": ("a", "b")},
+    "a generator": lambda: {"labels": (s for s in ["a", "b"])},
+    "an iterator": lambda: {"labels": iter(["a", "b"])},
+    "a map": lambda: {"labels": map(str, [1, 2])},
+    "a set": lambda: {"marks": {3, 1, 2}},
+    "a generator for a set": lambda: {"marks": (n for n in [3, 1, 2])},
+    "a scalar": lambda: {"note": "n"},
+    "a generator of related objects": lambda: {
+        "tags": (Tag(id=i) for i in (1, 2))
+    },
+    "a list of related objects": lambda: {"tags": [Tag(id=1), Tag(id=2)]},
+    "a related object": lambda: {"owner": Tag(id=4)},
+    "a bare key": lambda: {"owner": 4},
+    "a null": lambda: {"owner": None},
+    "a generator for a write-only field": lambda: {
+        "secrets": (s for s in ["p", "q"])
+    },
+    "a list for a write-only field": lambda: {"secrets": ["p", "q"]},
+    "a generator through a conversion": lambda: {
+        "hosts": (ipaddress.IPv4Address(a) for a in ("10.0.0.1", "10.0.0.2"))
+    },
+}
+
 
 def _write(
     how: str, mode: str, values: dict[str, Any]
@@ -103,6 +128,18 @@ def _write(
             name: getattr(post, name) for name in values if name != "secrets"
         }
     return sent, read, len(CALLS)
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("make", VALUES.values(), ids=VALUES)
+def test_a_keyword_writes_what_an_assignment_of_its_value_writes(
+    make: Callable[[], dict[str, Any]], mode: str
+) -> None:
+    """The requests, the object's JSON, and the values read are the same."""
+    by_keyword = _write("constructor", mode, make())
+    by_assignment = _write("assignment", mode, make())
+    assert by_keyword[0] == by_assignment[0]
+    assert by_keyword[1] == by_assignment[1]
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])

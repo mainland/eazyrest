@@ -131,7 +131,7 @@ def test_related_key_property_example_builds_the_related_object() -> None:
 
     assert profile.pk == 2
     assert profile.url == "/profiles/2/"
-    assert profile.user.pk == 2
+    assert profile.user == User(id=2)
 
 
 def test_drf_bulk_example_uses_the_query_api(requests_mock: Any) -> None:

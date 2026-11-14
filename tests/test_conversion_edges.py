@@ -60,11 +60,9 @@ def post() -> Post:
 def test_a_newtype_of_a_model_reads_and_keeps_an_assigned_object() -> None:
     """A ``NewType`` of a model, or of a collection of models, is its type."""
     obj = post()
-    assert isinstance(obj.first, Tag)
-    assert obj.first.pk == "a"
-    assert [tag.pk for tag in obj.tags] == ["a"]
-    assert obj.tagset is not None
-    assert {tag.pk for tag in obj.tagset} == {"a"}
+    assert obj.first == Tag(slug="a")
+    assert obj.tags == [Tag(slug="a")]
+    assert obj.tagset == {Tag(slug="a")}
     tag = Tag(slug="b")
     obj.tags = Tags([tag])
     obj.first = OneTag(tag)

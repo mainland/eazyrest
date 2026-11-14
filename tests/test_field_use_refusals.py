@@ -80,6 +80,8 @@ class Kind:
 
 KINDS = {
     "undefined_name": Kind(NameError, True),
+    "related_key_name": Kind(NameError, True),
+    "related_key_attribute": Kind(AttributeError, True),
     "dotted_attribute": Kind(FieldConversionError, True),
     "member_for_type_checkers": Kind(FieldConversionError, True),
     "alias_string": Kind(FieldConversionError, True),
@@ -173,6 +175,48 @@ class Scenario:
     def _undefined_name(self) -> Any:
         self._name("_UndefinedName")
         return "_UndefinedName"
+
+    def _keyed(self, annotation: str) -> Any:
+        """Build a model whose key names something that is not defined yet.
+
+        Args:
+            annotation: The key's annotation.
+
+        Returns:
+            The model, whose objects cannot be built yet.
+        """
+        keyed: Any = json_object(
+            type(
+                f"Keyed_{self.name}",
+                (JSONObject,),
+                {
+                    "__module__": __name__,
+                    "class_url": "/keyed/",
+                    "bulk_get_by_pks": classmethod(
+                        lambda cls, pks, **kwargs: {
+                            pk: cls(id=pk) for pk in pks
+                        }
+                    ),
+                    "__annotations__": {"id": annotation},
+                },
+            )
+        )
+        self.decode = lambda value: keyed(id=value)
+        return keyed
+
+    def _related_key_name(self) -> Any:
+        self._name("_RelatedKeyName")
+        return self._keyed("_RelatedKeyName")
+
+    def _related_key_attribute(self) -> Any:
+        self._monkeypatch.delattr(_LATER_MODULE, "RelatedKey", raising=False)
+        self._monkeypatch.setitem(
+            globals(), "_field_use_later_module", _LATER_MODULE
+        )
+        self._define = lambda: self._monkeypatch.setattr(
+            _LATER_MODULE, "RelatedKey", int, raising=False
+        )
+        return self._keyed("_field_use_later_module.RelatedKey")
 
     def _dotted_attribute(self) -> Any:
         self._monkeypatch.delattr(_LATER_MODULE, "Thing", raising=False)
