@@ -2642,9 +2642,9 @@ def _build_identifier(kind: str, value: Any) -> int | str:
 def _build_key(cls: type[JSONObject], value: Any) -> int | str | None:
     """Build a model's key from the value that names it, as every key is built.
 
-    Every identity of a key derives from the result: the URL, a relation's
-    write, the prefetch table, a query that compares the key, and a full
-    ``PUT``.
+    Every identity of a key derives from the result: equality, the hash, the
+    URL, a relation's write, the prefetch table, a query that compares the key,
+    and a full ``PUT``.
 
     Args:
         cls: Model whose key the value names.
@@ -7420,15 +7420,15 @@ class JSONObject:
     scalar that is sent for it, and they hash alike. An object of a model
     without a key field equals only itself.
 
-    The key never changes. Another spelling of a ``UUID`` key, such as its
-    uppercase text, is the same key and is taken. A key of type ``int`` or
-    ``str`` refuses a value of another JSON type where it is given, so
-    ``User(id="1")`` raises ``FieldConversionError`` for an ``int`` key. Server
-    state that names another key, from a load, a write's response, or
-    ``update_from_json()``, is refused with ``ResponseShapeError``. Assigning
-    the key field or ``pk`` a value that names another key raises
-    ``AttributeError``, before anything is sent. A key is a ``str``, an
-    ``int``, or a ``UUID``, so it cannot be changed in place.
+    The key never changes, so the hash never does either. Another spelling of a
+    ``UUID`` key, such as its uppercase text, is the same key and is taken. A
+    key of type ``int`` or ``str`` refuses a value of another JSON type where
+    it is given, so ``User(id="1")`` raises ``FieldConversionError`` for an
+    ``int`` key. Server state that names another key, from a load, a write's
+    response, or ``update_from_json()``, is refused with
+    ``ResponseShapeError``. Assigning the key field or ``pk`` a value that
+    names another key raises ``AttributeError``, before anything is sent. A key
+    is a ``str``, an ``int``, or a ``UUID``, so it cannot be changed in place.
     """
 
     class_url: ClassVar[str]
@@ -9056,8 +9056,8 @@ class JSONObject:
     def _refuse_other_key(self, key: Any) -> None:
         """Refuse server state that names another key than the object's.
 
-        An object's key never changes. A spelling of the same key is the same
-        key.
+        An object's key never changes, so its hash does not either. A spelling
+        of the same key is the same key.
 
         Args:
             key: The JSON that the server's state holds for the key field.
@@ -9163,10 +9163,11 @@ class JSONObject:
         For ``create()``, there is no object yet, because the response has not
         named its key, so ``self`` is an object of the class with no key and no
         JSON, which only this call sees. Its ``api`` and its class's hooks may
-        be used. Its ``pk``, its key field, and ``url`` must not be: they raise
-        ``UsageError``. ``create()`` then builds the object that it returns
-        from the result, which must hold the key, or ``create()`` raises
-        ``ResponseShapeError``.
+        be used. Its ``pk``, its key field, ``url``, and ``hash()`` must not
+        be, and nor must ``==`` with another object of its model: they raise
+        ``UsageError``. It equals itself. ``create()`` then builds the object
+        that it returns from the result, which must hold the key, or
+        ``create()`` raises ``ResponseShapeError``.
 
         Each exact dict, list, tuple, deque, set, or frozenset value in
         ``current`` and ``sent`` is copied separately. Nested opaque values
@@ -9480,7 +9481,8 @@ class JSONObject:
     def refresh(self) -> None:
         """Mark this object stale and discard pending local updates.
 
-        The key does not change, so the object keeps its ``url``.
+        The key does not change, so the object keeps its equality, its hash,
+        and its ``url``.
 
         Raises:
             UsageError: If the model has no key field, so that the object has
