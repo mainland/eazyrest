@@ -210,6 +210,39 @@ def test_conversion_fields_are_keywords() -> None:
         Conversion(ADDRESS.decode, ADDRESS.encode)  # type: ignore[call-arg]
 
 
+def test_entry_errors_name_the_field() -> None:
+    """An entry that cannot decode a value raises ``FieldConversionError``."""
+    host = Host(json={**HOST_JSON, "address": "not an address"})
+
+    with pytest.raises(FieldConversionError, match=r"^Host\.address: "):
+        _ = host.address
+
+
+def test_other_errors_of_an_entry_propagate() -> None:
+    """An exception other than ``TypeError`` or ``ValueError`` is a bug.
+
+    It reaches the caller unchanged, rather than as a conversion error.
+    """
+
+    class BuggyBase(JSONObject):
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            ipaddress.IPv4Address: Conversion(
+                decode=lambda value, cls: value["missing"],
+                encode=lambda value, cls: str(value),
+            )
+        }
+
+    @json_object
+    class Buggy(BuggyBase):
+        class_url = "/buggy/"
+
+        id: int
+        address: ipaddress.IPv4Address
+
+    with pytest.raises(KeyError):
+        _ = Buggy(json={"id": 1, "address": {}}).address
+
+
 class _Sized(Protocol):
     """Protocol that is not runtime-checkable, so no value is an instance."""
 
@@ -378,6 +411,14 @@ def test_literals_read_and_write_their_enum_members() -> None:
     assert named.shade is Shade.DARK
     unchecked: Any = Shaded(json={"id": 1, "shade": "none", "level": True})
     assert unchecked.level is True
+
+
+def test_collection_errors_name_the_item() -> None:
+    """A failure in a collection's item names its position."""
+    host = Host(json={**HOST_JSON, "allowed": ["10.0.0.1", "bad"]})
+
+    with pytest.raises(FieldConversionError, match=r"^Host\.allowed: \[1\]: "):
+        _ = host.allowed
 
 
 def test_an_equal_set_is_not_a_change() -> None:

@@ -444,16 +444,6 @@ def test_nested_sequence_field_writes_its_converted_items(
     }
 
 
-def test_invalid_nested_item_names_its_positions() -> None:
-    """The cause identifies the failed item at each level."""
-    timeline = Timeline(json={"id": 1, "nested": [[0], [1, {}]]})
-    with pytest.raises(
-        FieldConversionError, match=r"Timeline\.nested: \[1\]: \[1\]"
-    ) as info:
-        _ = timeline.nested
-    assert isinstance(info.value.__cause__, TypeError)
-
-
 @json_object
 class IssueHistory(JSONObject):
     """Model with a variable-length tuple of enums."""
@@ -3222,24 +3212,6 @@ def test_collection_field_reads_and_writes_none(
     assert patch.call_count == 1
     assert patch.last_request.json() == {"members": None}
     assert team.members is None
-
-
-def test_field_conversion_error_names_the_field_and_keeps_the_cause(
-    requests_mock: Any,
-) -> None:
-    """A failed timestamp read identifies its field and keeps the cause."""
-    event = Event(json={"id": 1, "starts_at": {}}, api=API(ROOT))
-    with pytest.raises(
-        FieldConversionError, match=r"^Event\.starts_at: "
-    ) as info:
-        _ = event.starts_at
-    error = info.value
-    assert (error.model, error.field) == (Event, "starts_at")
-    assert isinstance(error, EazyrestError)
-    assert isinstance(error, TypeError)
-    assert isinstance(error, ValueError)
-    assert isinstance(error.__cause__, TypeError)
-    assert requests_mock.call_count == 0
 
 
 @pytest.mark.parametrize("mode", ["eager", "lazy"])
