@@ -2685,7 +2685,7 @@ def test_assigning_another_key_to_an_object_that_has_its_key_is_refused(
     assert user.pk == 1
     assert user.url == "/users/1/"
     assert hash(user) == hashed
-    assert user.pk == User(id=1).pk
+    assert user == User(id=1)
     assert user._pending_updates == pending
     assert user._json == before
 
@@ -5390,8 +5390,10 @@ def test_create_with_full_body_is_not_partial(requests_mock: Any) -> None:
         lambda obj: obj.pk,
         lambda obj: obj.id,
         lambda obj: obj.url,
+        lambda obj: obj == obj.__class__(id=1),
+        hash,
     ],
-    ids=["pk", "key-field", "url"],
+    ids=["pk", "key-field", "url", "equality", "hash"],
 )
 def test_merge_response_cannot_use_the_key_during_create(
     requests_mock: Any, use: Callable[[Any], Any]
@@ -7578,7 +7580,8 @@ def test_an_object_whose_key_annotation_names_a_later_class_is_built_after(
 
     built = Slot(json={"id": 1})
     assert built.url == "/slots/1/"
-    assert built.pk == Slot(id=1).pk
+    assert built == Slot(id=1)
+    assert hash(built) == hash(Slot(id=1))
 
 
 @pytest.mark.parametrize(
@@ -7625,7 +7628,7 @@ def test_a_key_naming_a_later_class_raises_the_name_error_and_no_other_type(
 
     monkeypatch.setitem(globals(), "LaterStallKey", LaterStallKey)
 
-    assert build(Stall).pk == Stall(json={"id": 1}).pk
+    assert build(Stall) == Stall(json={"id": 1})
     assert requests_mock.call_count == 0
 
 
@@ -7705,10 +7708,8 @@ def test_an_owner_of_a_relation_to_a_later_model_is_built_before_it(
     monkeypatch.setitem(globals(), "LaterOwner", LaterOwner)
     monkeypatch.setitem(globals(), "LaterAuthorKey", LaterAuthorKey)
 
-    owner: Any = post.owner
-    author: Any = reply.author
-    assert owner.pk == LaterOwner(id=7).pk
-    assert author.pk == Author(id=7).pk
+    assert post.owner == LaterOwner(id=7)
+    assert reply.author == Author(id=7)
     assert requests_mock.call_count == 0
 
 
@@ -7753,7 +7754,8 @@ def test_a_key_alias_of_a_later_class_is_built_after() -> None:
 
     built = box(json={"id": 1})
     assert built.url == "/boxes/1/"
-    assert built.pk == box(id=1).pk
+    assert built == box(id=1)
+    assert len({built, box(id=1)}) == 1
 
 
 def test_an_object_keyed_by_a_module_attribute_is_built_after(
@@ -7782,7 +7784,7 @@ def test_an_object_keyed_by_a_module_attribute_is_built_after(
 
     built = box(json={"id": 1})
     assert built.url == "/boxes/1/"
-    assert built.pk == box(id=1).pk
+    assert built == box(id=1)
 
 
 @pytest.mark.skipif(
@@ -8133,7 +8135,10 @@ def test_a_primary_key_of_a_key_type_is_accepted(
         )
     )
     crate = crate_type(json={"id": value})
+    twin = crate_type(json={"id": value})
 
+    assert crate == twin
+    assert hash(crate) == hash(twin)
     assert crate.url.startswith("/crates/")
 
 
@@ -8208,6 +8213,42 @@ def test_other_collections_of_relations_are_accepted(
     team = _model_with_field(annotation)(json={"id": 1, "links": links})
 
     assert len(list(team.links)) == 1
+    assert requests_mock.call_count == 0
+
+
+def test_objects_of_one_model_with_equal_known_keys_are_equal(
+    requests_mock: Any,
+) -> None:
+    """Objects of one model are equal if they have the same known key.
+
+    The key is known if the object holds it or its loaded JSON has it, and the
+    objects need not agree in anything else. Comparing sends no request.
+    """
+    held = User(id=2)
+    loaded = User(json={"id": 2, "name": "Ada"})
+    other_api = User(id=2, api=API("https://other.example.com/"))
+
+    assert held == loaded
+    assert loaded == held
+    assert held == other_api
+    assert held == held  # noqa: PLR0124
+    assert held != User(id=3)
+    assert loaded != User(json={"id": 3, "name": "Ada"})
+    assert hash(held) == hash(loaded) == hash(other_api)
+    assert requests_mock.call_count == 0
+
+
+def test_objects_of_different_models_are_not_equal_even_with_equal_keys(
+    requests_mock: Any,
+) -> None:
+    """A subclass does not equal its base, nor does a model with the key."""
+    user = User(id=1)
+    admin = Admin(id=1)
+
+    assert user != admin
+    assert admin != user
+    assert user != Todo(id=1)
+    assert admin == Admin(id=1)
     assert requests_mock.call_count == 0
 
 
@@ -8354,7 +8395,8 @@ def test_a_key_of_its_own_json_type_is_taken(
     obj = model(id=given)
 
     assert obj.pk == given
-    assert obj.pk == model(id=given).pk
+    assert obj == model(id=given)
+    assert hash(obj) == hash(model(id=given))
 
 
 @pytest.mark.parametrize(
@@ -8410,7 +8452,8 @@ def _assert_user_kept(user: User) -> None:
     """
     assert user.pk == 1
     assert user.url == "/users/1/"
-    assert user.pk == User(id=1).pk
+    assert user == User(id=1)
+    assert hash(user) == hash(User(id=1))
     assert user.json["id"] == 1
 
 
@@ -8442,6 +8485,7 @@ def test_a_load_that_names_another_key_is_refused(
     assert user in members
     assert user.pk == 1
     assert user.url == "/users/1/"
+    assert hash(user) == hash(User(id=1))
     assert user._json is None
 
 
@@ -8611,6 +8655,24 @@ def test_update_from_json_accepts_a_payload_that_names_the_key_it_has() -> (
         user.update_from_json({"id": 2, "name": "z"})
 
 
+def test_a_refresh_followed_by_a_load_keeps_the_hash(
+    requests_mock: Any,
+) -> None:
+    """Refreshing and loading the same key leaves the object where it was."""
+    requests_mock.get(
+        "https://example.com/v1/users/1/", json={"id": 1, "name": "b"}
+    )
+    user = User(json={"id": 1, "name": "a"})
+    before = hash(user)
+
+    user.refresh()
+    between = hash(user)
+    assert user.name == "b"
+
+    assert before == between == hash(user)
+    assert user == User(id=1)
+
+
 def test_a_payload_without_the_key_is_accepted() -> None:
     """A payload that names no key cannot name another object."""
     user = User(json={"id": 1, "name": "a"})
@@ -8665,6 +8727,59 @@ def test_a_model_object_is_not_equal_to_a_value_that_is_not_a_model() -> None:
 
     assert user.__eq__(1) is NotImplemented
     assert user.__eq__({"id": 1}) is NotImplemented
+    assert user != 1
+    assert user != {"id": 1, "name": "Ada"}
+
+
+def test_objects_with_equal_keys_are_one_member_of_a_set_or_dict(
+    requests_mock: Any,
+) -> None:
+    """A set or dict keeps one object for each key and finds it by key."""
+    first = User(id=1)
+    members = {first, User(json={"id": 1, "name": "Ada"}), User(id=2)}
+    by_user = {first: "first", Todo(id=1): "todo"}
+
+    assert len(members) == 2
+    assert User(id=2) in members
+    assert User(id=3) not in members
+    assert by_user[User(id=1)] == "first"
+    assert by_user[Todo(id=1)] == "todo"
+    assert requests_mock.call_count == 0
+
+
+def test_objects_of_one_key_assigned_to_an_eager_set_are_written_once(
+    requests_mock: Any,
+) -> None:
+    """An eager set field sends the set it keeps, and only once."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/named-set-teams/1/", status_code=204
+    )
+    team = NamedSetTeam(
+        json={"id": 1, "members": [], "name": "n"}, write_mode="eager"
+    )
+
+    team.members = cast(Any, [User(id=1), User(id=1)])
+    team.name = "m"
+
+    assert team.members == {User(id=1)}
+    assert [call.json() for call in patch.request_history] == [
+        {"members": [1]},
+        {"name": "m"},
+    ]
+
+
+@given(st.integers(), st.integers())
+def test_equality_of_objects_by_key_is_reflexive_symmetric_and_hashable(
+    left: int, right: int
+) -> None:
+    """Equal objects hash alike, and equality is that of the keys."""
+    a = User(id=left)
+    b = User(json={"id": right, "name": "Ada"})
+
+    assert a == a  # noqa: PLR0124
+    assert (a == b) == (b == a) == (left == right)
+    if a == b:
+        assert hash(a) == hash(b)
 
 
 @json_object(write_only={"password"})

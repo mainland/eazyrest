@@ -218,13 +218,13 @@ def test_a_key_given_as_a_subclass_gives_the_plain_key(
 ) -> None:
     """The key is the plain value, however a subclass of its type prints.
 
-    The URL and the key that ``pk`` reads both use it.
+    The URL, the key that ``pk`` reads, and equality all use it.
     """
     obj = model(id=given)
 
     assert obj.url == f"{model.class_url}{wire}/"
     assert type(obj.pk) is plain
-    assert obj.pk == model(json={"id": wire}).pk
+    assert obj == model(json={"id": wire})
 
 
 def test_a_query_sends_the_plain_key_of_a_subclass(requests_mock: Any) -> None:
@@ -346,7 +346,7 @@ def test_create_sends_a_key_of_the_right_type(requests_mock: Any) -> None:
     item = Item.create(id=1)
 
     assert posted.last_request.json() == {"id": 1}
-    assert item.pk == 1
+    assert item == Item(id=1)
 
 
 @json_object(field_map={"id": "recordId"}, read_only={"id"})

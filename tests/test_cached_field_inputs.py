@@ -21,10 +21,6 @@ from eazyrest import (
     json_object,
 )
 
-ROOT = "https://cache.example/"
-URL = ROOT + "parents/1/"
-
-
 API_ROOT = "https://cache.example/"
 PARENT_URL = f"{API_ROOT}parents/1/"
 CHILD_URL = f"{API_ROOT}children/7/"
@@ -406,10 +402,28 @@ def test_nested_relation_after_an_unrelated_patch(
             assert list(outer.nested.json["many"]) == [7, 8]
 
 
-@pytest.mark.parametrize("source", ["patch"])
-@pytest.mark.parametrize("use_subclass", [True])
+def test_set_uses_the_first_embedded_occurrence_for_a_key() -> None:
+    """Reordering duplicate embedded records can change the set's value."""
+    records = [{"id": 7, "name": "first"}, {"id": 7, "name": "second"}]
+    parent = parent_from(members=records)
+    before = next(iter(parent.members))
+    assert before.name == "first"
+
+    parent.update_from_json({"members": [*records, 8]})
+    existing = next(child for child in parent.members if child.pk == 7)
+    parent.update_from_json({"members": [8, *records]})
+    assert next(child for child in parent.members if child.pk == 7) is existing
+    parent.update_from_json({"members": [8, *reversed(records)]})
+    assert (
+        next(child for child in parent.members if child.pk == 7).name
+        == "second"
+    )
+
+
+@pytest.mark.parametrize("source", ["direct", "patch"])
+@pytest.mark.parametrize("use_subclass", [False, True])
 @pytest.mark.parametrize("read_first", [False, True])
-@pytest.mark.parametrize("change", ["remove"])
+@pytest.mark.parametrize("change", ["reorder", "remove"])
 def test_set_retains_members_distinguished_by_prefetch(
     source: str, use_subclass: bool, read_first: bool, change: str
 ) -> None:
@@ -444,17 +458,17 @@ def test_set_retains_members_distinguished_by_prefetch(
     updated = [7, 8, embedded] if change == "reorder" else [7, 8]
     with requests_mock.Mocker() as http:
         http.get(
-            f"{ROOT}parents/",
+            f"{API_ROOT}parents/",
             json=[{"id": 1, "name": "old", "members": [7, embedded, 8]}],
         )
-        parent = next(SetParent.filter(api=API(ROOT), prefetch="members"))
+        parent = next(SetParent.filter(api=API(API_ROOT), prefetch="members"))
         before = parent.members if read_first else None
         if before is not None:
             assert len(before) == (3 if use_subclass else 2)
         if source == "direct":
             parent.update_from_json({"members": updated})
         else:
-            http.patch(URL, json={"members": updated})
+            http.patch(PARENT_URL, json={"members": updated})
             parent.name = "new"
             parent.save()
             assert http.last_request.json() == {"name": "new"}

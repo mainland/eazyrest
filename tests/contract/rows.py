@@ -999,6 +999,35 @@ def shelf(**over: Any) -> Shelf:
 
 
 @row(BUILD)
+def a_uuid_key_of_a_relation_is_read_from_any_spelling(
+    world: World,
+) -> None:
+    spellings = (
+        UP,
+        UC,
+        f"{{{LOWER}}}",
+        f"urn:uuid:{LOWER}",
+        f"{{{UP}}}",
+        f"urn:uuid:{UP}",
+    )
+    for text in spellings:
+        obj = shelf(cover=text, papers=[text], docset=[text])
+        assert obj.cover == Doc(id=U)
+        assert pks(obj.papers) == [U]
+        assert pks(obj.docset) == [U]
+    for text in spellings:
+        values: tuple[Any, ...] = (text, Doc(id=text))
+        for value in values:
+            obj = shelf()
+            obj.cover = value
+            obj.papers = [value]
+            obj.docset = {value}
+            assert pks([obj.cover]) == [U]
+            assert pks(obj.papers) == [U]
+            assert pks(obj.docset) == [U]
+
+
+@row(BUILD)
 def a_uuid_key_of_a_relation_is_sent_in_its_canonical_form(
     world: World,
 ) -> None:
@@ -1111,8 +1140,23 @@ EQ = "equality-hashing-and-copies"
 
 
 @row(EQ)
+def same_class_and_key_are_equal(world: World) -> None:
+    assert User(id=7) == User(id=7)
+    assert hash(User(id=7)) == hash(User(id=7))
+    assert world.count == 0
+
+
+@row(EQ)
 def another_class_is_not_equal(world: World) -> None:
     assert User(id=7) != Admin(id=7)
+    assert User(id=7) != Other(id=7)
+
+
+@row(EQ)
+def a_uuid_key_is_equal_in_every_spelling(world: World) -> None:
+    for other in (UP, UC):
+        assert Doc(id=U) == Doc(id=other)
+        assert hash(Doc(id=U)) == hash(Doc(id=other))
 
 
 @row(EQ)
@@ -1195,6 +1239,21 @@ def a_refused_copy_leaves_the_object_as_it_was(world: World) -> None:
             attempt()
     assert original.json == json_before
     assert original.title == "changed"
+
+
+@row(EQ)
+def an_object_built_from_the_json_is_equal_and_separate(
+    world: World,
+) -> None:
+    original = post()
+    rebuilt = Post(json=original.json)
+    assert rebuilt == original
+    assert rebuilt is not original
+    assert rebuilt.owner is not original.owner
+    assert rebuilt.owner == original.owner
+    original.tags.append(Tag(slug="z"))
+    assert [t.pk for t in rebuilt.tags] == ["a"]
+    original.tags.pop()
 
 
 @row(EQ)
@@ -1387,8 +1446,7 @@ def a_mapping_is_refused_for_a_relation(world: World) -> None:
 @row(OWNER)
 def a_key_in_json_reads_as_an_object(world: World) -> None:
     obj = post(owner=7)
-    assert isinstance(obj.owner, User)
-    assert obj.owner.pk == 7
+    assert obj.owner == User(id=7)
     assert world.count == 0
 
 
@@ -1517,12 +1575,14 @@ def a_stored_relation_requires_an_exact_replayable_collection(
 def an_unordered_relation_accepts_exact_set_carriers(world: World) -> None:
     for carrier in (set, frozenset):
         p = post(tagset=carrier(["b", "a"]), tagfs=carrier(["b", "a"]))
-        assert {item.pk for item in p.tagset} == {"a", "b"}
-        assert {item.pk for item in p.tagfs} == {"a", "b"}
+        assert p.tagset == {tag("a"), tag("b")}
+        assert p.tagfs == frozenset({tag("a"), tag("b")})
         p.save(full=True)
-        body = world.mocker.last_request.json()
-        assert body["tagset"] == ["a", "b"]
-        assert body["tagfs"] == ["a", "b"]
+        assert world.requests[-1].json() == {
+            **BODY,
+            "tagset": ["a", "b"],
+            "tagfs": ["a", "b"],
+        }
 
 
 @row(COLL)
@@ -1580,7 +1640,7 @@ def sequences_are_read_as_the_declared_type(world: World) -> None:
         value: Any = getattr(obj, field)
         items = list(value)
         assert type(value) is FORM[field]
-        assert [item.pk for item in items] == ["a", "b"]
+        assert items == [tag("a"), tag("b")]
 
 
 @row(COLL)
@@ -1860,8 +1920,17 @@ def sets_are_read_as_the_declared_type(world: World) -> None:
     obj = post()
     for field in SETS:
         value = getattr(obj, field)
-        assert set(pks(value)) == {"a", "b"}
         assert type(value) is FORM[field]
+        assert value == {tag("a"), tag("b")}
+
+
+@row(SET)
+def a_repeated_key_is_one_member(world: World) -> None:
+    for field in SETS:
+        for items in (["a", "a"], [{"slug": "a"}, {"slug": "a"}]):
+            obj = post(**{field: items})
+            assert len(getattr(obj, field)) == 1
+            assert pks(getattr(obj, field)) == ["a"]
 
 
 @row(SET)
@@ -1927,6 +1996,14 @@ def an_added_member_is_sent_sorted(world: World) -> None:
     obj = post()
     assert patch_after(world, obj, lambda p: p.tagset.add(tag("c"))) == {
         "tagset": ["a", "b", "c"]
+    }
+
+
+@row(SET)
+def a_discarded_member_is_sent(world: World) -> None:
+    obj = post()
+    assert patch_after(world, obj, lambda p: p.tagset.discard(tag("a"))) == {
+        "tagset": ["b"]
     }
 
 

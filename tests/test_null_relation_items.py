@@ -80,7 +80,7 @@ def test_a_null_item_is_refused_on_assignment(field: str) -> None:
         field,
         "[1]" if field in SEQUENCES else None,
     )
-    assert [item.pk for item in getattr(obj, field)] == [3]
+    assert getattr(obj, field) == getattr(team(), field)
     obj.save()
 
 

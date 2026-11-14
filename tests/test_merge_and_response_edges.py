@@ -92,6 +92,14 @@ def test_a_merge_over_a_bare_key_added_in_place_reads_the_payloads_items() -> (
     assert [type(paper) for paper in obj.papers] == [Doc]
 
 
+def test_a_merge_over_a_none_added_in_place_reads_the_payloads_items() -> None:
+    """A list that cannot be encoded is dropped, not kept or refused."""
+    obj = shelf()
+    obj.papers.append(None)  # type: ignore[arg-type]
+    obj.update_from_json({"papers": [str(KEY)]})
+    assert obj.papers == [Doc(id=KEY)]
+
+
 def test_a_write_answered_with_a_scalar_holds_the_response() -> None:
     """The error is a shape error that holds the answer."""
     obj = shelf()

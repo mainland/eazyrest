@@ -223,6 +223,26 @@ def test_a_refused_copy_leaves_the_object_as_it_was(
     assert obj.json == json_before
 
 
+def test_an_object_built_from_the_json_is_separate_from_its_original() -> None:
+    """``Model(json=obj.json)`` gives the object that a copy used to."""
+    original = with_a_pending_update()
+    rebuilt = Keyed(json=original.json)
+    assert rebuilt == original
+    assert rebuilt is not original
+    assert rebuilt.name == "b"
+    rebuilt.name = "c"
+    assert original.name == "b"
+
+
+def test_an_object_made_without_its_constructor_has_no_key() -> None:
+    """No default key stands in for the one that the constructor builds."""
+    bare = Keyed.__new__(Keyed)
+    with pytest.raises(AttributeError):
+        _ = bare.pk
+    with pytest.raises(AttributeError):
+        _ = hash(bare)
+
+
 HOLDERS: dict[str, Callable[[Any], Any]] = {
     "list": lambda obj: [obj],
     "dict": lambda obj: {"a": obj},

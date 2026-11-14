@@ -417,6 +417,41 @@ def test_a_key_of_a_class_with_no_conversion_is_still_refused() -> None:
         json_object(type("Keyed", (JSONObject,), body))
 
 
+def test_a_subclass_with_other_conversions_keeps_its_inherited_key() -> None:
+    """The copied field is still the key: equality, hash, and url work."""
+
+    @json_object
+    class Parent(JSONObject):
+        class_url = "/items/"
+
+        id: int
+
+    child: Any = json_object(
+        type(
+            "Child",
+            (Parent,),
+            {
+                "__module__": __name__,
+                "class_url": "/children/",
+                "conversions": {ipaddress.IPv4Address: _ADDRESS},
+            },
+        )
+    )
+    api = API(BASE)
+    Parent.register_api(api)
+    child.register_api(api)
+
+    first = child(json={"id": 1})
+    same = child(json={"id": 1})
+    other = child(json={"id": 2})
+
+    assert first.pk == 1
+    assert first == same
+    assert hash(first) == hash(same)
+    assert first != other
+    assert first.url == "/children/1/"
+
+
 def test_a_grandchild_reads_a_late_member_as_its_parent_does() -> None:
     """A grandchild with its parent's conversions shares its decision."""
 
