@@ -1791,6 +1791,30 @@ def _check_assignment_name(obj: JSONObject, name: str) -> None:
 
 
 _RAISED_AS_IS = "_eazyrest_raised_as_is"
+
+
+def _passes_through(err: Exception) -> bool:
+    """Tell whether a conversion error keeps its own type.
+
+    An error that carries the ``_RAISED_AS_IS`` marker keeps its type. That is
+    a refusal of a model's declaration, which is no conversion of a value. An
+    ``EazyrestError`` other than ``FieldConversionError``, such as the
+    ``ResponseShapeError`` or ``PaginationError`` that a conversion's own code
+    raises, reports something other than a value that a field cannot convert.
+
+    Args:
+        err: Error that a conversion raised.
+
+    Returns:
+        Whether to raise ``err`` as it is.
+    """
+    if getattr(err, _RAISED_AS_IS, False):
+        return True
+    return isinstance(err, EazyrestError) and not isinstance(
+        err, FieldConversionError
+    )
+
+
 _USABLE_CLASSES: weakref.WeakSet[type] = weakref.WeakSet()
 """Classes that passed ``_require_decorated()``, so it checks each once."""
 
@@ -2276,7 +2300,7 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
     except FieldConversionError:
         raise
     except (TypeError, ValueError) as err:
-        if getattr(err, _RAISED_AS_IS, False):
+        if _passes_through(err):
             raise
         raise FieldConversionError(model, field, err) from err
 
@@ -2923,7 +2947,7 @@ class JSONObject:
             return self.create_related(value, field_type.model)
         found = _conversion_of(ty, _table_of(type(self)))
         if found is not None:
-            return found.entry.decode(value, found.declared)
+            return found.entry.decode(_copy_json(value), found.declared)
         if typing.get_origin(ty) is typing.Literal:
             return _literal_member(ty, value)
         return _copy_json(value)

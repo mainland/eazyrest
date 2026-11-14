@@ -856,6 +856,13 @@ applies wherever its type appears, so `Host.allowed` converts each item. `null`
 reads as `None` and `None` writes as `null` without a conversion, and `encode`
 is called only for instances of the type that the entry is keyed by: any other
 value, such as a string assigned to `Host.address`, is written as it is.
+`decode` and `encode` report a value that they cannot convert by raising
+`TypeError` or `ValueError`, which reaches the caller as a
+`FieldConversionError` that names the field, with the error as its cause. Their
+messages should not quote the value, which may be a secret. Any other exception
+is a bug in the conversion and propagates unchanged, and so does an error of
+eazyrest, such as a `ResponseShapeError` or a `PaginationError` that the code
+raises, though each is a `ValueError`.
 
 A class's `conversions` are merged over those of its bases, and theirs over the
 default table, so a subclass can add conversions or replace its bases'. A field
