@@ -1,10 +1,11 @@
 """Cache retention follows raw field inputs and relation reads."""
 
+import math
 import struct
 import subprocess
 import sys
 from collections import deque
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
 
@@ -111,6 +112,75 @@ def test_scalar_patch_returns_with_an_unchanged_cycle(kind: str) -> None:
     )
 
 
+@pytest.mark.parametrize("source", ["direct", "patch", "put", "load"])
+def test_ordinary_field_reads_the_new_raw_type(source: str) -> None:
+    """Install an equal-valued response with an observably different type."""
+    if source == "load":
+        parent = Parent(id=1, api=API(API_ROOT))
+        parent.update_from_json({"raw": 7})
+    else:
+        parent = parent_from(raw=7)
+    assert type(parent.raw) is int
+
+    with requests_mock.Mocker() as http:
+        if source == "direct":
+            parent.update_from_json({"raw": 7.0})
+            assert http.call_count == 0
+        elif source == "load":
+            http.get(PARENT_URL, json={"name": "new", "raw": 7.0})
+            assert parent.name == "new"
+            assert http.call_count == 1
+        else:
+            http.register_uri(source.upper(), PARENT_URL, json={"raw": 7.0})
+            parent.name = "new"
+            parent.save(full=source == "put")
+            assert http.call_count == 1
+    assert type(parent.json["raw"]) is float
+    assert type(parent.raw) is float
+
+
+@pytest.mark.parametrize("source", ["direct", "patch"])
+def test_changed_embedded_values_are_decoded_again(source: str) -> None:
+    """A cached child exposes the new numeric types and signed zero."""
+    parent = parent_from(child={"id": 7, "raw": [7, -0.0], "decoded": 7})
+    child = parent.child
+    assert child.decoded.name == "int"
+    update = {"child": {"id": 7, "raw": [7.0, 0.0], "decoded": 7.0}}
+    with requests_mock.Mocker() as http:
+        if source == "direct":
+            parent.update_from_json(update)
+        else:
+            http.patch(PARENT_URL, json=update)
+            parent.name = "new"
+            parent.save()
+    assert parent.child is not child
+    assert type(parent.child.raw[0]) is float
+    assert math.copysign(1, parent.child.raw[1]) == 1
+    assert parent.child.decoded.name == "float"
+
+
+@pytest.mark.parametrize("source", ["direct", "patch"])
+def test_unchanged_embedded_input_keeps_the_childs_own_update(
+    source: str,
+) -> None:
+    """An unchanged embedding leaves an unsaved child edit reachable."""
+    record = {"id": 7, "name": "old", "raw": -0.0}
+    parent = parent_from(child=record)
+    child = parent.child
+    child.name = "new child"
+    with requests_mock.Mocker() as http:
+        if source == "direct":
+            parent.update_from_json({"child": record})
+        else:
+            http.patch(PARENT_URL, json={"child": record})
+            parent.name = "new parent"
+            parent.save()
+        assert parent.child is child
+        http.patch(CHILD_URL, status_code=204)
+        parent.child.save()
+        assert http.last_request.json() == {"name": "new child"}
+
+
 @pytest.mark.parametrize("shared", [False, True])
 def test_patch_replaces_changed_aliases_in_an_ordinary_field(
     shared: bool,
@@ -151,14 +221,10 @@ def test_same_keys_keep_stored_occurrences_without_a_write(
 ) -> None:
     """Compare and recover keys from the same view of the original items."""
     records = [{"id": 7, "name": "first"}, {"id": 7, "name": "second"}]
-    parent = Parent(
-        json={"id": 1, "name": "old", "many": carrier(records)},
-        api=API(ROOT),
-        write_mode=mode,
-    )
+    parent = parent_from(mode=mode, many=carrier(records))
     first, second = parent.many
     with requests_mock.Mocker() as http:
-        http.patch(URL, status_code=204)
+        http.patch(PARENT_URL, status_code=204)
         parent.many = [7, 7]  # type: ignore[list-item]
         parent.save()
         assert http.call_count == 0
@@ -197,6 +263,105 @@ def test_merge_replaces_a_collection_with_an_invalid_key(
     parent.update_from_json({"many": carrier([{"id": 7.0}])})
     with pytest.raises(FieldConversionError, match="many"):
         _ = parent.many
+
+
+@pytest.mark.parametrize("carrier", [set, frozenset])
+def test_merge_replaces_a_sequence_with_an_unsupported_carrier(
+    carrier: Callable[[list[int]], Any],
+) -> None:
+    """An authoritative update cannot retain a read of the previous array."""
+    parent = parent_from(many=[7])
+    assert parent.many[0].pk == 7
+    parent.update_from_json({"many": carrier([7])})
+    with pytest.raises(FieldConversionError, match=r"Parent\.many: .*got"):
+        _ = parent.many
+
+
+@pytest.mark.parametrize("operation", ["read", "assign", "put"])
+def test_stored_relation_refuses_an_iterable_before_advancing(
+    operation: str,
+) -> None:
+    """Do not advance a producer to inspect its stored relation values."""
+
+    class Producer:
+        """An input that must be refused before it can produce an item."""
+
+        def __iter__(self) -> Iterator[int]:
+            pytest.fail("A stored relation advanced its producer")
+
+    parent = parent_from(many=Producer())
+
+    def use_relation() -> None:
+        if operation == "read":
+            _ = parent.many
+        elif operation == "assign":
+            parent.many = [Child(id=7)]
+        else:
+            parent.save(full=True)
+
+    with requests_mock.Mocker() as http:
+        parent.name = "pending"
+        with pytest.raises(
+            FieldConversionError, match=r"Parent.many: .*Producer"
+        ):
+            use_relation()
+        assert parent.name == "pending"
+        assert http.call_count == 0
+
+
+@pytest.mark.parametrize("prefetch", [None, "many"])
+@pytest.mark.parametrize("carrier", [list, iter, set, frozenset])
+def test_collection_hook_keeps_replayable_relation_values(
+    prefetch: str | None, carrier: Callable[[Iterable[int]], Any]
+) -> None:
+    """Prefetch and the parent read the same replayable field values."""
+    source = iter([7, 8])
+    stored = carrier(source)
+    bulk_calls: list[set[int | str]] = []
+
+    @json_object
+    class BulkChild(Child):
+        """A related model whose hook records the requested keys."""
+
+        @classmethod
+        def bulk_get_by_pks(
+            cls, pks: Iterable[int | str], *, api: Client, **kwargs: Any
+        ) -> dict[int | str, "BulkChild"]:
+            bulk_calls.append(set(pks))
+            return {key: cls(id=key, api=api) for key in bulk_calls[-1]}
+
+    @json_object
+    class HookParent(Parent):
+        """A parent whose collection hook supplies the relation values."""
+
+        many: list[BulkChild]  # type: ignore[assignment]
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Iterable[Any]:
+            yield {"id": 1, "many": stored}
+
+    with requests_mock.Mocker() as http:
+        http.get(f"{API_ROOT}parents/", json=[])
+        http.put(PARENT_URL, status_code=204)
+        results = HookParent.filter(api=API(API_ROOT), prefetch=prefetch)
+        if carrier is list:
+            parent = next(results)
+            assert [child.pk for child in parent.many] == [7, 8]
+            assert bulk_calls == ([{7, 8}] if prefetch else [])
+            parent.save(full=True)
+            assert http.last_request.json() == {"id": 1, "many": [7, 8]}
+        else:
+            with pytest.raises(
+                FieldConversionError,
+                match=rf"HookParent.many: .*got {type(stored).__name__}",
+            ):
+                _ = next(results).many
+            assert bulk_calls == []
+            if carrier is iter:
+                assert next(source) == 7
+            assert http.call_count == 1
 
 
 @pytest.mark.parametrize("carrier", [list, iter])
@@ -433,6 +598,32 @@ def test_eager_comparison_failure_preserves_backing_state() -> None:
         parent.child = assigned
         assert parent.child is assigned
         assert http.call_count == 2
+
+
+def test_opaque_leaf_retention_uses_identity_without_calling_equality() -> (
+    None
+):
+    """A distinct opaque value invalidates a child regardless of equality."""
+
+    class Token:
+        """Keep identity across ownership copies and refuse comparison."""
+
+        def __deepcopy__(self, memo: dict[int, Any]) -> "Token":
+            return self
+
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("Cache comparison called opaque equality")
+
+    first = Token()
+    parent = parent_from(child={"id": 7, "raw": first})
+    child = parent.child
+    parent.update_from_json({"child": {"id": 7, "raw": first}})
+    assert parent.child is child
+
+    second = Token()
+    parent.update_from_json({"child": {"id": 7, "raw": second}})
+    assert parent.child is not child
+    assert parent.child.json["raw"] is second
 
 
 def test_graph_comparison_checks_aliases_into_a_common_subtree() -> None:
