@@ -187,6 +187,12 @@ the hook. `cls.api` continues to return the registered API.
 - `save()` and `delete()` accept transport options in `request_options=`.
   Replace `obj.delete(headers=h)` with
   `obj.delete(request_options={"headers": h})`.
+- During `create()`, the object that `merge_response()` is called on is not the
+  object that `create()` returns, and it has no key. Its `pk` and `url` raise
+  `UsageError`. `v1.0.0a5` called the hook on the returned object, so a hook
+  that kept something on `self`, such as an `ETag`, or read `self.pk`, no
+  longer works for `create()`. Keep what is needed in the JSON that the hook
+  returns, and read the key from the response.
 - Model queries accept transport options in `request_options=`. To send a wire
   parameter with that name, pass it in `params=`.
 - `create(request_options=...)` sets transport options for the POST. Use
