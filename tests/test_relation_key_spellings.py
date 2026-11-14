@@ -204,6 +204,6 @@ def test_a_field_of_a_type_not_defined_yet_does_not_stop_a_write() -> None:
         assert owner.title == "y"
     globals()["LateDoc"] = Doc
     try:
-        assert owner.later.pk == TARGET
+        assert owner.later == Doc(id=TARGET)
     finally:
         del globals()["LateDoc"]

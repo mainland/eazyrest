@@ -35,6 +35,7 @@ from typing import (
     NewType,
     Optional,
     TypeVar,
+    cast,
 )
 from urllib.parse import parse_qs, urlparse
 
@@ -928,6 +929,16 @@ class SetTeam(ModelBase):
     class_url = "/set-teams/"
     id: int
     members: set[User]
+
+
+@json_object
+class NamedSetTeam(ModelBase):
+    """Model with a set of related users and a plain field."""
+
+    class_url = "/named-set-teams/"
+    id: int
+    members: set[User]
+    name: str
 
 
 def test_related_collection_is_loaded_lazily(
@@ -5710,6 +5721,42 @@ def test_assigning_the_key_that_an_object_has_sends_nothing(
     assert user._pending_updates == {}
 
 
+def test_objects_of_one_model_with_equal_known_keys_are_equal(
+    requests_mock: Any,
+) -> None:
+    """Objects of one model are equal if they have the same known key.
+
+    The key is known if the object holds it or its loaded JSON has it, and the
+    objects need not agree in anything else. Comparing sends no request.
+    """
+    held = User(id=2)
+    loaded = User(json={"id": 2, "name": "Ada"})
+    other_api = User(id=2, api=API("https://other.example.com/"))
+
+    assert held == loaded
+    assert loaded == held
+    assert held == other_api
+    assert held == held  # noqa: PLR0124
+    assert held != User(id=3)
+    assert loaded != User(json={"id": 3, "name": "Ada"})
+    assert hash(held) == hash(loaded) == hash(other_api)
+    assert requests_mock.call_count == 0
+
+
+def test_objects_of_different_models_are_not_equal_even_with_equal_keys(
+    requests_mock: Any,
+) -> None:
+    """A subclass does not equal its base, nor does a model with the key."""
+    user = User(id=1)
+    admin = Admin(id=1)
+
+    assert user != admin
+    assert admin != user
+    assert user != Todo(id=1)
+    assert admin == Admin(id=1)
+    assert requests_mock.call_count == 0
+
+
 @json_object
 class TokenOwner(ModelBase):
     """Model whose key is a ``UUID``, which JSON can spell wrongly."""
@@ -6237,6 +6284,25 @@ def test_update_from_json_accepts_a_payload_that_names_the_key_it_has() -> (
         user.update_from_json({"id": 2, "name": "z"})
 
 
+def test_a_refresh_followed_by_a_load_keeps_the_hash(
+    requests_mock: Any,
+) -> None:
+    """Refreshing and loading the same key leaves the object where it was."""
+    requests_mock.get(
+        "https://example.com/v1/users/1/", json={"id": 1, "name": "b"}
+    )
+    User.register_api(test_api)
+    user = User(json={"id": 1, "name": "a"})
+    before = hash(user)
+
+    user.refresh()
+    between = hash(user)
+    assert user.name == "b"
+
+    assert before == between == hash(user)
+    assert user == User(id=1)
+
+
 def test_a_payload_without_the_key_is_accepted() -> None:
     """A payload that names no key cannot name another object."""
     user = User(json={"id": 1, "name": "a"})
@@ -6269,6 +6335,81 @@ def test_a_load_that_spells_a_uuid_key_another_way_keeps_the_url(
         == url
         == "/token-owners/12345678-1234-5678-1234-567812345678/"
     )
+
+
+def test_objects_of_a_model_without_a_key_equal_only_themselves(
+    requests_mock: Any,
+) -> None:
+    """A keyless model compares and hashes by identity, and never fails."""
+    address = Address(json={"street": "1 Main St"})
+    twin = Address(json={"street": "1 Main St"})
+
+    assert address == address  # noqa: PLR0124
+    assert address != twin
+    assert hash(address) == hash(address)
+    assert len({address, twin}) == 2
+    assert requests_mock.call_count == 0
+
+
+def test_a_model_object_is_not_equal_to_a_value_that_is_not_a_model() -> None:
+    """Comparing with a value that is not a model defers to the other side."""
+    user = User(id=1)
+
+    assert user.__eq__(1) is NotImplemented
+    assert user.__eq__({"id": 1}) is NotImplemented
+    assert user != 1
+    assert user != {"id": 1, "name": "Ada"}
+
+
+def test_objects_with_equal_keys_are_one_member_of_a_set_or_dict(
+    requests_mock: Any,
+) -> None:
+    """A set or dict keeps one object for each key and finds it by key."""
+    first = User(id=1)
+    members = {first, User(json={"id": 1, "name": "Ada"}), User(id=2)}
+    by_user = {first: "first", Todo(id=1): "todo"}
+
+    assert len(members) == 2
+    assert User(id=2) in members
+    assert User(id=3) not in members
+    assert by_user[User(id=1)] == "first"
+    assert by_user[Todo(id=1)] == "todo"
+    assert requests_mock.call_count == 0
+
+
+def test_objects_of_one_key_assigned_to_an_eager_set_are_written_once(
+    requests_mock: Any,
+) -> None:
+    """An eager set field sends the set it keeps, and only once."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/named-set-teams/1/", status_code=204
+    )
+    team = NamedSetTeam(
+        json={"id": 1, "members": [], "name": "n"}, write_mode="eager"
+    )
+
+    team.members = cast(Any, [User(id=1), User(id=1)])
+    team.name = "m"
+
+    assert team.members == {User(id=1)}
+    assert [call.json() for call in patch.request_history] == [
+        {"members": [1]},
+        {"name": "m"},
+    ]
+
+
+@given(st.integers(), st.integers())
+def test_equality_of_objects_by_key_is_reflexive_symmetric_and_hashable(
+    left: int, right: int
+) -> None:
+    """Equal objects hash alike, and equality is that of the keys."""
+    a = User(id=left)
+    b = User(json={"id": right, "name": "Ada"})
+
+    assert a == a  # noqa: PLR0124
+    assert (a == b) == (b == a) == (left == right)
+    if a == b:
+        assert hash(a) == hash(b)
 
 
 @pytest.mark.parametrize("loaded", [False, True])

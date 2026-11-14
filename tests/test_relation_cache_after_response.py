@@ -120,8 +120,8 @@ class Scenario:
             with pytest.raises((NameError, AttributeError)):
                 getattr(obj, field)
         self.define()
-        assert obj.owner.pk == 7
-        assert [owner.pk for owner in obj.owners] == [7, 8]
+        assert obj.owner == self.owner(id=7)
+        assert obj.owners == [self.owner(id=7), self.owner(id=8)]
 
 
 @pytest.fixture(params=sorted(NAMES))

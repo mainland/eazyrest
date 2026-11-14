@@ -98,9 +98,9 @@ def test_a_key_assigned_over_a_stored_float_is_sent(
             {field: expected(field)}
         ]
     value = getattr(obj, field)
-    assert [item.pk for item in ([value] if field == "owner" else value)] == [
-        7
-    ]
+    assert value == (
+        User(id=7) if field == "owner" else type(value)([User(id=7)])
+    )
 
 
 @pytest.mark.parametrize(("field", "stored"), STORED.values(), ids=STORED)
