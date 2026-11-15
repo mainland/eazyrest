@@ -263,6 +263,9 @@ the hook. `cls.api` continues to return the registered API.
   requests' `InvalidURL` for a port out of range. `follow_next_links(url=...)`
   raises `PaginationError` for a URL that it cannot resolve, where it raised
   `ValueError`.
+- A `count` below zero in a page is read as no count, as a `count` of another
+  type is, so `Page.count` and the `count` of a query's results are `None`.
+  `v1.0.0a5` passed the negative number on.
 - A redirect or a page link to port 0 of the request's host is refused as a
   redirect or a link to another origin, where `v1.0.0a5` took it for the
   scheme's default port, and the request then failed with a `ConnectionError`
@@ -295,6 +298,10 @@ the hook. `cls.api` continues to return the registered API.
   `mock://api.test/`, refused every next-page link and redirect, its own host's
   included, and still does. `allow_other_origins=True` still lets a next-page
   link of another scheme go, but a redirect of that request is refused.
+- A collection size that a hook reports is kept only if it is an integer that
+  is no boolean and is not below zero. `filter().count` and `get_page().count`
+  are `None` for a hook's -1, `'5'`, `True`, or `5.0`. A `Page` or `Results`
+  that you build keeps the count that you give it.
 - A traversal reads at most `API.max_pages` pages, 1,000 by default, counting
   the first, and raises `LimitExceeded` rather than stop early, so a server
   that links new pages without end cannot keep a client reading. Set

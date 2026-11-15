@@ -94,8 +94,8 @@ def _parse_links(header: str) -> list[tuple[str, str]]:
             break
         url = header[start + 1 : end].strip()
         position = end + 1
-        anchored = False
         rel: str | None = None
+        anchored = False
         while position < size:
             position = _skip_blanks(header, position)
             if position >= size or header[position] == ",":
@@ -535,6 +535,7 @@ def follow_next_links(
     url: str | None = None,
     results_key: str = "results",
     next_key: str = "next",
+    count_key: str = "count",
     allow_other_origins: bool = False,
 ) -> Results[Any]:
     """Iterate the items of a collection response, following next-page links.
@@ -566,10 +567,10 @@ def follow_next_links(
     ``CursorPagination``. Return the iterator from ``collection_items()`` to
     read every page of a collection.
 
-    The returned iterator's ``count`` is the first page's ``count`` member, the
-    number of items in the whole collection that ``PageNumberPagination`` and
-    ``LimitOffsetPagination`` report, or ``None`` if the page has none or an
-    invalid one. ``filter()`` passes it on.
+    The returned iterator's ``count`` is the first page's ``count_key``
+    member, the number of items in the whole collection that
+    ``PageNumberPagination`` and ``LimitOffsetPagination`` report, or ``None``
+    if the page has none. ``filter()`` passes it on.
 
     Args:
         api: Client used to request the next pages.
@@ -580,6 +581,7 @@ def follow_next_links(
             from.
         results_key: Member of a page that holds the page's items.
         next_key: Member of a page that holds the next page's URL.
+        count_key: Member of a page that holds the collection's size.
         allow_other_origins: Whether to follow next-page URLs, and redirects
             from page requests, whose origin differs from the API's base URL. A
             redirect must still lead to an origin that the API allows.
@@ -603,7 +605,7 @@ def follow_next_links(
             ``max_pages`` or more items than its ``max_items``, or a page
             exceeds another of its limits.
     """
-    count = _count_of(payload, "count")
+    count = _count_of(payload, count_key)
 
     def items() -> Iterator[Any]:
         """Yield the items of every page.

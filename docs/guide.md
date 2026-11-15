@@ -534,8 +534,10 @@ admins = list(User.filter(role="admin"))
 ```
 
 The iterator is a `Results`, whose `count` is the size of the whole collection
-when the collection hooks report it, and `None` otherwise. It is known as soon
-as `filter()` returns, before any item is read:
+when the response reports it, as a page of Django REST Framework's
+`PageNumberPagination` or `LimitOffsetPagination` does, and `None` otherwise.
+It is known as soon as `filter()` returns, before any item or later page is
+read:
 
 ```python
 admins = User.filter(role="admin")
@@ -543,10 +545,9 @@ print(f"{admins.count} admins")
 ```
 
 `filter()` takes `count` from the iterable that the collection hooks return.
-The default `collection_items_from_response()` returns one with the page's
-`count` member, and a hook of your own can return any iterable with an integer
-`count` attribute. A size is an integer that is not negative, and anything else
-reads as `None`.
+The default `collection_items_from_response()`, which reads pages through
+`collection_page()`, returns one with the first page's `count` member, and a
+hook of your own can return any iterable with an integer `count` attribute.
 
 Creation encodes declared fields with the same conversion used by assignment.
 Pass them by their Python names. The POST uses their write keys. For example,

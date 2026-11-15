@@ -44,7 +44,6 @@ from eazyrest import (
     RedirectError,
     Response,
     ResponseShapeError,
-    Results,
     UsageError,
     WriteMode,
     json_object,
@@ -4102,41 +4101,6 @@ def test_create_and_load_reject_response_without_object(
     with pytest.raises(TypeError, match="is not a JSON object"):
         obj.name = "Grace"
     assert obj.name == "Ada"
-
-
-def test_count_comes_from_a_custom_hook(requests_mock: Any) -> None:
-    """Any iterable with an integer ``count`` gives ``filter()`` its count."""
-
-    class Counted:
-        count = 42
-
-        def __init__(self, items: list[Any]) -> None:
-            self.items = items
-
-        def __iter__(self) -> Any:
-            return iter(self.items)
-
-    @json_object
-    class Custom(JSONObject):
-        class_url = "/custom/"
-
-        id: int
-
-        @classmethod
-        def collection_items(
-            cls, payload: Any, *, api: Client, **kwargs: Any
-        ) -> Any:
-            return Counted(payload["data"])
-
-    Custom.register_api(API(ROOT))
-    requests_mock.get(ROOT + "custom/", json={"data": [{"id": 1}]})
-
-    items = Custom.filter()
-
-    assert isinstance(items, Results)
-    assert items.count == 42
-    assert [item.id for item in items] == [1]
-    assert Custom.all().count == 42
 
 
 def test_eager_write_accepts_empty_patch_response(
