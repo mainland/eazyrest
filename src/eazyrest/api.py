@@ -220,9 +220,12 @@ def _resolve_page_url(client: Client, url: str) -> str:
         The absolute URL.
 
     Raises:
+        TypeError: If ``url`` is neither ``str`` nor ``bytes``. The message
+            names ``url``.
         PaginationError: If the URL cannot be parsed. The message quotes none
             of it, and no error is attached.
     """
+    _check_uri_type(url, "url")
     resolved = None
     # The raise comes after the handler, so that no error is attached.
     with contextlib.suppress(requests.RequestException):
@@ -1498,18 +1501,28 @@ class API:
         return _response_json(resp, self.max_json_depth)
 
     def resolve_url(self, uri: str) -> str:
-        """Resolve a text or UTF-8 byte URI against the API base path.
+        """Resolve a request URI against ``base_url``.
+
+        Absolute URIs are returned unchanged. Relative paths are appended to
+        ``base_url`` without letting leading slashes discard any existing path
+        prefix on the base URL. A URI given as ``bytes`` is decoded as UTF-8
+        first, as requests decodes an absolute one, whether it is relative or
+        absolute.
 
         Args:
-            uri: Relative or absolute request URI.
+            uri: Relative or absolute request URI, as ``str`` or ``bytes``.
 
         Returns:
-            The resolved URL as text. An absolute URI keeps its own host.
+            Fully resolved request URL, as ``str``.
 
         Raises:
-            TypeError: If the URI is neither text nor bytes.
-            requests.RequestException: If a byte URI is not UTF-8 or its
-                authority cannot be parsed.
+            TypeError: If ``uri`` is neither ``str`` nor ``bytes``. The message
+                names ``uri``.
+            requests.RequestException: If ``urlparse()`` rejects the URI, as
+                for an unclosed bracket or a host that Unicode normalization
+                changes. Its class is the one that requests raises for the same
+                text, ``InvalidURL`` or ``MissingSchema``, and its message
+                quotes none of the URI.
         """
         _check_uri_type(uri, "uri")
         text = _uri_text(uri)

@@ -267,6 +267,13 @@ the hook. `cls.api` continues to return the registered API.
   redirect or a link to another origin, where `v1.0.0a5` took it for the
   scheme's default port, and the request then failed with a `ConnectionError`
   for port 0.
+- A `url=` or a request's URI that is neither `str` nor `bytes` raises
+  `TypeError` naming the argument, before any request, from `get_page(url=)`,
+  `follow_next_links(url=)`, `resolve_url()`, and every request method of `API`
+  and of a view. It raised an `AttributeError` that named nothing. A relative
+  `bytes` URI is decoded as UTF-8 and resolved against the base URL, as an
+  absolute one is decoded and sent, where it raised `TypeError`.
+  `resolve_url()` returns `str` for either.
 - A next-page link is followed or refused by the `allow_other_origins` of the
   page that holds it, in `filter()`, `all()`, and `next_page()` alike, as the
   guide says. A `collection_page()` hook that allows other origins for some
