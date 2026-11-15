@@ -27,6 +27,7 @@ from eazyrest import (
     follow_link_headers,
     follow_next_links,
     json_object,
+    link_headers_page,
     next_links_page,
 )
 
@@ -51,6 +52,34 @@ class Plain(JSONObject):
 
 
 Plain.register_api(API(BASE))
+
+
+@json_object
+class Linked(JSONObject):
+    """Model whose pages are linked by headers."""
+
+    class_url = "/items/"
+
+    id: int
+
+    @classmethod
+    def collection_page(
+        cls, resp: Response, *, api: Client, **kwargs: Any
+    ) -> Page[Any]:
+        """Read a page and the pages that it links to by ``Link`` headers.
+
+        Args:
+            resp: Response for the page.
+            api: The query's client.
+            **kwargs: Context that later releases may pass.
+
+        Returns:
+            The page.
+        """
+        return link_headers_page(api, resp)
+
+
+Linked.register_api(API(BASE))
 
 
 class _settings:

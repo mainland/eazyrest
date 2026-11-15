@@ -260,6 +260,15 @@ the hook. `cls.api` continues to return the registered API.
   redirect or a link to another origin, where `v1.0.0a5` took it for the
   scheme's default port, and the request then failed with a `ConnectionError`
   for port 0.
+- A next-page link is followed or refused by the `allow_other_origins` of the
+  page that holds it, in `filter()`, `all()`, and `next_page()` alike, as the
+  guide says. A `collection_page()` hook that allows other origins for some
+  pages only, such as those that its own host served, no longer lets `filter()`
+  follow a link from a page that refuses it, and `filter()` now follows a link
+  from a page that allows it when only a later page does.
+- A link is recorded as read by the URL that the response came from, and not by
+  the `url` of the `Page` that a hook returned, so `next_page()` finds a loop
+  after the same requests as `filter()` does.
 - A redirect is checked against the URL exactly as requests will send it, so a
   `Location` such as `https://api.example.com\@evil.example/` cannot hide
   another host from the origin check.

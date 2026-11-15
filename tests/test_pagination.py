@@ -67,6 +67,37 @@ class Item(PagedBase):
     id: int
 
 
+class ResponsePagedBase(JSONObject):
+    """Base object whose collection hook reads the response."""
+
+    @classmethod
+    def collection_items_from_response(
+        cls, resp: Response, *, api: Client, **kwargs: Any
+    ) -> Any:
+        """Read every page, resolving links against the first page's URL.
+
+        Args:
+            resp: Response for the collection's first page.
+            api: The query's client.
+
+        Returns:
+            An iterator over the items of every page, following next links.
+        """
+        return follow_next_links(api, resp.json(), url=resp.url)
+
+
+ResponsePagedBase.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class Entry(ResponsePagedBase):
+    """Model whose collection pages link to each other by query only."""
+
+    class_url = "/entries/"
+
+    id: int
+
+
 class LinkPagedBase(JSONObject):
     """Base object whose collection pages are linked by Link headers."""
 
@@ -1341,6 +1372,23 @@ def test_filter_with_api_reads_every_page_with_it(requests_mock: Any) -> None:
     assert Item.api is not tenant
 
 
+def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
+    """A query-only next link resolves against the first page's URL."""
+    requests_mock.get(
+        "https://example.com/v1/entries/?kind=a",
+        json={"results": [{"id": 1}], "next": "?kind=a&page=2"},
+    )
+    second = requests_mock.get(
+        "https://example.com/v1/entries/?kind=a&page=2",
+        json={"results": [{"id": 2}], "next": None},
+    )
+
+    entries = list(Entry.filter(kind="a"))
+
+    assert [entry.id for entry in entries] == [1, 2]
+    assert second.call_count == 1
+
+
 def test_link_headers_are_followed_lazily(requests_mock: Any) -> None:
     """Absolute and relative next links are followed only when reached."""
     requests_mock.get(
@@ -1613,6 +1661,65 @@ def test_unfollowed_redirect_of_a_later_page_raises(
         next(items)
 
 
+def test_class_api_is_the_registered_api_inside_a_hook(
+    requests_mock: Any,
+) -> None:
+    """``cls.api`` in a hook is the registered API, not the query's."""
+    tenant = API("https://tenant.example.com/v1/")
+    seen: list[tuple[API, Client]] = []
+
+    @json_object
+    class Probe(PagedBase):
+        class_url = "/probes/"
+
+        id: int
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            seen.append((cls.api, api))
+            return payload
+
+    requests_mock.get("https://tenant.example.com/v1/probes/", json=[])
+
+    list(Probe.filter(api=tenant))
+
+    assert seen == [(Probe.api, tenant)]
+    assert Probe.api is not tenant
+
+
+def test_class_api_is_the_registered_api_in_a_lazy_hook(
+    requests_mock: Any,
+) -> None:
+    """A hook's generator sees the registered API as ``cls.api`` too."""
+    tenant = API("https://tenant.example.com/v1/")
+    seen: list[tuple[API, Client]] = []
+
+    @json_object
+    class Probe(PagedBase):
+        class_url = "/probes/"
+
+        id: int
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            for item in payload:
+                seen.append((cls.api, api))
+                yield item
+
+    requests_mock.get(
+        "https://tenant.example.com/v1/probes/", json=[{"id": 1}]
+    )
+
+    list(Probe.filter(api=tenant))
+
+    assert seen == [(Probe.api, tenant)]
+    assert Probe.api is not tenant
+
+
 def test_class_api_is_the_registered_api_in_the_page_hook(
     requests_mock: Any,
 ) -> None:
@@ -1787,6 +1894,23 @@ def _page(api: API, requests_mock: Any, url: str, **body: Any) -> Page[Any]:
     return next_links_page(api, api.get(url))
 
 
+def test_page_repr_leaves_out_the_url_credentials(
+    requests_mock: Any,
+) -> None:
+    """A page's ``repr()`` does not quote the user and password of its URL."""
+    api = API("https://user:dummy-pass@example.com/v1/")
+    requests_mock.get(
+        "https://user:dummy-pass@example.com/v1/items/",
+        json={"results": [{"id": 1}], "next": None},
+    )
+
+    page = next_links_page(api, api.get("/items/"))
+
+    assert page.url is not None
+    assert "dummy-pass" in page.url
+    assert repr(page) == "<Page url='https://example.com/v1/items/' items=1>"
+
+
 def test_page_larger_than_max_items_is_refused(requests_mock: Any) -> None:
     """A single page with more items than ``max_items`` raises."""
     api = API("https://example.com/v1/")
@@ -1836,6 +1960,34 @@ def _serve_two_pages(requests_mock: Any, path: str) -> None:
             "previous": base,
         },
     )
+
+
+def test_get_page_refuses_a_hand_built_page_over_max_items(
+    requests_mock: Any,
+) -> None:
+    """The size check holds for a page that a ``collection_page()`` builds."""
+    api = API("https://api.test/")
+    api.max_items = 2
+    requests_mock.get(
+        "https://api.test/users/", json=[{"id": n} for n in range(5)]
+    )
+
+    @json_object
+    class User(JSONObject):
+        class_url = "/users/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            return Page(api.json(resp), url=resp.url)
+
+    User.register_api(api)
+
+    with pytest.raises(LimitExceeded, match="more than 2 items"):
+        User.get_page()
 
 
 def test_get_page_fetches_a_page_url(requests_mock: Any) -> None:
@@ -2220,6 +2372,61 @@ def test_page_link_that_a_redirect_reached_and_failed_is_named_by_the_link(
     assert str(raised.value) == (
         "500 Server Error: None for GET page 2 of https://api.test"
     )
+
+
+def test_page_repr_after_a_redirect_shows_the_url_that_was_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A page that a redirect reached shows the URL that was asked for."""
+    api = API("https://api.test/")
+    api.redirect_origins = ["https://files.test"]
+    requests_mock.get(
+        "https://api.test/items/",
+        status_code=302,
+        headers={"Location": "https://files.test/o?sig=SECRETSIG"},
+    )
+    requests_mock.get(
+        "https://files.test/o",
+        json={"results": [1], "next": "https://files.test/o?cursor=2"},
+    )
+
+    page = next_links_page(api, api.get("items/"), allow_other_origins=True)
+
+    assert page.url == "https://files.test/o?sig=SECRETSIG"
+    assert repr(page) == "<Page url='https://api.test/items/' items=1>"
+
+
+def test_model_page_built_by_a_hook_after_a_redirect_shows_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A page that a model's hook builds from a redirected response is quoted.
+
+    The hook builds a new page, so the page keeps what it reads from the
+    response that it was built from.
+    """
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/built/",
+        status_code=302,
+        headers={"Location": "/b2/?sig=SECRETSIG"},
+    )
+    requests_mock.get("https://api.test/b2/", json=[{"id": 1}])
+
+    @json_object
+    class Built(JSONObject):
+        class_url = "/built/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            return Page(api.json(resp), url=resp.url)
+
+    page = Built.get_page(api=api)
+
+    assert repr(page) == "<Page url='https://api.test/built/' items=1>"
 
 
 class _ForwardingAPI(API):
