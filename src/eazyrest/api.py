@@ -20,7 +20,15 @@ import requests.cookies
 from requests.structures import CaseInsensitiveDict
 
 from ._errors import RedirectError, _api_error, _is_failure
-from ._urls import _check_uri_type, _uri_text
+from ._urls import (
+    Source,
+    _check_uri_type,
+    _is_absolute,
+    _read_url,
+    _shown,
+    _unreadable_error,
+    _uri_text,
+)
 from .write_mode import WriteMode, validate_write_mode
 
 __all__ = ["API"]
@@ -311,6 +319,20 @@ def _merge_request_options(
     return merged
 
 
+def _record_asked_request(resp: requests.Response, name: str) -> None:
+    """Record the original request on a response and its history.
+
+    Messages then name its method and URL even after a redirect or hook has
+    changed the response's request.
+
+    Args:
+        resp: The response that a request returned.
+        name: Display name of the request, with its method and URL.
+    """
+    for hop in (*resp.history, resp):
+        hop._asked_name = name  # type: ignore[attr-defined]
+
+
 # The methods whose requests follow redirects. A redirect answers any other
 # method without the effect that the request asked for, or with an effect that
 # the server performed elsewhere, so a write never follows one.
@@ -552,12 +574,12 @@ class API:
 
         Raises:
             TypeError: If the URI is neither text nor bytes.
-            requests.exceptions.InvalidURL: If a byte URI is not UTF-8.
+            requests.RequestException: If a byte URI is not UTF-8 or its
+                authority cannot be parsed.
         """
         _check_uri_type(uri, "uri")
         text = _uri_text(uri)
-        parts = urlparse(text)
-        if parts.scheme or parts.netloc:
+        if _is_absolute(text):
             return text
 
         return f"{self.base_url.rstrip('/')}/{text.lstrip('/')}"
@@ -604,6 +626,11 @@ class API:
         Raises:
             requests.HTTPError: If ``raise_for_response()`` raises it for the
                 response.
+            requests.RequestException: A ``MissingSchema``, ``InvalidSchema``,
+                or ``InvalidURL`` if requests cannot prepare the URL or has no
+                adapter for it, so that nothing was sent. Its message quotes
+                none of the URL, and it has no ``__cause__`` or
+                ``__context__``.
             TypeError: If ``headers`` or ``hooks`` in ``kwargs`` is no mapping.
                 The request is not sent.
         """
@@ -623,6 +650,13 @@ class API:
         if headers and isinstance(self.session.headers, Mapping):
             _remove_session_header_aliases(headers, self.session.headers)
         url = self.resolve_url(uri)
+        # Prepare the URL as requests will, before anything is sent, so that an
+        # error that requests raises for it, which can quote it, is not the
+        # request's. An error from the request itself keeps its own type.
+        reading = _read_url(url, self.session)
+        if reading is None or not reading.sendable:
+            raise _unreadable_error(url, self.session)
+        name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         hooks = kwargs.get("hooks")
         if hooks is not None:
             callbacks = _response_hooks(hooks.get("response"))
@@ -636,6 +670,7 @@ class API:
             _drop_response_hooks(err.response, err.request)
             raise
         _drop_response_hooks(resp)
+        _record_asked_request(resp, name)
         if write and 300 <= resp.status_code < 400:
             resp.close()
             raise RedirectError(

@@ -7,12 +7,21 @@ import pickle
 from collections.abc import Callable
 from typing import Any, cast
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 import requests
 import urllib3
 
-from eazyrest import API, JSONObject, RedirectError
+from eazyrest import (
+    API,
+    APIError,
+    JSONObject,
+    RedirectError,
+    ResponseShapeError,
+)
+from eazyrest._errors import _response_json
+from eazyrest._urls import _read_url
 from eazyrest.api import _ScopedAPI
 
 
@@ -282,6 +291,40 @@ def test_api_mounts_adapter_with_retries() -> None:
         api.session.get_adapter("https://example.com/users/"),
     )
     assert adapter.max_retries.total == 3
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [(403, APIError), (200, ResponseShapeError)],
+)
+def test_errors_name_the_original_request_after_response_substitution(
+    requests_mock: Any, status: int, error: type[Exception]
+) -> None:
+    """Each error names the same method and URL that the original call used."""
+    api = API("https://example.com/")
+    items = "https://example.com/items"
+    metadata = "https://example.com/metadata"
+    requests_mock.get(items)
+    requests_mock.head(
+        metadata,
+        status_code=status,
+        headers={"Location": "https://else.test/"},
+    )
+
+    def substitute(
+        response: requests.Response, **kwargs: Any
+    ) -> requests.Response:
+        return api.session.head(metadata, allow_redirects=False)
+
+    with pytest.raises(error, match=r"GET https://example\.com/items"):
+        _response_json(api.get(items, hooks={"response": [substitute]}))
+
+    assert [
+        (req.method, req.url) for req in requests_mock.request_history
+    ] == [
+        ("GET", items),
+        ("HEAD", metadata),
+    ]
 
 
 def test_api_cookie_setter_replaces_cookies(requests_mock: Any) -> None:
@@ -584,3 +627,150 @@ def test_requests_accept_json(requests_mock: Any) -> None:
         request.headers["Accept"] for request in requests_mock.request_history
     ]
     assert accepts == ["application/json", "application/json", "text/csv"]
+
+
+@pytest.mark.parametrize(
+    ("url", "prepared", "origin"),
+    [
+        ("https://h.test/p", "https://h.test/p", ("https", "h.test", 443)),
+        (
+            "HTTP://H.test:8080",
+            "http://h.test:8080/",
+            ("http", "h.test", 8080),
+        ),
+        (
+            "https://alice:hunter2@h.test/p?q=1",
+            "https://alice:hunter2@h.test/p?q=1",
+            ("https", "h.test", 443),
+        ),
+        (
+            "https://h.test/a b\\c",
+            "https://h.test/a%20b%5Cc",
+            ("https", "h.test", 443),
+        ),
+        (
+            "https://a.test\\@b.test/",
+            "https://a.test/%5C@b.test/",
+            ("https", "a.test", 443),
+        ),
+    ],
+)
+def test_server_url_is_read_as_requests_prepares_it(
+    url: str, prepared: str, origin: tuple[str, str, int]
+) -> None:
+    """The scheme, host, and port come from the URL that requests sends.
+
+    Args:
+        url: URL that the server supplied.
+        prepared: The URL after requests prepares it.
+        origin: Scheme, host, and port of the prepared URL.
+    """
+    result = _read_url(url, requests.Session())
+
+    assert result is not None
+    assert result.url == prepared
+    assert result.origin == origin
+    assert result.is_http
+    assert result.sendable
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://alice:hunter2@h.test/p2",
+        "mailto:alice:hunter2@h.test",
+        "FTP:///alice:hunter2@h",
+        "ftp://alice:hunter2#@h.test/",
+        "alice:hunter2@h.test",
+        "x:",
+    ],
+)
+def test_server_url_with_another_scheme_has_no_host(url: str) -> None:
+    """A URL that is not HTTP or HTTPS names no host or port.
+
+    Args:
+        url: URL that the server supplied.
+    """
+    result = _read_url(url, requests.Session())
+
+    assert result is not None
+    assert result.scheme == urlsplit(url).scheme.lower()
+    assert result.origin is None
+    assert not result.is_http
+    assert not result.sendable
+
+
+def test_server_url_is_sendable_when_the_session_has_an_adapter() -> None:
+    """A URL of another scheme is sendable if an adapter is mounted for it."""
+    session = requests.Session()
+    session.mount("ftp://", requests.adapters.HTTPAdapter())
+
+    result = _read_url("ftp://h.test/x", session)
+
+    assert result is not None
+    assert not result.is_http
+    assert result.sendable
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # Requests leaves a URL that does not begin with http unprepared, so it
+        # has no adapter, but urlsplit() ignores the control character and
+        # reads an HTTP URL.
+        "\x01http://alice:hunter2#@h.test/",
+        "\x01http://alice:hunter2\\@h.test/",
+        "\x08http://alice:hunter2@h.test/",
+        "https://h.test:hunter2/",
+        "https://alice:hunter2#@h.test:hunter2/",
+        "https://alice:hunter2\u2215@api.test/p2",
+        "https://[bad/",
+        "http://alice:hunter2@/x",
+        "ftp://[bad/",
+        ":alice:hunter2@h.test",
+    ],
+)
+def test_server_url_that_requests_cannot_prepare_is_refused(url: str) -> None:
+    """A URL that requests cannot prepare or send has no reading.
+
+    Args:
+        url: URL that the server supplied.
+    """
+    assert _read_url(url, requests.Session()) is None
+
+
+def test_server_url_needs_an_adapter_for_an_http_url() -> None:
+    """A session with no adapter for HTTP cannot send an HTTP URL."""
+    session = requests.Session()
+    session.adapters.clear()
+
+    assert _read_url("https://h.test/", session) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:SECRET@h.test:99999/x",
+        "ftp://user:SECRET@h.test/x",
+        "user:SECRET@h.test/x",
+    ],
+)
+def test_request_to_a_url_that_requests_cannot_send_is_refused_before_it_goes(
+    requests_mock: Any, url: str
+) -> None:
+    """The error keeps requests' class, and quotes none of the URL."""
+    api = API("https://h.test/")
+
+    with pytest.raises(
+        (
+            requests.exceptions.InvalidURL,
+            requests.exceptions.InvalidSchema,
+            requests.exceptions.MissingSchema,
+        )
+    ) as raised:
+        api.get(url)
+
+    assert "SECRET" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert requests_mock.call_count == 0

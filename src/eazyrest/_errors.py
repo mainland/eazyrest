@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import re
 import string
-from typing import Any
+from typing import Any, cast
 
 import requests
+
+from ._urls import Source, _read_url, _shown
 
 
 class EazyrestError(Exception):
@@ -78,10 +80,11 @@ class APIError(EazyrestError, requests.HTTPError):
     place of requests' ``HTTPError``, which it also is. The ``response``
     attribute holds the response.
 
-    The message names the method and status. For a JSON object body, it lists
-    the first ten member names in sorted order, excluding ``detail``, and
-    reports the number of any remaining names. Each name is cut to 40
-    characters. The complete parsed body is in ``data``.
+    The message names the method, the URL's origin and path with ``?...`` in
+    place of a query, and the status. For a JSON object body, it lists the
+    first ten member names in sorted order, excluding ``detail``, and reports
+    the number of any remaining names. Each name is cut to 40 characters. The
+    complete parsed body is in ``data``.
     """
 
     response: requests.Response
@@ -171,7 +174,7 @@ def _response_json(resp: requests.Response) -> object:
     except ValueError:
         pass
     raise ResponseShapeError(
-        f"The response to {_response_method(resp)}, with status "
+        f"The response to {_response_name(resp)}, with status "
         f"{resp.status_code}, does not hold JSON",
         response=resp,
     )
@@ -299,10 +302,14 @@ def _is_failure(status_code: int) -> bool:
     return 400 <= status_code < 600
 
 
-def _response_method(resp: requests.Response) -> str:
-    """Return the request method when the response identifies it."""
+def _response_name(resp: requests.Response) -> str:
+    """Name a response by its method and the URL its source permits."""
+    name = cast("str | None", getattr(resp, "_asked_name", None))
+    if name is not None:
+        return name
     method: object = getattr(resp.request, "method", None)
-    return method if isinstance(method, str) else "HTTP request"
+    verb = method if isinstance(method, str) else "HTTP request"
+    return f"{verb} {_shown(_read_url(resp.url), Source.SERVER, quoted=False)}"
 
 
 def _printable(text: object) -> str:
@@ -351,7 +358,7 @@ def _api_error(resp: requests.Response) -> APIError:
         reason = reason[:_SHOWN_LENGTH] + "..."
     message = (
         f"{resp.status_code} {kind} Error: {_printable(reason)} for "
-        f"{_response_method(resp)}"
+        f"{_response_name(resp)}"
     )
     if isinstance(data, dict):
         # A server chooses the names, so bound them, and quote them, so that
