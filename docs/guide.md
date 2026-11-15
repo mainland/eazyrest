@@ -588,6 +588,10 @@ text or a Content-Type longer than 4 KiB raises `ResponseShapeError` on a model
 read or write. If the HTTP status indicates failure, the same decoding refusal
 leaves `APIError.data` as `None`.
 
+When a response hook replaces the response, errors name the method and URL of
+the initiating request. The exception still holds the response that failed,
+including its status and body.
+
 For exception types of your own, override `API.raise_for_response()`, and raise
 subclasses of `APIError`, and of `NotFound` for a 404, so that
 `except APIError` and `except DoesNotExist` still catch them. Calling

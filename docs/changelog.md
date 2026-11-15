@@ -16,6 +16,8 @@ the hook. `cls.api` continues to return the registered API.
   malformed JSON raise `ResponseShapeError`. A detail load or write also raises
   it for an empty list or a list of several objects. Inspect the refused
   response through the exception's `response` attribute.
+- A response supplied by a hook retains the name of the initiating request for
+  HTTP errors and JSON decoding errors.
 - HTTP and JSON decoding errors show the origin and path of a caller URL, with
   a marker for a query. A URL supplied by a server shows only its origin.
 - A request to a URL without a matching session adapter raises

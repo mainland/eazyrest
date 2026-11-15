@@ -581,6 +581,7 @@ class API:
         reading = _read_url(url, self.session)
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
+        name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         hooks = options.get("hooks")
         if hooks is not None:
             callbacks = _response_hooks(hooks.get("response"))
@@ -594,14 +595,8 @@ class API:
             _drop_response_hooks(err.response, err.request)
             raise
         _drop_response_hooks(resp)
-        # A returned response can come from a redirect or a replacement hook.
-        # Only show the supplied path when that is the path in the response.
-        returned = _read_url(resp.url)
-        if _shown(returned, Source.CONFIG) == _shown(reading, Source.CONFIG):
-            displayed = _shown(reading, Source.CALLER, quoted=False)
-        else:
-            displayed = _shown(returned, Source.SERVER, quoted=False)
-        resp._asked_url = displayed  # type: ignore[attr-defined]
+        for hop in (*resp.history, resp):
+            hop._asked_name = name  # type: ignore[attr-defined]
         if write and 300 <= resp.status_code < 400:
             resp.close()
             raise RedirectError(
