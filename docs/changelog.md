@@ -286,10 +286,11 @@ the hook. `cls.api` continues to return the registered API.
   `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`, `Mapping`, or
   `Sequence`, their aliases in `typing`, and any class that no entry of
   `conversions` converts, a subclass of `str` or `int` among them, at the field
-  and inside a collection, a mapping, or a `TypedDict`. Annotate the field
-  `Any` to keep its JSON, give a bare collection its items, as `set[Any]` or
-  `Mapping[str, Any]`, or register a `Conversion` for the class. A subclass's
-  `conversions` decide for the fields that it inherits.
+  and inside a collection, a mapping, or a `TypedDict`. A `NewType` of `str` or
+  `int` serves for a key. Annotate the field `Any` to keep its JSON, give a
+  bare collection its items, as `set[Any]` or `Mapping[str, Any]`, or register
+  a `Conversion` for the class. A subclass's `conversions` decide for the
+  fields that it inherits.
 - eazyrest has no Pydantic integration. The `pydantic` extra and the
   `eazyrest.pydantic` module, with its types `Datetime`, `Date`, `Time`,
   `Duration`, `UUID`, and `Decimal`, are gone, and a field converts by its

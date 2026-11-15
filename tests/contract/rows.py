@@ -39,6 +39,7 @@ import requests_mock
 import eazyrest
 from eazyrest import (
     API,
+    Conversion,
     FieldConversionError,
     JSONObject,
     ResponseShapeError,
@@ -885,9 +886,14 @@ def the_write_schema_requires_nothing(world: World) -> None:
 
 KEY = "declaring-a-key"
 
+UID = NewType("UID", int)
+
 
 class Colour(enum.Enum):
     RED = "red"
+
+
+Wrapped = NewType("Wrapped", int)
 
 
 def refused_key(world: World, annotation: Any, **extra: Any) -> None:
@@ -925,8 +931,24 @@ def optional_keys_admitted(world: World) -> None:
 
 
 @row(KEY)
+def newtype_without_conversion_admitted(world: World) -> None:
+    declare_key(UID)
+
+
+@row(KEY)
 def annotated_key_admitted(world: World) -> None:
     declare_key(Annotated[int, "doc"])
+
+
+@row(KEY)
+def converted_newtype_refused(world: World) -> None:
+    conversions = {
+        Wrapped: Conversion(
+            decode=lambda value, _: Wrapped(value),
+            encode=lambda value, _: int(value),
+        )
+    }
+    refused_key(world, Wrapped, conversions=conversions)
 
 
 @row(KEY)
