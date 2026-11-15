@@ -7,6 +7,7 @@ import pathlib
 import re
 import traceback
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 import requests
@@ -168,31 +169,6 @@ def test_next_page_is_requested_only_when_reached(requests_mock: Any) -> None:
     assert requests_mock.call_count == 1
 
 
-def test_next_page_is_not_requested_through_get(requests_mock: Any) -> None:
-    """A subclass's ``get()`` does not see the request for a next page."""
-    calls: list[str] = []
-
-    class Recording(API):
-        def get(self, uri: str, *args: Any, **kwargs: Any) -> Any:
-            calls.append(uri)
-            return super().get(uri, *args, **kwargs)
-
-    api = Recording("https://example.com/v1/")
-    requests_mock.get(
-        "https://example.com/v1/items/?page=2",
-        json={"next": None, "results": [{"id": 2}]},
-    )
-    first_page = {
-        "next": "https://example.com/v1/items/?page=2",
-        "results": [{"id": 1}],
-    }
-
-    items = list(follow_next_links(api, first_page))
-
-    assert items == [{"id": 1}, {"id": 2}]
-    assert calls == []
-
-
 @pytest.mark.parametrize("allow_other_origins", [False, True])
 def test_unparsable_next_link_raises_pagination_error(
     requests_mock: Any, allow_other_origins: bool
@@ -291,6 +267,20 @@ def test_next_link_without_a_host_is_refused_without_quoting_it(
 
 
 READ_LINKS = ["next links"]
+
+
+def _request_for(how: str) -> str:
+    """Return how a message names the page that a way of reading requests.
+
+    Args:
+        how: How the link is read, as an item of ``READ_LINKS``.
+
+    Returns:
+        The page by its position, or as the next or previous page.
+    """
+    if how in {"next links", "link headers"}:
+        return "page 2"
+    return "the previous page" if "previous" in how else "the next page"
 
 
 def _read_link(how: str, link: str, allow_other_origins: bool) -> object:
@@ -681,6 +671,66 @@ def test_session_parameters_are_not_repeated_on_links(
         {"api_key": ["k"], "page": ["2"]},
         {"api_key": ["k"], "page": ["3"]},
     ]
+
+
+class _EncodedQueryName(str):
+    """A text name whose UTF-8 encoding sends different bytes."""
+
+    def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+        """Choose a byte name when Requests encodes this text."""
+        return b"wire name"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["next_links", "link_headers", "all", "filter", "next", "previous", "url"],
+)
+def test_page_query_suppresses_session_names_by_their_bytes(
+    requests_mock: Any, entry: str
+) -> None:
+    """Follow a page that already supplies both text and byte names."""
+    api = API("https://example.com/v1/")
+    params: dict[str | bytes | int | float, str] = {
+        b"a&b": "session",
+        b"a%26b": "distinct",
+        b"\xff": "session",
+        b"\xfe": "distinct",
+        "c+d": "session",
+        _EncodedQueryName("raw name"): "session",
+        2: "session",
+        "other": "kept",
+    }
+    api.session.params = params
+    endpoint = "https://example.com/v1/items/"
+    page_query = "page=2&a%26b=link&%FF=link&c%2Bd=link&wire+name=link&2=link"
+    url = f"{endpoint}?{page_query}"
+    second = {"results": [{"id": 2}]}
+    first = {"results": [{"id": 1}], "next": url, "previous": url}
+    requests_mock.get(endpoint, json=first)
+    requests_mock.get(url, json=second)
+    if entry == "next_links":
+        list(follow_next_links(api, first))
+    elif entry == "link_headers":
+        requests_mock.get(
+            endpoint,
+            json=first["results"],
+            headers={"Link": f'<{url}>; rel="next"'},
+        )
+        requests_mock.get(url, json=second["results"])
+        list(follow_link_headers(api, api.get(endpoint)))
+    elif entry == "all":
+        list(Item.all(api=api))
+    elif entry == "filter":
+        list(Item.filter(api=api))
+    elif entry == "url":
+        Item.get_page(api=api, url=url)
+    else:
+        page = Item.get_page(api=api)
+        following = page.next_page if entry == "next" else page.previous_page
+        assert following() is not None
+
+    query = urlsplit(requests_mock.request_history[-1].url).query
+    assert query == f"{page_query}&a%2526b=distinct&%FE=distinct&other=kept"
 
 
 def test_path_next_link_resolves_against_origin(requests_mock: Any) -> None:
@@ -1563,6 +1613,15 @@ def test_object_built_by_a_scoped_hook_keeps_the_view(
     assert get.last_request.headers["X-Trace"] == "t"
 
 
+@json_object
+class Scoped(PagedBase):
+    """Model for objects that are built with a request-scoped view."""
+
+    class_url = "/scoped/"
+
+    id: int
+
+
 @pytest.mark.parametrize("link", [5, ["/v1/items/?page=2"], {"href": "x"}])
 def test_next_link_that_is_not_a_string_is_a_shape_error(link: Any) -> None:
     """A next link that is not a URL fails as a misshapen page.
@@ -2226,6 +2285,69 @@ def test_pagination_module_reads_no_session_attribute() -> None:
     assert reads == []
 
 
+class _CountingAPI(API):
+    """API that counts the requests that reach its ``get()``."""
+
+    gets = 0
+    """Requests so far, kept on the instance by ``get()``."""
+
+    def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Count the request and forward it.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments for the request.
+            **kwargs: Keyword arguments for the request.
+
+        Returns:
+            The response.
+        """
+        self.gets += 1
+        return super().get(uri, *args, **kwargs)
+
+
+def test_override_of_get_is_not_called_for_a_page_request(
+    requests_mock: Any,
+) -> None:
+    """Pagination sends a page request without ``get()``."""
+    api = _CountingAPI("https://api.test/")
+    requests_mock.get("https://api.test/two", json={"results": [2]})
+
+    items = list(
+        follow_next_links(api, {"next": "/two", "results": [1]}, url="/one")
+    )
+
+    assert items == [1, 2]
+    assert api.gets == 0
+
+
+def test_override_of_get_sees_a_query_request_but_no_page_request(
+    requests_mock: Any,
+) -> None:
+    """A model's first request goes through ``get()``, a next page does not."""
+
+    @json_object
+    class Probe(PagedBase):
+        class_url = "/probes/"
+
+        id: int
+
+    api = _CountingAPI("https://api.test/")
+    requests_mock.get(
+        "https://api.test/probes/",
+        json={"results": [{"id": 1}], "next": "/probes/?page=2"},
+    )
+    requests_mock.get(
+        "https://api.test/probes/?page=2",
+        json={"results": [{"id": 2}], "next": None},
+    )
+
+    items = list(Probe.filter(api=api))
+
+    assert [item.id for item in items] == [1, 2]
+    assert api.gets == 1
+
+
 @pytest.mark.parametrize("rewrite", ["?x=1", "/", "extra/"])
 def test_page_redirect_limit_holds_for_each_redirect_whatever_get_does(
     requests_mock: Any, rewrite: str
@@ -2315,3 +2437,39 @@ def test_session_response_hook_sees_a_page_through_a_direct_session_override(
 
     assert items == [1, 2]
     assert statuses == [200]
+
+
+def test_scoped_view_request_options_reach_a_page_request(
+    requests_mock: Any,
+) -> None:
+    """A page request carries the options of the query's view."""
+
+    class Dropping(API):
+        """API whose ``get()`` forwards no option."""
+
+        def get(
+            self, uri: str, *args: Any, **kwargs: Any
+        ) -> requests.Response:
+            """Send the request without the options it was given.
+
+            Args:
+                uri: Relative or absolute request URI.
+                *args: Positional arguments for the request.
+                **kwargs: Keyword arguments for the request.
+
+            Returns:
+                The response.
+            """
+            return super().get(uri)
+
+    api = Dropping("https://api.test/")
+    requests_mock.get(
+        "https://api.test/two", json={"next": None, "results": [2]}
+    )
+    view = api._scoped({"headers": {"Accept-Language": "en"}, "timeout": 7})
+
+    items = list(follow_next_links(view, {"next": "/two", "results": [1]}))
+
+    assert items == [1, 2]
+    assert requests_mock.last_request.headers["Accept-Language"] == "en"
+    assert requests_mock.last_request.timeout == 7
