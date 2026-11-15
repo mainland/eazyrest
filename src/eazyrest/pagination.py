@@ -253,7 +253,12 @@ def _page_results(page: Any, results_key: str) -> list[Any] | None:
     return results
 
 
-def _check_page_origin(api: Client, url: str, page: str) -> None:
+def _check_page_origin(
+    api: Client,
+    url: str,
+    from_server: bool = False,
+    page: str | None = None,
+) -> None:
     """Reject a page URL whose origin is not the API's base URL's.
 
     The check is the one that the request makes before it sends, so a link that
@@ -262,21 +267,29 @@ def _check_page_origin(api: Client, url: str, page: str) -> None:
     Args:
         api: Client that would request the page.
         url: Absolute URL of the page.
-        page: Which page the link names, as ``"page 3"``.
+        from_server: Whether a response supplied ``url``, as a next-page link.
+        page: Which page the link names, as ``"page 3"``, or ``None``.
 
     Raises:
         PaginationError: If ``url`` has another origin, or requests cannot
             prepare it. The message of the second quotes none of it, and
             attaches no error, as for ``_resolve()``. The message of the first
-            names the request by the page's position and the link's origin.
+            names the request by the page's position and the link's origin if
+            ``from_server``, and otherwise quotes the URL as a caller's. The
+            page's link is on ``Page.next_url``.
     """
-    _as_api(api)._check_page_destination(
-        url, _base_origins(api.base_url), page
+    sender, _ = _as_sender(api)
+    sender._check_page_destination(
+        url, _base_origins(sender.base_url), from_server, page
     )
 
 
 def _request_page(
-    api: Client, url: str, allow_other_origins: bool, page: str
+    api: Client,
+    url: str,
+    allow_other_origins: bool,
+    from_server: bool = False,
+    page: str | None = None,
 ) -> requests.Response:
     """Request the page at ``url``, checking its origin and redirects.
 
@@ -287,11 +300,13 @@ def _request_page(
 
     Args:
         api: Client that sends the request.
-        url: Absolute URL of the page.
+        url: URL of the page, absolute or relative to the API's base URL.
         allow_other_origins: Whether the page and its redirects may have an
-            origin other than the API's base URL. A redirect must still lead to
-            an origin that the API allows.
-        page: Which page the link names, as ``"page 3"``.
+            origin other than the API's base URL. A redirect must still lead
+            to an origin that the API allows.
+        from_server: Whether a response supplied ``url``, as a next-page link,
+            so that a message quotes its origin alone.
+        page: Which page the link names, as ``"page 3"``, or ``None``.
 
     Returns:
         Response for the page.
@@ -308,7 +323,12 @@ def _request_page(
     sender, options = _as_sender(api)
     own = None if allow_other_origins else _base_origins(sender.base_url)
     resp = sender._send_page(
-        url, options, initial=own, redirects=own, page=page
+        url,
+        options,
+        from_server=from_server,
+        initial=own,
+        redirects=own,
+        page=page,
     )
     return _check_final_response(resp, "the page has no response to read")
 
@@ -381,10 +401,10 @@ class _ItemBound:
 
 
 class _Trail:
-    """The pages read from a first page."""
+    """The pages read in one direction from a first page."""
 
     def __init__(self, urls: frozenset[str], pages: int) -> None:
-        """Record the pages read.
+        """Record the pages read in one direction.
 
         Args:
             urls: URLs of the pages, as requested and after redirects.
@@ -408,15 +428,16 @@ def _follow_link(
     the page that holds the link allows other origins, then a page past the
     API's ``max_pages``. It then sends the request and records the URL that the
     link named and the URL that the response came from, which is the response's
-    own.
+    own and never a URL that a hook reported.
 
     Args:
         api: Client that requests the page.
-        trail: The pages read so far.
+        trail: The pages read so far in the direction of the traversal.
         url: Absolute URL of the page.
         allow_other_origins: Whether the page that holds the link allows it and
             the redirects of the request to have another origin.
-        page: Which page the link names, as ``"page 3"``, for a message.
+        page: Which page the link names, as ``"page 3"`` or ``"the next
+            page"``, for a message.
 
     Returns:
         The response for the page, and the trail with the page added.
@@ -427,25 +448,33 @@ def _follow_link(
         LimitExceeded: If the page would be one more than ``max_pages``.
     """
     if url in trail.urls:
-        subject = _page_url_subject(_as_api(api)._read_server_url(url), page)
+        subject = _page_url_subject(
+            _as_api(api)._read_server_url(url),
+            "Page URL",
+            Source.SERVER,
+            page,
+        )
         raise PaginationError(
             f"{subject} names a page that was already read, so following it "
             "would never end"
         )
     # A link that cannot be requested is refused before it counts as a page.
     if not allow_other_origins:
-        _check_page_origin(api, url, page)
+        _check_page_origin(api, url, from_server=True, page=page)
     limit = api.max_pages
     if limit is not None and trail.pages >= limit:
         raise LimitExceeded(
             "max_pages", f"The collection has more than {limit} pages"
         )
-    resp = _request_page(api, url, allow_other_origins, page)
+    resp = _request_page(
+        api, url, allow_other_origins, from_server=True, page=page
+    )
+    # After a redirect, a page's links are relative to its final URL.
     return resp, _Trail(trail.urls | {url, resp.url}, trail.pages + 1)
 
 
 class _PageReader:
-    """Request the next pages of one traversal."""
+    """Request the next pages of one traversal, in one direction."""
 
     def __init__(self, api: Client, first: frozenset[str]) -> None:
         """Prepare to read pages through ``api``.

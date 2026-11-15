@@ -555,6 +555,26 @@ def test_server_link_to_another_origin_is_quoted_by_its_origin_alone(
             assert secret not in text
 
 
+def test_caller_link_to_another_origin_is_quoted_with_a_marker_for_its_query(
+    requests_mock: Any,
+) -> None:
+    """A caller's page URL shows its path, and ?... for its query."""
+    link = "https://alice:hunter2@other.example/p?cursor=KEPT"
+
+    with pytest.raises(PaginationError) as raised:
+        Item.get_page(url=link)
+
+    message = str(raised.value)
+    assert message.startswith(
+        "Page URL 'https://other.example/p?...' has a different "
+        "origin from the API's base URL "
+    )
+    for text in _printed_by(raised.value):
+        assert "hunter2" not in text
+        assert "alice" not in text
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize(
     ("link", "quoted"),
     [
@@ -2427,6 +2447,30 @@ def test_model_page_built_by_a_hook_after_a_redirect_shows_the_url_asked_for(
     page = Built.get_page(api=api)
 
     assert repr(page) == "<Page url='https://api.test/built/' items=1>"
+
+
+def test_model_page_repr_shows_a_marker_for_the_query_the_caller_gave(
+    requests_mock: Any,
+) -> None:
+    """A model's page that no redirect reached shows ?... for its query."""
+    api = API("https://api.test/")
+    requests_mock.get("https://api.test/users/", json=[{"id": 1}])
+
+    @json_object
+    class User(JSONObject):
+        class_url = "/users/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            return Page(api.json(resp), url=resp.url)
+
+    page = User.get_page(api=api, url="/users/?q=KEPT")
+
+    assert repr(page) == "<Page url='https://api.test/users/?...' items=1>"
 
 
 class _ForwardingAPI(API):

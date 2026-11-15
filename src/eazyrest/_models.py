@@ -4437,9 +4437,7 @@ class JSONObject:
                 "the query has no collection to read",
             )
         else:
-            resp = _request_page(
-                client, url, allow_other_origins=False, page="a page"
-            )
+            resp = _request_page(client, url, allow_other_origins=False)
         return context, prefetch_fields, resp
 
     @classmethod

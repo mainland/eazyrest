@@ -235,20 +235,34 @@ def _resolve_page_url(client: Client, url: str) -> str:
     return resolved
 
 
-def _page_url_subject(prepared: _ServerURL | None, page: str) -> str:
-    """Name the request for a page that a link named, in a message.
+def _page_url_subject(
+    prepared: _ServerURL | None,
+    label: str,
+    source: Source,
+    page: str | None = None,
+) -> str:
+    """Name a page request in a message.
 
     Args:
         prepared: The URL as requests prepares it, or ``None`` if requests
             cannot.
-        page: Which page the link names, as ``"page 3"``.
+        label: What the message calls a page URL that the caller gave, such as
+            ``"Page URL"``.
+        source: Where the URL came from. A link that a response supplied is
+            ``Source.SERVER``, and the caller's URL for the first page is
+            ``Source.CALLER``.
+        page: Which page a link names, as ``"page 3"``, or ``None`` if the
+            position is not known.
 
     Returns:
-        The request for the page by its position, with the link's origin, as
-        ``The request for page 3 of 'https://example.com'``.
+        For a server's link, the request for the page by its position, with the
+        link's origin, as ``The request for page 3 of 'https://example.com'``.
+        Otherwise ``label`` with what ``_shown()`` shows of the URL.
     """
-    shown = _shown(prepared, Source.SERVER)
-    return f"The request for {page} of {shown}"
+    shown = _shown(prepared, source)
+    if source is Source.SERVER:
+        return f"The request for {page or 'a page'} of {shown}"
+    return f"{label} {shown}"
 
 
 def _drop_response_hooks(resp: Any, request: Any = None) -> None:
@@ -1644,30 +1658,35 @@ class API:
         url: str,
         options: Mapping[str, Any],
         *,
+        from_server: bool,
         initial: Collection[_Origin] | None,
         redirects: Collection[_Origin] | None,
-        page: str,
+        page: str | None = None,
     ) -> requests.Response:
-        """Send the request for a page that a response linked to.
+        """Send a page request with this client's defaults and policy.
 
         Pagination calls this instead of ``get()``, so an override of ``get()``
         does not see a page request. The request is sent through the session
         with the options that a scoped view adds, and the session's hooks, its
         authentication, and this client's limits apply to it as to any request.
 
-        This method prepares ``url`` as the session will send it, and checks
-        the destination and every redirect against the same origins.
+        This method resolves ``url``, prepares it as the session will send it,
+        and checks the destination and every redirect against the same origins.
 
         Args:
-            url: Absolute URL of the page.
+            url: Relative or absolute URL of the page.
             options: Request options to send, as ``requests.Session.get()``
                 takes them, which a query's scoped view holds.
+            from_server: Whether a response supplied ``url``, as a next-page
+                link, so that a message quotes its origin alone and names the
+                request by its position.
             initial: The origins that the page's URL may have, or ``None`` if
                 it may have any.
             redirects: The origins that a redirect of the request may reach, or
                 ``None`` to apply the rule of any other request: the request's
                 own origin and ``redirect_origins``.
-            page: Which page the link names, as ``"page 3"``.
+            page: Which page the link names, as ``"page 3"``, or ``None`` if
+                the position is not known.
 
         Returns:
             The page's response.
@@ -1681,21 +1700,26 @@ class API:
                 response is a redirect that was not followed.
             requests.RequestException: If the request fails, as for any
                 request.
-            TypeError: If ``redirect_origins`` is not a tuple, a list, or a
-                frozenset of strings. The request is not sent.
+            TypeError: If ``url`` is neither ``str`` nor ``bytes``, or
+                ``redirect_origins`` is not a tuple, a list, or a frozenset of
+                strings. The request is not sent.
             ValueError: If a string in ``redirect_origins`` is no absolute
                 ``http`` or ``https`` URL with a host. The request is not sent.
         """
+        url = self.resolve_url(url)
         # Prepare the link as requests will, before anything is sent, so that
         # an error that requests raises for the link, which can quote it, is
         # not the request's. An error from the request itself, or from a
         # session hook, keeps its own type.
-        prepared = self._check_page_destination(url, initial, page)
+        prepared = self._check_page_destination(
+            url, initial, from_server, page
+        )
         if prepared is None or not prepared.sendable:
             raise PaginationError(
                 "A page URL cannot be requested, so nothing was sent."
             )
-        subject = _page_url_subject(prepared, page)
+        source = Source.SERVER if from_server else Source.CALLER
+        subject = _page_url_subject(prepared, "Page request", source, page)
 
         def refusal() -> Exception:
             """Return the error for a redirect to another origin.
@@ -1721,7 +1745,7 @@ class API:
             (),
             kwargs,
             limit,
-            source=Source.SERVER,
+            source=source,
             page=page,
         )
 
@@ -1740,7 +1764,8 @@ class API:
         self,
         url: str,
         initial: Collection[_Origin] | None,
-        page: str,
+        from_server: bool,
+        page: str | None = None,
     ) -> _ServerURL | None:
         """Check the origin of a page's URL as a redirect's is checked.
 
@@ -1751,7 +1776,9 @@ class API:
             url: Absolute URL of the page.
             initial: The origins that the URL may have, or ``None`` if it may
                 have any.
-            page: Which page the link names, as ``"page 3"``.
+            from_server: Whether a response supplied ``url``, as a next-page
+                link.
+            page: Which page the link names, as ``"page 3"``, or ``None``.
 
         Returns:
             The reading of ``url``, or ``None`` if requests cannot prepare it
@@ -1761,8 +1788,9 @@ class API:
             PaginationError: If ``initial`` is not ``None`` and requests cannot
                 prepare ``url``, or its origin is not in ``initial``. The
                 message of the first quotes none of the link and attaches no
-                error. The message of the second names the page by its position
-                and the link's origin.
+                error, as for ``_resolve()``. The message of the second names
+                the page by its position and the link's origin if
+                ``from_server``, and otherwise quotes the URL as a caller's.
         """
         prepared = self._read_server_url(url)
         if initial is None:
@@ -1770,7 +1798,8 @@ class API:
         if prepared is None:
             raise PaginationError(_UNPARSABLE_PAGE_URL)
         if _leaves_allowed_origins((prepared,), initial):
-            subject = _page_url_subject(prepared, page)
+            source = Source.SERVER if from_server else Source.CALLER
+            subject = _page_url_subject(prepared, "Page URL", source, page)
             raise PaginationError(
                 f"{subject} has a different origin from the API's base URL "
                 f"{self._config_url(self.base_url)}. "
