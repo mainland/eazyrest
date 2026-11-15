@@ -256,6 +256,13 @@ the hook. `cls.api` continues to return the registered API.
   `Page.next_url` and `Page.previous_url` hold the whole link. A link that is
   not an HTTP or HTTPS URL is not quoted, since its text can read as a user and
   password.
+- `get_page(url=...)` raises `PaginationError` for every `url=` that it cannot
+  parse, before anything is sent, and its message quotes none of the URL.
+  `v1.0.0a5` raised `ValueError` for a bracketed host that is no address, as in
+  `http://[bad/`, and for a bracket after a backslash, as in `//\[`, and
+  requests' `InvalidURL` for a port out of range. `follow_next_links(url=...)`
+  raises `PaginationError` for a URL that it cannot resolve, where it raised
+  `ValueError`.
 - A redirect or a page link to port 0 of the request's host is refused as a
   redirect or a link to another origin, where `v1.0.0a5` took it for the
   scheme's default port, and the request then failed with a `ConnectionError`

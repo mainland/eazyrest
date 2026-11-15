@@ -203,17 +203,63 @@ def _attempt(
 def _read_url(
     text: str | bytes, session: requests.Session | None = None
 ) -> _ServerURL | None:
-    """Return the prepared URL, or ``None`` if requests cannot prepare it."""
+    """Read a URL as requests prepares it, or ``None`` if requests cannot.
+
+    This takes the steps that requests takes before it sends a request to the
+    URL: ``prepare_url()``, the Basic authentication that it takes from the
+    URL's user and password, and the session's choice of adapter. No rule says
+    which text of a URL is a host and which a password, so the only reading to
+    trust is requests'. A check of a URL's origin, and a name for a message,
+    must use the result and not the text.
+
+    The errors of requests, urllib3, and ``urllib.parse`` end here, so no
+    caller raises inside a handler and chains an error that quotes the URL.
+
+    Args:
+        text: The URL, as a string or as ``bytes``, which requests decodes as
+            UTF-8.
+        session: Session that would send a request to the URL, or ``None`` to
+            skip the check for an adapter.
+
+    Returns:
+        The prepared URL with its scheme, host, and port, or ``None`` if any
+        step fails, or if the scheme is HTTP or HTTPS and the session has no
+        adapter for the URL, as for a URL that begins with a control character,
+        which ``urlsplit()`` reads as HTTP and requests does not, or if the URL
+        has no scheme. A URL whose scheme is not HTTP or HTTPS has no host and
+        port in the result. Its ``sendable`` says whether the session has an
+        adapter for it.
+    """
     return _attempt(text, session)[0]
 
 
 def _unreadable_error(
     text: str | bytes, session: requests.Session | None = None
 ) -> requests.RequestException:
-    """Describe a refused URL without including it or the parser's error."""
+    """Return the error that requests raises for a URL it cannot send.
+
+    The class is the one that requests raises, ``MissingSchema``,
+    ``InvalidSchema``, or ``InvalidURL``, so code that catches it keeps
+    working. The message is built here and quotes none of the URL, and the
+    error has no cause or context, so its chain quotes none either. The caller
+    raises the result outside any handler.
+
+    Args:
+        text: The URL.
+        session: Session that would send a request to it, or ``None``.
+
+    Returns:
+        The error to raise. It is ``InvalidSchema`` for a URL that is readable
+        but has no adapter, and ``InvalidURL`` for any other URL that requests
+        reads but a parser of ``urllib.parse`` does not.
+    """
     reading, failure = _attempt(text, session)
-    if reading is not None and not reading.sendable:
-        failure = requests.exceptions.InvalidSchema
+    if failure is None:
+        failure = (
+            requests.exceptions.InvalidSchema
+            if reading is not None and not reading.sendable
+            else requests.exceptions.InvalidURL
+        )
     named = _shown(None, Source.CALLER)
     if failure is requests.exceptions.MissingSchema:
         return failure(f"Invalid URL {named}: no scheme was supplied")
@@ -222,9 +268,7 @@ def _unreadable_error(
             f"Invalid URL {named}: no connection adapter was found for its "
             "scheme"
         )
-    return requests.exceptions.InvalidURL(
-        f"Invalid URL {named}: requests cannot parse it"
-    )
+    return failure(f"Invalid URL {named}: requests cannot parse it")
 
 
 def _shown(
@@ -403,7 +447,7 @@ def _uri_text(uri: str | bytes) -> str:
         return uri.decode("utf-8")
     except UnicodeDecodeError:
         pass
-    raise requests.exceptions.InvalidURL("The URL is not valid UTF-8")
+    raise _unreadable_error(uri)
 
 
 def _is_absolute(uri: str | bytes) -> bool:

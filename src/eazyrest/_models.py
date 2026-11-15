@@ -82,6 +82,7 @@ from .api import (
     _check_mergeable_options,
     _merge_request_options,
     _registered_api,
+    _resolve_page_url,
     _reusable_response_hooks,
     _takes_kwargs,
 )
@@ -4425,7 +4426,7 @@ class JSONObject:
         # given, so that a class that cannot name its collection sends nothing.
         collection = _class_url_of(cls)
         if url is not None:
-            url = client.resolve_url(url)
+            url = _resolve_page_url(client, url)
         # A refused lookup leaves a single-pass hook unread so a corrected
         # query can use the same options.
         context = context.with_options(options)

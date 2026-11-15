@@ -1045,6 +1045,14 @@ todos = Todo.filter(
 unfollowed final 3xx raises `RedirectError`, as for writes, and so does a
 collection request answered with one, such as a `304 Not Modified`.
 
+A request with explicit response callbacks runs them in place of the session's
+response hooks. An empty response-hook iterable leaves the session's hooks in
+effect. A response-hook iterator is read once for a query, `get_or_create()`,
+or a `write_options()` block. Each request covered by those options runs its
+hooks. Before reading the iterator, a query checks its collection URL and
+either validates its lookup parameters or resolves its page URL. The lookup in
+`get_or_create()` reads the iterator at the same point.
+
 ### Write responses
 
 After a successful write, the object's JSON holds the fields that were sent,
@@ -1220,14 +1228,6 @@ Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
-
-Supply response callbacks in `hooks={"response": callbacks}`. A request that
-supplies callbacks runs them in place of the session's response hooks. An empty
-iterable leaves the session hooks in effect. A query reads a response hook
-iterator once and uses its callbacks on each request, including the POST when
-`get_or_create()` creates an object. A lookup using the model's collection
-requires a string `class_url`. A missing or non-string declaration raises
-`UsageError` before the lookup reads the callbacks.
 
 Use the client as a context manager to ensure the session is closed:
 

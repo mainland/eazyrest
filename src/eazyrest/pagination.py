@@ -23,6 +23,7 @@ from .api import (
     _as_sender,
     _check_final_response,
     _page_url_subject,
+    _resolve_page_url,
 )
 
 __all__ = [
@@ -559,18 +560,19 @@ def follow_next_links(
 
     Raises:
         ResponseShapeError: If a page is not JSON, if a payload is neither a
-            list nor a mapping, if a page's ``results_key`` member is missing
-            or is not a list, or if its ``next_key`` member is not a string.
-        PaginationError: If a next-page URL cannot be parsed, if it names a
-            page already read, or if it or a redirect that the request follows
-            has an origin other than the API's base URL's and
+            list nor a mapping, or if a page's ``results_key`` member is
+            missing or is not a list.
+        PaginationError: If ``url`` or a next-page URL cannot be parsed, if it
+            names a page already read, or if it or a redirect that the request
+            follows has an origin other than the API's base URL's and
             ``allow_other_origins`` is ``False``. The message quotes none of a
             link that the server chose.
         RedirectError: If a redirect from a page request is refused, as for any
             request, or if the request does not follow redirects and a page
             request is redirected.
         LimitExceeded: If the collection has more pages than the API's
-            ``max_pages`` or more items than its ``max_items``.
+            ``max_pages`` or more items than its ``max_items``, or a page
+            exceeds another of its limits.
     """
     count = _count_of(payload, "count")
 
@@ -581,12 +583,11 @@ def follow_next_links(
             JSON items from every page, in order.
         """
         page = payload
-        page_url = api.resolve_url(url) if url is not None else api.base_url
+        page_url = api.base_url if url is None else _resolve_page_url(api, url)
         # Without url=, the first page's URL is unknown, and the base URL is
         # not a page.
         reader = _PageReader(
-            api,
-            frozenset() if url is None else frozenset({page_url}),
+            api, frozenset() if url is None else frozenset({page_url})
         )
 
         while True:

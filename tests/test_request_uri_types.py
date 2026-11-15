@@ -14,10 +14,27 @@ import pytest
 from requests.exceptions import InvalidURL
 from requests_mock import ANY
 
-from eazyrest import API
+from eazyrest import (
+    API,
+    JSONObject,
+    PaginationError,
+    json_object,
+)
 
 BASE = "https://uri-types.example/v1/"
 api = API(BASE)
+
+
+@json_object
+class Item(JSONObject):
+    """A model whose pages the tests read."""
+
+    class_url = "/items/"
+    id: int
+
+
+Item.register_api(api)
+
 Entry = Callable[[Any], Any]
 
 REQUEST_METHODS = ["get", "post", "put", "patch", "delete"]
@@ -102,3 +119,9 @@ def test_a_bytes_uri_that_is_not_utf8_raises_invalid_url(
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
     assert not requests_mock.called
+
+
+def test_a_bytes_url_that_is_not_utf8_raises_pagination_error() -> None:
+    """The URL cannot be parsed, as any other that is not."""
+    with pytest.raises(PaginationError, match="cannot be parsed"):
+        Item.get_page(url=b"?page=\xff")  # type: ignore[arg-type]
