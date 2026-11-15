@@ -487,7 +487,8 @@ def _redirect_destination(resp: requests.Response, target: str) -> str:
         Absolute URL of the redirected request.
 
     Raises:
-        ValueError: If the redirect target cannot be parsed or joined.
+        ValueError: If the target cannot be parsed or joined, as for
+            ``_join()``.
     """
     url = target
     if url.startswith("//"):

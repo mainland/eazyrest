@@ -1752,8 +1752,8 @@ class API:
         """Send a request, checking its redirects, and check the response.
 
         Args:
-            method: HTTP method of this request.
-            send: Session method that sends the request.
+            method: The request's method, as ``"GET"``, which an error names.
+            send: Session method that sends the request with that method.
             uri: Relative or absolute request URI.
             args: Positional arguments forwarded to ``send``.
             kwargs: Keyword arguments forwarded to ``send``. An option that is

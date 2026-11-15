@@ -418,31 +418,6 @@ def test_next_link_that_urljoin_cannot_parse_is_not_quoted_or_chained(
     assert requests_mock.call_count == 0
 
 
-def test_page_redirect_to_a_redirect_origin_is_refused(
-    requests_mock: Any,
-) -> None:
-    """A page request's redirect may reach the base URL's origin alone."""
-    api = API("https://example.com/v1/")
-    api.redirect_origins = ["https://cdn.test"]
-    requests_mock.get(
-        "https://example.com/v1/items/?page=2",
-        status_code=302,
-        headers={"Location": "https://cdn.test/items/?page=2"},
-    )
-    cdn = requests_mock.get(
-        "https://cdn.test/items/?page=2", json={"results": [{"id": 2}]}
-    )
-    first_page = {
-        "next": "https://example.com/v1/items/?page=2",
-        "results": [],
-    }
-
-    with pytest.raises(PaginationError, match="redirected to a different"):
-        list(follow_next_links(api, first_page))
-
-    assert not cdn.called
-
-
 @pytest.mark.parametrize("how", READ_LINKS)
 @pytest.mark.parametrize(
     "link",
@@ -613,6 +588,45 @@ def test_page_redirected_to_a_target_without_an_authority_quotes_none_of_it(
     assert "mailto" not in str(raised.value)
     assert "alice" not in str(raised.value)
     assert "hunter2" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "http://alice:hunter2#@h.test/",
+        "https://h.test:hunter2/",
+        "http://alice:hunter2#@h.test:abc/x",
+        "https://alice:hunter2\u2215@h.test/",
+    ],
+)
+def test_page_redirected_to_a_target_that_requests_cannot_prepare_quotes_none(
+    requests_mock: Any, location: str
+) -> None:
+    """The API's guard refuses such a target, and its message quotes none.
+
+    The page's own check leaves the target to the guard, whose error holds the
+    header on its response.
+
+    Args:
+        location: The redirect's ``Location`` header.
+    """
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": location},
+    )
+    first_page = {"next": "https://api.test/p", "results": []}
+
+    with pytest.raises(RedirectError, match="cannot") as raised:
+        list(follow_next_links(api, first_page))
+
+    for text in (str(raised.value), repr(raised.value)):
+        assert "alice" not in text
+        assert "hunter2" not in text
+        assert "h.test" not in text
+    assert raised.value.response is not None
+    assert raised.value.response.headers["Location"] == location
 
 
 def test_page_redirected_to_another_origin_quotes_no_part_of_it(
@@ -2123,6 +2137,34 @@ def test_refused_page_redirect_runs_session_hooks_once_per_response(
     assert calls == [302]
 
 
+def test_page_origin_limit_applies_to_every_redirect_hop(
+    requests_mock: Any,
+) -> None:
+    """A page's second redirect may not leave the API's origin either."""
+    api = API("https://api.test/")
+    api.redirect_origins = ["https://other.test"]
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://api.test/q"},
+    )
+    requests_mock.get(
+        "https://api.test/q",
+        status_code=302,
+        headers={"Location": "https://other.test/x"},
+    )
+    target = requests_mock.get("https://other.test/x", json={"results": []})
+
+    with pytest.raises(PaginationError, match="different origin"):
+        list(
+            follow_next_links(
+                api, {"next": "https://api.test/p", "results": []}
+            )
+        )
+
+    assert not target.called
+
+
 @pytest.mark.parametrize("scoped", [False, True])
 @pytest.mark.parametrize(
     "url",
@@ -2182,6 +2224,59 @@ def test_pagination_module_reads_no_session_attribute() -> None:
     ]
 
     assert reads == []
+
+
+@pytest.mark.parametrize("rewrite", ["?x=1", "/", "extra/"])
+def test_page_redirect_limit_holds_for_each_redirect_whatever_get_does(
+    requests_mock: Any, rewrite: str
+) -> None:
+    """A page redirect to another origin is refused, though the API allows it.
+
+    An override of ``get()`` that rewrites the URL of a request does not loosen
+    the limit, since pagination does not send the page through it.
+
+    Args:
+        requests_mock: Mock transport.
+        rewrite: Text that the override adds to the URL.
+    """
+
+    class Rewriting(API):
+        """API whose ``get()`` rewrites each request's URL."""
+
+        def get(
+            self, uri: str, *args: Any, **kwargs: Any
+        ) -> requests.Response:
+            """Forward the request with a changed URL.
+
+            Args:
+                uri: Relative or absolute request URI.
+                *args: Positional arguments for the request.
+                **kwargs: Keyword arguments for the request.
+
+            Returns:
+                The response.
+            """
+            return super().get(f"{uri}{rewrite}", *args, **kwargs)
+
+    api = Rewriting("https://api.test/")
+    api.redirect_origins = ["https://other.test"]
+    requests_mock.get("https://api.test/p", json={"results": [], "next": "/q"})
+    requests_mock.get(
+        "https://api.test/q",
+        status_code=302,
+        headers={"Location": "https://api.test/r"},
+    )
+    requests_mock.get(
+        "https://api.test/r",
+        status_code=302,
+        headers={"Location": "https://other.test/x"},
+    )
+    target = requests_mock.get("https://other.test/x", json={"results": []})
+
+    with pytest.raises(PaginationError, match="different origin"):
+        list(follow_next_links(api, {"next": "/q", "results": []}))
+
+    assert not target.called
 
 
 def test_session_response_hook_sees_a_page_through_a_direct_session_override(
