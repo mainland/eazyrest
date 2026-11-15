@@ -9,7 +9,7 @@ import pytest
 import requests
 
 from eazyrest import API
-from eazyrest.api import (
+from eazyrest._urls import (
     _is_absolute,
     _origin,
     _query_names,
