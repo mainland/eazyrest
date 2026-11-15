@@ -13,7 +13,14 @@ import pytest
 import requests
 import urllib3
 
-from eazyrest import API, JSONObject, RedirectError
+from eazyrest import (
+    API,
+    APIError,
+    JSONObject,
+    RedirectError,
+    ResponseShapeError,
+)
+from eazyrest._errors import _response_json
 from eazyrest._urls import _read_url
 from eazyrest.api import _ScopedAPI
 
@@ -284,6 +291,40 @@ def test_api_mounts_adapter_with_retries() -> None:
         api.session.get_adapter("https://example.com/users/"),
     )
     assert adapter.max_retries.total == 3
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [(403, APIError), (200, ResponseShapeError)],
+)
+def test_errors_name_the_original_request_after_response_substitution(
+    requests_mock: Any, status: int, error: type[Exception]
+) -> None:
+    """Each error names the same method and URL that the original call used."""
+    api = API("https://example.com/")
+    items = "https://example.com/items"
+    metadata = "https://example.com/metadata"
+    requests_mock.get(items)
+    requests_mock.head(
+        metadata,
+        status_code=status,
+        headers={"Location": "https://else.test/"},
+    )
+
+    def substitute(
+        response: requests.Response, **kwargs: Any
+    ) -> requests.Response:
+        return api.session.head(metadata, allow_redirects=False)
+
+    with pytest.raises(error, match=r"GET https://example\.com/items"):
+        _response_json(api.get(items, hooks={"response": [substitute]}))
+
+    assert [
+        (req.method, req.url) for req in requests_mock.request_history
+    ] == [
+        ("GET", items),
+        ("HEAD", metadata),
+    ]
 
 
 def test_api_cookie_setter_replaces_cookies(requests_mock: Any) -> None:

@@ -319,6 +319,20 @@ def _merge_request_options(
     return merged
 
 
+def _record_asked_request(resp: requests.Response, name: str) -> None:
+    """Record the original request on a response and its history.
+
+    Messages then name its method and URL even after a redirect or hook has
+    changed the response's request.
+
+    Args:
+        resp: The response that a request returned.
+        name: Display name of the request, with its method and URL.
+    """
+    for hop in (*resp.history, resp):
+        hop._asked_name = name  # type: ignore[attr-defined]
+
+
 # The methods whose requests follow redirects. A redirect answers any other
 # method without the effect that the request asked for, or with an effect that
 # the server performed elsewhere, so a write never follows one.
@@ -642,6 +656,7 @@ class API:
         reading = _read_url(url, self.session)
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
+        name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         hooks = kwargs.get("hooks")
         if hooks is not None:
             callbacks = _response_hooks(hooks.get("response"))
@@ -655,14 +670,7 @@ class API:
             _drop_response_hooks(err.response, err.request)
             raise
         _drop_response_hooks(resp)
-        # A returned response can come from a redirect or a replacement hook.
-        # Only show the supplied path when that is the path in the response.
-        returned = _read_url(resp.url)
-        if _shown(returned, Source.CONFIG) == _shown(reading, Source.CONFIG):
-            displayed = _shown(reading, Source.CALLER, quoted=False)
-        else:
-            displayed = _shown(returned, Source.SERVER, quoted=False)
-        resp._asked_url = displayed  # type: ignore[attr-defined]
+        _record_asked_request(resp, name)
         if write and 300 <= resp.status_code < 400:
             resp.close()
             raise RedirectError(
