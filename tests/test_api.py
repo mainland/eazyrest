@@ -7,13 +7,14 @@ import pickle
 from collections.abc import Callable
 from typing import Any, cast
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 import requests
 import urllib3
 
 from eazyrest import API, JSONObject, RedirectError
-from eazyrest.api import _ScopedAPI
+from eazyrest.api import _read_url, _ScopedAPI
 
 
 def test_api_preserves_base_path_prefix_in_relative_requests(
@@ -584,3 +585,93 @@ def test_requests_accept_json(requests_mock: Any) -> None:
         request.headers["Accept"] for request in requests_mock.request_history
     ]
     assert accepts == ["application/json", "application/json", "text/csv"]
+
+
+@pytest.mark.parametrize(
+    ("url", "prepared", "origin"),
+    [
+        ("https://h.test/p", "https://h.test/p", ("https", "h.test", 443)),
+        (
+            "HTTP://H.test:8080",
+            "http://h.test:8080/",
+            ("http", "h.test", 8080),
+        ),
+        (
+            "https://alice:hunter2@h.test/p?q=1",
+            "https://alice:hunter2@h.test/p?q=1",
+            ("https", "h.test", 443),
+        ),
+        (
+            "https://h.test/a b\\c",
+            "https://h.test/a%20b%5Cc",
+            ("https", "h.test", 443),
+        ),
+        (
+            "https://a.test\\@b.test/",
+            "https://a.test/%5C@b.test/",
+            ("https", "a.test", 443),
+        ),
+    ],
+)
+def test_server_url_is_read_as_requests_prepares_it(
+    url: str, prepared: str, origin: tuple[str, str, int]
+) -> None:
+    """The scheme, host, and port come from the URL that requests sends.
+
+    Args:
+        url: URL that the server supplied.
+        prepared: The URL after requests prepares it.
+        origin: Scheme, host, and port of the prepared URL.
+    """
+    result = _read_url(url)
+
+    assert result is not None
+    assert result.url == prepared
+    assert result.origin == origin
+    assert result.is_http
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://alice:hunter2@h.test/p2",
+        "mailto:alice:hunter2@h.test",
+        "FTP:///alice:hunter2@h",
+        "ftp://alice:hunter2#@h.test/",
+        "alice:hunter2@h.test",
+        "x:",
+    ],
+)
+def test_server_url_with_another_scheme_has_no_host(url: str) -> None:
+    """A URL that is not HTTP or HTTPS names no host or port.
+
+    Args:
+        url: URL that the server supplied.
+    """
+    result = _read_url(url)
+
+    assert result is not None
+    assert result.scheme == urlsplit(url).scheme.lower()
+    assert result.origin is None
+    assert not result.is_http
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://h.test:hunter2/",
+        "https://alice:hunter2#@h.test:hunter2/",
+        "https://alice:hunter2\u2215@api.test/p2",
+        "https://[bad/",
+        "http://alice:hunter2@/x",
+        "ftp://[bad/",
+        ":alice:hunter2@h.test",
+    ],
+)
+def test_server_url_that_requests_cannot_prepare_is_refused(url: str) -> None:
+    """A URL that requests cannot prepare has no reading.
+
+    Args:
+        url: URL that the server supplied.
+    """
+    assert _read_url(url) is None
