@@ -256,6 +256,22 @@ the hook. `cls.api` continues to return the registered API.
   `Page.next_url` and `Page.previous_url` hold the whole link. A link that is
   not an HTTP or HTTPS URL is not quoted, since its text can read as a user and
   password.
+- A redirect or a page link to port 0 of the request's host is refused as a
+  redirect or a link to another origin, where `v1.0.0a5` took it for the
+  scheme's default port, and the request then failed with a `ConnectionError`
+  for port 0.
+- A redirect is checked against the URL exactly as requests will send it, so a
+  `Location` such as `https://api.example.com\@evil.example/` cannot hide
+  another host from the origin check.
+- A URL whose scheme is not `http` or `https` has no origin, and no origin
+  matches anything, not even another URL with none. With an adapter mounted for
+  the scheme on `api.session`, a base URL without a host, as in `mock:/`,
+  followed every next-page link and redirect of its scheme, whatever host it
+  named. A caller's request URL without a host did the same for a redirect.
+  Both now refuse them. A base URL of another scheme that names a host, as in
+  `mock://api.test/`, refused every next-page link and redirect, its own host's
+  included, and still does. `allow_other_origins=True` still lets a next-page
+  link of another scheme go, but a redirect of that request is refused.
 - A traversal reads at most `API.max_pages` pages, 1,000 by default, counting
   the first, and raises `LimitExceeded` rather than stop early, so a server
   that links new pages without end cannot keep a client reading. Set

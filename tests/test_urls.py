@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 import requests
 
@@ -179,6 +181,15 @@ def test_unreadable_errors_match_the_classes_of_a_real_request() -> None:
         with pytest.raises(requests.RequestException) as real:
             session.get(text)
         assert type(_unreadable_error(text, session)) is type(real.value)
+
+
+@pytest.mark.parametrize("source", list(Source))
+def test_host_is_the_one_that_requests_connects_to(source: Source) -> None:
+    """A backslash ends the authority, as requests reads it."""
+    url: Any = _read_url("https://a.test\\@b.test/x")
+
+    assert url.host == "a.test"
+    assert _shown(url, source).startswith("'https://a.test")
 
 
 def test_origin_of_a_url_is_the_one_that_requests_connects_to() -> None:

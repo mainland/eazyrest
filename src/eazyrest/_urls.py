@@ -54,13 +54,18 @@ def _port_of(prepared: SplitResult, sent: str) -> int | None:
 
 
 class _ServerURL(NamedTuple):
-    """The components of a URL after requests has prepared it."""
+    """A URL that the server supplied, as requests prepares it."""
 
     url: str
+    """The prepared URL, with its user and password."""
     scheme: str
+    """Lowercased scheme."""
     host: str | None
+    """Host of an HTTP or HTTPS URL, or ``None`` for another scheme."""
     port: int | None
+    """Port of an HTTP or HTTPS URL, or its scheme's default, else ``None``."""
     sendable: bool
+    """Whether the session has an adapter for the URL."""
 
     @classmethod
     def from_prepared(
@@ -93,12 +98,17 @@ class _ServerURL(NamedTuple):
 
     @property
     def is_http(self) -> bool:
-        """Whether the URL names an HTTP or HTTPS host."""
+        """Whether the URL is an HTTP or HTTPS URL that names a host."""
         return self.host is not None
 
     @property
     def origin(self) -> _Origin | None:
-        """Return the HTTP origin with the scheme's default port filled in."""
+        """The scheme, host, and port that requests reads from the URL.
+
+        Only an HTTP or HTTPS URL that names a host has an origin. No origin
+        matches anything, so ``_origin_matches()`` is the one place that
+        compares one.
+        """
         if self.host is None or self.port is None:
             return None
         return self.scheme, self.host, self.port
