@@ -9,6 +9,8 @@ from typing import Any
 
 import requests
 
+from ._urls import Source, _read_url, _shown
+
 
 def _printable(text: object) -> str:
     """Return text that a server chose, with its control characters escaped.
@@ -90,7 +92,7 @@ class APIError(EazyrestError, requests.HTTPError):
     place of requests' ``HTTPError``, which it also is. The ``response``
     attribute holds the response.
 
-    The message names the method and status, and the members of a JSON
+    The message names the method, URL, and status, and the members of a JSON
     object body other than ``detail``, such as the fields that a Django REST
     Framework validation error names. It does not quote the body, whose
     messages can quote the values that were sent. The parsed body is in
@@ -191,10 +193,14 @@ def _is_failure(status_code: int) -> bool:
     return 400 <= status_code < 600
 
 
-def _response_method(resp: requests.Response) -> str:
-    """Return the request method when the response identifies it."""
+def _response_name(resp: requests.Response) -> str:
+    """Name a response by its method and the URL its source permits."""
+    name: object = getattr(resp, "_asked_name", None)
+    if isinstance(name, str):
+        return name
     method: object = getattr(resp.request, "method", None)
-    return method if isinstance(method, str) else "HTTP request"
+    verb = method if isinstance(method, str) else "HTTP request"
+    return f"{verb} {_shown(_read_url(resp.url), Source.SERVER, quoted=False)}"
 
 
 def _response_json(resp: requests.Response) -> Any:
@@ -204,7 +210,7 @@ def _response_json(resp: requests.Response) -> Any:
     except ValueError:
         pass
     raise ResponseShapeError(
-        f"The response to {_response_method(resp)}, with status "
+        f"The response to {_response_name(resp)}, with status "
         f"{resp.status_code}, does not hold JSON",
         response=resp,
     )
@@ -349,7 +355,7 @@ def _api_error(resp: requests.Response) -> APIError:
         reason = reason[:_SHOWN_LENGTH] + "..."
     message = (
         f"{resp.status_code} {kind} Error: {_printable(reason)} for "
-        f"{_response_method(resp)}"
+        f"{_response_name(resp)}"
     )
     if isinstance(data, dict):
         # A server chooses the names, so bound them, and quote them, so that

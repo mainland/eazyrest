@@ -18,7 +18,15 @@ import requests
 from requests.structures import CaseInsensitiveDict
 
 from ._errors import RedirectError, _api_error, _is_failure
-from ._urls import _check_uri_type, _uri_text
+from ._urls import (
+    Source,
+    _check_uri_type,
+    _is_absolute,
+    _read_url,
+    _shown,
+    _unreadable_error,
+    _uri_text,
+)
 from .write_mode import WriteMode, validate_write_mode
 
 __all__ = ["API"]
@@ -517,12 +525,12 @@ class API:
 
         Raises:
             TypeError: If the URI is neither text nor bytes.
-            requests.exceptions.InvalidURL: If a byte URI is not UTF-8.
+            requests.RequestException: If a byte URI is not UTF-8 or its
+                authority cannot be parsed.
         """
         _check_uri_type(uri, "uri")
         text = _uri_text(uri)
-        parts = urlparse(text)
-        if parts.scheme or parts.netloc:
+        if _is_absolute(text):
             return text
         return f"{self.base_url.rstrip('/')}/{text.lstrip('/')}"
 
@@ -570,6 +578,10 @@ class API:
         if headers and isinstance(self.session.headers, Mapping):
             _remove_session_header_aliases(headers, self.session.headers)
         url = self.resolve_url(uri)
+        reading = _read_url(url, self.session)
+        if reading is None or not reading.sendable:
+            raise _unreadable_error(url, self.session)
+        name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         hooks = options.get("hooks")
         if hooks is not None:
             callbacks = _response_hooks(hooks.get("response"))
@@ -583,6 +595,8 @@ class API:
             _drop_response_hooks(err.response, err.request)
             raise
         _drop_response_hooks(resp)
+        for hop in (*resp.history, resp):
+            hop._asked_name = name  # type: ignore[attr-defined]
         if write and 300 <= resp.status_code < 400:
             resp.close()
             raise RedirectError(

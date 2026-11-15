@@ -5,11 +5,14 @@ from __future__ import annotations
 import http.server
 import pickle
 import threading
+import traceback
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 import requests
+from requests.auth import AuthBase
 
 from eazyrest import (
     API,
@@ -27,6 +30,7 @@ from eazyrest import (
     UsageError,
     json_object,
 )
+from eazyrest._errors import _response_json, _response_name
 
 
 @pytest.mark.parametrize(
@@ -149,7 +153,9 @@ def test_failed_request_raises_api_error_with_its_body(
     assert error.response.status_code == 400
     assert error.data == (None if isinstance(body, str) else body)
     message = str(error)
-    assert message.startswith("400 Client Error: None for POST")
+    assert message.startswith(
+        "400 Client Error: None for POST https://example.com/v1/users/"
+    )
     assert "secret" not in message
     assert "'x'" not in message
     if names is None:
@@ -542,3 +548,291 @@ def test_a_response_shape_error_pickles_with_its_response(
 def test_a_response_shape_error_may_have_no_response() -> None:
     """An error from decoded JSON in a hook holds none."""
     assert ResponseShapeError("not one object").response is None
+
+
+def test_error_messages_of_a_url_without_credentials_show_its_path(
+    requests_mock: Any,
+) -> None:
+    """A URL that has no user and password shows its path and a marker."""
+    api = API("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/x?a=b", status_code=500)
+
+    with pytest.raises(APIError) as raised:
+        api.get("/x?a=b")
+
+    assert "for GET https://example.com/v1/x?..." in str(raised.value)
+
+
+def test_caller_url_shows_a_marker_for_its_query_in_each_message(
+    requests_mock: Any,
+) -> None:
+    """A request that no redirect reached shows its origin and path.
+
+    A query shows as ``?...``.
+    """
+    api = API("https://api.test/")
+    requests_mock.get("https://api.test/a", status_code=403)
+    requests_mock.get("https://api.test/b", content=b"not json")
+
+    with pytest.raises(APIError) as failed:
+        api.get("a?key=GIVEN")
+    with pytest.raises(ResponseShapeError) as shaped:
+        _response_json(api.get("b?key=GIVEN"))
+    assert str(failed.value).endswith("for GET https://api.test/a?...")
+    assert str(shaped.value).startswith(
+        "The response to GET https://api.test/b?..., with status 200"
+    )
+
+
+_SIGNED = "?X-Amz-Signature=SECRETSIG#SECRETFRAG"
+
+
+def _printed(error: BaseException) -> list[str]:
+    """Return every text that logging an error prints from it.
+
+    Args:
+        error: The error.
+
+    Returns:
+        Its message, representation, arguments, and formatted traceback.
+    """
+    return [
+        str(error),
+        repr(error),
+        repr(error.args),
+        "".join(traceback.format_exception(error)),
+    ]
+
+
+@pytest.fixture
+def redirecting_server() -> Iterator[Callable[[Callable[[Any], None]], str]]:
+    """Serve a signed redirect and its target on a local port.
+
+    A request for ``/dl`` is answered with a redirect to ``/o`` with a signed
+    query on the same origin, and any other request is answered by the handler
+    that the test installs.
+
+    Yields:
+        Function that installs the handler of the target, which receives the
+        request handler object, and returns the server's base URL.
+    """
+    servers: list[http.server.ThreadingHTTPServer] = []
+
+    def start(handle: Callable[[Any], None]) -> str:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path.startswith("/dl"):
+                    self.send_response(302)
+                    self.send_header("Location", f"/o{_SIGNED[:-12]}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    handle(self)
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        servers.append(server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{server.server_address[1]}/"
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+class _LoginHandler(AuthBase):
+    """Authentication handler whose hook sends to the login URL a 401 names."""
+
+    def __call__(
+        self, r: requests.PreparedRequest
+    ) -> requests.PreparedRequest:
+        """Register the hook, as an authentication handler does.
+
+        Args:
+            r: Request that requests is preparing.
+
+        Returns:
+            The request.
+        """
+        # requests does not annotate register_hook().
+        r.register_hook("response", self._login)  # type: ignore[no-untyped-call]
+        return r
+
+    @staticmethod
+    def _login(resp: requests.Response, **kwargs: Any) -> requests.Response:
+        """Answer a 401 with the response for the URL that it names.
+
+        Args:
+            resp: Response, which is replaced if it is a 401.
+            kwargs: Arguments that requests passes to response hooks.
+
+        Returns:
+            The response for the login URL, or ``resp``.
+        """
+        if resp.status_code != 401:
+            return resp
+        login = requests.Request("GET", resp.headers["X-Login"]).prepare()
+        return resp.connection.send(login)
+
+
+def test_error_after_an_authentication_hook_names_the_url_asked_for(
+    redirecting_server: Callable[[Callable[[Any], None]], str],
+) -> None:
+    """An authentication hook's URL is not the one that was asked for."""
+
+    def login(handler: Any) -> None:
+        if handler.path.startswith("/a"):
+            handler.send_response(401)
+            handler.send_header(
+                "X-Login",
+                f"http://{handler.headers['Host']}/login{_SIGNED[:-12]}",
+            )
+        else:
+            handler.send_response(403)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    base = redirecting_server(login)
+    api = API(base)
+    api.session.auth = _LoginHandler()
+
+    with pytest.raises(APIError) as raised:
+        api.get("a?CALLERQ=1")
+
+    assert str(raised.value) == (
+        f"403 Client Error: Forbidden for GET {base}a?..."
+    )
+    _assert_no_signature(raised.value)
+
+
+def _assert_no_signature(error: BaseException) -> None:
+    """Check that nothing printed from an error holds the signed query.
+
+    Args:
+        error: The error.
+    """
+    for text in _printed(error):
+        assert "SECRETSIG" not in text
+        assert "SECRETFRAG" not in text
+
+
+def _answer_with_another_url(
+    resp: requests.Response, **kwargs: Any
+) -> requests.Response:
+    """Answer a response with one for a signed URL that a hook chose.
+
+    Args:
+        resp: Response, which is replaced unless it is the hook's own.
+        kwargs: Arguments that requests passes to response hooks.
+
+    Returns:
+        The response to the signed URL, which has no history.
+    """
+    if resp.url.startswith("https://files.test/"):
+        return resp
+    return resp.connection.send(
+        requests.Request(
+            "GET", f"https://files.test/hooked{_SIGNED}"
+        ).prepare()
+    )
+
+
+def test_error_of_a_response_that_a_hook_substituted_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A response for a URL that a hook chose is named by the URL asked for."""
+    api = API("https://api.test/")
+    api.session.hooks["response"] = [_answer_with_another_url]
+    requests_mock.get("https://api.test/h", status_code=200)
+    requests_mock.get("https://files.test/hooked", status_code=403)
+
+    with pytest.raises(APIError) as raised:
+        api.get("h?CALLERQ=1")
+
+    assert str(raised.value) == (
+        "403 Client Error: None for GET https://api.test/h?..."
+    )
+    _assert_no_signature(raised.value)
+
+
+def test_error_of_a_response_whose_url_a_hook_rewrote_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A hook that changes a response's URL does not change the name."""
+
+    def rewrite(resp: requests.Response, **kwargs: Any) -> requests.Response:
+        resp.url = f"https://files.test/rw{_SIGNED}"
+        return resp
+
+    api = API("https://api.test/")
+    api.session.hooks["response"] = [rewrite]
+    requests_mock.get("https://api.test/rw", status_code=403)
+
+    with pytest.raises(APIError) as raised:
+        api.get("rw?CALLERQ=1")
+
+    assert str(raised.value) == (
+        "403 Client Error: None for GET https://api.test/rw?..."
+    )
+    _assert_no_signature(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("url", "named"),
+    [
+        ("https://alice:hunter2@api.test/a?key=GIVEN", "https://api.test"),
+        ("https://api.test/b", "https://api.test"),
+    ],
+)
+def test_response_that_no_api_request_returned_is_named_by_its_own_url(
+    url: str, named: str
+) -> None:
+    """A response with no recorded request is named by its URL's origin.
+
+    Args:
+        url: URL of the response.
+        named: What the name shows of the URL.
+    """
+    resp = requests.Response()
+    resp.status_code = 500
+    resp.url = url
+    resp.request = requests.Request("GET", url).prepare()
+
+    assert _response_name(resp) == f"GET {named}"
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [(403, APIError), (200, ResponseShapeError)],
+)
+def test_errors_name_the_original_request_after_response_substitution(
+    requests_mock: Any, status: int, error: type[Exception]
+) -> None:
+    """Each error names the same method and URL that the original call used."""
+    api = API("https://example.com/")
+    items = "https://example.com/items"
+    metadata = "https://example.com/metadata"
+    requests_mock.get(items)
+    requests_mock.head(
+        metadata,
+        status_code=status,
+        headers={"Location": "https://else.test/"},
+    )
+
+    def substitute(
+        response: requests.Response, **kwargs: Any
+    ) -> requests.Response:
+        return api.session.head(metadata, allow_redirects=False)
+
+    with pytest.raises(error, match=r"GET https://example\.com/items"):
+        _response_json(api.get(items, hooks={"response": [substitute]}))
+
+    assert [
+        (req.method, req.url) for req in requests_mock.request_history
+    ] == [
+        ("GET", items),
+        ("HEAD", metadata),
+    ]

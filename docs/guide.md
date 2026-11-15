@@ -569,21 +569,28 @@ responses. Both derive from `requests.HTTPError`. A lazy load that receives a
 `error.response` and its parsed JSON body from `error.data`. A non-JSON error
 body leaves `data` as `None`.
 
-The message gives the request method, status and reason phrase. For a JSON
-object it lists up to ten sorted member names, excluding `detail`. Each name
-and the reason phrase are limited to forty characters before escaping. A model
-read or write that receives malformed JSON raises `ResponseShapeError`. A
-detail response can hold an object or a list containing one object. An empty
-list or a list containing several objects raises `ResponseShapeError` with the
-response attached. A failed save keeps its pending updates. If a creation hook
-raises `ResponseShapeError` without a response, `create()` attaches the POST
-response so the caller can inspect what the server created.
+The message gives the method, status, reason phrase, and a display name for the
+URL. A caller URL shows the origin and path, with `?...` if the URI contains a
+query. The display omits credentials and fragments. A URL supplied by a server
+shows only the origin. For a JSON object it lists up to ten sorted member
+names, excluding `detail`. Each name and the reason phrase are limited to forty
+characters before escaping. A model read or write that receives malformed JSON
+raises `ResponseShapeError`. A detail response can hold an object or a list
+containing one object. An empty list or a list containing several objects
+raises `ResponseShapeError` with the response attached. A failed save keeps its
+pending updates. If a creation hook raises `ResponseShapeError` without a
+response, `create()` attaches the POST response so the caller can inspect what
+the server created.
 
 The client decodes JSON as UTF-8 unless the response declares UTF-16 or UTF-32,
 with an optional BE or LE suffix. Charset names are case-insensitive. Invalid
 text or a Content-Type longer than 4 KiB raises `ResponseShapeError` on a model
 read or write. If the HTTP status indicates failure, the same decoding refusal
 leaves `APIError.data` as `None`.
+
+When a response hook replaces the response, errors name the method and URL of
+the initiating request. The exception still holds the response that failed,
+including its status and body.
 
 For exception types of your own, override `API.raise_for_response()`, and raise
 subclasses of `APIError`, and of `NotFound` for a 404, so that
