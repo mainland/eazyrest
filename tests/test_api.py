@@ -14,7 +14,8 @@ import requests
 import urllib3
 
 from eazyrest import API, JSONObject, RedirectError
-from eazyrest.api import _read_url, _ScopedAPI
+from eazyrest._urls import _read_url
+from eazyrest.api import _ScopedAPI
 
 
 def test_api_preserves_base_path_prefix_in_relative_requests(
