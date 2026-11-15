@@ -120,8 +120,10 @@ Collection queries construct model instances as the results are iterated. Use
 `list(Model.filter(...))` to retain the results for indexing or reuse.
 
 The iterator is a `Results`, whose `count` is the size of the whole collection
-when the collection hooks report it, and `None` otherwise. It is known as soon
-as `filter()` returns, before any item is read:
+when the response reports it, as a page of Django REST Framework's
+`PageNumberPagination` or `LimitOffsetPagination` does, and `None` otherwise.
+It is known as soon as `filter()` returns, before any item or later page is
+read:
 
 ```python
 admins = User.filter(role="admin")
@@ -129,10 +131,9 @@ print(f"{admins.count} admins")
 ```
 
 `filter()` takes `count` from the iterable that the collection hooks return.
-The default `collection_items_from_response()` returns one with the page's
-`count` member, and a hook of your own can return any iterable with an integer
-`count` attribute. A size is an integer that is not negative, and anything else
-reads as `None`.
+The default `collection_items_from_response()`, which reads pages through
+`collection_page()`, returns one with the first page's `count` member, and a
+hook of your own can return any iterable with an integer `count` attribute.
 
 `Model.get_or_create(defaults=..., **lookup)` returns a matching object
 unchanged. On a miss, the creation payload combines the lookup fields with the
@@ -622,19 +623,34 @@ scheme, host, or port differs from `base_url`, because the session would send
 its headers and credentials there too. A server behind a misconfigured reverse
 proxy can send such links, for example `http://` links from a server that does
 not know that TLS ended at the proxy. Pass `allow_other_origins=True` for an
-API that serves pages from another host. The same origin check applies to every
-redirect from a next-page request, before the redirect is followed, and reads
-the target as the check of any other redirect does. The error names the request
-for the page by its position, shows the origin of the link alone, and says only
-that the redirect leads to a different origin. With `allow_other_origins=True`,
-a redirect is checked as for every other request: it must lead to the origin of
-the page request or to one of the API's `redirect_origins`. A link that
-requests cannot prepare or send raises `PaginationError`, which has no
-`__cause__` or `__context__`, since the error that rejected the link can quote
-it. This holds also with `allow_other_origins=True`.
+API that serves pages from another host. A link is followed or refused by the
+setting of the page that holds it, in `filter()`, `all()`, and `next_page()`
+alike, so a `collection_page()` hook can allow other origins for some pages and
+not for others.
 
-A next-page request does not go through `get()`. Pagination sends it itself,
-with the session's headers, authentication, and hooks, the query's
+A link from a `Link` header is checked the same way. Each link is read once, as
+requests prepares it, and the check and the message use that reading. A link
+that requests cannot prepare or send raises `PaginationError`, which has no
+`__cause__` or `__context__`, since the error that rejected the link can quote
+it. This holds also with `allow_other_origins=True`, and for the link to a
+previous page.
+
+The same origin check applies to every redirect from a next-page request,
+before the redirect is followed, and reads the target as the check of any other
+redirect does. The error names the request for the page by its position, shows
+the origin of the link alone, and says only that the redirect leads to a
+different origin. With `allow_other_origins=True`, a redirect is checked as for
+every other request: it must lead to the origin of the page request or to one
+of the API's `redirect_origins`.
+
+The redirect checks apply to requests that go through the API's request
+methods. An override of `get()` or another request method keeps them only if it
+calls the API's method, as `super().get()` does. One that sends through the
+session directly skips them.
+
+A next-page request does not go through `get()`, and neither does a request
+from `get_page(url=...)`, `next_page()`, or `previous_page()`. Pagination sends
+it itself, with the session's headers, authentication, and hooks, the query's
 `request_options=`, and the API's limits, and checks the page link's origin and
 every redirect as above. An override of `get()` therefore sees no page request
 but a query's first, and cannot rewrite its URL, count it, or add a credential

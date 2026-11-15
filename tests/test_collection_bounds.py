@@ -23,6 +23,7 @@ from eazyrest import (
     Results,
     follow_next_links,
     json_object,
+    next_links_page,
 )
 
 BASE = "https://example.com/v1/"
@@ -254,6 +255,21 @@ class TestACountThatAHookReports:
 
         assert model.filter().count == kept
 
+    def test_get_page_keeps_a_valid_count(
+        self, requests_mock: Any, given: Any, kept: int | None
+    ) -> None:
+        """``get_page().count`` is the count, or ``None`` if it is invalid."""
+
+        def collection_page(
+            cls: Any, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            return Page([], url=resp.url, count=given)
+
+        model = _declare(collection_page, "paged" + repr(given))
+        requests_mock.get(f"{BASE}paged{given!r}/", json={"results": []})
+
+        assert model.get_page().count == kept
+
     def test_a_page_in_a_payload_keeps_a_valid_count(
         self, requests_mock: Any, given: Any, kept: int | None
     ) -> None:
@@ -339,6 +355,8 @@ def test_the_page_helpers_keep_a_valid_count_of_the_payload(
 ) -> None:
     """The helpers read the payload's count by the one rule."""
     payload = {"results": [], "count": given}
+    requests_mock.get(f"{BASE}counted/", json=payload)
     api = API(BASE)
 
     assert follow_next_links(api, payload).count == kept
+    assert next_links_page(api, api.get("counted/")).count == kept

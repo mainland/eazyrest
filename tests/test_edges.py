@@ -47,7 +47,7 @@ def test_reset_session_keeps_every_setting(name: str) -> None:
 
 def test_a_scheme_relative_uri_is_not_a_path(requests_mock: Any) -> None:
     """``//host/path`` is not sent to the base URL's host."""
-    api = API("https://example.com/v1/")
+    api = API(BASE)
 
     with pytest.raises(requests.exceptions.MissingSchema):
         api.get("//other.example.net/x")

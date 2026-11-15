@@ -81,6 +81,7 @@ from .api import (
     _check_mergeable_options,
     _merge_request_options,
     _registered_api,
+    _resolve_page_url,
     _reusable_response_hooks,
     _takes_kwargs,
 )
@@ -3710,7 +3711,7 @@ class JSONObject:
         # given, so that a class that cannot name its collection sends nothing.
         collection = _class_url_of(cls)
         if url is not None:
-            url = query.client.resolve_url(url)
+            url = _resolve_page_url(query.client, url)
         query = query.with_options(options)
         if url is None:
             resp = _check_final_response(
@@ -3718,9 +3719,7 @@ class JSONObject:
                 "the query has no collection to read",
             )
         else:
-            resp = _request_page(
-                query.client, url, allow_other_origins=False, page="a page"
-            )
+            resp = _request_page(query.client, url, allow_other_origins=False)
         return query, fields, resp
 
     @classmethod

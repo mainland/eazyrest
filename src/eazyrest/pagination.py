@@ -23,6 +23,7 @@ from .api import (
     _as_sender,
     _check_final_response,
     _page_url_subject,
+    _resolve_page_url,
 )
 
 __all__ = [
@@ -93,8 +94,8 @@ def _parse_links(header: str) -> list[tuple[str, str]]:
             break
         url = header[start + 1 : end].strip()
         position = end + 1
-        anchored = False
         rel: str | None = None
+        anchored = False
         while position < size:
             position = _skip_blanks(header, position)
             if position >= size or header[position] == ",":
@@ -166,42 +167,6 @@ def _parameter_value(text: str, position: int) -> tuple[str, int]:
     return text[position:end], end
 
 
-def _page_results(page: Any, results_key: str) -> list[Any] | None:
-    """Return a page's items, checking the page's shape.
-
-    Args:
-        page: Decoded JSON payload of a page.
-        results_key: Member of a page mapping that holds its items.
-
-    Returns:
-        The items of a page mapping, or ``None`` for a list payload, which is
-        an unpaginated collection.
-
-    Raises:
-        ResponseShapeError: If the payload is neither a list nor a mapping, or
-            its ``results_key`` member is missing or is not a list.
-    """
-    if isinstance(page, list):
-        return None
-    if not isinstance(page, Mapping):
-        raise ResponseShapeError(
-            "Collection responses must be lists or page mappings, "
-            f"got {type(page).__name__}"
-        )
-    if results_key not in page:
-        raise ResponseShapeError(
-            f"Collection page has no {results_key!r} member"
-        )
-    results = page[results_key]
-    # A string would yield its characters, and a mapping its keys.
-    if not isinstance(results, list):
-        raise ResponseShapeError(
-            f"The {results_key!r} member of a collection page must be a list, "
-            f"got {type(results).__name__}"
-        )
-    return results
-
-
 def _page_link(page: Mapping[str, Any], key: str, base: str) -> str | None:
     """Return the absolute URL of a page's link to another page.
 
@@ -252,7 +217,48 @@ def _resolve(base: str, link: str) -> str:
     raise PaginationError(_UNPARSABLE_PAGE_URL) from None
 
 
-def _check_page_origin(api: Client, url: str, page: str) -> None:
+def _page_results(page: Any, results_key: str) -> list[Any] | None:
+    """Return a page's items, checking the page's shape.
+
+    Args:
+        page: Decoded JSON payload of a page.
+        results_key: Member of a page mapping that holds its items.
+
+    Returns:
+        The items of a page mapping, or ``None`` for a list payload, which is
+        an unpaginated collection.
+
+    Raises:
+        ResponseShapeError: If the payload is neither a list nor a mapping, or
+            its ``results_key`` member is missing or is not a list.
+    """
+    if isinstance(page, list):
+        return None
+    if not isinstance(page, Mapping):
+        raise ResponseShapeError(
+            "Collection responses must be lists or page mappings, "
+            f"got {type(page).__name__}"
+        )
+    if results_key not in page:
+        raise ResponseShapeError(
+            f"Collection page has no {results_key!r} member"
+        )
+    results = page[results_key]
+    # A string would yield its characters, and a mapping its keys.
+    if not isinstance(results, list):
+        raise ResponseShapeError(
+            f"The {results_key!r} member of a collection page must be a list, "
+            f"got {type(results).__name__}"
+        )
+    return results
+
+
+def _check_page_origin(
+    api: Client,
+    url: str,
+    from_server: bool = False,
+    page: str | None = None,
+) -> None:
     """Reject a page URL whose origin is not the API's base URL's.
 
     The check is the one that the request makes before it sends, so a link that
@@ -261,21 +267,29 @@ def _check_page_origin(api: Client, url: str, page: str) -> None:
     Args:
         api: Client that would request the page.
         url: Absolute URL of the page.
-        page: Which page the link names, as ``"page 3"``.
+        from_server: Whether a response supplied ``url``, as a next-page link.
+        page: Which page the link names, as ``"page 3"``, or ``None``.
 
     Raises:
         PaginationError: If ``url`` has another origin, or requests cannot
             prepare it. The message of the second quotes none of it, and
             attaches no error, as for ``_resolve()``. The message of the first
-            names the request by the page's position and the link's origin.
+            names the request by the page's position and the link's origin if
+            ``from_server``, and otherwise quotes the URL as a caller's. The
+            page's link is on ``Page.next_url``.
     """
-    _as_api(api)._check_page_destination(
-        url, _base_origins(api.base_url), page
+    sender, _ = _as_sender(api)
+    sender._check_page_destination(
+        url, _base_origins(sender.base_url), from_server, page
     )
 
 
 def _request_page(
-    api: Client, url: str, allow_other_origins: bool, page: str
+    api: Client,
+    url: str,
+    allow_other_origins: bool,
+    from_server: bool = False,
+    page: str | None = None,
 ) -> requests.Response:
     """Request the page at ``url``, checking its origin and redirects.
 
@@ -286,11 +300,13 @@ def _request_page(
 
     Args:
         api: Client that sends the request.
-        url: Absolute URL of the page.
+        url: URL of the page, absolute or relative to the API's base URL.
         allow_other_origins: Whether the page and its redirects may have an
-            origin other than the API's base URL. A redirect must still lead to
-            an origin that the API allows.
-        page: Which page the link names, as ``"page 3"``.
+            origin other than the API's base URL. A redirect must still lead
+            to an origin that the API allows.
+        from_server: Whether a response supplied ``url``, as a next-page link,
+            so that a message quotes its origin alone.
+        page: Which page the link names, as ``"page 3"``, or ``None``.
 
     Returns:
         Response for the page.
@@ -307,73 +323,14 @@ def _request_page(
     sender, options = _as_sender(api)
     own = None if allow_other_origins else _base_origins(sender.base_url)
     resp = sender._send_page(
-        url, options, initial=own, redirects=own, page=page
+        url,
+        options,
+        from_server=from_server,
+        initial=own,
+        redirects=own,
+        page=page,
     )
     return _check_final_response(resp, "the page has no response to read")
-
-
-class _Trail:
-    """The pages read from a first page."""
-
-    def __init__(self, urls: frozenset[str], pages: int) -> None:
-        """Record the pages read.
-
-        Args:
-            urls: URLs of the pages, as requested and after redirects.
-            pages: Number of pages, counting the first.
-        """
-        self.urls = urls
-        self.pages = pages
-
-
-def _follow_link(
-    api: Client,
-    trail: _Trail,
-    url: str,
-    allow_other_origins: bool,
-    page: str,
-) -> tuple[requests.Response, _Trail]:
-    """Request the page that a link names, as every traversal does.
-
-    This is the one place that follows a link. It refuses a link to a page
-    already read, then a link whose origin is not the API's base URL's unless
-    the page that holds the link allows other origins, then a page past the
-    API's ``max_pages``. It then sends the request and records the URL that the
-    link named and the URL that the response came from, which is the response's
-    own.
-
-    Args:
-        api: Client that requests the page.
-        trail: The pages read so far.
-        url: Absolute URL of the page.
-        allow_other_origins: Whether the page that holds the link allows it and
-            the redirects of the request to have another origin.
-        page: Which page the link names, as ``"page 3"``, for a message.
-
-    Returns:
-        The response for the page, and the trail with the page added.
-
-    Raises:
-        PaginationError: If ``url`` names a page already read, or if it or a
-            redirect has another origin and other origins are not allowed.
-        LimitExceeded: If the page would be one more than ``max_pages``.
-    """
-    if url in trail.urls:
-        subject = _page_url_subject(_as_api(api)._read_server_url(url), page)
-        raise PaginationError(
-            f"{subject} names a page that was already read, so following it "
-            "would never end"
-        )
-    # A link that cannot be requested is refused before it counts as a page.
-    if not allow_other_origins:
-        _check_page_origin(api, url, page)
-    limit = api.max_pages
-    if limit is not None and trail.pages >= limit:
-        raise LimitExceeded(
-            "max_pages", f"The collection has more than {limit} pages"
-        )
-    resp = _request_page(api, url, allow_other_origins, page)
-    return resp, _Trail(trail.urls | {url, resp.url}, trail.pages + 1)
 
 
 class _ItemBound:
@@ -443,8 +400,81 @@ class _ItemBound:
             )
 
 
+class _Trail:
+    """The pages read in one direction from a first page."""
+
+    def __init__(self, urls: frozenset[str], pages: int) -> None:
+        """Record the pages read in one direction.
+
+        Args:
+            urls: URLs of the pages, as requested and after redirects.
+            pages: Number of pages, counting the first.
+        """
+        self.urls = urls
+        self.pages = pages
+
+
+def _follow_link(
+    api: Client,
+    trail: _Trail,
+    url: str,
+    allow_other_origins: bool,
+    page: str,
+) -> tuple[requests.Response, _Trail]:
+    """Request the page that a link names, as every traversal does.
+
+    This is the one place that follows a link. It refuses a link to a page
+    already read, then a link whose origin is not the API's base URL's unless
+    the page that holds the link allows other origins, then a page past the
+    API's ``max_pages``. It then sends the request and records the URL that the
+    link named and the URL that the response came from, which is the response's
+    own and never a URL that a hook reported.
+
+    Args:
+        api: Client that requests the page.
+        trail: The pages read so far in the direction of the traversal.
+        url: Absolute URL of the page.
+        allow_other_origins: Whether the page that holds the link allows it and
+            the redirects of the request to have another origin.
+        page: Which page the link names, as ``"page 3"`` or ``"the next
+            page"``, for a message.
+
+    Returns:
+        The response for the page, and the trail with the page added.
+
+    Raises:
+        PaginationError: If ``url`` names a page already read, or if it or a
+            redirect has another origin and other origins are not allowed.
+        LimitExceeded: If the page would be one more than ``max_pages``.
+    """
+    if url in trail.urls:
+        subject = _page_url_subject(
+            _as_api(api)._read_server_url(url),
+            "Page URL",
+            Source.SERVER,
+            page,
+        )
+        raise PaginationError(
+            f"{subject} names a page that was already read, so following it "
+            "would never end"
+        )
+    # A link that cannot be requested is refused before it counts as a page.
+    if not allow_other_origins:
+        _check_page_origin(api, url, from_server=True, page=page)
+    limit = api.max_pages
+    if limit is not None and trail.pages >= limit:
+        raise LimitExceeded(
+            "max_pages", f"The collection has more than {limit} pages"
+        )
+    resp = _request_page(
+        api, url, allow_other_origins, from_server=True, page=page
+    )
+    # After a redirect, a page's links are relative to its final URL.
+    return resp, _Trail(trail.urls | {url, resp.url}, trail.pages + 1)
+
+
 class _PageReader:
-    """Request the next pages of one traversal."""
+    """Request the next pages of one traversal, in one direction."""
 
     def __init__(self, api: Client, first: frozenset[str]) -> None:
         """Prepare to read pages through ``api``.
@@ -505,6 +535,7 @@ def follow_next_links(
     url: str | None = None,
     results_key: str = "results",
     next_key: str = "next",
+    count_key: str = "count",
     allow_other_origins: bool = False,
 ) -> Results[Any]:
     """Iterate the items of a collection response, following next-page links.
@@ -536,10 +567,10 @@ def follow_next_links(
     ``CursorPagination``. Return the iterator from ``collection_items()`` to
     read every page of a collection.
 
-    The returned iterator's ``count`` is the first page's ``count`` member, the
-    number of items in the whole collection that ``PageNumberPagination`` and
-    ``LimitOffsetPagination`` report, or ``None`` if the page has none or an
-    invalid one. ``filter()`` passes it on.
+    The returned iterator's ``count`` is the first page's ``count_key``
+    member, the number of items in the whole collection that
+    ``PageNumberPagination`` and ``LimitOffsetPagination`` report, or ``None``
+    if the page has none. ``filter()`` passes it on.
 
     Args:
         api: Client used to request the next pages.
@@ -550,6 +581,7 @@ def follow_next_links(
             from.
         results_key: Member of a page that holds the page's items.
         next_key: Member of a page that holds the next page's URL.
+        count_key: Member of a page that holds the collection's size.
         allow_other_origins: Whether to follow next-page URLs, and redirects
             from page requests, whose origin differs from the API's base URL. A
             redirect must still lead to an origin that the API allows.
@@ -559,20 +591,21 @@ def follow_next_links(
 
     Raises:
         ResponseShapeError: If a page is not JSON, if a payload is neither a
-            list nor a mapping, if a page's ``results_key`` member is missing
-            or is not a list, or if its ``next_key`` member is not a string.
-        PaginationError: If a next-page URL cannot be parsed, if it names a
-            page already read, or if it or a redirect that the request follows
-            has an origin other than the API's base URL's and
+            list nor a mapping, or if a page's ``results_key`` member is
+            missing or is not a list.
+        PaginationError: If ``url`` or a next-page URL cannot be parsed, if it
+            names a page already read, or if it or a redirect that the request
+            follows has an origin other than the API's base URL's and
             ``allow_other_origins`` is ``False``. The message quotes none of a
             link that the server chose.
         RedirectError: If a redirect from a page request is refused, as for any
             request, or if the request does not follow redirects and a page
             request is redirected.
         LimitExceeded: If the collection has more pages than the API's
-            ``max_pages`` or more items than its ``max_items``.
+            ``max_pages`` or more items than its ``max_items``, or a page
+            exceeds another of its limits.
     """
-    count = _count_of(payload, "count")
+    count = _count_of(payload, count_key)
 
     def items() -> Iterator[Any]:
         """Yield the items of every page.
@@ -581,12 +614,11 @@ def follow_next_links(
             JSON items from every page, in order.
         """
         page = payload
-        page_url = api.resolve_url(url) if url is not None else api.base_url
+        page_url = api.base_url if url is None else _resolve_page_url(api, url)
         # Without url=, the first page's URL is unknown, and the base URL is
         # not a page.
         reader = _PageReader(
-            api,
-            frozenset() if url is None else frozenset({page_url}),
+            api, frozenset() if url is None else frozenset({page_url})
         )
 
         while True:

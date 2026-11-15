@@ -46,13 +46,18 @@ def _port_of(prepared: SplitResult, sent: str) -> int | None:
 
 
 class _ServerURL(NamedTuple):
-    """The components of a URL after requests has prepared it."""
+    """A URL that the server supplied, as requests prepares it."""
 
     url: str
+    """The prepared URL, with its user and password."""
     scheme: str
+    """Lowercased scheme."""
     host: str | None
+    """Host of an HTTP or HTTPS URL, or ``None`` for another scheme."""
     port: int | None
+    """Port of an HTTP or HTTPS URL, or its scheme's default, else ``None``."""
     sendable: bool
+    """Whether the session has an adapter for the URL."""
 
     @classmethod
     def from_prepared(
@@ -85,12 +90,17 @@ class _ServerURL(NamedTuple):
 
     @property
     def is_http(self) -> bool:
-        """Whether the URL names an HTTP or HTTPS host."""
+        """Whether the URL is an HTTP or HTTPS URL that names a host."""
         return self.host is not None
 
     @property
     def origin(self) -> _Origin | None:
-        """Return the HTTP origin with the scheme's default port filled in."""
+        """The scheme, host, and port that requests reads from the URL.
+
+        Only an HTTP or HTTPS URL that names a host has an origin. No origin
+        matches anything, so ``_origin_matches()`` is the one place that
+        compares one.
+        """
         if self.host is None or self.port is None:
             return None
         return self.scheme, self.host, self.port
@@ -185,17 +195,63 @@ def _attempt(
 def _read_url(
     text: str | bytes, session: requests.Session | None = None
 ) -> _ServerURL | None:
-    """Return the prepared URL, or ``None`` if requests cannot prepare it."""
+    """Read a URL as requests prepares it, or ``None`` if requests cannot.
+
+    This takes the steps that requests takes before it sends a request to the
+    URL: ``prepare_url()``, the Basic authentication that it takes from the
+    URL's user and password, and the session's choice of adapter. No rule says
+    which text of a URL is a host and which a password, so the only reading to
+    trust is requests'. A check of a URL's origin, and a name for a message,
+    must use the result and not the text.
+
+    The errors of requests, urllib3, and ``urllib.parse`` end here, so no
+    caller raises inside a handler and chains an error that quotes the URL.
+
+    Args:
+        text: The URL, as a string or as ``bytes``, which requests decodes as
+            UTF-8.
+        session: Session that would send a request to the URL, or ``None`` to
+            skip the check for an adapter.
+
+    Returns:
+        The prepared URL with its scheme, host, and port, or ``None`` if any
+        step fails, or if the scheme is HTTP or HTTPS and the session has no
+        adapter for the URL, as for a URL that begins with a control character,
+        which ``urlsplit()`` reads as HTTP and requests does not, or if the URL
+        has no scheme. A URL whose scheme is not HTTP or HTTPS has no host and
+        port in the result. Its ``sendable`` says whether the session has an
+        adapter for it.
+    """
     return _attempt(text, session)[0]
 
 
 def _unreadable_error(
     text: str | bytes, session: requests.Session | None = None
 ) -> requests.RequestException:
-    """Describe a refused URL without including it or the parser's error."""
+    """Return the error that requests raises for a URL it cannot send.
+
+    The class is the one that requests raises, ``MissingSchema``,
+    ``InvalidSchema``, or ``InvalidURL``, so code that catches it keeps
+    working. The message is built here and quotes none of the URL, and the
+    error has no cause or context, so its chain quotes none either. The caller
+    raises the result outside any handler.
+
+    Args:
+        text: The URL.
+        session: Session that would send a request to it, or ``None``.
+
+    Returns:
+        The error to raise. It is ``InvalidSchema`` for a URL that is readable
+        but has no adapter, and ``InvalidURL`` for any other URL that requests
+        reads but a parser of ``urllib.parse`` does not.
+    """
     reading, failure = _attempt(text, session)
-    if reading is not None and not reading.sendable:
-        failure = requests.exceptions.InvalidSchema
+    if failure is None:
+        failure = (
+            requests.exceptions.InvalidSchema
+            if reading is not None and not reading.sendable
+            else requests.exceptions.InvalidURL
+        )
     named = _shown(None, Source.CALLER)
     if failure is requests.exceptions.MissingSchema:
         return failure(f"Invalid URL {named}: no scheme was supplied")
@@ -204,9 +260,7 @@ def _unreadable_error(
             f"Invalid URL {named}: no connection adapter was found for its "
             "scheme"
         )
-    return requests.exceptions.InvalidURL(
-        f"Invalid URL {named}: requests cannot parse it"
-    )
+    return failure(f"Invalid URL {named}: requests cannot parse it")
 
 
 def _shown(
@@ -305,6 +359,89 @@ def _origin(text: str) -> _Origin | None:
     return reading.origin
 
 
+def _base_origins(base_url: str) -> set[_Origin]:
+    """Return the origins that a request to a base URL may reach by itself.
+
+    Args:
+        base_url: Absolute URL of a request, or an API's base URL.
+
+    Returns:
+        A set of the URL's origin, or an empty set if its scheme is not
+        ``http`` or ``https``, since such a URL has no origin to allow.
+
+    Raises:
+        requests.RequestException: If requests cannot prepare the URL, as for
+            ``_origin()``.
+    """
+    origin = _origin(base_url)
+    return set() if origin is None else {origin}
+
+
+def _origin_matches(
+    origin: _Origin | None, allowed: Collection[_Origin]
+) -> bool:
+    """Return whether an origin is one of those allowed.
+
+    This is the one comparison of origins. A URL with no origin matches
+    nothing, not even another URL with none, so that a base URL of another
+    scheme never allows a link or a redirect to another host.
+
+    Args:
+        origin: A reading's origin, which is ``None`` for a URL of a scheme
+            other than ``http`` and ``https``.
+        allowed: The origins that are allowed.
+
+    Returns:
+        Whether ``origin`` is in ``allowed``.
+    """
+    return origin is not None and origin in allowed
+
+
+def _check_uri_type(uri: object, name: str) -> None:
+    """Refuse a request URI that is neither ``str`` nor ``bytes``.
+
+    This is the one rule for the type of a URI. The message names the argument
+    and the type that it got, and quotes nothing of the value.
+
+    Args:
+        uri: The value given as a URI.
+        name: The argument's name in the caller's signature, such as ``"uri"``
+            or ``"url"``.
+
+    Raises:
+        TypeError: If ``uri`` is neither ``str`` nor ``bytes``.
+    """
+    if not isinstance(uri, str | bytes):
+        raise TypeError(
+            f"{name} must be a str or bytes, got {type(uri).__name__}"
+        )
+
+
+def _uri_text(uri: str | bytes) -> str:
+    """Return a request URI as text, decoding ``bytes`` as requests does.
+
+    Args:
+        uri: Relative or absolute request URI, as ``str`` or ``bytes``. The
+            type is checked by ``_check_uri_type()``.
+
+    Returns:
+        ``uri`` as it stands, or decoded as UTF-8 if it is ``bytes``, as
+        requests decodes an absolute URI.
+
+    Raises:
+        requests.RequestException: An ``InvalidURL`` if ``uri`` is ``bytes``
+            that are no UTF-8. Its message quotes none of the URI, and it has
+            no cause or context.
+    """
+    if isinstance(uri, str):
+        return uri
+    try:
+        return uri.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    raise _unreadable_error(uri)
+
+
 def _is_absolute(uri: str | bytes) -> bool:
     """Return whether a request URI names a scheme or a host.
 
@@ -368,89 +505,6 @@ def _query_names(text: str) -> set[bytes]:
     }
 
 
-def _check_uri_type(uri: object, name: str) -> None:
-    """Refuse a request URI that is neither ``str`` nor ``bytes``.
-
-    This is the one rule for the type of a URI. The message names the argument
-    and the type that it got, and quotes nothing of the value.
-
-    Args:
-        uri: The value given as a URI.
-        name: The argument's name in the caller's signature, such as ``"uri"``
-            or ``"url"``.
-
-    Raises:
-        TypeError: If ``uri`` is neither ``str`` nor ``bytes``.
-    """
-    if not isinstance(uri, str | bytes):
-        raise TypeError(
-            f"{name} must be a str or bytes, got {type(uri).__name__}"
-        )
-
-
-def _uri_text(uri: str | bytes) -> str:
-    """Return a request URI as text, decoding ``bytes`` as requests does.
-
-    Args:
-        uri: Relative or absolute request URI, as ``str`` or ``bytes``. The
-            type is checked by ``_check_uri_type()``.
-
-    Returns:
-        ``uri`` as it stands, or decoded as UTF-8 if it is ``bytes``, as
-        requests decodes an absolute URI.
-
-    Raises:
-        requests.RequestException: An ``InvalidURL`` if ``uri`` is ``bytes``
-            that are no UTF-8. Its message quotes none of the URI, and it has
-            no cause or context.
-    """
-    if isinstance(uri, str):
-        return uri
-    try:
-        return uri.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    raise requests.exceptions.InvalidURL("The URL is not valid UTF-8")
-
-
-def _base_origins(base_url: str) -> set[_Origin]:
-    """Return the origins that a request to a base URL may reach by itself.
-
-    Args:
-        base_url: Absolute URL of a request, or an API's base URL.
-
-    Returns:
-        A set of the URL's origin, or an empty set if its scheme is not
-        ``http`` or ``https``, since such a URL has no origin to allow.
-
-    Raises:
-        requests.RequestException: If requests cannot prepare the URL, as for
-            ``_origin()``.
-    """
-    origin = _origin(base_url)
-    return set() if origin is None else {origin}
-
-
-def _origin_matches(
-    origin: _Origin | None, allowed: Collection[_Origin]
-) -> bool:
-    """Return whether an origin is one of those allowed.
-
-    This is the one comparison of origins. A URL with no origin matches
-    nothing, not even another URL with none, so that a base URL of another
-    scheme never allows a link or a redirect to another host.
-
-    Args:
-        origin: A reading's origin, which is ``None`` for a URL of a scheme
-            other than ``http`` and ``https``.
-        allowed: The origins that are allowed.
-
-    Returns:
-        Whether ``origin`` is in ``allowed``.
-    """
-    return origin is not None and origin in allowed
-
-
 def _redirect_destination(resp: requests.Response, target: str) -> str:
     """Return the URL to which requests follows a redirect.
 
@@ -469,7 +523,8 @@ def _redirect_destination(resp: requests.Response, target: str) -> str:
         Absolute URL of the redirected request.
 
     Raises:
-        ValueError: If the redirect target cannot be parsed or joined.
+        ValueError: If the target cannot be parsed or joined, as for
+            ``_join()``.
     """
     url = target
     if url.startswith("//"):

@@ -14,10 +14,28 @@ import pytest
 from requests.exceptions import InvalidURL
 from requests_mock import ANY
 
-from eazyrest import API
+from eazyrest import (
+    API,
+    JSONObject,
+    PaginationError,
+    follow_next_links,
+    json_object,
+)
 
 BASE = "https://uri-types.example/v1/"
 api = API(BASE)
+view = api._scoped({"timeout": 3})
+
+
+@json_object
+class Item(JSONObject):
+    """A model whose pages the tests read."""
+
+    class_url = "/items/"
+    id: int
+
+
+Item.register_api(api)
 
 Entry = Callable[[Any], Any]
 
@@ -25,9 +43,11 @@ REQUEST_METHODS = ["get", "post", "put", "patch", "delete"]
 
 REQUESTS: dict[str, Entry] = {
     **{f"API.{name}": getattr(api, name) for name in REQUEST_METHODS},
+    **{f"view.{name}": getattr(view, name) for name in REQUEST_METHODS},
 }
 RESOLVERS: dict[str, Entry] = {
     "API.resolve_url": api.resolve_url,
+    "view.resolve_url": view.resolve_url,
 }
 ENTRIES = {**REQUESTS, **RESOLVERS}
 
@@ -103,3 +123,78 @@ def test_a_bytes_uri_that_is_not_utf8_raises_invalid_url(
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
     assert not requests_mock.called
+
+
+def _get_page(url: object) -> object:
+    """Read a page by its URL."""
+    return Item.get_page(url=url)  # type: ignore[arg-type]
+
+
+def _get_page_through_a_view(url: object) -> object:
+    """Read a page by its URL with the options of a view."""
+    return Item.get_page(url=url, api=view)  # type: ignore[arg-type]
+
+
+def _follow_next_links(url: object) -> object:
+    """Follow the links of a first page that has this URL."""
+    return list(
+        follow_next_links(api, {"results": []}, url=url)  # type: ignore[arg-type]
+    )
+
+
+PAGE_ENTRIES: dict[str, Entry] = {
+    "get_page": _get_page,
+    "get_page through a view": _get_page_through_a_view,
+    "follow_next_links": _follow_next_links,
+}
+
+
+@pytest.mark.parametrize("entry", PAGE_ENTRIES.values(), ids=PAGE_ENTRIES)
+@pytest.mark.parametrize(
+    "value", [5, 1.5, ["a"], object()], ids=["int", "float", "list", "object"]
+)
+def test_a_page_url_that_is_neither_str_nor_bytes_raises_a_type_error(
+    requests_mock: Any, entry: Entry, value: object
+) -> None:
+    """The message names ``url``, as the argument is called."""
+    with pytest.raises(TypeError, match=r"^url must be a str or bytes, got "):
+        entry(value)
+    assert not requests_mock.called
+
+
+@pytest.mark.parametrize(
+    ("url", "sent"),
+    [
+        (b"?page=2", BASE + "?page=2"),
+        (b"https://uri-types.example/v1/items/?page=2", None),
+    ],
+    ids=["relative", "absolute"],
+)
+def test_get_page_decodes_a_bytes_url(
+    requests_mock: Any, url: bytes, sent: str | None
+) -> None:
+    """A page is read at a ``bytes`` URL, relative or absolute."""
+    requests_mock.register_uri(ANY, ANY, json=[])
+
+    Item.get_page(url=url)  # type: ignore[arg-type]
+
+    assert requests_mock.last_request.url == (
+        sent or url.decode()  # absolute: sent as it stands
+    )
+
+
+def test_get_page_without_a_url_reads_the_collection(
+    requests_mock: Any,
+) -> None:
+    """``None`` is no URL, so the collection's own URL is read."""
+    requests_mock.get(BASE + "items/", json=[])
+
+    Item.get_page(url=None)
+
+    assert requests_mock.last_request.url == BASE + "items/"
+
+
+def test_a_bytes_url_that_is_not_utf8_raises_pagination_error() -> None:
+    """The URL cannot be parsed, as any other that is not."""
+    with pytest.raises(PaginationError, match="cannot be parsed"):
+        Item.get_page(url=b"?page=\xff")  # type: ignore[arg-type]

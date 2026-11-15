@@ -148,6 +148,30 @@ def _api(base: str = "https://h.test/", **attributes: Any) -> API:
     return api
 
 
+def _page(api: API, requests_mock: Any, link: str, **headers: Any) -> Any:
+    """Return the first page of a collection that links to ``link``.
+
+    Args:
+        api: Client that reads the pages.
+        requests_mock: The ``requests_mock`` fixture.
+        link: The next-page link.
+        **headers: Headers for the first page's response.
+
+    Returns:
+        The page.
+    """
+    requests_mock.get(
+        "https://h.test/items",
+        json={"results": [1], "next": link},
+        headers=headers,
+    )
+    return next_links_page(
+        api,
+        api.get("https://h.test/items"),
+        allow_other_origins=False,
+    )
+
+
 def _caller_status(status: int) -> Callable[[Any], object]:
     """Return a case for a failed request that the caller named.
 
@@ -442,6 +466,90 @@ CALLER_CASES = {
 }
 
 
+def _server_failed_page(mock: Any) -> object:
+    """Request a next-page link that answers with a failure.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, status_code=500, reason="Boom")
+    return _caught(lambda: _walk(_api(), _url("h.test", "SERVERPATH")))
+
+
+def _server_redirected_page(mock: Any) -> object:
+    """Request a next-page link that redirects to another origin.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(
+        ANY,
+        status_code=302,
+        headers={"Location": _url("evil.test", "TARGETPATH", header=True)},
+    )
+    return _caught(lambda: _walk(_api(), _url("h.test", "SERVERPATH")))
+
+
+def _server_other_origin(mock: Any) -> object:
+    """Read a next-page link to another origin.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    del mock
+    return _caught(lambda: _walk(_api(), _url("other.test", "SERVERPATH")))
+
+
+def _server_backslash_host(mock: Any) -> object:
+    """Read a link whose backslash moves the end of its user.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    del mock
+    link = f"https://other.test\\@h.test/SERVERPATH?token={QUERY}"
+    return _caught(lambda: _walk(_api(), link))
+
+
+def _server_page_read_twice(mock: Any) -> object:
+    """Follow a link to a page that was read.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    link = _url("h.test", "SERVERPATH")
+    mock.get(ANY, json={"results": [2], "next": link})
+    return _caught(lambda: _walk(_api(), link, allow_other_origins=True))
+
+
+def _server_page_is_no_json(mock: Any) -> object:
+    """Request a next-page link whose body is no JSON.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, text="nope")
+    return _caught(lambda: _walk(_api(), _url("h.test", "SERVERPATH")))
+
+
 def _walk(api: API, link: str, **kwargs: Any) -> Any:
     """Follow a collection whose first page links to ``link``.
 
@@ -485,6 +593,24 @@ def _server_unpreparable_link(
         return _caught(lambda: _walk(_api(), link, allow_other_origins=allow))
 
     return run
+
+
+def _server_link_that_normalizes(mock: Any) -> object:
+    """Read a link whose host normalizes to another host.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, json={"results": [1], "next": None})
+    api = _api()
+    link = f"https://{USER}:{PASSWORD}@{HOST}{NORMALIZED}/x"
+    payload = {"results": [1], "next": link}
+    mock.get("https://h.test/items", json=payload)
+    resp = api.get("https://h.test/items")
+    return _caught(lambda: next_links_page(api, resp))
 
 
 def _server_link_header_fails(mock: Any) -> object:
@@ -572,6 +698,36 @@ def _config_unpreparable(
 
 
 SERVER_CASES = {
+    "server-link-fails": Case(
+        _server_failed_page,
+        shows=("page 2",),
+        hides=("SERVERPATH", HOST),
+    ),
+    "server-link-redirects-away": Case(
+        _server_redirected_page,
+        shows=("page 2",),
+        hides=("SERVERPATH", "TARGETPATH", "evil.test"),
+    ),
+    "server-link-to-other-origin": Case(
+        _server_other_origin,
+        shows=("other.test",),
+        hides=("SERVERPATH",),
+    ),
+    "server-link-with-backslash-in-authority": Case(
+        _server_backslash_host,
+        shows=("other.test",),
+        hides=("SERVERPATH",),
+    ),
+    "server-link-to-page-read": Case(
+        _server_page_read_twice,
+        shows=("page 3", "'https://h.test'"),
+        hides=("SERVERPATH",),
+    ),
+    "server-link-answers-no-json": Case(
+        _server_page_is_no_json,
+        shows=("GET page 2 of https://h.test",),
+        hides=("SERVERPATH",),
+    ),
     "server-link-with-scheme-without-adapter": Case(
         _server_unpreparable_link(
             f"ftp://{USER}:{PASSWORD}@{HOST}/x?token={QUERY}", allow=False
@@ -594,6 +750,9 @@ SERVER_CASES = {
         unreadable=True,
         mocked=False,
     ),
+    "server-link-with-host-that-normalizes": Case(
+        _server_link_that_normalizes, hides=(HOST,), unreadable=True
+    ),
     "server-link-header-fails": Case(
         _server_link_header_fails,
         shows=("GET page 2 of https://h.test",),
@@ -607,7 +766,52 @@ SERVER_CASES = {
 }
 
 
+CONFIG_BASE = _url("h.test", "CONFIGPATH")
+
+
+def _config_page_refused(mock: Any) -> object:
+    """Read a next-page link to another origin, which names the base URL.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    del mock
+    return _caught(lambda: _walk(_api(CONFIG_BASE), "https://other.test/next"))
+
+
+def _config_page_redirected(mock: Any) -> object:
+    """Read a page that redirects to another origin, naming the base URL.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(
+        ANY,
+        status_code=302,
+        headers={"Location": "https://other.test/x"},
+    )
+    return _caught(
+        lambda: _walk(_api(CONFIG_BASE), _url("h.test", "SERVERPATH"))
+    )
+
+
 CONFIG_CASES = {
+    "config-page-refused": Case(
+        _config_page_refused,
+        shows=("CONFIGPATH",),
+        hides=("other.test/next",),
+    ),
+    "config-page-redirected": Case(
+        _config_page_redirected,
+        shows=("CONFIGPATH",),
+        hides=("SERVERPATH",),
+    ),
     "config-failure": Case(_config_failure, shows=("CONFIGPATH",)),
     "config-base-without-scheme": Case(
         _config_unpreparable(f"{USER}:{PASSWORD}@{HOST}/"),

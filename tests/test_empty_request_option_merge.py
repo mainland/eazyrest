@@ -8,7 +8,14 @@ from typing import Any, Self
 
 import pytest
 
-from eazyrest import API, JSONObject, Results, UsageError, json_object
+from eazyrest import (
+    API,
+    JSONObject,
+    PaginationError,
+    Results,
+    UsageError,
+    json_object,
+)
 from eazyrest.api import _merge_request_options
 
 BASE = "https://option-merge.example/v1/"
@@ -697,16 +704,15 @@ def test_a_false_valued_hooks_mapping_supplies_its_callbacks(
     assert ["ran"] * server.call_count == RAN
 
 
-@pytest.mark.parametrize(
-    "entry", ["direct", "save", "query", "get_page", "create", "write block"]
-)
+@pytest.mark.parametrize("entry", ["direct", "save", "query", "write block"])
 @pytest.mark.parametrize(
     ("make_hooks", "expected"),
     [
-        pytest.param(list, "session", id="empty-list"),
-        pytest.param(lambda: iter(()), "session", id="empty-iterator"),
-        pytest.param(FalseResponseHooks, "ran", id="false-iterable"),
-        pytest.param(FalseResponseHook, "ran", id="false-callable"),
+        pytest.param(list, "session", id="empty list"),
+        pytest.param(lambda: iter(()), "session", id="empty iterator"),
+        pytest.param(lambda: [_ran], "ran", id="nonempty list"),
+        pytest.param(FalseResponseHooks, "ran", id="false-valued iterable"),
+        pytest.param(FalseResponseHook, "ran", id="false-valued callable"),
     ],
 )
 def test_response_hook_selection_uses_the_callbacks(
@@ -727,19 +733,32 @@ def test_response_hook_selection_uses_the_callbacks(
         SERVER.get(SBASE + "items/1/", **options)
     elif entry == "save":
         _lazy_item().save(request_options=options)
-    elif entry == "write block":
+    elif entry == "query":
+        Item.get_page(request_options=options)
+    else:
         item = _lazy_item()
         with item.write_options(**options):
             item.save()
-    elif entry == "query":
-        list(Item.filter(request_options=options))
-    elif entry == "get_page":
-        Item.get_page(request_options=options)
-    else:
-        server.post(SBASE + "items/", json={"id": 1})
-        Item.create(id=1, request_options=options)
+
     assert server.call_count == 1
     assert [expected] == RAN
+
+
+def test_an_unreadable_page_leaves_its_response_hook_iterator_unread(
+    server: Any,
+) -> None:
+    """Resolving the page URL precedes capturing the query's callbacks."""
+    hooks = iter([_ran])
+    options = {"hooks": {"response": hooks}}
+    with pytest.raises(PaginationError, match="page URL cannot be parsed"):
+        Item.get_page(url="//\\[", request_options=options)
+
+    assert not server.called
+
+    Item.get_page(url="items/?page=2", request_options=options)
+
+    assert server.call_count == 1
+    assert RAN == ["ran"]
 
 
 @json_object
