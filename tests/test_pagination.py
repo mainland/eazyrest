@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import pathlib
 import re
+import socket
+import threading
 import traceback
 from typing import Any
 from urllib.parse import urlsplit
@@ -221,6 +223,15 @@ def test_unrequestable_next_link_raises_pagination_error(
 PARSED = "A page URL cannot be parsed, so nothing was sent."
 REQUESTED = "A page URL cannot be requested, so nothing was sent."
 
+# Links that a server can send, with the text of each after its scheme that no
+# message may quote, and the message that a client gives for it when it refuses
+# links to other origins and when it allows them.
+UNUSABLE_LINKS = [
+    ("http://alice:hunter2#@api.test/x", PARSED, REQUESTED),
+    ("http://alice:hunter2@api.test:bad/x", PARSED, REQUESTED),
+    ("http://alice:hunter2@h\u2100/x", PARSED, PARSED),
+    ("http://[alice:hunter2@api.test/x", PARSED, PARSED),
+]
 SECRETS = ("alice", "hunter2", "h\u2100", "[alice", "bad/x")
 
 
@@ -266,7 +277,14 @@ def test_next_link_without_a_host_is_refused_without_quoting_it(
     assert requests_mock.call_count == 0
 
 
-READ_LINKS = ["next links"]
+READ_LINKS = [
+    "next links",
+    "next page",
+    "previous page",
+    "link headers",
+    "link header page",
+    "link header previous page",
+]
 
 
 def _request_for(how: str) -> str:
@@ -283,10 +301,13 @@ def _request_for(how: str) -> str:
     return "the previous page" if "previous" in how else "the next page"
 
 
-def _read_link(how: str, link: str, allow_other_origins: bool) -> object:
+def _read_link(
+    requests_mock: Any, how: str, link: str, allow_other_origins: bool
+) -> object:
     """Follow a link that a server sends, from a page at ``/p``.
 
     Args:
+        requests_mock: The mock that serves the page.
         how: How the link is read, as an item of ``READ_LINKS``.
         link: The link.
         allow_other_origins: Whether links to other origins are followed.
@@ -294,16 +315,40 @@ def _read_link(how: str, link: str, allow_other_origins: bool) -> object:
     Returns:
         What reading the link gives.
     """
-    assert how == "next links"
     api = API("http://api.test/")
-    return list(
-        follow_next_links(
-            api,
-            {"next": link, "results": []},
-            url="http://api.test/p",
-            allow_other_origins=allow_other_origins,
+    if how == "next links":
+        return list(
+            follow_next_links(
+                api,
+                {"next": link, "results": []},
+                url="http://api.test/p",
+                allow_other_origins=allow_other_origins,
+            )
         )
-    )
+    if "header" in how:
+        rel = "prev" if "previous" in how else "next"
+        requests_mock.get(
+            "http://api.test/p",
+            json=[],
+            headers={"Link": f'<{link}>; rel="{rel}"'},
+        )
+        resp = api.get("/p")
+        if how == "link headers":
+            return list(
+                follow_link_headers(
+                    api, resp, allow_other_origins=allow_other_origins
+                )
+            )
+        page = link_headers_page(
+            api, resp, allow_other_origins=allow_other_origins
+        )
+    else:
+        key = "previous" if "previous" in how else "next"
+        requests_mock.get("http://api.test/p", json={key: link, "results": []})
+        page = next_links_page(
+            api, api.get("/p"), allow_other_origins=allow_other_origins
+        )
+    return page.previous_page() if "previous" in how else page.next_page()
 
 
 @pytest.mark.parametrize("allow_other_origins", [False, True])
@@ -333,7 +378,7 @@ def test_link_that_requests_cannot_prepare_is_not_quoted_or_chained(
         allow_other_origins: Whether links to other origins are followed.
     """
     with pytest.raises(PaginationError) as raised:
-        _read_link(how, link, allow_other_origins)
+        _read_link(requests_mock, how, link, allow_other_origins)
 
     _assert_error_quotes_no_link(
         raised.value, REQUESTED if allow_other_origins else PARSED
@@ -354,7 +399,7 @@ def test_link_that_requests_cannot_prepare_is_not_quoted_or_chained(
     ],
 )
 def test_link_that_is_not_http_is_refused_without_quoting_it(
-    how: str, link: str
+    requests_mock: Any, how: str, link: str
 ) -> None:
     """A link that is not HTTP is refused as another origin, unquoted.
 
@@ -365,12 +410,12 @@ def test_link_that_is_not_http_is_refused_without_quoting_it(
         link: The link.
     """
     with pytest.raises(PaginationError) as raised:
-        _read_link(how, link, False)
+        _read_link(requests_mock, how, link, False)
 
     _assert_error_quotes_no_link(
         raised.value,
-        "The request for page 2 of <unreadable URL> has a different "
-        "origin from the API's base URL 'http://api.test/'. Pass "
+        f"The request for {_request_for(how)} of <unreadable URL> has a "
+        "different origin from the API's base URL 'http://api.test/'. Pass "
         "allow_other_origins=True to follow it.",
     )
 
@@ -431,9 +476,13 @@ def test_link_that_requests_cannot_send_is_not_quoted_if_origins_are_allowed(
         link: The link.
     """
     with pytest.raises(PaginationError) as raised:
-        _read_link(how, link, True)
+        _read_link(requests_mock, how, link, True)
 
     _assert_error_quotes_no_link(raised.value, REQUESTED)
+
+
+SIGNED_LINK = "https://other.test/p?token=SECRETTOKEN&sig=SECRETSIG#SECRETFRAG"
+SIGNED_SECRETS = ("SECRETTOKEN", "SECRETSIG", "SECRETFRAG", "token=")
 
 
 def _printed_by(error: BaseException) -> list[str]:
@@ -451,6 +500,61 @@ def _printed_by(error: BaseException) -> list[str]:
         repr(error.args),
         "".join(traceback.format_exception(error)),
     ]
+
+
+@pytest.mark.parametrize("how", READ_LINKS)
+def test_server_link_to_another_origin_is_quoted_by_its_origin_alone(
+    requests_mock: Any, how: str
+) -> None:
+    """A link that the server sent and eazyrest refuses leaves out its query.
+
+    Args:
+        how: How the link is read, as an item of ``READ_LINKS``.
+    """
+    with pytest.raises(PaginationError) as raised:
+        _read_link(requests_mock, how, SIGNED_LINK, False)
+
+    assert str(raised.value) == (
+        f"The request for {_request_for(how)} of 'https://other.test' has a "
+        "different origin from the API's base URL 'http://api.test/'. Pass "
+        "allow_other_origins=True to follow it."
+    )
+    for text in _printed_by(raised.value):
+        for secret in SIGNED_SECRETS:
+            assert secret not in text
+
+
+@pytest.mark.parametrize(
+    ("link", "quoted"),
+    [
+        ("https://[2001:DB8::1]:8443/p?q=X", "https://[2001:db8::1]:8443"),
+        ("http://Other.TEST:8080/p", "http://other.test:8080"),
+        ("https://b\u00fccher.test/p", "https://xn--bcher-kva.test"),
+        ("https://alice:hunter2@other.test/p", "https://other.test"),
+        ("https://alice:hunter2@H.test:8443/x[1]", "https://h.test:8443"),
+    ],
+)
+def test_server_link_to_another_origin_is_quoted_as_requests_reads_it(
+    requests_mock: Any, link: str, quoted: str
+) -> None:
+    """The quoted origin is the one that requests reads, without a user.
+
+    The host is lower case, an international name is its ASCII form, and an
+    IPv6 address is in brackets.
+
+    Args:
+        link: The link.
+        quoted: The origin that the message quotes.
+    """
+    with pytest.raises(PaginationError) as raised:
+        _read_link(requests_mock, "next links", link, False)
+
+    assert str(raised.value).startswith(
+        f"The request for page 2 of {quoted!r} has a"
+    )
+    for text in _printed_by(raised.value):
+        assert "hunter2" not in text
+        assert "alice" not in text
 
 
 def test_next_link_to_an_unpreparable_page_already_read_is_not_quoted(
@@ -497,6 +601,36 @@ def test_page_redirected_to_a_signed_url_names_no_part_of_it(
     )
     for text in _printed_by(raised.value):
         assert "SECRET" not in text
+
+
+def _serve_link_header(link: bytes) -> tuple[socket.socket, threading.Thread]:
+    """Serve one JSON page whose ``Link`` header holds raw bytes.
+
+    Args:
+        link: Bytes of the ``Link`` header's value.
+
+    Returns:
+        The listening socket, and the thread that serves one request.
+    """
+
+    def serve(listener: socket.socket) -> None:
+        conn, _ = listener.accept()
+        with conn:
+            conn.recv(65536)
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Link: " + link + b"\r\nContent-Length: 2\r\n"
+                b"Connection: close\r\n\r\n[]"
+            )
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    # A request that never connects ends the server's wait, not the run.
+    listener.settimeout(10)
+    thread = threading.Thread(target=serve, args=(listener,))
+    thread.start()
+    return listener, thread
 
 
 @pytest.mark.parametrize("allow_other_origins", [False, True])

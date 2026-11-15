@@ -826,9 +826,12 @@ proxy can send such links, for example `http://` links from a server that does
 not know that TLS ended at the proxy. Pass `allow_other_origins=True` for an
 API that serves pages from another host.
 
-A link that requests cannot prepare or send raises `PaginationError`, with no
+A link from a `Link` header is checked the same way. Each link is read once, as
+requests prepares it, and the check and the message use that reading. A link
+that requests cannot prepare or send raises `PaginationError`, which has no
 `__cause__` or `__context__`, since the error that rejected the link can quote
-it. This holds also with `allow_other_origins=True`.
+it. This holds also with `allow_other_origins=True`, and for the link to a
+previous page.
 
 The same origin check applies to every redirect from a next-page request,
 before the redirect is followed, and reads the target as the check of any other
