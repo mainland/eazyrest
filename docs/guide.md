@@ -563,10 +563,16 @@ untouched field in the stored JSON or in the response.
 
 ## Redirects
 
-A GET can follow a redirect to the origin of its initial request. To allow
-another origin, list it in `redirect_origins`. The scheme, host, and port must
-match. The client checks each redirect after the response hooks have run and
-raises `RedirectError` before sending to an origin outside that set.
+A GET with a body follows no redirect, including a redirect to the same origin.
+A nonempty `data=` or `files=` argument, or any `json=` value other than
+`None`, invokes this rule. After a 3xx the client raises `RedirectError` with
+the response.
+
+A GET without a body can follow a redirect to the origin of its initial
+request. To allow another origin, list it in `redirect_origins`. The scheme,
+host, and port must match. The client checks each redirect after the response
+hooks have run and raises `RedirectError` before sending to an origin outside
+that set.
 
 ```python
 api = API("https://api.example.com/")

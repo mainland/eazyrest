@@ -836,3 +836,385 @@ def test_errors_name_the_original_request_after_response_substitution(
         ("GET", items),
         ("HEAD", metadata),
     ]
+
+
+def _download_api(requests_mock: Any) -> API:
+    """Return an API whose download redirects to an allowed host.
+
+    ``https://api.test/dl/`` redirects to ``https://files.test/o`` with a
+    signed query and a fragment.
+
+    Args:
+        requests_mock: Mock of the HTTP adapter.
+
+    Returns:
+        The API, which allows ``https://files.test``.
+    """
+    api = API("https://api.test/")
+    api.redirect_origins = ["https://files.test"]
+    requests_mock.get(
+        "https://api.test/dl/",
+        status_code=302,
+        headers={"Location": f"https://files.test/o{_SIGNED}"},
+    )
+    return api
+
+
+def _assert_unsigned(error: BaseException) -> None:
+    """Check that nothing printed from an error holds a signature.
+
+    Args:
+        error: The error.
+    """
+    for text in _printed(error):
+        for secret in ("SECRETSIG", "SECRETFRAG", "X-Amz", "?"):
+            assert secret not in text
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        # Requests prepares the percent-encoded destination, but not the target
+        # joined onto the request's URL as it was given.
+        "https://%evil.test",
+        # Requests prepares the joined target, but not the destination, whose
+        # leading tab urlparse() removes.
+        "\t//evil.test",
+    ],
+)
+def test_followed_redirect_is_refused_if_either_reading_cannot_be_prepared(
+    requests_mock: Any, location: str
+) -> None:
+    """A followed redirect needs both readings of its target to be prepared.
+
+    Args:
+        location: The redirect's ``Location`` header.
+    """
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/a",
+        status_code=302,
+        headers={"Location": location},
+    )
+
+    with pytest.raises(RedirectError, match="requests cannot prepare") as err:
+        api.get("/a")
+
+    assert "evil.test" not in str(err.value)
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://alice:hunter2@Example.COM:443/v1/items/?token=SECRETQ#SECRETF",
+        "//alice:hunter2@example.com/v1/items/?token=SECRETQ",
+        "https://u:hunter2@example.com\\@e.test/x?token=SECRETQ",
+        "https://other.example.net/v1/items/?token=SECRETQ",
+        "/v1/items/\x1b[2Jforged?token=SECRETQ",
+        "mailto:alice:hunter2@example.com?token=SECRETQ",
+        "https://example.com:99999/?token=SECRETQ",
+    ],
+)
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+def test_write_redirect_quotes_the_url_that_was_sent_and_not_the_location(
+    requests_mock: Any, method: str, location: str
+) -> None:
+    """A write redirect names the request, and no part of its ``Location``.
+
+    The error's response holds the header.
+
+    Args:
+        method: Lower-case method of the write.
+        location: The redirect's ``Location`` header.
+    """
+    api = API("https://example.com/v1/")
+    getattr(requests_mock, method)(
+        "https://example.com/v1/items",
+        status_code=302,
+        headers={"Location": location},
+    )
+
+    with pytest.raises(RedirectError) as raised:
+        getattr(api, method)("items", json={"name": "Ada"})
+
+    assert str(raised.value).startswith(
+        f"{method.upper()} https://example.com/v1/items was answered with "
+        "status 302, a redirect, which a write does not follow, so it was not "
+        "resent."
+    )
+    for text in _printed(raised.value):
+        for secret in ("alice", "hunter2", "SECRETQ", "e.test", "forged"):
+            assert secret not in text
+    assert raised.value.response is not None
+    assert raised.value.response.headers["Location"] == location
+
+
+def test_write_redirect_to_an_allowed_origin_leaves_out_the_signed_target(
+    requests_mock: Any,
+) -> None:
+    """An origin in ``redirect_origins`` does not make a write follow it."""
+    api = API("https://api.test/")
+    api.redirect_origins = ["https://files.test"]
+    requests_mock.post(
+        "https://api.test/w/",
+        status_code=307,
+        headers={"Location": f"https://files.test/o{_SIGNED}"},
+    )
+    target = requests_mock.post("https://files.test/o", json={})
+
+    with pytest.raises(RedirectError) as raised:
+        api.post("w/", json={"a": 1})
+
+    assert str(raised.value).startswith(
+        "POST https://api.test/w/ was answered with status 307"
+    )
+    assert not target.called
+    _assert_unsigned(raised.value)
+
+
+def test_http_error_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A failure after a redirect names the URL that was asked for."""
+    api = _download_api(requests_mock)
+    requests_mock.get("https://files.test/o", status_code=403)
+
+    with pytest.raises(APIError) as raised:
+        api.get("dl/")
+
+    assert str(raised.value) == (
+        "403 Client Error: None for GET https://api.test/dl/"
+    )
+    _assert_unsigned(raised.value)
+    assert raised.value.response is not None
+    assert raised.value.response.url == f"https://files.test/o{_SIGNED}"
+
+
+def test_shape_error_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A body that is not JSON is named by the URL that was asked for."""
+    api = _download_api(requests_mock)
+    requests_mock.get("https://files.test/o", content=b"not json")
+    resp = api.get("dl/")
+
+    with pytest.raises(ResponseShapeError) as raised:
+        _response_json(resp)
+
+    assert str(raised.value) == (
+        "The response to GET https://api.test/dl/, with status 200, does "
+        "not hold JSON"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_redirect_refused_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """The guard names the URL that was asked for, not the one it reached."""
+    api = _download_api(requests_mock)
+    requests_mock.get(
+        "https://files.test/o",
+        status_code=302,
+        headers={"Location": f"https://evil.test/x{_SIGNED}"},
+    )
+
+    with pytest.raises(RedirectError) as raised:
+        api.get("dl/")
+
+    assert str(raised.value).startswith(
+        "GET https://api.test/dl/ was redirected with status 302 to "
+        "another origin, so it was not followed."
+    )
+    _assert_unsigned(raised.value)
+
+
+@pytest.mark.parametrize("location", ["http://[::1/p", "https://a:b@h:x/p"])
+def test_unquotable_redirect_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any, location: str
+) -> None:
+    """A target that cannot be read is reported at the URL that was asked for.
+
+    Args:
+        location: The second redirect's ``Location`` header.
+    """
+    api = _download_api(requests_mock)
+    requests_mock.get(
+        "https://files.test/o",
+        status_code=302,
+        headers={"Location": location},
+    )
+
+    with pytest.raises(RedirectError) as raised:
+        api.get("dl/")
+
+    assert str(raised.value).startswith(
+        "GET https://api.test/dl/ was redirected with status 302 to a "
+        "location that "
+    )
+    _assert_unsigned(raised.value)
+
+
+def _resend_with_a_new_token(
+    resp: requests.Response, **kwargs: Any
+) -> requests.Response:
+    """Answer a 401 by sending the request again, as a session hook may.
+
+    Args:
+        resp: Response, which is replaced if it is a 401.
+        kwargs: Arguments that requests passes to response hooks.
+
+    Returns:
+        The response to the resent request, or ``resp``.
+    """
+    if resp.status_code != 401:
+        return resp
+    prepared = resp.request.copy()
+    prepared.headers["Authorization"] = "Bearer new"
+    resent = resp.connection.send(prepared, **kwargs)
+    resent.history.append(resp)
+    resent.request = prepared
+    return resent
+
+
+def test_redirect_refused_after_a_hook_resend_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A hook's new response is named by the URL that was asked for."""
+    api = _download_api(requests_mock)
+    api.session.hooks["response"] = [_resend_with_a_new_token]
+    requests_mock.get(
+        "https://files.test/o",
+        [
+            {"status_code": 401},
+            {
+                "status_code": 302,
+                "headers": {"Location": "https://evil.test/z"},
+            },
+        ],
+    )
+
+    with pytest.raises(RedirectError) as raised:
+        api.get("dl/")
+
+    assert str(raised.value).startswith(
+        "GET https://api.test/dl/ was redirected with status 302 to "
+        "another origin, so it was not followed."
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_redirect_refused_after_a_hook_resent_the_given_url_shows_its_marker(
+    requests_mock: Any,
+) -> None:
+    """The URL that the caller gave is named with ?... after a resend."""
+    api = API("https://api.test/")
+    api.session.hooks["response"] = [_resend_with_a_new_token]
+    requests_mock.get(
+        "https://api.test/x",
+        [
+            {"status_code": 401},
+            {
+                "status_code": 302,
+                "headers": {"Location": "https://evil.test/z"},
+            },
+        ],
+    )
+
+    with pytest.raises(RedirectError) as raised:
+        api.get("x?CALLERQ=1")
+
+    assert str(raised.value).startswith(
+        "GET https://api.test/x?... was redirected with status 302 to "
+        "another origin, so it was not followed."
+    )
+
+
+def test_http_error_of_a_url_that_redirected_to_itself_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A redirect from ``/o`` to ``/o`` does not change the URL named."""
+    api = _download_api(requests_mock)
+    requests_mock.get(
+        "https://files.test/o",
+        [
+            {
+                "status_code": 302,
+                "headers": {"Location": f"https://files.test/o{_SIGNED}"},
+            },
+            {"status_code": 403},
+        ],
+    )
+
+    with pytest.raises(APIError) as raised:
+        api.get("dl/")
+
+    assert str(raised.value) == (
+        "403 Client Error: None for GET https://api.test/dl/"
+    )
+
+
+def _assert_error_holds_no_header(
+    error: RedirectError, header: bytes, parts: list[str]
+) -> None:
+    """Check that nothing a log prints for a redirect error quotes a header.
+
+    Args:
+        error: The error that refused the redirect.
+        header: The bytes of the ``Location`` header.
+        parts: Text of the header that no printed text may hold.
+    """
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert error.__suppress_context__
+    texts = [
+        "".join(traceback.format_exception(error)),
+        str(error),
+        repr(error),
+    ]
+    for text in texts:
+        assert "location that" in text
+        for part in parts:
+            assert part not in text
+    assert error.response is not None
+    assert error.response.headers["Location"] == header.decode("latin1")
+
+
+CHAINED_HEADERS = [
+    (
+        "http://alice:hunter2@h℀/x".encode(),
+        ["alice", "hunter2", "h℀"],
+    ),
+    (b"http://alice:hunter2@h\xe5/x", ["alice", "hunter2", "xe5"]),
+]
+
+
+@pytest.mark.parametrize(("header", "parts"), CHAINED_HEADERS)
+def test_redirect_error_does_not_chain_the_error_that_rejected_the_header(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    header: bytes,
+    parts: list[str],
+) -> None:
+    """A redirect error has no cause that quotes the ``Location``.
+
+    The error that rejected the header can quote its host and its password, and
+    a traceback prints it. The redirect error keeps no cause or context, and
+    its traceback quotes nothing, on a followed redirect.
+
+    Args:
+        header: The bytes of the ``Location`` header.
+        parts: Text of the header that no printed text may hold.
+    """
+    monkeypatch.setenv("NO_PROXY", "*")
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/a",
+        status_code=302,
+        headers={"Location": header.decode("latin1")},
+    )
+
+    with pytest.raises(RedirectError) as raised:
+        api.get("/a", allow_redirects=True)
+
+    _assert_error_holds_no_header(raised.value, header, parts)

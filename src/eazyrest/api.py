@@ -314,6 +314,55 @@ def _merge_request_options(
     return merged
 
 
+def _carries_body(kwargs: dict[str, Any]) -> bool:
+    """Return whether requests sends a body with these request arguments.
+
+    requests sends a body for any ``json`` that is not ``None``, including an
+    empty one, and for ``data`` or ``files`` that is not empty. An empty
+    mapping, string, or list is no body, but a stream is one.
+
+    Args:
+        kwargs: Keyword arguments of the request, after the client's options
+            were merged into them.
+
+    Returns:
+        Whether the request carries a body.
+    """
+    return (
+        kwargs.get("json") is not None
+        or bool(kwargs.get("data"))
+        or bool(kwargs.get("files"))
+    )
+
+
+def _redirected_write(
+    resp: requests.Response, name: str, what: str = "a write"
+) -> RedirectError:
+    """Describe a request that the server answered with a redirect.
+
+    Args:
+        resp: The 3xx response. It is closed, and its requests lose their
+            response hooks, so that the error pickles.
+        name: The request's method and URL, as shown to the caller.
+        what: The kind of request, which the message says does not follow a
+            redirect.
+
+    Returns:
+        The error to raise. The message does not quote the ``Location``, which
+        stays on ``resp``.
+    """
+    _drop_response_hooks(resp)
+    resp.close()
+    return RedirectError(
+        f"{name} was answered with status {resp.status_code}, a redirect, "
+        f"which {what} does not follow, so it was not resent. The response "
+        "of this error holds the Location header. Send the request to the "
+        "URL that the server expects, for example by setting "
+        "API.trailing_slash.",
+        response=resp,
+    )
+
+
 def _permitted_origins(
     base_url: str,
     redirect_origins: tuple[str, ...] | list[str] | frozenset[str],
@@ -652,7 +701,8 @@ class API:
             raise _unreadable_error(url, self.session)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         write = method != "GET"
-        if write:
+        no_follow = write or _carries_body(options)
+        if no_follow:
             options["allow_redirects"] = False
         options["hooks"] = self._guard_redirects(
             url,
@@ -668,13 +718,9 @@ class API:
         _drop_response_hooks(resp)
         for hop in (*resp.history, resp):
             hop._asked_name = name  # type: ignore[attr-defined]
-        if write and 300 <= resp.status_code < 400:
-            resp.close()
-            raise RedirectError(
-                f"{method} returned status {resp.status_code}, so the write "
-                "was not confirmed",
-                response=resp,
-            )
+        if no_follow and 300 <= resp.status_code < 400:
+            what = "a write" if write else "a request with a body"
+            raise _redirected_write(resp, name, what)
         return self._check_response(resp)
 
     def _guard_redirects(
@@ -727,7 +773,7 @@ class API:
                 f"{problem}, so it was not followed. The response of this "
                 "error holds the Location header.",
                 response=resp,
-            )
+            ) from None
 
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,
@@ -742,6 +788,8 @@ class API:
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``GET`` request.
+
+        A GET carrying a body follows no redirect.
 
         Args:
             uri: Relative or absolute request URI.

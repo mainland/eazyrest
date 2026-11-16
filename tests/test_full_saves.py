@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import io
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from requests_mock import ANY as requests_mock_ANY
 
-from eazyrest import API, JSONObject, UsageError, json_object
+from eazyrest import API, JSONObject, RedirectError, UsageError, json_object
 
 if TYPE_CHECKING:
     from builtins import int as FutureAmount
@@ -219,3 +222,74 @@ def test_empty_multipart_list_is_rejected_before_sending(
 
     assert not requests_mock.called
     assert doc._pending_updates == {"tags": []}
+
+
+@pytest.mark.parametrize("status", [301, 303, 308])
+@pytest.mark.parametrize(
+    "operation", ["create", "save", "full_save", "delete"]
+)
+def test_model_write_answered_with_a_redirect_raises_without_resending(
+    requests_mock: Any, operation: str, status: int
+) -> None:
+    """A model write never follows a redirect, even if asked to.
+
+    Args:
+        operation: The model write to send.
+        status: Redirect status code that the server returns.
+    """
+    method = {
+        "create": "POST",
+        "save": "PATCH",
+        "full_save": "PUT",
+        "delete": "DELETE",
+    }[operation]
+    url = "https://mocked.example/docs/" + (
+        "" if operation == "create" else "1/"
+    )
+    requests_mock.register_uri(
+        method, url, status_code=status, headers={"Location": "/moved/"}
+    )
+    moved = requests_mock.register_uri(
+        requests_mock_ANY, "https://mocked.example/moved/", json=DOC_JSON
+    )
+    options = {"allow_redirects": True}
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+    writes: dict[str, Callable[[], object]] = {
+        "create": lambda: MockedDoc.create(
+            title="new", request_options=options
+        ),
+        "save": lambda: doc.save(request_options=options),
+        "full_save": lambda: doc.save(full=True, request_options=options),
+        "delete": lambda: doc.delete(request_options=options),
+    }
+
+    with pytest.raises(RedirectError, match=f"{method} {url} was answered"):
+        writes[operation]()
+
+    assert requests_mock.call_count == 1
+    assert not moved.called
+
+
+@pytest.mark.parametrize("status", [307, 308])
+def test_multipart_write_answered_with_a_redirect_is_sent_once(
+    requests_mock: Any, status: int
+) -> None:
+    """A redirect does not make a multipart write resend its upload."""
+    requests_mock.post(
+        "https://mocked.example/docs/",
+        status_code=status,
+        headers={"Location": "/created/"},
+    )
+    created = requests_mock.post(
+        "https://mocked.example/created/", json={"id": 1}
+    )
+    upload = io.BytesIO(b"skipHELLO")
+    upload.seek(4)
+
+    with pytest.raises(RedirectError, match=f"status {status}"):
+        MockedDoc.create(title="new", files={"image": ("test.txt", upload)})
+
+    (sent,) = requests_mock.request_history
+    assert b"HELLO" in sent.body
+    assert not created.called
