@@ -129,7 +129,7 @@ def test_a_refused_set_leaves_nothing_for_save_to_send(field: str) -> None:
     value: Any = {"b", "a"} if field != "codes" else {2, 1}
     if field == "grid":
         value = [value]
-    before = dict(obj.json)
+    before = obj.json
     with requests_mock.Mocker() as mocker:
         mocker.register_uri(requests_mock.ANY, requests_mock.ANY, json={})
         with pytest.raises(FieldConversionError):

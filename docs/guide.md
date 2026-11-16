@@ -27,6 +27,11 @@ same exceptions as one, such as `requests.HTTPError` or
 `hasattr()` also loads the object, and it propagates request errors instead of
 returning `False`.
 
+The `json` property returns a new mapping with pending assignments over the
+server's JSON. Changing a key in that mapping has no effect on the object. Its
+values still belong to the object. To edit a nested value, change the field
+value and assign it back.
+
 A model object inside caller JSON raises `TypeError`. Supply its key or JSON
 instead.
 
@@ -400,10 +405,8 @@ todo = Todo(id=1, write_mode="eager")
 todo.completed = True
 ```
 
-`obj.refresh()` discards pending changes. `obj.set_write_mode("eager")` changes
-the mode of one object. Related objects inherit the mode of the object that
-reads them, except prefetched ones, which keep the mode that they were loaded
-with.
+Set `API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to
+send changes as fields are assigned.
 
 ### Write responses
 
@@ -427,6 +430,9 @@ class StatusObject(JSONObject):
         # The body is {"status": "ok"}, not the object.
         return {**current, **sent}
 ```
+
+Call `refresh()` to discard unsaved local changes and force the next read to
+reload object state from the API.
 
 ## API client
 
@@ -536,6 +542,12 @@ too:
 
 `eazyrest` is synchronous. Each request blocks until its response arrives, and
 there is no `asyncio` interface.
+
+A model instance caches its JSON, converted field values, and pending updates
+without locking. Do not share an instance between threads if any of them reads
+a field that may load, assigns a field, or calls `save()`, `refresh()`, or
+`update_from_json()`. Create separate instances in each thread instead, for
+example by calling `filter()` or `get()` in that thread.
 
 `register_api()` updates a registry shared by the whole process. Register APIs
 during startup, before other threads use the models.
