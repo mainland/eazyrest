@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import requests
 from requests.structures import CaseInsensitiveDict
 
+from ._errors import RedirectError
 from ._urls import _check_uri_type, _uri_text
 from .write_mode import WriteMode, validate_write_mode
 
@@ -492,6 +493,7 @@ class API:
 
     def _send(
         self,
+        method: str,
         send: Callable[..., requests.Response],
         uri: str,
         /,
@@ -501,6 +503,7 @@ class API:
         """Send a request with this client's defaults and check the response.
 
         Args:
+            method: HTTP method of this request.
             send: Session method that sends the request.
             uri: Relative or absolute request URI.
             *args: Positional arguments forwarded to ``send``.
@@ -531,7 +534,17 @@ class API:
         if hooks is not None:
             callbacks = _response_hooks(hooks.get("response"))
             options["hooks"] = {**hooks, "response": callbacks}
+        write = method != "GET"
+        if write:
+            options["allow_redirects"] = False
         resp = send(url, *args, **options)
+        if write and 300 <= resp.status_code < 400:
+            resp.close()
+            raise RedirectError(
+                f"{method} returned status {resp.status_code}, so the write "
+                "was not confirmed",
+                response=resp,
+            )
         return self._check_response(resp)
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
@@ -545,7 +558,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        return self._send(self.session.get, uri, *args, **kwargs)
+        return self._send("GET", self.session.get, uri, *args, **kwargs)
 
     def post(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``POST`` request.
@@ -558,7 +571,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        return self._send(self.session.post, uri, *args, **kwargs)
+        return self._send("POST", self.session.post, uri, *args, **kwargs)
 
     def patch(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``PATCH`` request.
@@ -573,7 +586,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        return self._send(self.session.patch, uri, *args, **kwargs)
+        return self._send("PATCH", self.session.patch, uri, *args, **kwargs)
 
     def put(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``PUT`` request.
@@ -588,7 +601,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        return self._send(self.session.put, uri, *args, **kwargs)
+        return self._send("PUT", self.session.put, uri, *args, **kwargs)
 
     def delete(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
         """Issue a ``DELETE`` request.
@@ -603,7 +616,7 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        return self._send(self.session.delete, uri, *args, **kwargs)
+        return self._send("DELETE", self.session.delete, uri, *args, **kwargs)
 
 
 class _ScopedAPI:

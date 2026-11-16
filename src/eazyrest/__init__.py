@@ -7,6 +7,7 @@ from ._errors import (
     EazyrestError,
     MultipleObjectsReturned,
     PrefetchNotSupported,
+    RedirectError,
     UsageError,
 )
 from ._models import (
@@ -32,6 +33,7 @@ __all__ = [
     "JSONObject",
     "MultipleObjectsReturned",
     "PrefetchNotSupported",
+    "RedirectError",
     "UsageError",
     "WriteMode",
     "json_object",

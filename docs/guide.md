@@ -180,6 +180,10 @@ changes in one PATCH. `obj.refresh()` discards them. Set
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.
 
+The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
+returned 3xx raises `RedirectError`, which holds the response. Pending edits
+remain available after a refused save.
+
 The `json` property returns a new mapping with pending assignments over the
 server's JSON. Changing a key in that mapping has no effect on the object. Its
 values still belong to the object. To edit a nested value, change it through
