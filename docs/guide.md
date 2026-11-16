@@ -733,6 +733,10 @@ iterator once and uses its callbacks on each request, including the POST when
 requires a string `class_url`. A missing or non-string declaration raises
 `UsageError` before the lookup reads the callbacks.
 
+The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
+returned 3xx raises `RedirectError`, which holds the response. Pending edits
+remain available after a refused save.
+
 Pass a mapping to `filter(params=...)`, `get(params=...)`, or
 `get_or_create(params=...)` to send a query parameter whose name is also a
 method argument. A name in the mapping goes to the server even when it is

@@ -11,6 +11,7 @@ from eazyrest import (
     API,
     FieldConversionError,
     JSONObject,
+    RedirectError,
     UsageError,
     json_object,
 )
@@ -73,6 +74,37 @@ DOC_JSON = {
     "tags": ["a"],
     "owner": 2,
 }
+
+
+@pytest.mark.parametrize("operation", ["create"])
+@pytest.mark.parametrize("status", [300, 307, 308])
+def test_model_writes_reject_unconfirmed_redirects(
+    requests_mock: Any, operation: str, status: int
+) -> None:
+    """An unfollowed response cannot acknowledge a model write.
+
+    Args:
+        operation: Model write to perform.
+        status: Non-success final status.
+    """
+    method = {"create": "POST"}[operation]
+    url = "https://mocked.example/docs/" if operation == "create" else DOC_URL
+    requests_mock.register_uri(
+        method, url, status_code=status, headers={"Location": "/elsewhere/"}
+    )
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+    options = {"allow_redirects": False}
+
+    def write() -> None:
+        """Perform the requested operation."""
+        MockedDoc.create(title="new", request_options=options)
+
+    with pytest.raises(RedirectError):
+        write()
+
+    assert doc._pending_updates == {"title": "new"}
+    assert requests_mock.call_count == 1
 
 
 @pytest.mark.parametrize("operation", ["create"])
