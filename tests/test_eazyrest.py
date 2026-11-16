@@ -8143,6 +8143,9 @@ def test_update_from_json_refuses_a_payload_whose_key_cannot_be_read(
     assert requests_mock.call_count == 0
 
 
+_CountKey = NewType("_CountKey", int)
+
+
 @json_object
 class TextKeyed(ModelBase):
     """Model whose key is a ``str``."""
@@ -8151,6 +8154,110 @@ class TextKeyed(ModelBase):
 
     id: str
     name: str
+
+
+@json_object
+class WrappedKeyed(ModelBase):
+    """Model whose key is an ``int`` in the wrappers that a key may have."""
+
+    class_url = "/wrapped-keyed/"
+
+    id: Annotated[_CountKey | None, "the key"]
+    name: str
+
+
+@pytest.mark.parametrize(
+    ("model", "given"),
+    [
+        (User, "1"),
+        (User, 1.0),
+        (User, True),
+        (TextKeyed, 1),
+        (TextKeyed, True),
+        (WrappedKeyed, "1"),
+    ],
+)
+def test_a_key_of_another_json_type_is_refused_where_it_is_given(
+    requests_mock: Any, model: type[JSONObject], given: Any
+) -> None:
+    """A key that is a leaf type has one JSON type, which a given key must be.
+
+    ``bool`` is not an ``int`` key, because the two encode differently. The
+    constructor and an assignment refuse the value, whether the key is a plain
+    type or wrapped as an optional, a ``NewType``, or ``Annotated``, and an
+    object keeps its key.
+
+    Args:
+        model: Model with a key of a leaf type.
+        given: A key of another JSON type than the field's.
+    """
+    with pytest.raises(FieldConversionError, match=rf"{model.__name__}\.id"):
+        model(id=given)
+    key = "a" if model is TextKeyed else 1
+    obj = model(id=key)
+    with pytest.raises(FieldConversionError, match=rf"{model.__name__}\.id"):
+        obj.pk = given
+    with pytest.raises(FieldConversionError, match=rf"{model.__name__}\.id"):
+        setattr(obj, "id", given)  # noqa: B010
+
+    assert obj.pk == key
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("model", "given"),
+    [
+        (User, 1),
+        (TextKeyed, "a"),
+        (WrappedKeyed, 1),
+    ],
+)
+def test_a_key_of_its_own_json_type_is_taken(
+    model: type[JSONObject], given: Any
+) -> None:
+    """The constructor takes the key of the field's type.
+
+    Args:
+        model: Model with a key of a leaf type.
+        given: A key of the field's JSON type.
+    """
+    obj = model(id=given)
+
+    assert obj.pk == given
+    assert obj.pk == model(id=given).pk
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("lead", "2"),
+        ("lead", 2.0),
+        ("lead", True),
+        ("members", ["3", 4]),
+    ],
+)
+def test_a_related_key_of_another_json_type_from_the_server_is_refused(
+    requests_mock: Any, field: str, value: Any
+) -> None:
+    """A related object read from the server's JSON has its key's JSON type.
+
+    The key is not given by the program, but a wrong one would name an object
+    that never equals the one with the key's own type, and would fail only at
+    its first load. The read refuses it, names the relation field and not the
+    related model's key, and caches nothing.
+
+    Args:
+        field: Name of the related field.
+        value: The field's JSON, with a key of another type.
+    """
+    crew = Crew(json={**CREW_JSON, field: value})
+
+    for _ in range(2):
+        with pytest.raises(FieldConversionError, match=rf"Crew\.{field}"):
+            getattr(crew, field)
+
+    assert field not in crew._field_cache
+    assert requests_mock.call_count == 0
 
 
 def _keyed_user(write_mode: WriteMode = "lazy") -> User:

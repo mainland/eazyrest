@@ -107,7 +107,6 @@ class Post(Base):
     id: int
     title: str
     owner: Optional[User]
-    tag: Tag
     tags: list[Tag]
     tagt: tuple[Tag, ...]
     readers: list[User]
@@ -116,6 +115,15 @@ class Post(Base):
     tagfs: frozenset[Tag]
     watchers: set[User]
     point: tuple[int, int]
+
+
+@json_object
+class Tagged(Base):
+    """A single relation to a model whose key is text."""
+
+    class_url = "/tagged/"
+    id: int
+    tag: Tag
 
 
 @json_object
@@ -1107,11 +1115,37 @@ def a_key_in_json_reads_as_an_object(world: World) -> None:
 
 
 @row(OWNER)
+def a_key_of_the_wrong_type_in_json_is_refused_when_read(
+    world: World,
+) -> None:
+    obj = post(owner="7")
+    raises(world, FieldConversionError, lambda: obj.owner, "Post.owner")
+
+
+@row(OWNER)
+def a_text_key_is_read_as_text_and_keeps_its_spelling(world: World) -> None:
+    assert Tagged(json={"id": 1, "tag": "001"}).tag.pk == "001"
+    obj = Tagged(json={"id": 1, "tag": 1})
+    raises(
+        world, FieldConversionError, lambda: obj.tag, "Tagged.tag", "JSON str"
+    )
+    assert world.count == 0
+
+
+@row(OWNER)
 def an_embedded_object_is_read_without_a_request(world: World) -> None:
     obj = post(owner={"id": 7, "name": "a"})
     assert obj.owner is not None
     assert obj.owner.name == "a"
     assert world.count == 0
+
+
+@row(OWNER)
+def an_embedded_object_without_a_key_is_refused_when_read(
+    world: World,
+) -> None:
+    obj = post(owner={"name": "a"})
+    raises(world, FieldConversionError, lambda: obj.owner, "Post.owner", "key")
 
 
 @row(OWNER)
@@ -1553,6 +1587,21 @@ def sets_are_read_as_the_declared_type(world: World) -> None:
 
 
 @row(SET)
+def a_set_item_without_a_key_is_refused_when_read(world: World) -> None:
+    for field in SETS:
+        obj = post(**{field: ["a", {"x": 1}]})
+        raises(
+            world,
+            FieldConversionError,
+            lambda: getattr(obj, field),
+            f"Post.{field}",
+            "[1]",
+            "TypedDict",
+            "dataclass",
+        )
+
+
+@row(SET)
 def an_equal_set_sends_nothing(world: World) -> None:
     for field in SETS:
         for kind in (set, frozenset):
@@ -1664,6 +1713,20 @@ OWN = "queries-on-the-models-own-key"
 
 
 @row(OWN)
+def a_key_of_the_wrong_type_is_refused_in_a_query(world: World) -> None:
+    for kw in ({"id": "7"}, {"id__gt": "7"}, {"id": True}):
+        refuses_query(world, Post, FieldConversionError, "Post.id", **kw)
+
+
+@row(OWN)
+def an_object_of_the_model_is_sent_as_the_key(world: World) -> None:
+    other = Post(json={"postId": 3})
+    sends_query_but_refuses_creation(
+        world, Post, "postId=3", FieldConversionError, "Post.id", id=other
+    )
+
+
+@row(OWN)
 def an_iterable_model_is_sent_as_the_key(world: World) -> None:
     crew = Crew(slug="a")
     for name, expected in (("slug", "slug=a"), ("pk", "pk=a")):
@@ -1689,6 +1752,42 @@ def a_subclass_object_is_sent_as_its_key(world: World) -> None:
     sends_query_but_refuses_creation(
         world, User, "id=7", FieldConversionError, "User.id", id=Admin(id=7)
     )
+
+
+@row(OWN)
+def an_object_of_another_model_is_refused_in_a_query(world: World) -> None:
+    refuses_query(
+        world,
+        Post,
+        FieldConversionError,
+        "Post.id",
+        "Post",
+        "User",
+        id=User(id=8),
+    )
+
+
+@row(OWN)
+def an_object_of_a_base_class_is_refused_as_the_key_of_a_subclass(
+    world: World,
+) -> None:
+    for call in lookups(Admin, id=User(id=7)):
+        error = raises(
+            world, FieldConversionError, call, "Admin.id", "Admin", "User"
+        )
+        assert "relation" not in str(error)
+        assert "key" in str(error)
+
+
+@row(OWN)
+def a_uuid_key_is_sent_in_its_canonical_form(world: World) -> None:
+    sends_query(world, Doc, f"id={LOWER}", id=UP)
+    sends_query(world, Doc, f"id={LOWER}", id=U)
+
+
+@row(OWN)
+def a_str_key_of_the_wrong_type_is_refused_in_a_query(world: World) -> None:
+    refuses_query(world, Tag, FieldConversionError, "Tag.slug", slug=7)
 
 
 REL = "queries-on-a-relation"
@@ -1718,6 +1817,13 @@ def a_collection_for_a_single_relation_is_refused(world: World) -> None:
 @row(REL)
 def several_keys_are_joined(world: World) -> None:
     sends_query(world, Post, "owner__in=7,8", owner__in=[7, User(id=8)])
+
+
+@row(REL)
+def a_key_of_the_wrong_type_among_several_is_refused(world: World) -> None:
+    refuses_query(
+        world, Post, FieldConversionError, "Post.owner", owner__in=["7"]
+    )
 
 
 @row(REL)
@@ -1967,7 +2073,7 @@ def a_related_object_is_posted_as_its_key(world: World) -> None:
         assert body == {"owner": 8}
 
 
-@row("creation")
+@row(CREATE)
 def related_objects_are_posted_as_keys(world: World) -> None:
     for body in posted(world, Post, tags=[Tag(slug="a")]):
         assert body == {"tags": ["a"]}
@@ -2058,6 +2164,13 @@ FULL = "full-saves-and-server-state"
 
 
 @row(FULL)
+def a_full_save_writes_the_canonical_key(world: World) -> None:
+    doc = Doc(json={"id": UP})
+    assert world.body(lambda: doc.save(full=True), "PUT") == {"id": LOWER}
+    assert world.requests[-1].path == f"/docs/{LOWER}/"
+
+
+@row(FULL)
 def a_matching_key_merges(world: World) -> None:
     user = User(json={"id": 7})
     user.update_from_json({"id": 7, "name": "a"})
@@ -2079,6 +2192,34 @@ def another_key_is_refused_when_merging(world: World) -> None:
             )
             assert user.pk == 7
             assert user.name == "a"
+
+
+@row(FULL)
+def a_query_item_without_the_key_is_refused(world: World) -> None:
+    items = [{"id": 1, "name": "a"}, {"name": "a"}]
+    world.mocker.get(requests_mock.ANY, json=items)
+    for call in (
+        lambda: list(User.filter()),
+        lambda: list(User.all()),
+        lambda: User.get_page(),
+    ):
+        raises(
+            world,
+            ResponseShapeError,
+            call,
+            "User.id",
+            "[1]",
+            requests=1,
+        )
+    world.mocker.get(requests_mock.ANY, json=items[1:])
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: User.get(),
+        "User.id",
+        "[0]",
+        requests=1,
+    )
 
 
 @row(FULL)
@@ -2523,6 +2664,35 @@ def a_body_with_another_key_is_refused(world: World) -> None:
 
 
 SCHEMA = "keys-in-the-json-schema"
+
+
+def schema_property(model: type[Any], mode: str, name: str) -> Any:
+    return model.json_schema(mode)["properties"][name]
+
+
+@row(SCHEMA)
+def a_collection_item_read_has_a_key(world: World) -> None:
+    assert schema_property(Post, "read", "tags") == {
+        "type": "array",
+        "items": {
+            "anyOf": [
+                {"type": "string"},
+                {
+                    "type": "object",
+                    "required": ["slug"],
+                    "properties": {"slug": {"type": "string"}},
+                },
+            ]
+        },
+    }
+
+
+@row(SCHEMA)
+def a_collection_is_written_as_keys(world: World) -> None:
+    assert schema_property(Post, "write", "tags") == {
+        "type": "array",
+        "items": {"type": "string"},
+    }
 
 
 @row(SCHEMA)
