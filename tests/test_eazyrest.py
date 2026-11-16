@@ -2612,6 +2612,88 @@ def test_lazy_write_mode_batches_updates_until_save(
     assert patch.last_request.json() == {"title": "new", "userId": 3}
 
 
+def _saved_user(state: str, write_mode: WriteMode) -> User:
+    """Return the user 1 in a loading state.
+
+    Args:
+        state: ``"unloaded"`` for a user known by its key, ``"loaded"`` for one
+            built from its JSON, or ``"refreshed"`` for a loaded user that has
+            discarded its JSON.
+        write_mode: Write mode of the user.
+
+    Returns:
+        The user, with its key 1.
+    """
+    if state == "unloaded":
+        return User(id=1, write_mode=write_mode)
+    user = User(json={"id": 1, "name": "Ada"}, write_mode=write_mode)
+    if state == "refreshed":
+        user.refresh()
+    return user
+
+
+@pytest.mark.parametrize("how", ["field", "pk"])
+@pytest.mark.parametrize("state", ["unloaded", "loaded", "refreshed"])
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_assigning_another_key_to_an_object_that_has_its_key_is_refused(
+    requests_mock: Any, write_mode: WriteMode, state: str, how: str
+) -> None:
+    """The key of a saved object cannot change, and nothing is sent.
+
+    The key, the hash, the URL, and the pending updates stay as they were.
+
+    Args:
+        write_mode: Write mode of the user.
+        state: Loading state of the user.
+        how: Whether the key is assigned as the field or as ``pk``.
+    """
+    user = _saved_user(state, write_mode)
+    hashed = hash(user)
+    if state == "loaded" and write_mode == "lazy":
+        user.name = "Grace"
+    before = copy.deepcopy(user._json)
+    pending = copy.deepcopy(user._pending_updates)
+    requests_mock.reset_mock()
+
+    name = "id" if how == "field" else "pk"
+    with pytest.raises(AttributeError, match=r"key .* cannot change"):
+        setattr(user, name, 2)
+
+    assert requests_mock.call_count == 0
+    assert user.pk == 1
+    assert user.url == "/users/1/"
+    assert hash(user) == hashed
+    assert user.pk == User(id=1).pk
+    assert user._pending_updates == pending
+    assert user._json == before
+
+
+@pytest.mark.parametrize("how", ["field", "pk"])
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_assigning_the_key_that_an_object_has_sends_nothing(
+    requests_mock: Any, write_mode: WriteMode, how: str
+) -> None:
+    """A key that names the object's own key is not a change.
+
+    Args:
+        write_mode: Write mode of the user.
+        how: Whether the key is assigned as the field or as ``pk``.
+    """
+    user = User(json={"id": 1, "name": "Ada"}, write_mode=write_mode)
+    hashed = hash(user)
+
+    if how == "field":
+        user.id = 1
+    else:
+        user.pk = 1
+    user.save()
+
+    assert requests_mock.call_count == 0
+    assert user.pk == 1
+    assert hash(user) == hashed
+    assert user._pending_updates == {}
+
+
 def test_refresh_discards_pending_updates_and_reloads(
     requests_mock: Any,
 ) -> None:
@@ -8159,6 +8241,28 @@ def test_a_write_response_that_names_another_key_is_refused(
         assert user.json["name"] == "Ada"
 
 
+@pytest.mark.parametrize("named", [2, None])
+def test_update_from_json_refuses_a_payload_that_names_another_key(
+    requests_mock: Any, named: Any
+) -> None:
+    """The refusal is a ``ResponseShapeError``, which is a ``ValueError``.
+
+    Args:
+        named: What the payload holds for the key.
+    """
+    user = _keyed_user()
+    members = {user}
+
+    with pytest.raises(ResponseShapeError) as caught:
+        user.update_from_json({"id": named, "name": "Grace"})
+
+    assert isinstance(caught.value, ValueError)
+    assert user in members
+    _assert_user_kept(user)
+    assert user.name == "Ada"
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize("path", ["load", "write", "update_from_json"])
 def test_server_state_that_spells_the_same_key_another_way_is_taken(
     requests_mock: Any, path: str
@@ -8245,6 +8349,40 @@ def test_prefetch_keeps_str_keys_of_another_case_apart(
     assert second.label.url == "/bulk-labels/A/"
     assert first.label.name == second.label.name == "bulk"
     assert requests_mock.call_count == 1
+
+
+def test_update_from_json_accepts_a_payload_that_names_the_key_it_has() -> (
+    None
+):
+    """A payload that names the object's own key, in any spelling, is taken."""
+    user = User(json={"id": 1, "name": "a"})
+    owner = NamedTokenOwner(
+        json={"id": "12345678-1234-5678-1234-567812345678", "name": "a"}
+    )
+    members = {user, owner}
+
+    user.update_from_json({"id": 1, "name": "z"})
+    owner.update_from_json(
+        {"id": "12345678-1234-5678-1234-567812345678", "name": "z"}
+    )
+
+    assert user.name == "z"
+    assert owner.name == "z"
+    assert user in members
+    assert owner in members
+    with pytest.raises(ValueError, match="does not match"):
+        user.update_from_json({"id": 2, "name": "z"})
+
+
+def test_a_payload_without_the_key_is_accepted() -> None:
+    """A payload that names no key cannot name another object."""
+    user = User(json={"id": 1, "name": "a"})
+    members = {user}
+
+    user.update_from_json({"name": "z"})
+
+    assert user.name == "z"
+    assert user in members
 
 
 @json_object(write_only={"password"})

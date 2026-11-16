@@ -201,6 +201,14 @@ object:
 - A key is a `str`, an `int`, or a `UUID`, none of which can be changed in
   place.
 
+A program that must rename a resource, on a server that allows it, sends the
+write with the raw API and builds the object again from the response:
+
+```python
+response = user.api.patch(user.url, json={"id": 2})
+user = User(json=user.api.json(response))
+```
+
 The canonical key is built from the key that the program or the server gives,
 as it is, before any conversion of the field: the text of a `str` key, the
 integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A

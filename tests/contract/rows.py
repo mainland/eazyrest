@@ -2058,6 +2058,30 @@ FULL = "full-saves-and-server-state"
 
 
 @row(FULL)
+def a_matching_key_merges(world: World) -> None:
+    user = User(json={"id": 7})
+    user.update_from_json({"id": 7, "name": "a"})
+    assert user.name == "a"
+    assert user.pk == 7
+    user.update_from_json({"name": "b"})
+    assert user.name == "b"
+
+
+@row(FULL)
+def another_key_is_refused_when_merging(world: World) -> None:
+    for key in (8, None, "7"):
+        for body in ({"id": key}, {"id": key, "name": "b"}):
+            user = User(json={"id": 7, "name": "a"})
+            raises(
+                world,
+                ResponseShapeError,
+                lambda: user.update_from_json(body),
+            )
+            assert user.pk == 7
+            assert user.name == "a"
+
+
+@row(FULL)
 def a_query_item_that_is_no_object_is_refused(world: World) -> None:
     bad: tuple[Any, ...] = (None, 7, [])
     for item in bad:

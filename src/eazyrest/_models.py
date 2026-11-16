@@ -7001,7 +7001,13 @@ class JSONProperty:
             UsageError: If the model has no primary-key field, so its objects
                 are read-only values. Also if the field is a relation to a
                 model that is registered on another API than ``obj``'s model.
-            AttributeError: If the backing JSON does not contain this field.
+            AttributeError: If the backing JSON does not contain this field, or
+                the field is the key of an object that already names a resource
+                and the value names another key. Assigning the same key does
+                nothing.
+            FieldConversionError: If the value cannot be converted to the
+                field's JSON value, or a primary key that an object takes is
+                not a valid value of the field's type.
         """
         checked = self._check_assignment(obj, value)
         if checked is None:
@@ -9229,12 +9235,19 @@ class JSONObject:
         return payload
 
     def update_from_json(self, json: Mapping[str, Any]) -> None:
-        """Merge a full or partial server payload without making a request.
+        """Merge server-provided JSON into this object without a refetch.
 
-        Incoming members replace pending writes to those fields. A relation
-        field whose JSON the payload leaves unchanged keeps its related
-        objects, with their unsaved changes, as a load does. On an unloaded
-        object, reading a missing field loads the full record.
+        This is useful for out-of-band updates such as websocket messages that
+        carry a full or partial object payload. Incoming fields are treated as
+        authoritative server state, so any pending local updates for the same
+        JSON fields are discarded. A payload may lack the key field, but one
+        that has it must name the object's own key. A relation field whose JSON
+        the payload leaves unchanged keeps its related objects, with their
+        unsaved changes, as a load does.
+
+        If this object has not been loaded, the payload becomes its JSON
+        without a request. Reading a field that the payload lacks then loads
+        the full object.
 
         Args:
             json: Full or partial JSON object for this instance. The object
@@ -9242,10 +9255,13 @@ class JSONObject:
                 inside the payload follow their own copy protocol.
 
         Raises:
+            ResponseShapeError: If the payload has the key field and names
+                another key than the object's, or ``null``, or a key that is
+                not of the key's type, so that the payload does not name this
+                object. It is a ``ValueError``, and nothing is merged.
             TypeError: If ``json`` is not a mapping of string names, or this
                 object's class is not decorated with ``@json_object``, so that
                 it has no fields to merge.
-            ValueError: If the payload names a different primary key.
         """
         _check_names_mapping(json, "json")
         if not hasattr(type(self), "_json_fields"):
