@@ -200,6 +200,23 @@ def _caller_redirected_away(mock: Any) -> object:
     return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
 
 
+def _caller_write_redirected(mock: Any) -> object:
+    """Send a write that a server answers with a redirect.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.post(
+        ANY,
+        status_code=302,
+        headers={"Location": _url("h.test", "SERVERPATH", header=True)},
+    )
+    return _caught(lambda: _api().post(_url("h.test", "CALLERPATH"), json={}))
+
+
 def _caller_failure_after_redirect(mock: Any) -> object:
     """Send a request that a server redirects, and the target fails.
 
@@ -271,6 +288,11 @@ CALLER_CASES = {
         _caller_redirected_away,
         shows=("CALLERPATH", "?..."),
         hides=("SERVERPATH", "other.test"),
+    ),
+    "caller-write-redirected": Case(
+        _caller_write_redirected,
+        shows=("CALLERPATH",),
+        hides=("SERVERPATH",),
     ),
     "caller-failure-after-redirect": Case(
         _caller_failure_after_redirect,

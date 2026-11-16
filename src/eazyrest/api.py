@@ -393,6 +393,34 @@ def _record_asked_request(resp: requests.Response, name: str) -> None:
 _FOLLOWING_METHODS = frozenset({"GET"})
 
 
+def _redirected_write(
+    resp: requests.Response, name: str, what: str = "a write"
+) -> RedirectError:
+    """Describe a request that the server answered with a redirect.
+
+    Args:
+        resp: The 3xx response. It is closed, and its requests lose their
+            response hooks, so that the error pickles.
+        name: The request's method and URL, as shown to the caller.
+        what: The kind of request, which the message says does not follow a
+            redirect.
+
+    Returns:
+        The error to raise. The message does not quote the ``Location``, which
+        stays on ``resp``.
+    """
+    _drop_response_hooks(resp)
+    resp.close()
+    return RedirectError(
+        f"{name} was answered with status {resp.status_code}, a redirect, "
+        f"which {what} does not follow, so it was not resent. The response "
+        "of this error holds the Location header. Send the request to the "
+        "URL that the server expects, for example by setting "
+        "API.trailing_slash.",
+        response=resp,
+    )
+
+
 class API:
     """HTTP client wrapper for REST APIs.
 
@@ -760,12 +788,7 @@ class API:
         _drop_response_hooks(resp)
         _record_asked_request(resp, name)
         if write and 300 <= resp.status_code < 400:
-            resp.close()
-            raise RedirectError(
-                f"{method} returned status {resp.status_code}, so the write "
-                "was not confirmed",
-                response=resp,
-            )
+            raise _redirected_write(resp, name)
         return self._check_response(resp)
 
     def _guard_redirects(
@@ -871,6 +894,8 @@ class API:
 
         Raises:
             APIError: As for ``get()``.
+            RedirectError: If the response is a redirect, since the request
+                follows none, and as for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.
@@ -892,6 +917,8 @@ class API:
 
         Raises:
             APIError: As for ``get()``.
+            RedirectError: If the response is a redirect, since the request
+                follows none, and as for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.
@@ -911,6 +938,8 @@ class API:
 
         Raises:
             APIError: As for ``get()``.
+            RedirectError: If the response is a redirect, since the request
+                follows none, and as for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.
@@ -932,6 +961,8 @@ class API:
 
         Raises:
             APIError: As for ``get()``.
+            RedirectError: If the response is a redirect, since the request
+                follows none, and as for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.

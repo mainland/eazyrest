@@ -551,6 +551,75 @@ def _printed(error: BaseException) -> list[str]:
     ]
 
 
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://alice:hunter2@Example.COM:443/v1/items/?token=SECRETQ#SECRETF",
+        "//alice:hunter2@example.com/v1/items/?token=SECRETQ",
+        "https://u:hunter2@example.com\\@e.test/x?token=SECRETQ",
+        "https://other.example.net/v1/items/?token=SECRETQ",
+        "/v1/items/\x1b[2Jforged?token=SECRETQ",
+        "mailto:alice:hunter2@example.com?token=SECRETQ",
+        "https://example.com:99999/?token=SECRETQ",
+    ],
+)
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+def test_write_redirect_quotes_the_url_that_was_sent_and_not_the_location(
+    requests_mock: Any, method: str, location: str
+) -> None:
+    """A write redirect names the request, and no part of its ``Location``.
+
+    The error's response holds the header.
+
+    Args:
+        method: Lower-case method of the write.
+        location: The redirect's ``Location`` header.
+    """
+    api = API("https://example.com/v1/")
+    getattr(requests_mock, method)(
+        "https://example.com/v1/items",
+        status_code=302,
+        headers={"Location": location},
+    )
+
+    with pytest.raises(RedirectError) as raised:
+        getattr(api, method)("items", json={"name": "Ada"})
+
+    assert str(raised.value).startswith(
+        f"{method.upper()} https://example.com/v1/items was answered with "
+        "status 302, a redirect, which a write does not follow, so it was not "
+        "resent."
+    )
+    for text in _printed(raised.value):
+        for secret in ("alice", "hunter2", "SECRETQ", "e.test", "forged"):
+            assert secret not in text
+    assert raised.value.response is not None
+    assert raised.value.response.headers["Location"] == location
+
+
+def test_write_redirect_to_an_allowed_origin_leaves_out_the_signed_target(
+    requests_mock: Any,
+) -> None:
+    """An origin in ``redirect_origins`` does not make a write follow it."""
+    api = API("https://api.test/")
+    api.redirect_origins = ["https://files.test"]
+    requests_mock.post(
+        "https://api.test/w/",
+        status_code=307,
+        headers={"Location": f"https://files.test/o{_SIGNED}"},
+    )
+    target = requests_mock.post("https://files.test/o", json={})
+
+    with pytest.raises(RedirectError) as raised:
+        api.post("w/", json={"a": 1})
+
+    assert str(raised.value).startswith(
+        "POST https://api.test/w/ was answered with status 307"
+    )
+    assert not target.called
+    _assert_unsigned(raised.value)
+
+
 _SIGNED = "?X-Amz-Signature=SECRETSIG#SECRETFRAG"
 
 

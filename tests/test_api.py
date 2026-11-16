@@ -19,6 +19,7 @@ import requests.auth
 import urllib3
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from requests_mock import ANY as requests_mock_ANY
 from requests_mock import Adapter, Mocker, create_response
 
 from eazyrest import (
@@ -63,6 +64,54 @@ def test_api_put_uses_resolved_url(requests_mock: Any) -> None:
     response = api.put("/users/1", json={"name": "Ada"})
 
     assert response.json() == {"id": 1}
+
+
+@pytest.mark.parametrize("allow_redirects", [None, True])
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+def test_api_never_follows_a_redirect_of_a_write(
+    requests_mock: Any,
+    method: str,
+    status: int,
+    allow_redirects: bool | None,
+) -> None:
+    """A write answered with a redirect raises and sends nothing further.
+
+    The ``Location`` is on the error's response and not in its message, and an
+    explicit ``allow_redirects=True`` does not make the write follow it.
+
+    Args:
+        method: Name of the ``API`` method that sends the write, such as
+            ``"post"``.
+        status: Redirect status code that the server returns for the write.
+        allow_redirects: Value that the caller passes, or ``None`` for none.
+    """
+    api = API("https://example.com/v1/")
+    location = "https://example.com/v1/users/1/?signature=abc123"
+    source = requests_mock.request(
+        method.upper(),
+        "https://example.com/v1/users/1",
+        status_code=status,
+        headers={"Location": location},
+    )
+    destination = requests_mock.request(
+        requests_mock_ANY, "https://example.com/v1/users/1/", json={"id": 1}
+    )
+    options = {} if allow_redirects is None else {"allow_redirects": True}
+
+    with pytest.raises(RedirectError) as info:
+        getattr(api, method)("/users/1", json={"name": "Ada"}, **options)
+
+    message = str(info.value)
+    assert f"{method.upper()} https://example.com/v1/users/1 was" in message
+    assert f"status {status}" in message
+    assert "abc123" not in message
+    assert "users/1/" not in message
+    assert info.value.response is not None
+    assert info.value.response.status_code == status
+    assert info.value.response.headers["Location"] == location
+    assert source.call_count == 1
+    assert not destination.called
 
 
 @pytest.mark.parametrize(
@@ -858,27 +907,6 @@ def test_package_reports_its_version() -> None:
     import eazyrest
 
     assert eazyrest.__version__ == importlib.metadata.version("eazyrest")
-
-
-@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
-@pytest.mark.parametrize("status", [301, 304, 307, 308])
-def test_a_write_refuses_a_redirect(
-    requests_mock: Any, method: str, status: int
-) -> None:
-    """A write stops at its first response even when asked to follow."""
-    api = API("https://example.com/")
-    requests_mock.register_uri(
-        method,
-        "https://example.com/item",
-        status_code=status,
-        headers={"Location": "/next"},
-    )
-    with pytest.raises(RedirectError) as error:
-        getattr(api, method)("item", allow_redirects=True)
-    assert isinstance(error.value, requests.HTTPError)
-    assert error.value.response is not None
-    assert error.value.response.status_code == status
-    assert requests_mock.call_count == 1
 
 
 def test_raise_for_response_override_may_accept_a_failure(
