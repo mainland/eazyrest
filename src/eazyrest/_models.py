@@ -2502,6 +2502,32 @@ def _resolve_key(cls: type[JSONObject]) -> None:
     _ = cls._pk.analyzed_type
 
 
+def _resolve_items_key(cls: type[JSONObject]) -> None:
+    """Refuse, before a query's request, a key whose annotation cannot be read.
+
+    Every item of a collection is built with its key, so an annotation that
+    cannot be read is the declaration's fault and not the response's, as it is
+    for an object built with a key. A key type that is refused, or a name that
+    is not defined yet, raises when the first item is built, as it does for an
+    empty collection, so those wait.
+
+    Args:
+        cls: Model class that a query reads.
+
+    Raises:
+        FieldConversionError: If the key's annotation cannot be read, naming
+            the model and the key field.
+    """
+    if _pk_property_of(cls) is None:
+        return
+    try:
+        _resolve_key(cls)
+    except FieldConversionError:
+        raise
+    except (TypeError, NameError, AttributeError):
+        return
+
+
 def _key_kind_of(cls: type[JSONObject]) -> str:
     """Return the key type of a model that has a key field.
 
@@ -10833,6 +10859,7 @@ class JSONObject:
             PaginationError: If ``url`` has another origin.
         """
         _require_decorated(cls)
+        _resolve_items_key(cls)
         options = _checked_request_options(request_options, "query")
         query = _query_params(params, kwargs)
         if url is not None and query:
@@ -11321,14 +11348,15 @@ class JSONObject:
                 ``request_options`` is not valid for a query, including
                 ``headers`` or ``hooks`` that cannot be merged, ``prefetch`` is
                 neither a ``str`` nor a sequence of ``str``, or
-                ``collection_page()`` does not return a ``Page``. Also if
+                ``collection_page()`` does not return a ``Page``. Also if the
+                model's key type is refused, as for ``filter()``, or
                 ``prefetch_batch_size`` is neither an ``int`` nor ``None`` and
                 ``prefetch`` is given.
-            UsageError: If the model declares no ``class_url``, so it has no
-                collection to read, or no API is registered for it and no
-                ``api=`` is given, or a ``prefetch`` field's related model has
-                none or is registered on another API, or a class had ``api``
-                assigned. No request is sent.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
             PrefetchNotSupported: If the related model of a ``prefetch`` field
                 does not implement its bulk lookup.
             PaginationError: If ``url`` has another origin, or is a URL that
