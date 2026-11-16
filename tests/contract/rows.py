@@ -127,6 +127,14 @@ class Member(Base):
     friends: set[Member]
 
 
+@json_object
+class Bare(Base):
+    """A keyed model that declares no ``class_url``."""
+
+    id: int
+    name: str
+
+
 class Level(int, enum.Enum):
     """An enum that mixes in a plain type."""
 
@@ -2005,6 +2013,39 @@ def an_extra_given_as_a_lookup_is_refused_as_a_query_value(
     raises(world, TypeError, lambda: User.get_or_create(id=7, x=(1, 2)))
     raises(
         world, ValueError, lambda: User.get_or_create(id=7, x={1: "a"}), "x"
+    )
+
+
+@row(CREATE)
+def a_keyed_model_without_class_url_is_a_usage_error(world: World) -> None:
+    for call in (
+        lambda: Bare(id=1).url,
+        lambda: Bare(id=1).name,
+        lambda: Bare(id=1).refresh(),
+        lambda: Bare(id=1).delete(),
+        lambda: Bare.create(name="x"),
+        lambda: Bare.filter(),
+        lambda: Bare.all(),
+        lambda: Bare.get(id=1),
+        lambda: Bare.get_page(),
+        lambda: Bare.get_or_create(id=1),
+    ):
+        raises(world, UsageError, call, "Bare", "class_url")
+    # hasattr() swallows an AttributeError only, so it raises too.
+    with pytest.raises(UsageError):
+        hasattr(Bare(id=1), "name")
+
+
+@row(CREATE)
+def a_page_by_url_of_a_model_without_class_url_is_a_usage_error(
+    world: World,
+) -> None:
+    raises(
+        world,
+        UsageError,
+        lambda: Bare.get_page(url="https://rows.example/bares/?page=2"),
+        "Bare",
+        "class_url",
     )
 
 

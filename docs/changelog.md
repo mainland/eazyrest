@@ -592,6 +592,12 @@ the hook. `cls.api` continues to return the registered API.
   or the query raises `TypeError`. A result of `merge_response()` or
   `object_json()` that is no JSON object, or has a name that is no string,
   raises `ResponseShapeError` holding the response.
+- A keyed model that declares no `class_url` raises `UsageError` naming the
+  class and `class_url`, before any request, from `url`, a read that loads the
+  object, `refresh()`, `delete()`, `create()`, and the query methods, where
+  `v1.0.0a5` raised an `AttributeError`, which `hasattr()` and `getattr()` with
+  a default swallow. `get_page(url=...)` raises it too, where it sent its
+  request.
 - A class whose `url` returns anything but a `str` raises `TypeError` naming
   the class and `url`, from a field read that loads, `delete()`, `save()`, an
   eager assignment, and `absolute_url`, rather than an `AttributeError` that

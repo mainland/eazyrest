@@ -522,6 +522,14 @@ print(user.absolute_url)
 
 If `class_url` is already absolute, `absolute_url` leaves it absolute.
 
+A keyed model that declares no `class_url`, or a `class_url` that is not a
+string, as `None` is in a base class that leaves it to its subclasses, has no
+URL, unless it overrides `url`. `url`, a read that loads the object,
+`refresh()`, `delete()`, `save()` when it has something to send,
+`save(full=True)`, an eager assignment, `create()`, and the query methods raise
+`UsageError` naming the class and `class_url`, before any request. Unlike an
+`AttributeError`, it is not swallowed by `hasattr()`.
+
 `url` ends with a slash, as Django REST Framework's routers expect. For an API
 whose object URLs have no trailing slash, set the API's `trailing_slash`
 attribute to `False`, and `url` becomes `/users/1`:
@@ -2378,6 +2386,9 @@ too:
   message does not quote the body. Its `response` is the response that is
   refused, and it may be `None`, as for an error that is raised from decoded
   JSON in a hook such as `object_json()`, so test it before use.
+- `UsageError`, a `RuntimeError`, for a model without a registered API, and for
+  other uses that eazyrest does not support, such as a model that declares no
+  `class_url`, or a `write_options()` block that ends out of order.
 - `LimitExceeded`, for a response or traversal that exceeds one of the API's
   [limits](#limits).
 

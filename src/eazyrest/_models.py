@@ -8414,7 +8414,17 @@ class JSONObject:
                 block.
 
         Raises:
-            UsageError: If the model has no primary-key field.
+            UsageError: If the model has no primary-key field, or a class had
+                ``api`` assigned. Also if the model declares no ``class_url``,
+                or no API is registered for it.
+            ValueError: If the object has no URL, because its primary key is
+                empty or a dot segment.
+            TypeError: If ``request_options`` is not a mapping, sets the body,
+                or streams the response, or its ``headers`` or ``hooks`` are
+                not mappings of names to values that can be merged.
+            APIError: If the server returns an HTTP error status.
+            RedirectError: If the server answers the write with a redirect.
+            LimitExceeded: If a request or its JSON exceeds the API's limits.
         """
         _refuse_keyless_request(type(self), "delete")
         options = self._write_request_options(request_options)
@@ -9090,10 +9100,15 @@ class JSONObject:
 
         Raises:
             UsageError: If the model has no primary-key field, even when
-                nothing is pending. Also, if ``full`` is true, if a field that
-                the object sends is a relation to a model that is registered on
-                another API than this model. Nothing is sent, and the pending
-                updates stay.
+                nothing is pending, or a class had ``api`` assigned. Also, when
+                there is something to send, if the model declares no
+                ``class_url``, or no API is registered for it. Also, if
+                ``full`` is true, if a field that the object sends is a
+                relation to a model that is registered on another API than this
+                model. Nothing is sent, and the pending updates stay.
+
+            ValueError: If the object has no URL, because its primary key is
+                empty or a dot segment.
             TypeError: If ``files`` is not a mapping of string names, or
                 ``request_options`` is not a mapping, sets the body, or streams
                 the response, its ``headers`` or ``hooks`` are not mappings of
@@ -9390,6 +9405,8 @@ class JSONObject:
             ValueError: If the primary key is empty or a dot segment, or the
                 class has no primary-key field. The URL would name another
                 resource, such as the collection.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has nothing to build the URL from.
 
         A subclass that overrides this property must return a ``str``. A
         request that reads it raises ``TypeError`` for any other result.
@@ -9407,7 +9424,8 @@ class JSONObject:
                 "so it has no URL"
             )
 
-        url = f"{self.class_url.rstrip('/')}/{quote(pk_text, safe='')}"
+        collection = _class_url_of(type(self)).rstrip("/")
+        url = f"{collection}/{quote(pk_text, safe='')}"
 
         # An assigned ``api`` is refused, as it is for a request. A model that
         # has no API is not.
@@ -9455,9 +9473,9 @@ class JSONObject:
             JSON payload representing this object.
 
         Raises:
-            DoesNotExist: If the response is an empty list.
-            MultipleObjectsReturned: If it has more than one object.
-            TypeError: If the extracted value is not a JSON object.
+            UsageError: If the object has not loaded, and the model has a key
+                field and declares no ``class_url``, or no API is registered
+                for it, so that it cannot load.
         """
         if self._json is None:
             self._load_json()
@@ -10251,8 +10269,11 @@ class JSONObject:
         Raises:
             UsageError: If the model has no primary-key field, so there is
                 nothing to create. Post with the API and build the object with
-                ``json=`` instead. Also if a field that is given is a relation
-                to a model that is registered on another API than this model.
+                ``json=`` instead. Also if the model declares no ``class_url``,
+                or no API is registered for it and no ``api=`` is given. Also
+                if a field that is given is a relation to a model that is
+                registered on another API than this model.
+
             Exception: Whatever resolving a name in the key's type raises, such
                 as a ``NameError`` for a class that is not defined, before any
                 request.
@@ -10308,7 +10329,7 @@ class JSONObject:
             if key in json_keys
         }
         resp = query.client.post(
-            cls.class_url, **cls._write_body(payload, files), **options
+            _class_url_of(cls), **cls._write_body(payload, files), **options
         )
         try:
             result = reader._merged_response(resp, {}, sent)
