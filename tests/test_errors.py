@@ -1457,6 +1457,34 @@ def test_caller_url_shows_a_marker_for_its_query_in_each_message(
     )
 
 
+def test_page_redirect_to_another_origin_names_no_origin(
+    requests_mock: Any,
+) -> None:
+    """A next-page request's redirect is refused without naming its target."""
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://evil.test\\@api.test/p?q=SECRET"},
+    )
+
+    with pytest.raises(PaginationError) as raised:
+        list(
+            follow_next_links(
+                api, {"next": "https://api.test/p", "results": []}
+            )
+        )
+
+    assert str(raised.value) == (
+        "The request for page 2 of 'https://api.test' was redirected to a "
+        "different origin from the API's base URL 'https://api.test/'. Pass "
+        "allow_other_origins=True to follow it."
+    )
+    for text in _printed(raised.value):
+        assert "SECRET" not in text
+        assert "evil" not in text
+
+
 @pytest.fixture
 def redirecting_server() -> Iterator[Callable[[Callable[[Any], None]], str]]:
     """Serve a signed redirect and its target on a local port.

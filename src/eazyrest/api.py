@@ -1879,7 +1879,21 @@ class API:
             return _request_name(resp.request.method, asked, page)
 
         def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
-            """Refuse a redirect that is not safe to follow."""
+            """Refuse a redirect that is not safe to follow.
+
+            Args:
+                resp: Response, which may be a redirect.
+                kwargs: Arguments that requests passes to response hooks.
+
+            Raises:
+                RedirectError: If requests follows the redirect, and its
+                    ``Location`` cannot be parsed or prepared, or it leads to
+                    an origin that is not allowed. The message names the
+                    request by the URL that was asked for, and quotes no part
+                    of the ``Location``. The response is closed first.
+                Exception: The error that ``limit`` supplies, instead of
+                    ``RedirectError``, for a redirect outside its origins.
+            """
             if not follow:
                 if resp.is_redirect and budget is not None:
                     budget.unfollowed = resp

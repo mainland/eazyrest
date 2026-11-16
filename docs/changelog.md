@@ -220,6 +220,11 @@ the hook. `cls.api` continues to return the registered API.
   configuration, its authentication handler, or a session hook. A subclass that
   sent a next-page request through the session directly now has the redirects
   of that request checked, and its session response hooks run.
+- A `PaginationError` that refuses a redirect from a next-page request to
+  another origin names the request by the page's position and the link's
+  origin, and quotes no part of the target. A target that requests cannot
+  prepare raises the API's `RedirectError`, which quotes none of it, and not a
+  `PaginationError` that quoted it.
 - A traversal reads at most `API.max_pages` pages, 1,000 by default, counting
   the first, and raises `LimitExceeded` rather than stop early, so a server
   that links new pages without end cannot keep a client reading. Set

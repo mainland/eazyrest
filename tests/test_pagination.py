@@ -14,12 +14,15 @@ from eazyrest import (
     Client,
     JSONObject,
     PaginationError,
+    RedirectError,
     Response,
     ResponseShapeError,
     Results,
     follow_next_links,
     json_object,
 )
+from eazyrest._urls import _read_url
+from eazyrest.api import _as_api
 
 
 class PagedBase(JSONObject):
@@ -414,6 +417,71 @@ def test_next_link_to_an_unpreparable_page_already_read_is_not_quoted(
     for text in _printed_by(raised.value):
         for secret in ("alice", "hunter2", "SECRET"):
             assert secret not in text
+
+
+def test_page_redirected_to_a_signed_url_names_no_part_of_it(
+    requests_mock: Any,
+) -> None:
+    """A page request's redirect to another origin is named by the link."""
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={
+            "Location": "https://files.test/obj?sig=SECRETSIG#SECRETFRAG"
+        },
+    )
+    first_page = {"next": "https://api.test/p", "results": []}
+
+    with pytest.raises(PaginationError) as raised:
+        list(follow_next_links(api, first_page))
+
+    assert str(raised.value) == (
+        "The request for page 2 of 'https://api.test' was redirected to a "
+        "different origin from the API's base URL 'https://api.test/'. Pass "
+        "allow_other_origins=True to follow it."
+    )
+    for text in _printed_by(raised.value):
+        assert "SECRET" not in text
+
+
+def test_page_redirected_to_a_target_without_an_authority_quotes_none_of_it(
+    requests_mock: Any,
+) -> None:
+    """A page redirected to ``mailto:`` text quotes none of it."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/2",
+        status_code=302,
+        headers={"Location": "mailto:alice:hunter2@h.test/x"},
+    )
+    first_page = {"next": "https://example.com/v1/items/2", "results": []}
+
+    with pytest.raises(PaginationError, match="different origin") as raised:
+        list(follow_next_links(api, first_page))
+
+    assert "mailto" not in str(raised.value)
+    assert "alice" not in str(raised.value)
+    assert "hunter2" not in str(raised.value)
+
+
+def test_page_redirected_to_another_origin_quotes_no_part_of_it(
+    requests_mock: Any,
+) -> None:
+    """A page redirected to another origin quotes no part of the target."""
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "http://Alice:hunter2@H.TEST:8080/x[1]"},
+    )
+    first_page = {"next": "https://api.test/p", "results": []}
+
+    with pytest.raises(PaginationError, match="different origin") as raised:
+        list(follow_next_links(api, first_page))
+
+    assert "h.test" not in str(raised.value)
+    assert "hunter2" not in repr(raised.value)
 
 
 def test_path_next_link_resolves_against_origin(requests_mock: Any) -> None:
@@ -1002,6 +1070,26 @@ def test_a_count_that_is_not_negative_is_kept(count: int) -> None:
     assert page.count == count
 
 
+def test_unfollowed_redirect_of_a_later_page_raises(
+    requests_mock: Any,
+) -> None:
+    """A page answered with a redirect that is not followed has no items."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        status_code=304,
+        json={"next": None, "results": [{"id": 2}]},
+    )
+
+    items = follow_next_links(
+        api, {"next": "/v1/items/?page=2", "results": [{"id": 1}]}
+    )
+
+    assert next(items) == {"id": 1}
+    with pytest.raises(RedirectError, match="status 304"):
+        next(items)
+
+
 @pytest.mark.parametrize("link", [5, ["/v1/items/?page=2"], {"href": "x"}])
 def test_next_link_that_is_not_a_string_is_a_shape_error(link: Any) -> None:
     """A next link that is not a URL fails as a misshapen page.
@@ -1099,6 +1187,59 @@ def test_collection_items_from_response_override_still_replaces_the_default(
     assert [item.id for item in Custom.filter()] == [1]
 
 
+def test_page_request_redirected_twice_is_named_by_its_position(
+    requests_mock: Any,
+) -> None:
+    """A redirect from a redirect is named by the page's position.
+
+    The link's origin is quoted, but not its path or query, which a server
+    chose, and not the URL that a redirect chose.
+    """
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://api.test/q?sig=SECRETSIG#SECRETFRAG"},
+    )
+    requests_mock.get(
+        "https://api.test/q",
+        status_code=302,
+        headers={"Location": "https://files.test/z?sig=SECRETSIG"},
+    )
+    first_page = {"next": "https://api.test/p?cursor=KEPT", "results": []}
+
+    with pytest.raises(PaginationError) as raised:
+        list(follow_next_links(api, first_page))
+
+    assert str(raised.value) == (
+        "The request for page 2 of 'https://api.test' was redirected to a "
+        "different origin from the API's base URL 'https://api.test/'. Pass "
+        "allow_other_origins=True to follow it."
+    )
+
+
+def test_page_link_that_is_redirected_away_is_named_by_its_position(
+    requests_mock: Any,
+) -> None:
+    """A page link that no redirect reached is named by its position."""
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://files.test/z?sig=SECRETSIG"},
+    )
+    first_page = {"next": "https://api.test/p?cursor=KEPT", "results": []}
+
+    with pytest.raises(PaginationError) as raised:
+        list(follow_next_links(api, first_page))
+
+    assert str(raised.value).startswith(
+        "The request for page 2 of 'https://api.test' was redirected to a "
+        "different origin "
+    )
+    assert "SECRETSIG" not in str(raised.value)
+
+
 def test_page_link_that_fails_is_named_by_its_position(
     requests_mock: Any,
 ) -> None:
@@ -1113,3 +1254,113 @@ def test_page_link_that_fails_is_named_by_its_position(
     assert str(raised.value) == (
         "500 Server Error: None for GET page 2 of https://api.test"
     )
+
+
+def test_page_link_that_a_redirect_reached_and_failed_is_named_by_the_link(
+    requests_mock: Any,
+) -> None:
+    """The failure of the URL that a redirect chose names the page link."""
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://api.test/q?sig=SECRETSIG"},
+    )
+    requests_mock.get("https://api.test/q", status_code=500)
+    first_page = {"next": "https://api.test/p?cursor=KEPT", "results": []}
+
+    with pytest.raises(requests.HTTPError) as raised:
+        list(follow_next_links(api, first_page))
+
+    assert str(raised.value) == (
+        "500 Server Error: None for GET page 2 of https://api.test"
+    )
+
+
+def test_other_origin_page_redirects_follow_the_apis_allowed_origins(
+    requests_mock: Any,
+) -> None:
+    """With ``allow_other_origins``, a redirect is checked as any other is."""
+    api = API("https://api.test/")
+    api.redirect_origins = ["https://cdn.test"]
+    requests_mock.get(
+        "https://api.test/ok",
+        status_code=302,
+        headers={"Location": "https://cdn.test/page"},
+    )
+    requests_mock.get("https://cdn.test/page", json={"results": [{"id": 1}]})
+    requests_mock.get(
+        "https://api.test/bad",
+        status_code=302,
+        headers={"Location": "https://evil.test/page"},
+    )
+    evil = requests_mock.get("https://evil.test/page", json={"results": []})
+
+    followed = list(
+        follow_next_links(
+            api,
+            {"next": "https://api.test/ok", "results": []},
+            allow_other_origins=True,
+        )
+    )
+    with pytest.raises(RedirectError, match="redirect_origins"):
+        list(
+            follow_next_links(
+                api,
+                {"next": "https://api.test/bad", "results": []},
+                allow_other_origins=True,
+            )
+        )
+
+    assert followed == [{"id": 1}]
+    assert not evil.called
+
+
+def test_refused_page_redirect_runs_session_hooks_once_per_response(
+    requests_mock: Any,
+) -> None:
+    """A page's redirect is checked once, after the session's hooks ran."""
+    api = API("https://api.test/")
+    calls: list[int] = []
+
+    def count(resp: requests.Response, **kwargs: Any) -> None:
+        calls.append(resp.status_code)
+
+    api.session.hooks["response"].append(count)
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://other.test/x"},
+    )
+
+    with pytest.raises(PaginationError, match="different origin"):
+        list(
+            follow_next_links(
+                api, {"next": "https://api.test/p", "results": []}
+            )
+        )
+
+    assert calls == [302]
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://alice:hunter2@api.test:8443/x?a=1",
+        "HTTP://API.TEST/x",
+        "ftp://api.test/x",
+        "http://alice:hunter2#@api.test/x",
+        "http://alice:hunter2@api.test:bad/x",
+        "\x01https://api.test/x",
+        "/relative",
+    ],
+)
+def test_api_reads_a_server_url_as_its_session_sends_it(
+    url: str, scoped: bool
+) -> None:
+    """An API and a scoped view of it read a URL as the session does."""
+    api = API("https://api.test/")
+    client = api._scoped({"timeout": 3}) if scoped else api
+
+    assert _as_api(client)._read_server_url(url) == _read_url(url, api.session)

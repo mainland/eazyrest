@@ -14,6 +14,8 @@ from eazyrest import (
     API,
     FieldConversionError,
     JSONObject,
+    PaginationError,
+    follow_next_links,
     json_object,
 )
 from eazyrest.api import _Budget
@@ -184,6 +186,31 @@ def test_a_body_of_exactly_the_limit_is_read(requests_mock: Any) -> None:
     api.max_response_bytes = len(body)
 
     assert api.get("x").json() == {"id": 1}
+
+
+def test_a_link_to_where_a_redirect_ended_is_a_cycle(
+    requests_mock: Any,
+) -> None:
+    """A next link to the final URL of a redirected page was already read."""
+    api = API(BASE)
+    requests_mock.get(
+        BASE + "items/", json={"results": [1], "next": BASE + "items?page=2"}
+    )
+    requests_mock.get(
+        BASE + "items?page=2",
+        status_code=307,
+        headers={"Location": BASE + "items/?page=2"},
+    )
+    second = requests_mock.get(
+        BASE + "items/?page=2",
+        json={"results": [2], "next": BASE + "items/?page=2"},
+    )
+    first = api.get("items/")
+
+    with pytest.raises(PaginationError, match="already read"):
+        list(follow_next_links(api, first.json(), url="items/"))
+
+    assert second.call_count == 1
 
 
 @json_object
