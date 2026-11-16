@@ -8038,6 +8038,13 @@ class TokenOwner(ModelBase):
     id: uuid.UUID
 
 
+@json_object
+class NamedTokenOwner(TokenOwner):
+    """Model whose key is a ``UUID``, which JSON can spell several ways."""
+
+    name: str
+
+
 def test_json_with_a_key_that_is_no_uuid_is_refused_by_the_constructor() -> (
     None
 ):
