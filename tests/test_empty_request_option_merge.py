@@ -774,6 +774,24 @@ def test_a_view_reuses_hooks_from_an_iterator(server: Any) -> None:
     assert server.call_count == len(RAN) == 2
 
 
+def test_a_query_reuses_hooks_from_an_iterator_on_later_pages(
+    server: Any,
+) -> None:
+    """The separate next-page sender runs the query's hook too."""
+    server.get(
+        SBASE + "items/",
+        json={
+            "results": [{"id": 1, "text": "a"}],
+            "next": SBASE + "items/?page=2",
+        },
+    )
+    server.get(SBASE + "items/?page=2", json={"results": [], "next": None})
+
+    list(Item.all(request_options={"hooks": {"response": iter([_ran])}}))
+
+    assert server.call_count == len(RAN) == 2
+
+
 def test_get_or_create_reuses_hooks_between_the_lookup_and_creation(
     server: Any,
 ) -> None:

@@ -14,6 +14,7 @@ from ._urls import _base_origins, _join
 from .api import (
     _UNPARSABLE_PAGE_URL,
     _as_api,
+    _as_sender,
     _check_final_response,
     _page_url_subject,
 )
@@ -136,10 +137,10 @@ def _request_page(
 ) -> requests.Response:
     """Request the page at ``url``, checking its origin and redirects.
 
-    The request goes to the API's private sender and not to ``get()``. Unless
-    ``allow_other_origins`` is set, the page and its redirects may reach the
-    API's origin alone. Otherwise the page may have any origin, and its
-    redirects follow the rule of any other request.
+    The request goes to the API's private sender and not to ``get()``, with the
+    options of a scoped view. Unless ``allow_other_origins`` is set, the page
+    and its redirects may reach the API's origin alone. Otherwise the page may
+    have any origin, and its redirects follow the rule of any other request.
 
     Args:
         api: Client that sends the request.
@@ -161,8 +162,11 @@ def _request_page(
             response is a redirect that was not followed.
         requests.RequestException: If the request fails, as for any request.
     """
-    own = None if allow_other_origins else _base_origins(api.base_url)
-    resp = _as_api(api)._send_page(url, initial=own, redirects=own, page=page)
+    sender, options = _as_sender(api)
+    own = None if allow_other_origins else _base_origins(sender.base_url)
+    resp = sender._send_page(
+        url, options, initial=own, redirects=own, page=page
+    )
     return _check_final_response(resp, "the page has no response to read")
 
 

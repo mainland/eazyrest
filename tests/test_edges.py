@@ -5,7 +5,9 @@ from typing import Any
 import pytest
 import requests
 
-from eazyrest import API
+from eazyrest import API, PaginationError, follow_next_links
+
+BASE = "https://edges.example.com/v1/"
 
 SESSION_SETTINGS: dict[str, Any] = {
     "headers": {"X-Key": "k"},
@@ -51,3 +53,28 @@ def test_a_scheme_relative_uri_is_not_a_path(requests_mock: Any) -> None:
         api.get("//other.example.net/x")
 
     assert requests_mock.call_count == 0
+
+
+def test_a_link_to_where_a_redirect_ended_is_a_cycle(
+    requests_mock: Any,
+) -> None:
+    """A next link to the final URL of a redirected page was already read."""
+    api = API(BASE)
+    requests_mock.get(
+        BASE + "items/", json={"results": [1], "next": BASE + "items?page=2"}
+    )
+    requests_mock.get(
+        BASE + "items?page=2",
+        status_code=307,
+        headers={"Location": BASE + "items/?page=2"},
+    )
+    second = requests_mock.get(
+        BASE + "items/?page=2",
+        json={"results": [2], "next": BASE + "items/?page=2"},
+    )
+    first = api.get("items/")
+
+    with pytest.raises(PaginationError, match="already read"):
+        list(follow_next_links(api, first.json(), url="items/"))
+
+    assert second.call_count == 1

@@ -169,3 +169,28 @@ def test_a_request_url_of_another_scheme_refuses_a_redirect(
         api.get(start)
 
     assert not any("evil.test" in url for url in _urls(adapter))
+
+
+def test_a_redirect_of_a_page_link_of_another_scheme_is_refused() -> None:
+    """With other origins allowed, a link's redirect still needs an origin."""
+    api, adapter = _make("https://api.test/")
+    adapter.register_uri(
+        "GET",
+        "mock:/items/",
+        status_code=302,
+        headers={"Location": "mock://evil.test/p"},
+    )
+    adapter.register_uri("GET", "mock://evil.test/p", json={"results": [3]})
+    page = {"results": [1], "next": "mock:/items/"}
+
+    with pytest.raises(RedirectError):
+        list(
+            follow_next_links(
+                api,
+                page,
+                url="https://api.test/items/",
+                allow_other_origins=True,
+            )
+        )
+
+    assert not any("evil.test" in url for url in _urls(adapter))

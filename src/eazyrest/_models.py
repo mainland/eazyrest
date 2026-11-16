@@ -74,13 +74,13 @@ from ._results import Results, _count_of
 from .api import (
     _REQUEST_OPTION_NAMES,
     API,
+    _AnyAPI,
     _as_client,
     _check_final_response,
     _check_mergeable_options,
     _merge_request_options,
     _registered_api,
     _reusable_response_hooks,
-    _ScopedAPI,
     _takes_kwargs,
 )
 from .pagination import _ItemBound, follow_next_links
@@ -88,9 +88,6 @@ from .write_mode import WriteMode, validate_write_mode
 
 if sys.version_info >= (3, 14):
     from annotationlib import Format
-
-
-_Client = API | _ScopedAPI
 
 
 _api_registry: dict[type[JSONObject], API] = {}
@@ -136,13 +133,13 @@ class APIDescriptor:
     @overload
     def __get__(
         self, obj: JSONObject, objtype: type[JSONObject] | None = None
-    ) -> _Client: ...
+    ) -> API: ...
 
     def __get__(
         self,
         obj: JSONObject | None,
         objtype: type[JSONObject] | None = None,
-    ) -> _Client:
+    ) -> API:
         """Resolve and return the API for a model instance or class.
 
         Args:
@@ -160,7 +157,10 @@ class APIDescriptor:
                 API is registered for ``objtype`` or any of its bases.
         """
         if obj is not None and obj._api_override is not None:
-            return obj._api_override
+            # An object built with a request-scoped view keeps the view, which
+            # has every member of Client and reads the rest from its API, so it
+            # stands in for the API that this annotation promises.
+            return cast("API", obj._api_override)
 
         if objtype is None:
             if obj is None:
@@ -289,13 +289,14 @@ def lenient_issubclass(cls: Any, class_or_tuple: Any) -> bool:
 class _Query:
     """The client of a query and the API override its objects keep."""
 
-    api: _Client | None
-    client: _Client
+    api: _AnyAPI | None
+    client: _AnyAPI
     prefetch_batch_size: int | None = None
     """The checked number of parents to prefetch in one batch.
 
     The query keeps the size that it checked before its request, so that a
-    change to the model's setting does not alter a query in flight.
+    change to the model's setting does not alter a query in flight or the
+    pages it continues to.
     """
 
     @classmethod
@@ -2274,7 +2275,7 @@ class JSONObject:
     prefetch_batch_size: ClassVar[int | None] = 100
     """Maximum parents per prefetch batch. None reads the whole collection."""
 
-    _api_override: _Client | None
+    _api_override: _AnyAPI | None
     """The API passed to this instance."""
 
     _json: Any | None
@@ -3047,7 +3048,7 @@ class JSONObject:
         """
         _api_registry[cls] = _registered_api(api)
 
-    def _request_api(self) -> _Client:
+    def _request_api(self) -> API:
         """Return the API that this object's own requests go through.
 
         Returns:

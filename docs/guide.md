@@ -183,12 +183,12 @@ requests cannot prepare or send raises `PaginationError`, which has no
 it. This holds also with `allow_other_origins=True`.
 
 A next-page request does not go through `get()`. Pagination sends it itself,
-with the session's headers, authentication, and hooks, and the API's limits,
-and checks the page link's origin and every redirect as above. An override of
-`get()` therefore sees no page request but a query's first, and cannot rewrite
-its URL, count it, or add a credential to it. Do that in the session's
-configuration, in its authentication handler, or in a session hook, which see a
-page request as they see any other.
+with the session's headers, authentication, and hooks, the query's
+`request_options=`, and the API's limits, and checks the page link's origin and
+every redirect as above. An override of `get()` therefore sees no page request
+but a query's first, and cannot rewrite its URL, count it, or add a credential
+to it. Do that in the session's configuration, in its authentication handler,
+or in a session hook, which see a page request as they see any other.
 
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
@@ -196,6 +196,22 @@ on headers. Each item must be a mapping with string keys. Both hooks receive
 the client that sent the request as `api=`. Use it for additional requests,
 including requests made while iterating a generator returned by the hook.
 `cls.api` still refers to the class's registered API.
+
+When the query has `request_options=`, `api` is a view of the API, not an
+`API`. Each request that a hook sends through it merges the call's options over
+the query's and goes through the API's own `get()`, `post()`, `put()`,
+`patch()`, or `delete()`, so a subclass of `API` that counts requests or
+refreshes a token in those methods sees every request that a hook sends through
+the view, and keeps its state on itself. It does not see a request for a page,
+which pagination sends directly with the query's options. The view adds its
+options and nothing else, so a hook that sends `allow_redirects=False` reads
+the 3xx response itself, as it does in a query without options. Reading any
+other attribute of the view, such as `api.session` or a helper that your
+subclass defines, reads the API's, but a helper that sends requests through its
+own `self` does not send the query's options. Assigning an attribute of the
+view raises `AttributeError`. Use it to send requests, not to configure, close,
+or compare the API, and do not check `isinstance(api, API)`, which is false for
+the view. A query without options passes its API itself.
 
 `max_items` counts the items that `filter()` yields, whatever hook gave them. A
 result with a size, such as a list, that holds more items than `max_items`
@@ -609,8 +625,9 @@ run time `api` is an `API`, or a view of one if the query has
 `request_options=`, and a response is a `requests.Response`. Annotate an
 override's parameters with the protocols, because an override that annotates
 them `API` or `requests.Response` fails type checking. Cast them to use
-anything else. The query methods, `create()`, and the model constructor take a
-`Client` as `api=`, so a hook can pass its `api` on.
+anything else. The view reads `api.session` from the API. The query methods,
+`create()`, and the model constructor take a `Client` as `api=`, so a hook can
+pass its `api` on.
 
 A model field may name the model itself, including a model declared inside a
 function. In a string annotation, other names resolve in the model's module and
