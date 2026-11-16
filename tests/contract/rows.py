@@ -43,6 +43,7 @@ from eazyrest import (
     FieldConversionError,
     JSONObject,
     ResponseShapeError,
+    UsageError,
     encode_json,
     json_object,
 )
@@ -117,6 +118,14 @@ class Post(Base):
     tagset: set[Tag]
     tagfs: frozenset[Tag]
     watchers: set[User]
+
+
+@json_object
+class Bare(Base):
+    """A keyed model that declares no ``class_url``."""
+
+    id: int
+    name: str
 
 
 def post(**over: Any) -> Post:
@@ -414,11 +423,27 @@ def a_key_in_json_reads_as_an_object(world: World) -> None:
 
 
 @row(OWNER)
+def a_key_of_the_wrong_type_in_json_is_refused_when_read(
+    world: World,
+) -> None:
+    obj = post(owner="7")
+    raises(world, FieldConversionError, lambda: obj.owner, "Post.owner")
+
+
+@row(OWNER)
 def an_embedded_object_is_read_without_a_request(world: World) -> None:
     obj = post(owner={"ID": 7, "name": "a"})
     assert obj.owner is not None
     assert obj.owner.name == "a"
     assert world.count == 0
+
+
+@row(OWNER)
+def an_embedded_object_without_a_key_is_refused_when_read(
+    world: World,
+) -> None:
+    obj = post(owner={"name": "a"})
+    raises(world, FieldConversionError, lambda: obj.owner, "Post.owner", "key")
 
 
 @json_object
@@ -789,6 +814,130 @@ def encode_json_returns_the_plain_value(world: World) -> None:
 
 
 FULL = "full-saves-and-server-state"
+
+
+@row(FULL)
+def a_full_save_writes_the_canonical_key(world: World) -> None:
+    doc = Doc(json={"id": UP})
+    assert world.body(lambda: doc.save(full=True), "PUT") == {"id": LOWER}
+    assert world.requests[-1].path == f"/docs/{LOWER}/"
+
+
+@row(FULL)
+def a_matching_key_merges(world: World) -> None:
+    user = User(json={"ID": 7})
+    user.update_from_json({"ID": 7, "name": "a"})
+    assert user.name == "a"
+    assert user.pk == 7
+    user.update_from_json({"name": "b"})
+    assert user.name == "b"
+
+
+@row(FULL)
+def another_key_is_refused_when_merging(world: World) -> None:
+    for key in (8, None, "7"):
+        for body in ({"ID": key}, {"ID": key, "name": "b"}):
+            user = User(json={"ID": 7, "name": "a"})
+            raises(
+                world,
+                ResponseShapeError,
+                lambda: user.update_from_json(body),
+            )
+            assert user.pk == 7
+            assert user.name == "a"
+
+
+@row(FULL)
+def a_query_item_without_the_key_is_refused(world: World) -> None:
+    items = [{"ID": 1, "name": "a"}, {"name": "a"}]
+    world.mocker.get(requests_mock.ANY, json=items)
+    for call in (
+        lambda: list(User.filter()),
+        lambda: list(User.all()),
+        lambda: User.get_page(),
+    ):
+        raises(
+            world,
+            ResponseShapeError,
+            call,
+            "User.id",
+            "[1]",
+            requests=1,
+        )
+    world.mocker.get(requests_mock.ANY, json=items[1:])
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: User.get(),
+        "User.id",
+        "[0]",
+        requests=1,
+    )
+
+
+@row(FULL)
+def a_response_key_of_the_wrong_type_is_refused(world: World) -> None:
+    body = {"ID": "7", "name": "a"}
+    world.mocker.post(requests_mock.ANY, json=body)
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: User.create(name="a"),
+        "User.id",
+        requests=1,
+    )
+    world.mocker.get(requests_mock.ANY, json=[])
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: User.get_or_create(name="a"),
+        "User.id",
+        requests=2,
+    )
+    world.mocker.get(requests_mock.ANY, json=[body])
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: list(User.filter()),
+        "User.id",
+        "[0]",
+        requests=1,
+    )
+    # A creation that sent a key is answered with one that cannot be read.
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json=body)
+    for call, requests in (
+        (lambda: User.create(id=7, name="a"), 1),
+        (lambda: User.get_or_create(id=7, name="a"), 2),
+    ):
+        error = raises(
+            world,
+            ResponseShapeError,
+            call,
+            "User.id",
+            requests=requests,
+        )
+        assert isinstance(error, ResponseShapeError)
+        assert error.response is not None
+        assert error.response.json() == body
+
+
+@row(FULL)
+def a_loaded_response_without_the_key_keeps_the_key(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json={"name": "a"})
+    user = User(id=7)
+    assert user.name == "a"
+    assert user.pk == 7
+    assert world.requests[-1].path == "/users/7/"
+
+
+@row(FULL)
+def a_loaded_response_with_a_null_key_is_refused(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json={"ID": None, "name": "a"})
+    user = User(id=7)
+    raises(world, ResponseShapeError, lambda: user.name, requests=1)
+
+
 LISTS: list[list[dict[str, Any]]] = [[], [{"ID": 7}, {"ID": 8}]]
 SCALARS: list[Any] = [7, "text"]
 NOT_ONE_OBJECT: list[Any] = [*LISTS, *SCALARS]
@@ -895,6 +1044,35 @@ def a_load_answered_with_a_list_is_a_shape_error(world: World) -> None:
 
 
 SCHEMA = "keys-in-the-json-schema"
+
+
+def schema_property(model: type[Any], mode: str, name: str) -> Any:
+    return model.json_schema(mode)["properties"][name]
+
+
+@row(SCHEMA)
+def a_collection_item_read_has_a_key(world: World) -> None:
+    assert schema_property(Post, "read", "tags") == {
+        "type": "array",
+        "items": {
+            "anyOf": [
+                {"type": "string"},
+                {
+                    "type": "object",
+                    "required": ["slug"],
+                    "properties": {"slug": {"type": "string"}},
+                },
+            ]
+        },
+    }
+
+
+@row(SCHEMA)
+def a_collection_is_written_as_keys(world: World) -> None:
+    assert schema_property(Post, "write", "tags") == {
+        "type": "array",
+        "items": {"type": "string"},
+    }
 
 
 @row(SCHEMA)
@@ -1625,6 +1803,21 @@ def sets_are_read_as_the_declared_type(world: World) -> None:
 
 
 @row(SET)
+def a_set_item_without_a_key_is_refused_when_read(world: World) -> None:
+    for field in SETS:
+        obj = post(**{field: ["a", {"x": 1}]})
+        raises(
+            world,
+            FieldConversionError,
+            lambda: getattr(obj, field),
+            f"Post.{field}",
+            "[1]",
+            "TypedDict",
+            "dataclass",
+        )
+
+
+@row(SET)
 def another_set_is_sent_sorted(world: World) -> None:
     for field in SETS:
         for kind in (set, frozenset):
@@ -1924,6 +2117,69 @@ def the_same_key_does_nothing(world: World) -> None:
     assert world.count == 0
 
 
+OWN = "queries-on-the-models-own-key"
+
+
+@row(OWN)
+def a_key_of_the_wrong_type_is_refused_in_a_query(world: World) -> None:
+    for kw in ({"id": "7"}, {"id__gt": "7"}, {"id": True}):
+        refuses_query(world, Post, FieldConversionError, "Post.id", **kw)
+
+
+@row(OWN)
+def an_object_of_the_model_is_sent_as_the_key(world: World) -> None:
+    other = Post(json={"id": 3})
+    sends_query_but_refuses_creation(
+        world, Post, "id=3", FieldConversionError, "Post.id", id=other
+    )
+
+
+@row(OWN)
+def an_object_of_another_model_is_refused_in_a_query(world: World) -> None:
+    refuses_query(
+        world,
+        Post,
+        FieldConversionError,
+        "Post.id",
+        "Post",
+        "User",
+        id=User(id=8),
+    )
+
+
+@row(OWN)
+def an_object_of_a_base_class_is_refused_as_the_key_of_a_subclass(
+    world: World,
+) -> None:
+    for call in lookups(Admin, id=User(id=7)):
+        error = raises(
+            world, FieldConversionError, call, "Admin.id", "Admin", "User"
+        )
+        assert "relation" not in str(error)
+        assert "key" in str(error)
+
+
+@row(OWN)
+def a_uuid_key_is_sent_in_its_canonical_form(world: World) -> None:
+    sends_query(world, Doc, f"id={LOWER}", id=UP)
+    sends_query(world, Doc, f"id={LOWER}", id=U)
+
+
+@row(OWN)
+def a_str_key_of_the_wrong_type_is_refused_in_a_query(world: World) -> None:
+    refuses_query(world, Tag, FieldConversionError, "Tag.slug", slug=7)
+
+
+REL = "queries-on-a-relation"
+
+
+@row(REL)
+def a_key_of_the_wrong_type_among_several_is_refused(world: World) -> None:
+    refuses_query(
+        world, Post, FieldConversionError, "Post.owner", owner__in=["7"]
+    )
+
+
 CREATE = "creating"
 
 
@@ -1989,6 +2245,39 @@ def a_uuid_key_is_posted_in_its_canonical_form(world: World) -> None:
         assert body == {"id": LOWER}
 
 
+@row(CREATE)
+def a_keyed_model_without_class_url_is_a_usage_error(world: World) -> None:
+    for call in (
+        lambda: Bare(id=1).url,
+        lambda: Bare(id=1).name,
+        lambda: Bare(id=1).refresh(),
+        lambda: Bare(id=1).delete(),
+        lambda: Bare.create(name="x"),
+        lambda: Bare.filter(),
+        lambda: Bare.all(),
+        lambda: Bare.get(id=1),
+        lambda: Bare.get_page(),
+        lambda: Bare.get_or_create(id=1),
+    ):
+        raises(world, UsageError, call, "Bare", "class_url")
+    # hasattr() swallows an AttributeError only, so it raises too.
+    with pytest.raises(UsageError):
+        hasattr(Bare(id=1), "name")
+
+
+@row(CREATE)
+def a_page_by_url_of_a_model_without_class_url_is_a_usage_error(
+    world: World,
+) -> None:
+    raises(
+        world,
+        UsageError,
+        lambda: Bare.get_page(url="https://rows.example/bares/?page=2"),
+        "Bare",
+        "class_url",
+    )
+
+
 OVERRIDE = "a-class-that-overrides-url"
 
 
@@ -2006,3 +2295,10 @@ class Slot(Base):
 @row(OVERRIDE)
 def a_url_may_use_the_key(world: World) -> None:
     assert Slot(id=3).url == "/slots/3/x/"
+
+
+@row(OVERRIDE)
+def a_body_with_another_key_is_refused(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json={"id": 4, "name": "a"})
+    slot = Slot(id=3)
+    raises(world, ResponseShapeError, lambda: slot.name, requests=1)

@@ -17,6 +17,7 @@ from eazyrest import (
     Conversion,
     FieldConversionError,
     JSONObject,
+    ResponseShapeError,
     json_object,
 )
 
@@ -158,6 +159,27 @@ def test_a_key_that_is_a_union_with_bytes_is_refused(key_type: Any) -> None:
     """A union of two classes is not one value."""
     with pytest.raises(TypeError, match=r"Thing\.id is the primary key"):
         _declare_key(key_type)
+
+
+@json_object
+class Me(KeyBase):
+    """Singleton whose class names its URL."""
+
+    id: int
+    name: str
+
+    @property
+    def url(self) -> str:
+        """Return the fixed URL."""
+        return "/me/"
+
+
+def test_update_from_json_keeps_the_key_of_a_singleton_that_has_one() -> None:
+    """A singleton that knows its key still refuses another."""
+    me = Me(json={"id": 7, "name": "Ada"})
+
+    with pytest.raises(ResponseShapeError):
+        me.update_from_json({"id": 8, "name": "Grace"})
 
 
 @pytest.mark.parametrize("key_type", [Slug, Code, Slug | None])

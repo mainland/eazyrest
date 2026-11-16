@@ -153,6 +153,14 @@ of `url` must return a `str`. Any other result raises `TypeError` naming the
 class and `url` from the request that reads it, not an `AttributeError`, which
 `hasattr()` and `getattr()` with a default would swallow.
 
+A keyed model that declares no `class_url`, or a `class_url` that is not a
+string, as `None` is in a base class that leaves it to its subclasses, has no
+URL. `url`, a read that loads the object, `refresh()`, `delete()`, `save()`
+when it has something to send, `save(full=True)`, an eager assignment,
+`create()`, and the query methods raise `UsageError` naming the class and
+`class_url`, before any request. Unlike an `AttributeError`, it is not
+swallowed by `hasattr()`.
+
 Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
 service that expects an object path such as `/users/1`.
 
@@ -1256,6 +1264,14 @@ object:
   another object, build it, as `User(id=2)`.
 - A key is a `str`, an `int`, or a `UUID`, none of which can be changed in
   place.
+
+A program that must rename a resource, on a server that allows it, sends the
+write with the raw API and builds the object again from the response:
+
+```python
+response = user.api.patch(user.url, json={"id": 2})
+user = User(json=user.api.json(response))
+```
 
 The canonical key is built from the key that the program or the server gives,
 as it is, before any conversion of the field: the text of a `str` key, the

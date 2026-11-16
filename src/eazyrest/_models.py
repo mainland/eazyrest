@@ -2863,6 +2863,32 @@ def _resolve_key(cls: type[JSONObject]) -> None:
     _ = cls._pk.analyzed_type
 
 
+def _resolve_items_key(cls: type[JSONObject]) -> None:
+    """Refuse, before a query's request, a key whose annotation cannot be read.
+
+    Every item of a collection is built with its key, so an annotation that
+    cannot be read is the declaration's fault and not the response's, as it is
+    for an object built with a key. A key type that is refused, or a name that
+    is not defined yet, raises when the first item is built, as it does for an
+    empty collection, so those wait.
+
+    Args:
+        cls: Model class that a query reads.
+
+    Raises:
+        FieldConversionError: If the key's annotation cannot be read, naming
+            the model and the key field.
+    """
+    if _pk_property_of(cls) is None:
+        return
+    try:
+        _resolve_key(cls)
+    except FieldConversionError:
+        raise
+    except (TypeError, NameError, AttributeError):
+        return
+
+
 def _key_kind_of(cls: type[JSONObject]) -> str:
     """Return the key type of a model that has a key field.
 
@@ -6394,7 +6420,13 @@ class JSONProperty:
         Raises:
             UsageError: If the field is a relation to a model that is
                 registered on another API than ``obj``'s model.
-            AttributeError: If the backing JSON does not contain this field.
+            AttributeError: If the backing JSON does not contain this field, or
+                the field is the key of an object that already names a resource
+                and the value names another key. Assigning the same key does
+                nothing.
+            FieldConversionError: If the value cannot be converted to the
+                field's JSON value, or a primary key that an object takes is
+                not a valid value of the field's type.
         """
         if self._is_key_of(obj):
             self._set_key(obj, value)
@@ -8100,6 +8132,10 @@ class JSONObject:
                 the object sends is a relation to a model that is registered on
                 another API than this model. Nothing is sent, and the pending
                 updates stay.
+            ResponseShapeError: If the response body does not hold a JSON
+                object, as when it is an empty list or a list of several
+                objects, or names another primary key than the object has. The
+                server may have applied the updates, but they remain pending.
         """
         _check_files(files)
         _refuse_keyless_request(type(self), "save")
@@ -8150,7 +8186,10 @@ class JSONObject:
                 with _converting(type(self), field):
                     conversion = prop.analyzed_type
                     prop._admit(type(self))
-                with _reading(type(self), field, conversion):
+                with (
+                    _reading_field(self, field),
+                    _reading(type(self), field, conversion),
+                ):
                     payload[name] = self._to_json(
                         self._from_json(current[name], conversion),
                         conversion,
@@ -8161,19 +8200,23 @@ class JSONObject:
     def update_from_json(self, json: Mapping[str, Any]) -> None:
         """Merge a full or partial server payload without making a request.
 
-        Incoming members replace pending writes to those fields. A relation
-        field whose JSON the payload leaves unchanged keeps its related
-        objects, with their unsaved changes, as a load does. On an unloaded
-        object, reading a missing field loads the full record.
+        Incoming members replace pending writes to those fields. A payload may
+        lack the key field, but one that has it must name the object's own key.
+        A relation field whose JSON the payload leaves unchanged keeps its
+        related objects, with their unsaved changes, as a load does. On an
+        unloaded object, reading a missing field loads the full record.
 
         Args:
             json: Members of this object's server representation. The model
                 takes a deep copy using the same rules as its constructor.
 
         Raises:
+            ResponseShapeError: If the payload has the key field and names
+                another key than the object's, or ``null``, or a key that is
+                not of the key's type, so that the payload does not name this
+                object. It is a ``ValueError``, and nothing is merged.
             TypeError: If the payload is not a mapping with string keys, or
                 the model has no decorated fields.
-            ValueError: If the payload names a different primary key.
         """
         _check_names_mapping(json, "json")
         if not hasattr(type(self), "_json_fields"):
@@ -8369,6 +8412,8 @@ class JSONObject:
             ValueError: If the primary key is empty or a dot segment, or the
                 class has no primary-key field. The URL would name another
                 resource, such as the collection.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has nothing to build the URL from.
 
         A subclass that overrides this property must return a ``str``. A
         request that reads it raises ``TypeError`` for any other result.
@@ -8386,7 +8431,8 @@ class JSONObject:
                 f"{type(self).__name__} object has primary key {pk!r}, "
                 "so it has no URL"
             )
-        url = f"{self.class_url.rstrip('/')}/{quote(text, safe='')}"
+        collection = _class_url_of(type(self)).rstrip("/")
+        url = f"{collection}/{quote(text, safe='')}"
 
         try:
             trailing_slash = self.api.trailing_slash
@@ -8446,7 +8492,13 @@ class JSONObject:
         return value
 
     def _load_json(self) -> None:
-        """Load the detail record, keeping its key and pending writes."""
+        """Load the detail record, keeping its key and pending writes.
+
+        Raises:
+            ResponseShapeError: If the response does not hold a JSON object, as
+                when it is an empty list or a list of several objects, or names
+                another primary key than the object has.
+        """
         # Reloading drops cached values, so queue their in-place changes first.
         self._queue_changes(self._changes_in_place())
         resp = self._request_api().get(_object_url(self))
@@ -9427,7 +9479,7 @@ class JSONObject:
             if name in names
         }
         resp = query.client.post(
-            cls.class_url, **cls._write_body(payload, files), **options
+            _class_url_of(cls), **cls._write_body(payload, files), **options
         )
         try:
             result = reader._merged_response(resp, {}, sent)
@@ -9737,6 +9789,7 @@ class JSONObject:
             PaginationError: If ``url`` has another origin.
         """
         _require_decorated(cls)
+        _resolve_items_key(cls)
         parameters = _query_params(params, kwargs)
         if url is not None and parameters:
             raise TypeError(

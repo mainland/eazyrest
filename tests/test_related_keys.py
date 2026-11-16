@@ -90,6 +90,57 @@ def _sent_bodies(requests_mock: Any) -> list[Any]:
     ]
 
 
+BAD_KEYS = [
+    pytest.param("7", id="string"),
+    pytest.param(True, id="bool"),
+    pytest.param([1], id="list"),
+    pytest.param({"a": 1}, id="mapping"),
+]
+
+
+@pytest.mark.parametrize("key", BAD_KEYS)
+def test_full_save_refuses_an_embedded_key_of_another_type(
+    key: Any, requests_mock: Any
+) -> None:
+    """The write reads the field as reading it does, before any request."""
+    put = requests_mock.put("https://related.example/posts/1/", json={})
+    post = Post(json={"id": 1, "owner": {"id": key}, "readers": []})
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        post.save(full=True)
+
+    assert not put.called
+
+
+def test_full_save_refuses_a_bare_key_of_another_type_naming_the_field(
+    requests_mock: Any,
+) -> None:
+    """The error names the relation that the program knows."""
+    put = requests_mock.put("https://related.example/posts/1/", json={})
+    post = Post(json={"id": 1, "owner": "7", "readers": []})
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        post.save(full=True)
+
+    assert not put.called
+
+
+def test_full_save_refuses_what_it_loads_that_a_read_would_refuse(
+    requests_mock: Any,
+) -> None:
+    """The object that the full save loads is checked after it loads."""
+    requests_mock.get(
+        "https://related.example/posts/1/",
+        json={"id": 1, "owner": {"id": "7"}, "readers": []},
+    )
+    put = requests_mock.put("https://related.example/posts/1/", json={})
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        Post(id=1).save(full=True)
+
+    assert not put.called
+
+
 def test_a_list_relation_refuses_an_embedded_object_without_a_key() -> None:
     """An item of a collection has a key, as a single relation has."""
     post = Post(json={"id": 1, "owner": 2, "readers": [3, {"x": 1}]})
@@ -121,6 +172,33 @@ def test_an_unread_list_with_a_keyless_item_does_not_stop_a_save(
     post.save()
 
     assert patch.last_request.json() == {"owner": 5}
+
+
+BAD_BARE_KEYS = [
+    pytest.param("7", id="string"),
+    pytest.param(True, id="bool"),
+    pytest.param(1.5, id="float"),
+    pytest.param([1], id="list"),
+    pytest.param({"id": 5}, id="mapping"),
+]
+
+
+@pytest.mark.parametrize("key", BAD_BARE_KEYS)
+def test_save_refuses_a_bare_key_that_cannot_be_built(
+    key: Any, requests_mock: Any
+) -> None:
+    """A change in place of a list relation is checked when it is saved."""
+    patch = requests_mock.patch("https://related.example/posts/1/", json={})
+    post = Post(
+        json={"id": 1, "owner": 2, "readers": [3]},
+        write_mode="lazy",
+    )
+    post.readers.append(key)
+
+    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
+        post.save()
+
+    assert not patch.called
 
 
 @pytest.mark.parametrize(("key", "same"), [(1, True), (2, 2.0)])
