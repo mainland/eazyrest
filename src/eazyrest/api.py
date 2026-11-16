@@ -52,6 +52,7 @@ from ._urls import (
     _Origin,
     _origin_matches,
     _prepare_redirect,
+    _query_names,
     _read_url,
     _redirect_origin,
     _request_name,
@@ -1498,6 +1499,37 @@ class API:
         """
         return _read_url(url, self.session)
 
+    def _repeated_params(
+        self, url: str
+    ) -> dict[str | bytes | int | float, None]:
+        """Name the session parameters that the query of ``url`` already has.
+
+        A server builds a next-page link from the URL that it received, so the
+        link carries the session's parameters, which requests would add again
+        to each page. Pagination passes this result as ``params=``, where a
+        parameter given as ``None`` is left out when requests merges them.
+
+        Args:
+            url: Absolute URL of a page.
+
+        Returns:
+            A mapping from each session parameter that the query of ``url``
+            names to ``None``. It is empty if the session's parameters are not
+            a mapping.
+        """
+        session_params = self.session.params
+        if not isinstance(session_params, Mapping):
+            return {}
+        query = _query_names(url)
+        repeated: dict[str | bytes | int | float, None] = {}
+        for name in session_params:
+            encoded = name.encode("utf-8") if isinstance(name, str) else name
+            if not isinstance(encoded, bytes):
+                encoded = str(encoded).encode("utf-8")
+            if encoded in query:
+                repeated[name] = None
+        return repeated
+
     def _scoped(self, options: Mapping[str, Any]) -> _ScopedAPI:
         """Return a view of this client that sends ``options`` with requests.
 
@@ -1631,7 +1663,9 @@ class API:
             )
 
         limit = None if redirects is None else _PageLimit(redirects, refusal)
-        kwargs = _merge_request_options(options, {})
+        kwargs = _merge_request_options(
+            options, {"params": self._repeated_params(url)}
+        )
         return self._transmit(
             "GET",
             self.session.get,

@@ -521,6 +521,41 @@ def test_page_redirected_to_another_origin_quotes_no_part_of_it(
     assert "hunter2" not in repr(raised.value)
 
 
+def test_session_parameters_are_not_repeated_on_links(
+    requests_mock: Any,
+) -> None:
+    """A link that carries a session parameter is requested as it is.
+
+    A server builds each link from the URL it received, which already holds
+    the session's parameters, so adding them again would repeat them on
+    every page until the URL grew too long.
+    """
+    api = API("https://example.com/v1/")
+    api.session.params = {"api_key": "k"}
+    for page, following in ((2, 3), (3, None)):
+        requests_mock.get(
+            f"https://example.com/v1/items/?api_key=k&page={page}",
+            complete_qs=True,
+            json={
+                "next": following
+                and f"https://example.com/v1/items/?api_key=k&page={following}",
+                "results": [{"id": page}],
+            },
+        )
+    first_page = {
+        "next": "https://example.com/v1/items/?api_key=k&page=2",
+        "results": [{"id": 1}],
+    }
+
+    items = list(follow_next_links(api, first_page))
+
+    assert items == [{"id": 1}, {"id": 2}, {"id": 3}]
+    assert [request.qs for request in requests_mock.request_history] == [
+        {"api_key": ["k"], "page": ["2"]},
+        {"api_key": ["k"], "page": ["3"]},
+    ]
+
+
 def test_path_next_link_resolves_against_origin(requests_mock: Any) -> None:
     """A next-page path replaces the page's path, as in RFC 3986."""
     api = API("https://example.com/v1/")
@@ -1622,6 +1657,32 @@ def test_api_reads_a_server_url_as_its_session_sends_it(
     client = api._scoped({"timeout": 3}) if scoped else api
 
     assert _as_api(client)._read_server_url(url) == _read_url(url, api.session)
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize(
+    ("session_params", "url", "expected"),
+    [
+        ({"api_key": "k"}, "https://api.test/x?api_key=k&page=2", ["api_key"]),
+        ({"api_key": "k"}, "https://api.test/x?page=2", []),
+        ({"a": "1", "b": "2"}, "https://api.test/x?b=3", ["b"]),
+        ({"api_key": "k"}, "https://api.test/x?api_key=", ["api_key"]),
+        ({}, "https://api.test/x?api_key=k", []),
+        ([("api_key", "k")], "https://api.test/x?api_key=k", []),
+        (None, "https://api.test/x?api_key=k", []),
+    ],
+)
+def test_api_names_session_params_that_a_url_query_carries(
+    session_params: Any, url: str, expected: list[str], scoped: bool
+) -> None:
+    """Only a mapping's names that the query carries are left out."""
+    api = API("https://api.test/")
+    api.session.params = session_params
+    client = api._scoped({"timeout": 3}) if scoped else api
+
+    result = _as_api(client)._repeated_params(url)
+
+    assert result == dict.fromkeys(expected)
 
 
 def test_pagination_module_reads_no_session_attribute() -> None:
