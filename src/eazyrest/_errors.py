@@ -7,13 +7,14 @@ import json
 import math
 import re
 import string
-from collections.abc import Iterator
+from collections.abc import Callable, Collection, Iterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import requests
 
 from ._protocols import Response
-from ._urls import Source, _read_url, _shown
+from ._urls import Source, _Origin, _read_url, _request_name, _shown
 
 if TYPE_CHECKING:
     from .api import _Budget
@@ -405,7 +406,12 @@ def _finite_float(value: str) -> float:
 
 
 class LimitExceeded(EazyrestError):
-    """Raised when an API request exceeds its size or time limit."""
+    """Raised when an operation exceeds one of the API's resource limits.
+
+    The limits bound what a server can make the client spend: the size of a
+    response, the time a request takes, the nesting depth of its JSON, and the
+    pages and items of a collection. Each is an attribute of ``API``.
+    """
 
     limit: str
     """Name of the ``API`` attribute that sets the exceeded limit."""
@@ -457,6 +463,16 @@ _request_budget: contextvars.ContextVar[_Budget | None] = (
 """Budget active while Requests and its adapter handle one API request."""
 
 
+@dataclass(frozen=True)
+class _PageLimit:
+    """The origins that the redirects of one page request may reach."""
+
+    origins: Collection[_Origin]
+    """The origins that a redirect of that request may reach."""
+    refusal: Callable[[], Exception]
+    """Return the error to raise for a redirect outside ``origins``."""
+
+
 def _response_name(resp: Response) -> str:
     """Return the request that a message names for a response.
 
@@ -479,9 +495,10 @@ def _response_name(resp: Response) -> str:
     budget = _request_budget.get()
     if budget is not None and budget.request is not None:
         return budget.request
-    method: object = getattr(resp.request, "method", None)
-    verb = method if isinstance(method, str) else "HTTP request"
-    return f"{verb} {_shown(_read_url(resp.url), Source.SERVER, quoted=False)}"
+    return _request_name(
+        resp.request.method,
+        _shown(_read_url(resp.url), Source.SERVER, quoted=False),
+    )
 
 
 def _printable(text: object) -> str:

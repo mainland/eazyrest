@@ -71,24 +71,24 @@ from ._errors import (
     UsageError,
 )
 from ._protocols import Client, Response
+from ._results import Results, _count_of
 from .api import (
     _REQUEST_OPTION_NAMES,
     API,
+    _AnyAPI,
     _as_client,
     _check_final_response,
     _check_mergeable_options,
     _merge_request_options,
     _registered_api,
     _reusable_response_hooks,
-    _ScopedAPI,
     _takes_kwargs,
 )
+from .pagination import _ItemBound, follow_next_links
 from .write_mode import WriteMode, validate_write_mode
 
 if sys.version_info >= (3, 14):
     from annotationlib import Format
-
-_Client = API | _ScopedAPI
 
 
 def _in_field(owner: type, field: str, detail: object) -> str:
@@ -268,13 +268,14 @@ _field_read = _FieldRead()
 class _Query:
     """The client of a query and the API override its objects keep."""
 
-    api: _Client | None
-    client: _Client
+    api: _AnyAPI | None
+    client: _AnyAPI
     prefetch_batch_size: int | None = None
     """The checked number of parents to prefetch in one batch.
 
     The query keeps the size that it checked before its request, so that a
-    change to the model's setting does not alter a query in flight.
+    change to the model's setting does not alter a query in flight or the
+    pages it continues to.
     """
 
     @classmethod
@@ -318,13 +319,13 @@ class APIDescriptor:
     @overload
     def __get__(
         self, obj: JSONObject, objtype: type[JSONObject] | None = None
-    ) -> _Client: ...
+    ) -> API: ...
 
     def __get__(
         self,
         obj: JSONObject | None,
         objtype: type[JSONObject] | None = None,
-    ) -> _Client:
+    ) -> API:
         """Resolve and return the API for a model instance or class.
 
         Args:
@@ -342,7 +343,10 @@ class APIDescriptor:
                 API is registered for ``objtype`` or any of its bases.
         """
         if obj is not None and obj._api_override is not None:
-            return obj._api_override
+            # An object built with a request-scoped view keeps the view, which
+            # has every member of Client and reads the rest from its API, so it
+            # stands in for the API that this annotation promises.
+            return cast("API", obj._api_override)
 
         if objtype is None:
             if obj is None:
@@ -2654,7 +2658,7 @@ class JSONObject:
     collection as one batch.
     """
 
-    _api_override: _Client | None
+    _api_override: _AnyAPI | None
     """Instance-scoped API override."""
 
     _write_mode: WriteMode
@@ -3066,7 +3070,7 @@ class JSONObject:
             _checked_request_options(request_options, "write"),
         )
 
-    def _request_api(self) -> _Client:
+    def _request_api(self) -> API:
         """Return the API that this object's own requests go through.
 
         Returns:
@@ -4040,24 +4044,43 @@ class JSONObject:
     def collection_items_from_response(
         cls, resp: Response, *, api: Client, **kwargs: Any
     ) -> Iterable[Any]:
-        """Extract items from the response, including its headers when needed.
+        """Iterate the JSON objects of a collection response.
+
+        ``filter()`` calls this hook with the response to its request, and
+        ``all()`` through it. The default reads the response with
+        ``follow_next_links()``, so it accepts a list or a page in Django REST
+        Framework's shape, then reads the pages that the page links to as far
+        as the last. A link to a page already read, or to another origin,
+        raises ``PaginationError``. If the class overrides
+        ``collection_items()``, the default passes the decoded payload to it
+        instead. Override this hook to read a collection from more than its
+        decoded payload, such as its headers.
 
         Args:
             resp: Response to the collection request.
             api: Client selected for the collection request.
-            **kwargs: Context a later release may pass.
+            **kwargs: Context a later release may pass. The default passes it
+                on to ``collection_items()``.
 
         Returns:
-            The items from the model's decoded-payload hook.
+            Iterable of JSON objects used to construct model instances.
+
+        Raises:
+            ResponseShapeError: If the payload is neither a list nor a page.
+            PaginationError: If a next-page link leads to another origin, or to
+                a page that was already read.
         """
-        return cast(
-            "Iterable[Any]",
-            _hook_result(
-                cls,
-                "collection_items",
-                cls.collection_items(api.json(resp), api=api, **kwargs),
-            ),
-        )
+        if cls._overrides_hook("collection_items"):
+            return cast(
+                "Iterable[Any]",
+                _hook_result(
+                    cls,
+                    "collection_items",
+                    cls.collection_items(api.json(resp), api=api, **kwargs),
+                ),
+            )
+
+        return follow_next_links(api, api.json(resp), url=resp.url)
 
     @classmethod
     def _collection_object(
@@ -4402,7 +4425,7 @@ class JSONObject:
         request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
-    ) -> Iterable[Self]:
+    ) -> Results[Self]:
         """Query objects matching request parameters.
 
         The request is sent when ``filter()`` is called. Objects are created as
@@ -4427,7 +4450,17 @@ class JSONObject:
             **kwargs: Query string parameters.
 
         Returns:
-            Iterable of objects built from the response payload.
+            Iterator over objects built from the response payload. Its
+            ``count`` is the size of the whole collection, if the iterable that
+            ``collection_items_from_response()`` returns has a ``count``
+            attribute, as the default's does for a page that reports one, and
+            ``None`` otherwise.
+
+        Raises:
+            LimitExceeded: If a request or the traversal exceeds a limit of the
+                API.
+            PaginationError: If a next-page link leads to another origin, or to
+                a page that was already read.
         """
         _check_inherited_fields(cls)
         options = _checked_request_options(request_options, "query")
@@ -4455,14 +4488,24 @@ class JSONObject:
             "collection_items_from_response",
             cls.collection_items_from_response(resp, api=query.client),
         )
+
+        count = _count_of(items)
+        # Whichever hook gave the items, they count against max_items before
+        # prefetch reads ahead of them.
+        items = _ItemBound(query.client).admit(items)
         # Treat an empty prefetch list the same as no prefetch at all.
         if len(prefetch_fields) == 0:
-            return (
-                cls._collection_object(index, item, query.api)
-                for index, item in enumerate(items)
+            return Results(
+                (
+                    cls._collection_object(index, item, query.api)
+                    for index, item in enumerate(items)
+                ),
+                count,
             )
 
-        return cls._prefetched_filter(items, prefetch_fields, query)
+        return Results(
+            cls._prefetched_filter(items, prefetch_fields, query), count
+        )
 
     @classmethod
     def all(
@@ -4471,7 +4514,7 @@ class JSONObject:
         prefetch: PrefetchFields = None,
         api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
-    ) -> Iterable[Self]:
+    ) -> Results[Self]:
         """Return all objects for this resource type.
 
         Args:
@@ -4485,7 +4528,13 @@ class JSONObject:
                 requests, as for ``filter()``.
 
         Returns:
-            Iterable of all objects.
+            Iterator over all objects, with ``count`` as for ``filter()``.
+
+        Raises:
+            LimitExceeded: If a request or the traversal exceeds a limit of the
+                API.
+            PaginationError: If a next-page link leads to another origin, or to
+                a page that was already read.
         """
         return cls.filter(
             prefetch=prefetch, api=api, request_options=request_options
@@ -4522,6 +4571,8 @@ class JSONObject:
         Raises:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
+            PaginationError: If a next-page link leads to another origin, or to
+                a page that was already read.
         """
         query = _query_params(params, kwargs)
         results = cls.filter(
@@ -4573,6 +4624,13 @@ class JSONObject:
 
         Raises:
             MultipleObjectsReturned: If lookup matches multiple objects.
+            RedirectError: If a response is a redirect that was not followed.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
+            LimitExceeded: If a request or the traversal exceeds a limit of the
+                API.
+            PaginationError: If a next-page link of the lookup leads to another
+                origin, or to a page that was already read.
         """
         # Check the options for both requests before sending either.
         _checked_request_options(request_options, "query")

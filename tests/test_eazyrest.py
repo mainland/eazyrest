@@ -43,6 +43,7 @@ from eazyrest import (
     RedirectError,
     Response,
     ResponseShapeError,
+    Results,
     UsageError,
     WriteMode,
     json_object,
@@ -189,6 +190,40 @@ class SearchResult(JSONObject):
 
 
 SearchResult.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class PaginatedSearchResult(JSONObject):
+    """Model that follows paginated collection responses."""
+
+    class_url = "/paginated-search/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def collection_items(
+        cls, payload: Any, *, api: Client, **kwargs: Any
+    ) -> Any:
+        """Follow ``next`` links and yield items across all pages.
+
+        Args:
+            payload: Decoded JSON body of the first page.
+            api: The query's client.
+
+        Yields:
+            Each item in the ``results`` list of each page, fetching the page
+            that ``next`` names until ``next`` is ``None``.
+        """
+        while True:
+            yield from payload["results"]
+            next_url = payload["next"]
+            if next_url is None:
+                return
+            payload = api.get(next_url).json()
+
+
+PaginatedSearchResult.register_api(API("https://example.com/v1/"))
 
 
 @json_object
@@ -682,6 +717,30 @@ def test_collection_and_object_hooks_support_envelope_responses(
 
     assert [item.name for item in results] == ["Ada"]
     assert result.name == "Ada"
+
+
+def test_iter_collection_items_can_follow_paginated_responses(
+    requests_mock: Any,
+) -> None:
+    """Collection iterators can follow ``next`` links across pages."""
+    requests_mock.get(
+        "https://example.com/v1/paginated-search/",
+        json={
+            "next": "https://example.com/v1/paginated-search/?cursor=abc",
+            "results": [{"id": 1, "name": "Ada"}],
+        },
+    )
+    requests_mock.get(
+        "https://example.com/v1/paginated-search/?cursor=abc",
+        json={
+            "next": None,
+            "results": [{"id": 2, "name": "Grace"}],
+        },
+    )
+
+    results = list(PaginatedSearchResult.filter())
+
+    assert [item.name for item in results] == ["Ada", "Grace"]
 
 
 def test_get_or_create_returns_existing_object_without_patch(
@@ -1883,7 +1942,7 @@ def test_prefetch_preserves_related_write_mode(
         "https://parents.example.com/users/2/", status_code=204
     )
 
-    todo = next(iter(Todo.filter(prefetch="user" if prefetch else None)))
+    todo = next(Todo.filter(prefetch="user" if prefetch else None))
     todo.user.name = "Grace"
 
     assert todo.user.write_mode == parent_mode
@@ -1962,7 +2021,7 @@ def test_prefetch_skips_embedded_collection_members(
         "https://example.com/v1/users/", json=[{"id": 2, "name": "Ada"}]
     )
 
-    team = next(iter(MaybeTeam.filter(prefetch="members")))
+    team = next(MaybeTeam.filter(prefetch="members"))
 
     assert [member.name for member in team.members] == expected_names
     assert users.call_count == bool(expected_ids)
@@ -4078,22 +4137,39 @@ def test_class_api_is_the_registered_api_in_a_lazy_hook(
     assert seen == [(registered, selected)]
 
 
-def test_an_item_after_a_good_one_is_refused_at_its_own_position(
-    requests_mock: Any,
-) -> None:
-    """A later malformed item leaves the earlier result available."""
+def test_count_comes_from_a_custom_hook(requests_mock: Any) -> None:
+    """Any iterable with an integer ``count`` gives ``filter()`` its count."""
 
-    class Wrapped(User):
+    class Counted:
+        count = 42
+
+        def __init__(self, items: list[Any]) -> None:
+            self.items = items
+
+        def __iter__(self) -> Any:
+            return iter(self.items)
+
+    @json_object
+    class Custom(JSONObject):
+        class_url = "/custom/"
+
+        id: int
+
         @classmethod
-        def collection_items(cls, payload: Any, **kwargs: Any) -> Any:
-            return iter([payload["first"], {1: "invalid"}])
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            return Counted(payload["data"])
 
-    Wrapped.register_api(API(ROOT))
-    requests_mock.get(URL, json={"first": {"id": 1}})
-    results = iter(Wrapped.filter())
-    assert next(results).id == 1
-    with pytest.raises(TypeError, match=r"Item \[1\].*names are all strings"):
-        next(results)
+    Custom.register_api(API(ROOT))
+    requests_mock.get(ROOT + "custom/", json={"data": [{"id": 1}]})
+
+    items = Custom.filter()
+
+    assert isinstance(items, Results)
+    assert items.count == 42
+    assert [item.id for item in items] == [1]
+    assert Custom.all().count == 42
 
 
 @pytest.mark.parametrize(
@@ -4114,7 +4190,7 @@ def test_collection_hook_requires_items(
     with pytest.raises(TypeError, match="must return an iterable of JSON"):
         list(Wrapped.filter())
     User.register_api(API(ROOT))
-    with pytest.raises(TypeError, match="expected a list"):
+    with pytest.raises(TypeError, match="no 'results' member"):
         list(User.filter())
 
 

@@ -6,6 +6,7 @@ import inspect
 import time
 from collections.abc import (
     Callable,
+    Collection,
     Iterable,
     Iterator,
     Mapping,
@@ -13,7 +14,7 @@ from collections.abc import (
 )
 from http.cookiejar import CookieJar
 from types import MappingProxyType
-from typing import Any, Self
+from typing import Any, Self, TypeAlias
 
 import requests
 import requests.adapters
@@ -32,10 +33,12 @@ from urllib3.util import Retry, Timeout
 from ._errors import (
     _DEFAULT_MAX_JSON_DEPTH,
     LimitExceeded,
+    PaginationError,
     RedirectError,
     _api_error,
     _is_failure,
     _is_unfollowed_redirect,
+    _PageLimit,
     _request_budget,
     _response_json,
     _response_name,
@@ -49,8 +52,11 @@ from ._urls import (
     _Origin,
     _origin_matches,
     _prepare_redirect,
+    _query_names,
     _read_url,
     _redirect_origin,
+    _request_name,
+    _ServerURL,
     _shown,
     _unreadable_error,
     _uri_text,
@@ -120,6 +126,30 @@ def _takes_kwargs(method: Any) -> bool:
     )
 
 
+def _leaves_allowed_origins(
+    prepared: tuple[_ServerURL, ...],
+    allowed: Collection[_Origin],
+) -> bool:
+    """Return whether any reading of a destination names an origin not allowed.
+
+    A page's first destination and each redirect are checked by this.
+
+    Args:
+        prepared: The readings of the destination, which are the two that
+            ``_prepare_redirect()`` returned for a redirect, and the one that
+            ``_read_url()`` returned for a page's URL.
+        allowed: The origins that the destination may have.
+
+    Returns:
+        Whether any reading's origin is not in ``allowed``. A reading with no
+        origin, as for a scheme other than ``http`` and ``https``, leaves the
+        allowed origins.
+    """
+    return not all(
+        _origin_matches(reading.origin, allowed) for reading in prepared
+    )
+
+
 def _permitted_origins(
     base_url: str,
     redirect_origins: tuple[str, ...] | list[str] | frozenset[str],
@@ -168,6 +198,25 @@ def _permitted_origins(
             for index, entry in enumerate(redirect_origins)
         ),
     }
+
+
+_UNPARSABLE_PAGE_URL = "A page URL cannot be parsed, so nothing was sent."
+
+
+def _page_url_subject(prepared: _ServerURL | None, page: str) -> str:
+    """Name the request for a page that a link named, in a message.
+
+    Args:
+        prepared: The URL as requests prepares it, or ``None`` if requests
+            cannot.
+        page: Which page the link names, as ``"page 3"``.
+
+    Returns:
+        The request for the page by its position, with the link's origin, as
+        ``The request for page 3 of 'https://example.com'``.
+    """
+    shown = _shown(prepared, Source.SERVER)
+    return f"The request for {page} of {shown}"
 
 
 def _drop_response_hooks(resp: Any, request: Any = None) -> None:
@@ -1103,6 +1152,23 @@ class API:
     reaches the conversions, whose recursion it can exceed.
     """
 
+    max_pages: int | None = 1000
+    """Greatest number of pages that one pagination traversal reads.
+
+    ``filter()``, ``all()``, and ``follow_next_links()`` count the first page
+    too, and raise ``LimitExceeded`` rather than read more, so a server that
+    links new pages without end cannot keep a client reading. It counts the
+    pages that eazyrest requests. A hook that requests its own pages is not
+    bounded by it. ``None`` removes the limit.
+    """
+
+    max_items: int | None = 100_000
+    """Greatest number of items that one pagination traversal yields.
+
+    A traversal raises ``LimitExceeded`` rather than yield more, whichever
+    hook gave the items. ``None`` removes the limit.
+    """
+
     trailing_slash: bool = True
     """Whether object URLs end with a slash, as in ``/users/1/``.
 
@@ -1131,6 +1197,13 @@ class API:
 
     default_write_mode: WriteMode
     """Default write mode inherited by newly created model instances."""
+
+    _request_options: Mapping[str, Any] = MappingProxyType({})
+    """Request options that every request sends, which an API has none of.
+
+    A scoped view of the API has its own, so a helper that sends a request
+    through either reads the same attribute.
+    """
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Check that an override of ``raise_for_response()`` takes kwargs.
@@ -1410,6 +1483,53 @@ class API:
 
         return f"{self.base_url.rstrip('/')}/{text.lstrip('/')}"
 
+    def _read_server_url(self, url: str) -> _ServerURL | None:
+        """Read a URL that a server supplied, as this session will send it.
+
+        Pagination checks the origin of a next-page link and names it in a
+        message, so it needs the reading that requests will act on, which
+        depends on this API's session, and not the text of the link.
+
+        Args:
+            url: Absolute URL, such as a link to another page.
+
+        Returns:
+            The reading that ``_read_url()`` gives for this API's session, or
+            ``None`` if requests cannot prepare the URL.
+        """
+        return _read_url(url, self.session)
+
+    def _repeated_params(
+        self, url: str
+    ) -> dict[str | bytes | int | float, None]:
+        """Name the session parameters that the query of ``url`` already has.
+
+        A server builds a next-page link from the URL that it received, so the
+        link carries the session's parameters, which requests would add again
+        to each page. Pagination passes this result as ``params=``, where a
+        parameter given as ``None`` is left out when requests merges them.
+
+        Args:
+            url: Absolute URL of a page.
+
+        Returns:
+            A mapping from each session parameter that the query of ``url``
+            names to ``None``. It is empty if the session's parameters are not
+            a mapping.
+        """
+        session_params = self.session.params
+        if not isinstance(session_params, Mapping):
+            return {}
+        query = _query_names(url)
+        repeated: dict[str | bytes | int | float, None] = {}
+        for name in session_params:
+            encoded = name.encode("utf-8") if isinstance(name, str) else name
+            if not isinstance(encoded, bytes):
+                encoded = str(encoded).encode("utf-8")
+            if encoded in query:
+                repeated[name] = None
+        return repeated
+
     def _scoped(self, options: Mapping[str, Any]) -> _ScopedAPI:
         """Return a view of this client that sends ``options`` with requests.
 
@@ -1442,9 +1562,7 @@ class API:
             send: Session method that sends the request with that method.
             uri: Relative or absolute request URI.
             *args: Positional arguments forwarded to ``send``.
-            **kwargs: Keyword arguments forwarded to ``send``. An option that
-                is ``None`` is absent, so the API's own ``timeout``,
-                ``verify``, and ``proxies`` apply, then requests' defaults.
+            **kwargs: Keyword arguments forwarded to ``send``.
 
         Returns:
             Validated HTTP response.
@@ -1470,6 +1588,192 @@ class API:
                 sent.
             ValueError: If a string in ``redirect_origins`` is no absolute
                 ``http`` or ``https`` URL with a host. The request is not sent.
+        """
+        return self._transmit(method, send, uri, args, kwargs, None)
+
+    def _send_page(
+        self,
+        url: str,
+        options: Mapping[str, Any],
+        *,
+        initial: Collection[_Origin] | None,
+        redirects: Collection[_Origin] | None,
+        page: str,
+    ) -> requests.Response:
+        """Send the request for a page that a response linked to.
+
+        Pagination calls this instead of ``get()``, so an override of ``get()``
+        does not see a page request. The request is sent through the session
+        with the options that a scoped view adds, and the session's hooks, its
+        authentication, and this client's limits apply to it as to any request.
+
+        This method prepares ``url`` as the session will send it, and checks
+        the destination and every redirect against the same origins.
+
+        Args:
+            url: Absolute URL of the page.
+            options: Request options to send, as ``requests.Session.get()``
+                takes them, which a query's scoped view holds.
+            initial: The origins that the page's URL may have, or ``None`` if
+                it may have any.
+            redirects: The origins that a redirect of the request may reach, or
+                ``None`` to apply the rule of any other request: the request's
+                own origin and ``redirect_origins``.
+            page: Which page the link names, as ``"page 3"``.
+
+        Returns:
+            The page's response.
+
+        Raises:
+            PaginationError: If the URL's origin is not in ``initial``, or a
+                redirect leaves ``redirects``, or requests cannot prepare the
+                URL or has no adapter to send it, so that nothing was sent. The
+                message of the last two quotes none of the link.
+            RedirectError: If a redirect is refused, as for any request, or the
+                response is a redirect that was not followed.
+            requests.RequestException: If the request fails, as for any
+                request.
+            TypeError: If ``redirect_origins`` is not a tuple, a list, or a
+                frozenset of strings. The request is not sent.
+            ValueError: If a string in ``redirect_origins`` is no absolute
+                ``http`` or ``https`` URL with a host. The request is not sent.
+        """
+        # Prepare the link as requests will, before anything is sent, so that
+        # an error that requests raises for the link, which can quote it, is
+        # not the request's. An error from the request itself, or from a
+        # session hook, keeps its own type.
+        prepared = self._check_page_destination(url, initial, page)
+        if prepared is None or not prepared.sendable:
+            raise PaginationError(
+                "A page URL cannot be requested, so nothing was sent."
+            )
+        subject = _page_url_subject(prepared, page)
+
+        def refusal() -> Exception:
+            """Return the error for a redirect to another origin.
+
+            Returns:
+                An error whose message names the page request and quotes no
+                part of the redirect's target.
+            """
+            return PaginationError(
+                f"{subject} was redirected to a different origin "
+                f"from the API's base URL {self._config_url(self.base_url)}. "
+                "Pass allow_other_origins=True to follow it."
+            )
+
+        limit = None if redirects is None else _PageLimit(redirects, refusal)
+        kwargs = _merge_request_options(
+            options, {"params": self._repeated_params(url)}
+        )
+        return self._transmit(
+            "GET",
+            self.session.get,
+            url,
+            (),
+            kwargs,
+            limit,
+            source=Source.SERVER,
+            page=page,
+        )
+
+    def _config_url(self, url: str) -> str:
+        """Return what a message quotes of a configured URL.
+
+        Args:
+            url: A URL that the configuration holds, such as ``base_url``.
+
+        Returns:
+            The URL's origin and path, quoted, as ``_shown()`` returns it.
+        """
+        return _shown(_read_url(url, self.session), Source.CONFIG)
+
+    def _check_page_destination(
+        self,
+        url: str,
+        initial: Collection[_Origin] | None,
+        page: str,
+    ) -> _ServerURL | None:
+        """Check the origin of a page's URL as a redirect's is checked.
+
+        The URL is read once, as requests prepares it, and the origin and the
+        message both come from that reading.
+
+        Args:
+            url: Absolute URL of the page.
+            initial: The origins that the URL may have, or ``None`` if it may
+                have any.
+            page: Which page the link names, as ``"page 3"``.
+
+        Returns:
+            The reading of ``url``, or ``None`` if requests cannot prepare it
+            and ``initial`` is ``None``.
+
+        Raises:
+            PaginationError: If ``initial`` is not ``None`` and requests cannot
+                prepare ``url``, or its origin is not in ``initial``. The
+                message of the first quotes none of the link and attaches no
+                error. The message of the second names the page by its position
+                and the link's origin.
+        """
+        prepared = self._read_server_url(url)
+        if initial is None:
+            return prepared
+        if prepared is None:
+            raise PaginationError(_UNPARSABLE_PAGE_URL)
+        if _leaves_allowed_origins((prepared,), initial):
+            subject = _page_url_subject(prepared, page)
+            raise PaginationError(
+                f"{subject} has a different origin from the API's base URL "
+                f"{self._config_url(self.base_url)}. "
+                "Pass allow_other_origins=True to follow it."
+            )
+        return prepared
+
+    def _transmit(
+        self,
+        method: str,
+        send: Callable[..., requests.Response],
+        uri: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        limit: _PageLimit | None,
+        *,
+        source: Source = Source.CALLER,
+        page: str | None = None,
+    ) -> requests.Response:
+        """Send a request, checking its redirects, and check the response.
+
+        Args:
+            method: HTTP method of this request.
+            send: Session method that sends the request.
+            uri: Relative or absolute request URI.
+            args: Positional arguments forwarded to ``send``.
+            kwargs: Keyword arguments forwarded to ``send``. An option that is
+                ``None`` is absent, so the API's own ``timeout``, ``verify``,
+                and ``proxies`` apply, then requests' defaults.
+            limit: The limit of a page request on the origins of its redirects,
+                or ``None`` for the rule of any other request.
+            source: Where the URL came from. A request for a link that a server
+                supplied is ``Source.SERVER``.
+            page: Which page of a collection a link names, as ``"page 3"``, or
+                ``None``.
+
+        Returns:
+            Validated HTTP response.
+
+        Raises:
+            RedirectError: If the request is a write or carries a body and the
+                response is a redirect, or a redirect leads to an origin that
+                is not allowed, or the final response is a redirect that is not
+                followed and requests raises ``ValueError`` or ``UnicodeError``
+                while it prepares the next request for it.
+            requests.HTTPError: If ``raise_for_response()`` raises it for the
+                response.
+            TypeError: If ``headers`` or ``hooks`` in ``kwargs`` is no mapping.
+                The request is not sent.
+            ValueError: If requests raises it, unless the final response is a
+                redirect that requests does not follow.
         """
         # The API's own settings stand where a session's would, so a request
         # that passes None for one leaves it in force. The session's verify and
@@ -1497,7 +1801,8 @@ class API:
         reading = _read_url(url, self.session)
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
-        name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
+        asked = _shown(reading, source, quoted=False)
+        name = _request_name(method, asked, page)
         budget = _Budget(
             self.max_response_bytes, self.total_timeout, streamed, name
         )
@@ -1516,9 +1821,11 @@ class API:
         kwargs["hooks"] = self._guard_redirects(
             url,
             kwargs.get("hooks"),
-            bool(kwargs.get("allow_redirects", True)),
-            name,
             budget,
+            follow=bool(kwargs.get("allow_redirects", True)),
+            limit=limit,
+            source=source,
+            page=page,
         )
         token = _request_budget.set(budget)
         rejected: requests.Response | None = None
@@ -1560,66 +1867,119 @@ class API:
         self,
         url: str,
         hooks: dict[str, Any] | None,
+        budget: _Budget | None = None,
         follow: bool = True,
-        name: str | None = None,
-        state: _Budget | None = None,
+        limit: _PageLimit | None = None,
+        source: Source = Source.CALLER,
+        page: str | None = None,
     ) -> dict[str, Any]:
-        """Add a final hook that checks each redirect before following it.
+        """Return request hooks that refuse unsafe redirects.
+
+        The hook checks every redirect once, against the request's origin and
+        ``redirect_origins``, or against ``limit``'s origins if a page request
+        passes one.
 
         Args:
             url: Absolute URL of the request.
             hooks: Hooks passed with the request, if any.
-            follow: Whether the request follows redirects.
-            name: Method and displayed URL of the initiating request.
-            state: Deadline, initiating request name, and unfollowed redirect.
+            budget: Limits of the request, which each redirect's body and the
+                time to reach it must respect.
+            follow: Whether requests follows redirects. If not, the hook
+                refuses nothing, because no redirect is followed, and a caller
+                that cannot accept an unfollowed redirect refuses it itself. It
+                records a final redirect on ``budget``, so that ``_send()`` can
+                tell a ``ValueError`` that requests raises while it prepares
+                ``Response.next`` for the redirect from any other.
+            limit: The limit of a page request, which replaces the allowed
+                origins and supplies the error for a redirect outside them.
+            source: Where ``url`` came from.
+            page: Which page of a collection a link names, as ``"page 3"``, or
+                ``None``.
 
         Returns:
             ``hooks``, or the session's hooks if ``hooks`` has no response
             hooks, with a final response hook that checks each redirect before
             requests follows it.
         """
-        allowed = _permitted_origins(url, self.redirect_origins)
+        # Every request checks the attribute, also one that a page request's
+        # own limit replaces, so that a value that is refused is refused
+        # whatever the request.
+        permitted = _permitted_origins(url, self.redirect_origins)
+        allowed = permitted if limit is None else set(limit.origins)
+
+        asked = _shown(_read_url(url, self.session), source, quoted=False)
+
+        def name(resp: requests.Response) -> str:
+            """Return the request that a message names.
+
+            Args:
+                resp: Response, which supplies the method for an unnamed
+                    request.
+
+            Returns:
+                The name of the original request.
+            """
+            if budget is not None and budget.request is not None:
+                return budget.request
+            return _request_name(resp.request.method, asked, page)
 
         def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
-            """Refuse a redirect that is not safe to follow."""
+            """Refuse a redirect that is not safe to follow.
+
+            Args:
+                resp: Response, which may be a redirect.
+                kwargs: Arguments that requests passes to response hooks.
+
+            Raises:
+                RedirectError: If requests follows the redirect, and its
+                    ``Location`` cannot be parsed or prepared, or it leads to
+                    an origin that is not allowed. The message names the
+                    request by the URL that was asked for, and quotes no part
+                    of the ``Location``. The response is closed first.
+                Exception: The error that ``limit`` supplies, instead of
+                    ``RedirectError``, for a redirect outside its origins.
+            """
             if not follow:
-                if resp.is_redirect and state is not None:
-                    state.unfollowed = resp
+                if resp.is_redirect and budget is not None:
+                    budget.unfollowed = resp
                 return
-            request_name = name
-            if request_name is None:
-                asked = _shown(
-                    _read_url(url, self.session), Source.CALLER, quoted=False
-                )
-                request_name = f"{resp.request.method} {asked}"
             try:
                 target = self.session.get_redirect_target(resp)
                 if not target:
                     return
                 prepared = _prepare_redirect(self.session, resp, target)
             except ValueError:
-                problem = "cannot be parsed"
+                pass
             else:
                 if prepared is None:
-                    problem = "requests cannot prepare"
-                elif all(
-                    _origin_matches(item.origin, allowed) for item in prepared
-                ):
-                    if state is not None:
-                        state.check_time(resp)
-                        state.read_body(resp)
-                    return
-                else:
-                    resp.close()
-                    raise RedirectError(
-                        f"{request_name} was redirected with status "
-                        f"{resp.status_code} to another origin, so it was not "
-                        "followed. The response of this error holds the "
-                        "Location header. Add its origin to "
-                        "API.redirect_origins to follow it.",
-                        response=resp,
+                    # requests cannot prepare the target, as for a port that is
+                    # not a number.
+                    raise _unquotable_redirect(
+                        resp, "requests cannot prepare", name(resp)
                     )
-            raise _unquotable_redirect(resp, problem, request_name) from None
+                if not _leaves_allowed_origins(prepared, allowed):
+                    if budget is not None:
+                        # requests reads a redirect's body before following it.
+                        budget.check_time(resp)
+                        budget.read_body(resp)
+                    return
+
+                resp.close()
+                if limit is not None:
+                    raise limit.refusal()
+                raise RedirectError(
+                    f"{name(resp)} was redirected with status "
+                    f"{resp.status_code} to another origin, so it was not "
+                    "followed. The response of this error holds the Location "
+                    "header. Add its origin to API.redirect_origins to "
+                    "follow it.",
+                    response=resp,
+                )
+            # The error that rejected the header can quote it, so none is
+            # attached.
+            raise _unquotable_redirect(
+                resp, "cannot be parsed", name(resp)
+            ) from None
 
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,
@@ -1757,7 +2117,24 @@ class API:
 
 
 class _ScopedAPI:
-    """A view that adds request options and delegates to the original API."""
+    """A view of an ``API`` that sends request options with each request.
+
+    A query with ``request_options=`` passes this to its hooks as ``api``, in
+    place of the ``API``. Each request method merges the call's options over
+    the view's and sends the request with the ``API``'s method of the same
+    name, so a subclass of ``API`` that overrides ``get()`` sees every request
+    that a hook sends through the view. Pagination reads a page without it: it
+    sends the page's request through the ``API`` and adds the view's options.
+    The view holds no state that a request changes. It adds its options and
+    nothing else, so a hook that sends ``allow_redirects=False`` reads the
+    redirect itself, as it does without options.
+
+    The view has the members of ``Client``. Reading any other attribute reads
+    the ``API``'s, so ``api.session`` and a subclass's helpers work, but a
+    helper that sends requests through its own ``self`` does not send the
+    options. Assigning an attribute raises ``AttributeError``. It is not an
+    ``API``, so ``isinstance(api, API)`` is false.
+    """
 
     __slots__ = ("_api", "_request_options")
 
@@ -1823,6 +2200,62 @@ class _ScopedAPI:
             Representation of the view.
         """
         return f"<request-scoped view of {self._api!r}>"
+
+    @property
+    def base_url(self) -> str:
+        """The API's base URL."""
+        return self._api.base_url
+
+    @property
+    def total_timeout(self) -> float | None:
+        """The API's ``total_timeout``."""
+        return self._api.total_timeout
+
+    @property
+    def max_response_bytes(self) -> int | None:
+        """The API's ``max_response_bytes``."""
+        return self._api.max_response_bytes
+
+    @property
+    def max_json_depth(self) -> int | None:
+        """The API's ``max_json_depth``."""
+        return self._api.max_json_depth
+
+    @property
+    def max_pages(self) -> int | None:
+        """The API's ``max_pages``."""
+        return self._api.max_pages
+
+    @property
+    def max_items(self) -> int | None:
+        """The API's ``max_items``."""
+        return self._api.max_items
+
+    def resolve_url(self, uri: str) -> str:
+        """Resolve a request URI against the API's ``base_url``.
+
+        Args:
+            uri: Relative or absolute request URI, as ``str`` or ``bytes``.
+
+        Returns:
+            Fully resolved request URL, as ``str``.
+
+        Raises:
+            TypeError: If ``uri`` is neither ``str`` nor ``bytes``.
+            requests.RequestException: As for ``API.resolve_url()``.
+        """
+        return self._api.resolve_url(uri)
+
+    def json(self, resp: Response) -> Any:
+        """Decode a response's JSON with the API's depth limit.
+
+        Args:
+            resp: Response that the API returned.
+
+        Returns:
+            The decoded JSON value.
+        """
+        return self._api.json(resp)
 
     def _scoped(self, options: Mapping[str, Any]) -> _ScopedAPI:
         """Return a view of the same API with more options.
@@ -1926,7 +2359,11 @@ class _ScopedAPI:
         return self._send(self._api.delete, uri, args, kwargs)
 
 
-def _as_client(api: Client) -> API | _ScopedAPI:
+_AnyAPI: TypeAlias = API | _ScopedAPI
+"""An ``API``, or a scoped view that sends through one."""
+
+
+def _as_client(api: Client) -> _AnyAPI:
     """Return a client that a hook or a caller passed back to eazyrest.
 
     ``API`` and its scoped view are the only clients there are so far, so every
@@ -1947,6 +2384,41 @@ def _as_client(api: Client) -> API | _ScopedAPI:
             f"{type(api).__name__}"
         )
     return api
+
+
+def _as_api(api: Client) -> API:
+    """Return the ``API`` that sends a client's requests.
+
+    Args:
+        api: An ``API``, or a scoped view of one.
+
+    Returns:
+        ``api``, or the ``API`` that a view sends through.
+
+    Raises:
+        TypeError: If ``api`` is neither.
+    """
+    api = _as_client(api)
+    return api._api if isinstance(api, _ScopedAPI) else api
+
+
+def _as_sender(api: Client) -> tuple[API, Mapping[str, Any]]:
+    """Return the ``API`` that sends a client's requests, and their options.
+
+    Args:
+        api: An ``API``, or a scoped view of one.
+
+    Returns:
+        ``api`` and no options, or the ``API`` that a view sends through and
+        the view's merged request options.
+
+    Raises:
+        TypeError: If ``api`` is neither.
+    """
+    api = _as_client(api)
+    if isinstance(api, _ScopedAPI):
+        return api._api, api._request_options
+    return api, {}
 
 
 def _registered_api(api: Client) -> API:

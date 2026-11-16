@@ -1,4 +1,4 @@
-"""Tests for the request deadline and response size limit."""
+"""Tests for the API's resource limits."""
 
 from __future__ import annotations
 
@@ -18,17 +18,25 @@ from hypothesis import given
 from hypothesis import strategies as st
 from urllib3.util import Retry, Timeout
 
-from eazyrest import API, JSONObject, LimitExceeded, json_object
+from eazyrest import (
+    API,
+    JSONObject,
+    LimitExceeded,
+    follow_next_links,
+    json_object,
+)
 from eazyrest.api import _Budget
 
 
 def test_limit_defaults() -> None:
-    """A request defaults to five minutes and 16 MiB of response bodies."""
+    """The limits are finite by default."""
     api = API("https://example.com/")
 
     assert api.max_response_bytes == 16 * 1024 * 1024
     assert api.total_timeout == 300.0
     assert api.max_json_depth == 128
+    assert api.max_pages == 1000
+    assert api.max_items == 100_000
 
 
 @pytest.mark.parametrize("declared", [True, False])
@@ -311,6 +319,27 @@ def test_json_depth_limit_is_exact_for_any_json(value: Any) -> None:
         api.max_json_depth = depth - 1
         with pytest.raises(LimitExceeded, match="max_json_depth"):
             api.json(_json_response(value))
+
+
+def test_endless_pages_raise(requests_mock: Any) -> None:
+    """A server that links new, empty pages without end is stopped."""
+    api = API("https://example.com/v1/")
+    api.max_pages = 5
+
+    def page(request: Any, context: Any) -> dict[str, Any]:
+        number = int(request.qs["page"][0])
+        return {"next": f"/v1/items/?page={number + 1}", "results": []}
+
+    requests_mock.get("https://example.com/v1/items/", json=page)
+
+    with pytest.raises(LimitExceeded, match="max_pages"):
+        list(
+            follow_next_links(
+                api, {"next": "/v1/items/?page=2", "results": []}
+            )
+        )
+
+    assert requests_mock.call_count == 4
 
 
 @pytest.fixture

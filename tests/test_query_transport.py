@@ -55,25 +55,6 @@ def test_get_or_create_sends_request_options_to_both_requests(
     assert "X-Trace" not in requests_mock.last_request.headers
 
 
-def test_checked_request_options_reach_requests_made_by_the_collection_hook(
-    requests_mock: Any,
-) -> None:
-    """A collection hook can send another request through the selected API."""
-
-    class Rows(Note):
-        @classmethod
-        def collection_items(
-            cls, payload: Any, *, api: Client, **kwargs: Any
-        ) -> Any:
-            return api.get(payload["next"]).json()
-
-    requests_mock.get(BASE + "notes/", json={"next": "more/"})
-    requests_mock.get(BASE + "more/", json=[{"id": 3}])
-    obj = Rows.get(request_options={"timeout": 2})
-    assert obj.id == 3
-    assert [req.timeout for req in requests_mock.request_history] == [2, 2]
-
-
 @pytest.mark.parametrize("explicit", [False, True])
 def test_query_creation_hooks_receive_the_original_api(
     requests_mock: Any, explicit: bool

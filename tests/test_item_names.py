@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, JSONObject, ResponseShapeError, json_object
 
 BASE = "https://item-names.example/"
 api = API(BASE)
@@ -60,6 +60,15 @@ def served() -> Any:
             mocker.patch(BASE + path + "/1/", json={})
         yield mocker
     ITEMS.clear()
+
+
+def test_an_item_after_a_good_one_is_refused_at_its_own_position() -> None:
+    """The message names the position of the item that is refused."""
+    ITEMS[:] = [{"id": 1, "name": "a"}, BAD_ITEMS["an integer name"]]
+    results = ByItems.filter()
+    assert next(results).name == "a"
+    with pytest.raises(ResponseShapeError, match=r"Item \[1\]"):
+        next(results)
 
 
 def test_a_response_item_with_string_names_is_taken() -> None:

@@ -1331,6 +1331,7 @@ def test_scoped_client_shares_its_session() -> None:
     scoped = api._scoped({"headers": {"X-Tenant": "a"}})
 
     assert scoped.session is api.session
+    assert dict(api._request_options) == {}
     assert api._scoped({})._scoped({"timeout": 1})._request_options == {
         "timeout": 1
     }
@@ -1404,6 +1405,7 @@ def test_scoped_view_reads_other_attributes_from_the_api() -> None:
     assert scoped.timeout == 7
     assert scoped.base_url == api.base_url
     assert scoped.resolve_url("/items/") == api.resolve_url("/items/")
+    assert scoped.max_items == api.max_items
     assert not isinstance(cast(Any, scoped), API)
 
 
