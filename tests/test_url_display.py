@@ -183,6 +183,43 @@ def _caller_not_json(mock: Any) -> object:
     return _caught(lambda: _response_json(resp))
 
 
+def _caller_redirected_away(mock: Any) -> object:
+    """Send a request that a server redirects to another origin.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(
+        ANY,
+        status_code=302,
+        headers={"Location": _url("other.test", "SERVERPATH", header=True)},
+    )
+    return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
+
+
+def _caller_failure_after_redirect(mock: Any) -> object:
+    """Send a request that a server redirects, and the target fails.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    target = _url("h.test", "SERVERPATH", header=True)
+    mock.get(
+        ANY,
+        [
+            {"status_code": 302, "headers": {"Location": target}},
+            {"status_code": 500, "reason": "Boom"},
+        ],
+    )
+    return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
+
+
 def _caller_unpreparable(url: str) -> Callable[[Any], object]:
     """Return a case for a URL that requests cannot send.
 
@@ -230,6 +267,16 @@ CALLER_CASES = {
         _caller_status(404), shows=("CALLERPATH", "?...")
     ),
     "caller-body-is-no-json": Case(_caller_not_json, shows=("CALLERPATH",)),
+    "caller-redirected-away": Case(
+        _caller_redirected_away,
+        shows=("CALLERPATH", "?..."),
+        hides=("SERVERPATH", "other.test"),
+    ),
+    "caller-failure-after-redirect": Case(
+        _caller_failure_after_redirect,
+        shows=("CALLERPATH",),
+        hides=("SERVERPATH",),
+    ),
     "caller-scheme-without-adapter": Case(
         _caller_unpreparable(
             f"ftp://{USER}:{PASSWORD}@{HOST}/x?token={QUERY}#{FRAGMENT}"
