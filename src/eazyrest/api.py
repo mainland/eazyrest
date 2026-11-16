@@ -14,7 +14,7 @@ from collections.abc import (
 )
 from http.cookiejar import CookieJar
 from types import MappingProxyType
-from typing import Any, Self
+from typing import Any, Self, TypeAlias
 
 import requests
 import requests.adapters
@@ -1197,6 +1197,13 @@ class API:
     default_write_mode: WriteMode
     """Default write mode inherited by newly created model instances."""
 
+    _request_options: Mapping[str, Any] = MappingProxyType({})
+    """Request options that every request sends, which an API has none of.
+
+    A scoped view of the API has its own, so a helper that sends a request
+    through either reads the same attribute.
+    """
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Check that an override of ``raise_for_response()`` takes kwargs.
 
@@ -2076,7 +2083,24 @@ class API:
 
 
 class _ScopedAPI:
-    """A view that adds request options and delegates to the original API."""
+    """A view of an ``API`` that sends request options with each request.
+
+    A query with ``request_options=`` passes this to its hooks as ``api``, in
+    place of the ``API``. Each request method merges the call's options over
+    the view's and sends the request with the ``API``'s method of the same
+    name, so a subclass of ``API`` that overrides ``get()`` sees every request
+    that a hook sends through the view. Pagination reads a page without it: it
+    sends the page's request through the ``API`` and adds the view's options.
+    The view holds no state that a request changes. It adds its options and
+    nothing else, so a hook that sends ``allow_redirects=False`` reads the
+    redirect itself, as it does without options.
+
+    The view has the members of ``Client``. Reading any other attribute reads
+    the ``API``'s, so ``api.session`` and a subclass's helpers work, but a
+    helper that sends requests through its own ``self`` does not send the
+    options. Assigning an attribute raises ``AttributeError``. It is not an
+    ``API``, so ``isinstance(api, API)`` is false.
+    """
 
     __slots__ = ("_api", "_request_options")
 
@@ -2142,6 +2166,62 @@ class _ScopedAPI:
             Representation of the view.
         """
         return f"<request-scoped view of {self._api!r}>"
+
+    @property
+    def base_url(self) -> str:
+        """The API's base URL."""
+        return self._api.base_url
+
+    @property
+    def total_timeout(self) -> float | None:
+        """The API's ``total_timeout``."""
+        return self._api.total_timeout
+
+    @property
+    def max_response_bytes(self) -> int | None:
+        """The API's ``max_response_bytes``."""
+        return self._api.max_response_bytes
+
+    @property
+    def max_json_depth(self) -> int | None:
+        """The API's ``max_json_depth``."""
+        return self._api.max_json_depth
+
+    @property
+    def max_pages(self) -> int | None:
+        """The API's ``max_pages``."""
+        return self._api.max_pages
+
+    @property
+    def max_items(self) -> int | None:
+        """The API's ``max_items``."""
+        return self._api.max_items
+
+    def resolve_url(self, uri: str) -> str:
+        """Resolve a request URI against the API's ``base_url``.
+
+        Args:
+            uri: Relative or absolute request URI, as ``str`` or ``bytes``.
+
+        Returns:
+            Fully resolved request URL, as ``str``.
+
+        Raises:
+            TypeError: If ``uri`` is neither ``str`` nor ``bytes``.
+            requests.RequestException: As for ``API.resolve_url()``.
+        """
+        return self._api.resolve_url(uri)
+
+    def json(self, resp: Response) -> Any:
+        """Decode a response's JSON with the API's depth limit.
+
+        Args:
+            resp: Response that the API returned.
+
+        Returns:
+            The decoded JSON value.
+        """
+        return self._api.json(resp)
 
     def _scoped(self, options: Mapping[str, Any]) -> _ScopedAPI:
         """Return a view of the same API with more options.
@@ -2245,7 +2325,11 @@ class _ScopedAPI:
         return self._send(self._api.delete, uri, args, kwargs)
 
 
-def _as_client(api: Client) -> API | _ScopedAPI:
+_AnyAPI: TypeAlias = API | _ScopedAPI
+"""An ``API``, or a scoped view that sends through one."""
+
+
+def _as_client(api: Client) -> _AnyAPI:
     """Return a client that a hook or a caller passed back to eazyrest.
 
     ``API`` and its scoped view are the only clients there are so far, so every

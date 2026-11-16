@@ -1272,6 +1272,40 @@ def test_scoped_query_sends_every_request_through_its_api(
     assert requests_mock.last_request.headers["X-Trace"] == "t"
 
 
+def test_object_built_by_a_scoped_hook_keeps_the_view(
+    requests_mock: Any,
+) -> None:
+    """An object that a hook builds with its ``api`` sends the options too."""
+    seen: list[Client] = []
+
+    @json_object
+    class Probe(PagedBase):
+        class_url = "/probes/"
+
+        id: int
+        name: str
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            seen.append(api)
+            return payload
+
+    requests_mock.get("https://example.com/v1/probes/", json=[])
+    get = requests_mock.get(
+        "https://example.com/v1/probes/1/", json={"id": 1, "name": "a"}
+    )
+    list(Probe.filter(request_options={"headers": {"X-Trace": "t"}}))
+    (view,) = seen
+
+    built = Probe(id=1, api=view)
+
+    assert not isinstance(view, API)
+    assert built.name == "a"
+    assert get.last_request.headers["X-Trace"] == "t"
+
+
 @pytest.mark.parametrize("link", [5, ["/v1/items/?page=2"], {"href": "x"}])
 def test_next_link_that_is_not_a_string_is_a_shape_error(link: Any) -> None:
     """A next link that is not a URL fails as a misshapen page.

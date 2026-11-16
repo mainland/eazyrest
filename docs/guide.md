@@ -658,6 +658,22 @@ generator that a hook returns. A hook sends its requests through its `api`
 argument, which is the query's `api=` or its scoped client. A hook that sends
 them through `cls.api` ignores the query's `api=` and `request_options=`.
 
+When the query has `request_options=`, `api` is a view of the API, not an
+`API`. Each request that a hook sends through it merges the call's options over
+the query's and goes through the API's own `get()`, `post()`, `put()`,
+`patch()`, or `delete()`, so a subclass of `API` that counts requests or
+refreshes a token in those methods sees every request that a hook sends through
+the view, and keeps its state on itself. It does not see a request for a page,
+which pagination sends directly with the query's options. The view adds its
+options and nothing else, so a hook that sends `allow_redirects=False` reads
+the 3xx response itself, as it does in a query without options. Reading any
+other attribute of the view, such as `api.session` or a helper that your
+subclass defines, reads the API's, but a helper that sends requests through its
+own `self` does not send the query's options. Assigning an attribute of the
+view raises `AttributeError`. Use it to send requests, not to configure, close,
+or compare the API, and do not check `isinstance(api, API)`, which is false for
+the view. A query without options passes its API itself.
+
 The hooks are typed by two protocols rather than by requests' classes, so that
 a later 1.x release can send requests with another HTTP library without
 changing them. `api` is a `Client`, which has the request methods, `base_url`,
@@ -666,8 +682,9 @@ run time `api` is an `API`, or a view of one if the query has
 `request_options=`, and a response is a `requests.Response`. Annotate an
 override's parameters with the protocols, because an override that annotates
 them `API` or `requests.Response` fails type checking. Cast them to use
-anything else. The query methods, `create()`, and the model constructor take a
-`Client` as `api=`, so a hook can pass its `api` on.
+anything else. The view reads `api.session` from the API. The query methods,
+`create()`, and the model constructor take a `Client` as `api=`, so a hook can
+pass its `api` on.
 
 For example, an API that returns singleton responses in a "result" field and
 collection responses in a "results" field should define a new base class
