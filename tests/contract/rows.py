@@ -2075,6 +2075,69 @@ def a_query_item_that_is_no_object_is_refused(world: World) -> None:
 
 
 @row(FULL)
+def a_response_key_of_the_wrong_type_is_refused(world: World) -> None:
+    body = {"id": "7", "name": "a"}
+    world.mocker.post(requests_mock.ANY, json=body)
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: User.create(name="a"),
+        "User.id",
+        requests=1,
+    )
+    world.mocker.get(requests_mock.ANY, json=[])
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: User.get_or_create(name="a"),
+        "User.id",
+        requests=2,
+    )
+    world.mocker.get(requests_mock.ANY, json=[body])
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: list(User.filter()),
+        "User.id",
+        "[0]",
+        requests=1,
+    )
+    # A creation that sent a key is answered with one that cannot be read.
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json=body)
+    for call, requests in (
+        (lambda: User.create(id=7, name="a"), 1),
+        (lambda: User.get_or_create(id=7, name="a"), 2),
+    ):
+        error = raises(
+            world,
+            ResponseShapeError,
+            call,
+            "User.id",
+            requests=requests,
+        )
+        assert isinstance(error, ResponseShapeError)
+        assert error.response is not None
+        assert error.response.json() == body
+
+
+@row(FULL)
+def a_loaded_response_without_the_key_keeps_the_key(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json={"name": "a"})
+    user = User(id=7)
+    assert user.name == "a"
+    assert user.pk == 7
+    assert world.requests[-1].path == "/users/7/"
+
+
+@row(FULL)
+def a_loaded_response_with_a_null_key_is_refused(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json={"id": None, "name": "a"})
+    user = User(id=7)
+    raises(world, ResponseShapeError, lambda: user.name, requests=1)
+
+
+@row(FULL)
 def a_merge_keeps_a_related_object_whose_key_is_unchanged(
     world: World,
 ) -> None:
@@ -2426,6 +2489,13 @@ class Slot(Base):
 @row(OVERRIDE)
 def a_url_may_use_the_key(world: World) -> None:
     assert Slot(id=3).url == "/slots/3/x/"
+
+
+@row(OVERRIDE)
+def a_body_with_another_key_is_refused(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json={"id": 4, "name": "a"})
+    slot = Slot(id=3)
+    raises(world, ResponseShapeError, lambda: slot.name, requests=1)
 
 
 SCHEMA = "keys-in-the-json-schema"

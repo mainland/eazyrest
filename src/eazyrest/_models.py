@@ -9136,6 +9136,10 @@ class JSONObject:
 
             ValueError: If the object has no URL, because its primary key is
                 empty or a dot segment.
+            ResponseShapeError: If the response body does not hold a JSON
+                object, as when it is an empty list or a list of several
+                objects, or names another primary key than the object has. The
+                server may have applied the updates, but they remain pending.
             TypeError: If ``files`` is not a mapping of string names, or
                 ``request_options`` is not a mapping, sets the body, or streams
                 the response, its ``headers`` or ``hooks`` are not mappings of
@@ -9573,7 +9577,16 @@ class JSONObject:
         return self._json.get(json_field, _MISSING)
 
     def _load_json(self) -> None:
-        """Load the detail record, keeping its key and pending writes."""
+        """Load the server's JSON for this object, keeping pending updates.
+
+        The pending updates stay where they are, and the working JSON still
+        shows them over the loaded JSON.
+
+        Raises:
+            ResponseShapeError: If the response does not hold a JSON object, as
+                when it is an empty list or a list of several objects, or names
+                another primary key than the object has.
+        """
         # Reloading drops cached values, so queue their in-place changes first.
         self._queue_changes(self._changes_in_place())
         resp = self._request_api().get(_object_url(self))

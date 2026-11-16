@@ -8071,6 +8071,128 @@ class TextKeyed(ModelBase):
     name: str
 
 
+def _keyed_user(write_mode: WriteMode = "lazy") -> User:
+    """Return the user 1 with its JSON, in a hash set that it must stay in.
+
+    Args:
+        write_mode: Write mode of the user.
+
+    Returns:
+        The user.
+    """
+    return User(json={"id": 1, "name": "Ada"}, write_mode=write_mode)
+
+
+def _assert_user_kept(user: User) -> None:
+    """Check that an object kept its key, hash, URL, and JSON.
+
+    Args:
+        user: The user 1, after a refused server state.
+    """
+    assert user.pk == 1
+    assert user.url == "/users/1/"
+    assert user.pk == User(id=1).pk
+    assert user.json["id"] == 1
+
+
+@pytest.mark.parametrize("named", [2, None, "1"])
+def test_a_load_that_names_another_key_is_refused(
+    requests_mock: Any, named: Any
+) -> None:
+    """The hash of an object never changes once its key is known.
+
+    Server state that names another key, no key, or the key in another JSON
+    type is refused, and the object, its JSON included, is as it was.
+
+    Args:
+        named: What the server's JSON holds for the key.
+    """
+    requests_mock.get(
+        "https://example.com/v1/users/1/", json={"id": named, "name": "Grace"}
+    )
+    user = _keyed_user()
+    members = {user}
+    user.refresh()
+
+    def load() -> None:
+        user.name  # noqa: B018
+
+    with pytest.raises(ResponseShapeError, match="primary key does not match"):
+        load()
+
+    assert user in members
+    assert user.pk == 1
+    assert user.url == "/users/1/"
+    assert user._json is None
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_a_write_response_that_names_another_key_is_refused(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """The object keeps its key and its pending updates, and the write is sent.
+
+    Args:
+        write_mode: Write mode of the user.
+    """
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/1/", json={"id": 2, "name": "Grace"}
+    )
+    user = _keyed_user(write_mode)
+    members = {user}
+
+    def write() -> None:
+        user.name = "Grace"
+        if write_mode == "lazy":
+            user.save()
+
+    with pytest.raises(ResponseShapeError, match="primary key does not match"):
+        write()
+
+    assert patch.call_count == 1
+    assert user in members
+    _assert_user_kept(user)
+    if write_mode == "lazy":
+        assert user._pending_updates == {"name": "Grace"}
+    else:
+        assert user._pending_updates == {}
+        assert user.json["name"] == "Ada"
+
+
+@pytest.mark.parametrize("path", ["load", "write", "update_from_json"])
+def test_server_state_that_spells_the_same_key_another_way_is_taken(
+    requests_mock: Any, path: str
+) -> None:
+    """Two spellings of one UUID are one key, so the hash and the URL stay.
+
+    Args:
+        path: How the object takes the server's state.
+    """
+    url = "https://example.com/v1/token-owners/12345678-1234-5678-1234-567812345678/"
+    spelled = {"id": "12345678-1234-5678-1234-567812345678", "name": "b"}
+    requests_mock.get(url, json=spelled)
+    requests_mock.patch(url, json=spelled)
+    owner = NamedTokenOwner(
+        json={"id": "12345678123456781234567812345678", "name": "a"}
+    )
+    members = {owner}
+    before = (owner.url, hash(owner))
+
+    if path == "load":
+        owner.refresh()
+        assert owner.name == "b"
+    elif path == "write":
+        owner.name = "b"
+        owner.save()
+    else:
+        owner.update_from_json(spelled)
+
+    assert owner.name == "b"
+    assert (owner.url, hash(owner)) == before
+    assert owner in members
+    assert owner.json["id"] == "12345678-1234-5678-1234-567812345678"
+
+
 @json_object(pk="slug")
 class BulkLabel(ModelBase):
     """Model keyed by a ``str``, which loads in bulk."""
