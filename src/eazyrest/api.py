@@ -1555,6 +1555,7 @@ class API:
     def _send_page(
         self,
         url: str,
+        options: Mapping[str, Any],
         *,
         initial: Collection[_Origin] | None,
         redirects: Collection[_Origin] | None,
@@ -1563,15 +1564,17 @@ class API:
         """Send the request for a page that a response linked to.
 
         Pagination calls this instead of ``get()``, so an override of ``get()``
-        does not see a page request. The request goes through the session, and
-        the session's hooks, its authentication, and this client's limits apply
-        to it as to any request.
+        does not see a page request. The request is sent through the session
+        with the options that a scoped view adds, and the session's hooks, its
+        authentication, and this client's limits apply to it as to any request.
 
         This method prepares ``url`` as the session will send it, and checks
         the destination and every redirect against the same origins.
 
         Args:
             url: Absolute URL of the page.
+            options: Request options to send, as ``requests.Session.get()``
+                takes them, which a query's scoped view holds.
             initial: The origins that the page's URL may have, or ``None`` if
                 it may have any.
             redirects: The origins that a redirect of the request may reach, or
@@ -1621,12 +1624,13 @@ class API:
             )
 
         limit = None if redirects is None else _PageLimit(redirects, refusal)
+        kwargs = _merge_request_options(options, {})
         return self._transmit(
             "GET",
             self.session.get,
             url,
             (),
-            {},
+            kwargs,
             limit,
             source=Source.SERVER,
             page=page,
@@ -2278,6 +2282,25 @@ def _as_api(api: Client) -> API:
     """
     api = _as_client(api)
     return api._api if isinstance(api, _ScopedAPI) else api
+
+
+def _as_sender(api: Client) -> tuple[API, Mapping[str, Any]]:
+    """Return the ``API`` that sends a client's requests, and their options.
+
+    Args:
+        api: An ``API``, or a scoped view of one.
+
+    Returns:
+        ``api`` and no options, or the ``API`` that a view sends through and
+        the view's merged request options.
+
+    Raises:
+        TypeError: If ``api`` is neither.
+    """
+    api = _as_client(api)
+    if isinstance(api, _ScopedAPI):
+        return api._api, api._request_options
+    return api, {}
 
 
 def _registered_api(api: Client) -> API:

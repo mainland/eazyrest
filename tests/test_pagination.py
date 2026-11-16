@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import pathlib
 import re
 import traceback
 from typing import Any
@@ -20,6 +22,7 @@ from eazyrest import (
     Results,
     follow_next_links,
     json_object,
+    pagination,
 )
 from eazyrest._urls import _read_url
 from eazyrest.api import _as_api
@@ -443,6 +446,40 @@ def test_page_redirected_to_a_signed_url_names_no_part_of_it(
     )
     for text in _printed_by(raised.value):
         assert "SECRET" not in text
+
+
+@pytest.mark.parametrize("allow_other_origins", [False, True])
+@pytest.mark.parametrize(
+    "location", ["/v1/items/3", "https://other.example/v1/items/3"]
+)
+def test_unfollowed_page_redirect_raises_redirect_error(
+    requests_mock: Any, allow_other_origins: bool, location: str
+) -> None:
+    """A page redirect that is not followed raises ``RedirectError``.
+
+    The origin of the target does not matter, because nothing is followed, so
+    the error does not advise an option that would change nothing.
+
+    Args:
+        allow_other_origins: Whether links to other origins are followed.
+        location: The redirect's target, on the page's origin or another.
+    """
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/2",
+        status_code=302,
+        headers={"Location": location},
+    )
+    first_page = {"next": "https://example.com/v1/items/2", "results": []}
+
+    with pytest.raises(RedirectError, match="returned status 302"):
+        list(
+            follow_next_links(
+                api._scoped({"allow_redirects": False}),
+                first_page,
+                allow_other_origins=allow_other_origins,
+            )
+        )
 
 
 def test_page_redirected_to_a_target_without_an_authority_quotes_none_of_it(
@@ -952,6 +989,32 @@ def test_redirect_to_other_origin_is_rejected_before_sending_credentials(
     assert not other_origin.called
 
 
+def test_filter_with_api_reads_every_page_with_it(requests_mock: Any) -> None:
+    """``collection_items()`` reads later pages with the query's API."""
+    tenant = API("https://tenant.example.com/v1/")
+    requests_mock.get(
+        "https://tenant.example.com/v1/items/",
+        json={
+            "results": [{"id": 1}],
+            "next": "https://tenant.example.com/v1/items/?page=2",
+        },
+    )
+    requests_mock.get(
+        "https://tenant.example.com/v1/items/?page=2",
+        json={"results": [{"id": 2}], "next": None},
+    )
+
+    items = list(Item.filter(api=tenant))
+
+    assert [item.id for item in items] == [1, 2]
+    assert all(item.api is tenant for item in items)
+    assert requests_mock.call_count == 2
+    assert {r.hostname for r in requests_mock.request_history} == {
+        "tenant.example.com"
+    }
+    assert Item.api is not tenant
+
+
 def test_prefetch_reads_ahead_across_pages(requests_mock: Any) -> None:
     """A prefetch batch fills from later pages before the first object."""
     requests_mock.get(
@@ -973,6 +1036,30 @@ def test_prefetch_reads_ahead_across_pages(requests_mock: Any) -> None:
     assert first.owner.pk == 10
     assert [item.owner.pk for item in items] == [20]
     assert requests_mock.call_count == 2
+
+
+def test_single_callable_session_hook_is_kept(requests_mock: Any) -> None:
+    """A session hook given as one callable, as requests allows, still runs."""
+    api = API("https://example.com/v1/")
+    seen: list[str] = []
+
+    def record(resp: requests.Response, **kwargs: Any) -> None:
+        seen.append(resp.url)
+
+    api.session.hooks["response"] = record
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        json={"next": None, "results": [{"id": 2}]},
+    )
+
+    items = list(
+        follow_next_links(
+            api, {"next": "/v1/items/?page=2", "results": [{"id": 1}]}
+        )
+    )
+
+    assert items == [{"id": 1}, {"id": 2}]
+    assert seen == ["https://example.com/v1/items/?page=2"]
 
 
 @pytest.mark.parametrize(
@@ -1070,6 +1157,31 @@ def test_a_count_that_is_not_negative_is_kept(count: int) -> None:
     assert page.count == count
 
 
+def test_scoped_option_hooks_replace_session_hooks_on_every_page(
+    requests_mock: Any,
+) -> None:
+    """Option hooks replace the session's, on later pages as on the first."""
+    api = API("https://example.com/v1/")
+    seen: list[str] = []
+    api.session.hooks["response"] = [lambda resp, **_: seen.append("session")]
+    scoped = api._scoped(
+        {"hooks": {"response": [lambda resp, **_: seen.append("option")]}}
+    )
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        json={"next": None, "results": [{"id": 2}]},
+    )
+
+    items = list(
+        follow_next_links(
+            scoped, {"next": "/v1/items/?page=2", "results": [{"id": 1}]}
+        )
+    )
+
+    assert items == [{"id": 1}, {"id": 2}]
+    assert seen == ["option"]
+
+
 def test_unfollowed_redirect_of_a_later_page_raises(
     requests_mock: Any,
 ) -> None:
@@ -1088,6 +1200,76 @@ def test_unfollowed_redirect_of_a_later_page_raises(
     assert next(items) == {"id": 1}
     with pytest.raises(RedirectError, match="status 304"):
         next(items)
+
+
+def test_query_request_options_reach_later_pages(requests_mock: Any) -> None:
+    """A query's options reach every page that its hook requests."""
+    first = requests_mock.get(
+        "https://example.com/v1/items/",
+        json={"results": [{"id": 1}], "next": "/v1/items/?page=2"},
+    )
+    second = requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        json={"results": [{"id": 2}], "next": None},
+    )
+
+    items = list(Item.filter(request_options={"headers": {"X-Trace": "t"}}))
+
+    assert [item.id for item in items] == [1, 2]
+    assert first.last_request.headers["X-Trace"] == "t"
+    assert second.last_request.headers["X-Trace"] == "t"
+    assert all(item._api_override is None for item in items)
+
+
+def test_scoped_query_sends_every_request_through_its_api(
+    requests_mock: Any,
+) -> None:
+    """A hook's own request goes through ``get()``, and a page does not."""
+
+    class Counting(API):
+        """An API that counts the requests that reach ``get()``."""
+
+        calls = 0
+        """Requests so far, kept on the instance by ``get()``."""
+
+        def get(
+            self, uri: str, *args: Any, **kwargs: Any
+        ) -> requests.Response:
+            self.calls += 1
+            return super().get(uri, *args, **kwargs)
+
+    @json_object
+    class Probe(PagedBase):
+        class_url = "/probes/"
+
+        id: int
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            api.get("/extra/")
+            return super().collection_items(payload, api=api, **kwargs)
+
+    api = Counting("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/probes/",
+        json={"results": [{"id": 1}], "next": "/v1/probes/?page=2"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/probes/?page=2",
+        json={"results": [{"id": 2}], "next": None},
+    )
+    extra = requests_mock.get("https://example.com/v1/extra/", json={})
+
+    items = list(
+        Probe.filter(api=api, request_options={"headers": {"X-Trace": "t"}})
+    )
+
+    assert [item.id for item in items] == [1, 2]
+    assert api.calls == 2
+    assert extra.last_request.headers["X-Trace"] == "t"
+    assert requests_mock.last_request.headers["X-Trace"] == "t"
 
 
 @pytest.mark.parametrize("link", [5, ["/v1/items/?page=2"], {"href": "x"}])
@@ -1277,6 +1459,48 @@ def test_page_link_that_a_redirect_reached_and_failed_is_named_by_the_link(
     )
 
 
+class _ForwardingAPI(API):
+    """API whose ``get()`` forwards its keywords, as a subclass may."""
+
+    def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Forward the request.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments for the request.
+            **kwargs: Keyword arguments for the request.
+
+        Returns:
+            The response.
+        """
+        return super().get(uri, *args, **kwargs)
+
+
+def test_page_through_a_scoped_view_limits_redirects_to_the_api_origin(
+    requests_mock: Any,
+) -> None:
+    """A page request through a scoped view is limited to the API's origin.
+
+    A page's redirect may reach the API's origin alone, though
+    ``redirect_origins`` allows another for a request that is not a page's.
+    """
+    api = _ForwardingAPI("https://api.test/")
+    api.redirect_origins = ["https://other.test"]
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://other.test/x"},
+    )
+    target = requests_mock.get("https://other.test/x", json={"results": []})
+    view = api._scoped({"timeout": 3})
+    first_page = {"next": "https://api.test/p", "results": []}
+
+    with pytest.raises(PaginationError, match="different origin"):
+        list(follow_next_links(view, first_page))
+
+    assert not target.called
+
+
 def test_other_origin_page_redirects_follow_the_apis_allowed_origins(
     requests_mock: Any,
 ) -> None:
@@ -1364,3 +1588,15 @@ def test_api_reads_a_server_url_as_its_session_sends_it(
     client = api._scoped({"timeout": 3}) if scoped else api
 
     assert _as_api(client)._read_server_url(url) == _read_url(url, api.session)
+
+
+def test_pagination_module_reads_no_session_attribute() -> None:
+    """Pagination reaches the session only through the API's methods."""
+    source = pathlib.Path(pagination.__file__).read_text(encoding="utf-8")
+    reads = [
+        node.lineno
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Attribute) and node.attr == "session"
+    ]
+
+    assert reads == []

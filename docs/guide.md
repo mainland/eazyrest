@@ -813,6 +813,28 @@ option is refused or cannot be merged over the options of the open blocks,
 leaves the object as it was: the blocks that are open stay open with their own
 options, and none of the refused block's options remain.
 
+The query methods `filter()`, `all()`, `get()`, and `get_or_create()` take
+`request_options=` too, for every request that the query sends: the collection
+request, the requests for later pages that a collection hook sends with its
+`api`, and the bulk lookups of `prefetch=`, which go through the query's own
+API. The options go where the session's own headers go: a collection hook that
+reads pages with `allow_other_origins=True` sends them to the pages' origin. A
+query sends no body and builds its own parameters, so its options cannot set
+`json`, `data`, `files`, or `params`, and it reads every response, so they
+cannot enable `stream=True`. The objects that a query returns do not keep its
+options:
+
+```python
+todos = Todo.filter(
+    completed=False,
+    request_options={"headers": {"Accept-Language": "fr"}, "timeout": 30},
+)
+```
+
+`get_or_create()` sends its options with both the lookup and any creation. An
+unfollowed final 3xx raises `RedirectError`, as for writes, and so does a
+collection request answered with one, such as a `304 Not Modified`.
+
 ### Write responses
 
 After a successful write, the object's JSON holds the fields that were sent,
@@ -1030,27 +1052,12 @@ requests cannot prepare or send raises `PaginationError`, which has no
 it. This holds also with `allow_other_origins=True`.
 
 A next-page request does not go through `get()`. Pagination sends it itself,
-with the session's headers, authentication, and hooks, and the API's limits,
-and checks the page link's origin and every redirect as above. An override of
-`get()` therefore sees no page request but a query's first, and cannot rewrite
-its URL, count it, or add a credential to it. Do that in the session's
-configuration, in its authentication handler, or in a session hook, which see a
-page request as they see any other. A next-page request does not use a query's
-`request_options=` either.
-
-Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
-to set headers, a timeout, or other transport options for the query. The
-collection request, requests sent by collection and bulk hooks through their
-`api`, and the POST after an empty lookup use these options. Returned objects
-use their original API on subsequent requests. Hooks can call the view's
-request methods, which send through the original API. A query builds its own
-parameters and reads its response, so its options cannot supply a body or
-parameters, or enable streaming.
-
-Direct creation accepts `request_options=` for its POST. It accepts `params` in
-those options because the creation fields go in the JSON body. Pass a wire
-field named `request_options` in `fields=`. The creation hook and the new
-object keep the original API.
+with the session's headers, authentication, and hooks, the query's
+`request_options=`, and the API's limits, and checks the page link's origin and
+every redirect as above. An override of `get()` therefore sees no page request
+but a query's first, and cannot rewrite its URL, count it, or add a credential
+to it. Do that in the session's configuration, in its authentication handler,
+or in a session hook, which see a page request as they see any other.
 
 Supply response callbacks in `hooks={"response": callbacks}`. A request that
 supplies callbacks runs them in place of the session's response hooks. An empty
