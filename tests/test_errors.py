@@ -620,6 +620,72 @@ def test_write_redirect_to_an_allowed_origin_leaves_out_the_signed_target(
     _assert_unsigned(raised.value)
 
 
+def _assert_error_holds_no_header(
+    error: RedirectError, header: bytes, parts: list[str]
+) -> None:
+    """Check that nothing a log prints for a redirect error quotes a header.
+
+    Args:
+        error: The error that refused the redirect.
+        header: The bytes of the ``Location`` header.
+        parts: Text of the header that no printed text may hold.
+    """
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert error.__suppress_context__
+    texts = [
+        "".join(traceback.format_exception(error)),
+        str(error),
+        repr(error),
+    ]
+    for text in texts:
+        assert "location that" in text
+        for part in parts:
+            assert part not in text
+    assert error.response is not None
+    assert error.response.headers["Location"] == header.decode("latin1")
+
+
+CHAINED_HEADERS = [
+    (
+        "http://alice:hunter2@h℀/x".encode(),
+        ["alice", "hunter2", "h℀"],
+    ),
+    (b"http://alice:hunter2@h\xe5/x", ["alice", "hunter2", "xe5"]),
+]
+
+
+@pytest.mark.parametrize(("header", "parts"), CHAINED_HEADERS)
+def test_redirect_error_does_not_chain_the_error_that_rejected_the_header(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    header: bytes,
+    parts: list[str],
+) -> None:
+    """A redirect error has no cause that quotes the ``Location``.
+
+    The error that rejected the header can quote its host and its password, and
+    a traceback prints it. The redirect error keeps no cause or context, and
+    its traceback quotes nothing, on a followed redirect.
+
+    Args:
+        header: The bytes of the ``Location`` header.
+        parts: Text of the header that no printed text may hold.
+    """
+    monkeypatch.setenv("NO_PROXY", "*")
+    api = API("https://example.com/")
+    requests_mock.get(
+        "https://example.com/a",
+        status_code=302,
+        headers={"Location": header.decode("latin1")},
+    )
+
+    with pytest.raises(RedirectError) as raised:
+        api.get("/a", allow_redirects=True)
+
+    _assert_error_holds_no_header(raised.value, header, parts)
+
+
 _SIGNED = "?X-Amz-Signature=SECRETSIG#SECRETFRAG"
 
 

@@ -843,7 +843,7 @@ class API:
                 f"{problem}, so it was not followed. The response of this "
                 "error holds the Location header.",
                 response=resp,
-            )
+            ) from None
 
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,
