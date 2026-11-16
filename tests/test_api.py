@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import copy
+import http.server
+import json
 import pickle
+import re
+import threading
 from collections.abc import Callable
 from typing import Any, cast
 from unittest.mock import patch
@@ -11,6 +15,7 @@ from urllib.parse import urlsplit
 
 import pytest
 import requests
+import requests.auth
 import urllib3
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -60,6 +65,38 @@ def test_api_put_uses_resolved_url(requests_mock: Any) -> None:
     assert response.json() == {"id": 1}
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"json": None},
+        {"data": None},
+        {"data": {}},
+        {"data": b""},
+        {"files": {}},
+    ],
+)
+def test_api_get_without_a_body_follows_a_same_origin_redirect(
+    requests_mock: Any, body: dict[str, Any]
+) -> None:
+    """A ``GET`` that sends no body still follows a same-origin redirect.
+
+    Args:
+        body: Keyword arguments of a ``GET`` that carry no body.
+    """
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/a",
+        status_code=301,
+        headers={"Location": "https://example.com/v1/b"},
+    )
+    requests_mock.get("https://example.com/v1/b", json={"id": 1})
+
+    response = api.get("/a", **body)
+
+    assert response.json() == {"id": 1}
+
+
 @pytest.mark.parametrize("status", [301, 307])
 def test_api_refuses_a_redirect_of_a_write_to_another_origin(
     requests_mock: Any, status: int
@@ -83,6 +120,66 @@ def test_api_refuses_a_redirect_of_a_write_to_another_origin(
 
     assert "other.example.net" not in str(info.value)
     assert not other.called
+
+
+def test_digest_authentication_writes_once() -> None:
+    """A write answered by a digest challenge is resent and succeeds."""
+    received: list[Any] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_PATCH(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if "Authorization" not in self.headers:
+                self.send_response(401)
+                self.send_header(
+                    "WWW-Authenticate",
+                    'Digest realm="r", nonce="abc", qop="auth", '
+                    'algorithm="MD5"',
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            received.append(json.loads(body))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        with API(f"http://127.0.0.1:{server.server_port}/") as api:
+            api.session.auth = requests.auth.HTTPDigestAuth("user", "dummy")
+
+            response = api.patch("/notes/1/", json={"title": "new"})
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert response.status_code == 200
+    assert received == [{"title": "new"}]
+
+
+def test_api_follows_get_redirect(requests_mock: Any) -> None:
+    """A redirected GET is still a GET, so it is followed."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/users/1",
+        status_code=301,
+        headers={"Location": "https://example.com/v1/users/1/"},
+    )
+    requests_mock.get("https://example.com/v1/users/1/", json={"id": 1})
+
+    assert api.get("/users/1").json() == {"id": 1}
 
 
 @pytest.mark.parametrize(
@@ -150,6 +247,47 @@ def test_api_follows_redirect_within_absolute_request_origin(
     requests_mock.get("https://other.example.com/users/1/", json={"id": 1})
 
     assert api.get("https://other.example.com/users/1").json() == {"id": 1}
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://example.com\\@evil.example.net/steal",
+        "https://example.com:443\\@evil.example.net/steal",
+        "//example.com\\@evil.example.net/steal",
+        # A browser reads the host before the backslash, and requests the one
+        # after it, so the target must differ from the request's origin under
+        # the reading that is not requests'.
+        "https://evil.example.net\\@example.com/steal",
+    ],
+)
+def test_api_refuses_backslash_authority_redirect(
+    requests_mock: Any, target: str
+) -> None:
+    """A backslash in a redirect cannot hide another host from the guard.
+
+    requests percent-encodes the backslash before following the redirect, so
+    the text before ``@`` becomes userinfo and the request goes to the host
+    after it, with every session header.
+
+    Args:
+        target: Redirect target whose host differs once requests encodes it.
+    """
+    api = API("https://example.com/v1/")
+    api.session.headers["X-API-Key"] = "secret"
+    requests_mock.get(
+        "https://example.com/v1/users/",
+        status_code=307,
+        headers={"Location": target},
+    )
+    evil = requests_mock.get(
+        re.compile("https://.*evil\\.example\\.net/.*"), json={}
+    )
+
+    with pytest.raises(requests.HTTPError, match="redirect_origins"):
+        api.get("/users/")
+
+    assert not evil.called
 
 
 _LOCATION_TEXT = st.lists(
@@ -364,6 +502,38 @@ def test_redirect_chains_of_a_read_stop_before_another_origin(
 
     assert guarded == plain[:safe]
     assert refused == (safe < len(plain))
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    method=st.sampled_from(["POST", "PATCH", "PUT", "DELETE"]),
+    with_body=st.booleans(),
+    chain=_REDIRECT_CHAINS,
+)
+def test_redirect_chains_of_a_write_stop_at_the_first_response(
+    method: str, with_body: bool, chain: list[Any]
+) -> None:
+    """A write sends one request, whatever status and Location answer it.
+
+    Args:
+        method: HTTP method of the write.
+        with_body: Whether the write has a JSON body.
+        chain: Status and location kind of each redirect, in order.
+    """
+    body = {"name": "Ada"} if with_body else None
+    api = API("https://example.com/v1/")
+    api.redirect_origins = ["https://files.example.com"]
+    sent, refused = _send_through_chain(
+        lambda m, **kw: getattr(api, m.lower())("hop0", **kw),
+        method,
+        body,
+        chain,
+    )
+
+    assert [(m, u) for m, u, _ in sent] == [
+        (method, "https://example.com/v1/hop0")
+    ]
+    assert refused
 
 
 def test_api_closes_session_as_context_manager() -> None:
@@ -711,19 +881,6 @@ def test_a_write_refuses_a_redirect(
     assert requests_mock.call_count == 1
 
 
-def test_get_can_still_follow_a_redirect(requests_mock: Any) -> None:
-    """A GET follows the session's normal redirect policy."""
-    api = API("https://example.com/")
-    requests_mock.get(
-        "https://example.com/item",
-        status_code=307,
-        headers={"Location": "/next"},
-    )
-    requests_mock.get("https://example.com/next", json={"id": 1})
-    assert api.get("item").json() == {"id": 1}
-    assert requests_mock.call_count == 2
-
-
 def test_raise_for_response_override_may_accept_a_failure(
     requests_mock: Any,
 ) -> None:
@@ -949,6 +1106,30 @@ def test_scoped_client_returns_a_redirect_that_it_does_not_follow(
 
     assert scoped.status_code == status
     assert api.get("/items/", allow_redirects=False).status_code == status
+
+
+def test_redirect_error_of_a_write_leaves_out_the_location() -> None:
+    """A ``Location`` with control characters reaches no message.
+
+    The header stays on the error's response, as the server sent it.
+    """
+    api = API("https://example.com/v1/")
+    location = "/next\x1b[2J\x07forged line"
+
+    with Mocker() as mock:
+        mock.post(
+            "https://example.com/v1/items/",
+            status_code=302,
+            headers={"Location": location},
+        )
+        with pytest.raises(RedirectError) as info:
+            api.post("/items/", json={})
+
+    message = str(info.value)
+    assert message.isprintable()
+    assert "forged" not in message
+    assert info.value.response is not None
+    assert info.value.response.headers["Location"] == location
 
 
 def test_requests_accept_json(requests_mock: Any) -> None:
