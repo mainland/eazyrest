@@ -39,6 +39,9 @@ newer.
 - Assignments now queue changes until `save()` by default. Select eager mode
   for immediate writes. An eager assignment also sends a matching pending
   value.
+- `json` returns a new mapping on each call with pending assignments over the
+  server's JSON. In 0.9.0 it returned the object's own mapping. Assign fields
+  to change the object. Nested values still belong to the object.
 - Repeated reads of a related field share a model instance.
 - Editing a list or dictionary read from an ordinary JSON field leaves the
   stored JSON intact. Assign the edited value to save it.

@@ -116,6 +116,11 @@ changes in one PATCH. `obj.refresh()` discards them. Set
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.
 
+The `json` property returns a new mapping with pending assignments over the
+server's JSON. Changing a key in that mapping has no effect on the object. Its
+values still belong to the object. To edit a nested value, change the field
+value and assign it back.
+
 A successful PATCH keeps the fields it sent and applies the members of the
 response over them. A response with no body, including `204 No Content`,
 confirms the sent values. Other fields keep their values until the server
