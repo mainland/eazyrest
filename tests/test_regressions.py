@@ -19,8 +19,10 @@ from eazyrest import (
     JSONObject,
     LimitExceeded,
     RedirectError,
+    Response,
     ResponseShapeError,
     UsageError,
+    follow_next_links,
     json_object,
 )
 
@@ -615,6 +617,71 @@ def test_mapped_write_only_field_is_created_under_its_write_key(
     assert "password" not in account.json
     with pytest.raises(AttributeError, match="write-only"):
         _ = account.password
+
+
+class PagedMockedBase(MockedBase):
+    """Models whose collection hook reads DRF pages from the response."""
+
+    @classmethod
+    def collection_items_from_response(
+        cls, resp: Response, *, api: Client, **kwargs: Any
+    ) -> Any:
+        """Read every page, resolving links against the response's URL.
+
+        Args:
+            resp: Response for the collection's first page.
+            api: The query's client.
+
+        Returns:
+            An iterator over the items of every page, with their count.
+        """
+        return follow_next_links(api, api.json(resp), url=resp.url)
+
+
+@json_object
+class PagedDoc(PagedMockedBase):
+    """Paginated resource with a prefetchable relation."""
+
+    class_url = "/paged-docs/"
+    prefetch_batch_size = 2
+
+    id: int
+    owner: MockedUser
+
+
+def test_count_survives_hooks_cross_page_prefetch_and_api(
+    requests_mock: Any,
+) -> None:
+    """``count``, a response hook, prefetch, and ``api=`` work together."""
+    tenant = API("https://tenant.example/")
+    requests_mock.get(
+        "https://tenant.example/paged-docs/",
+        json={
+            "count": 3,
+            "next": "?page=2",
+            "results": [{"id": 1, "owner": 10}],
+        },
+    )
+    requests_mock.get(
+        "https://tenant.example/paged-docs/?page=2",
+        json={
+            "count": 3,
+            "next": None,
+            "results": [{"id": 2, "owner": 20}, {"id": 3, "owner": 10}],
+        },
+    )
+
+    docs = PagedDoc.filter(prefetch="owner", api=tenant)
+
+    assert docs.count == 3
+    loaded = list(docs)
+    assert [doc.id for doc in loaded] == [1, 2, 3]
+    assert [doc.owner.pk for doc in loaded] == [10, 20, 10]
+    assert all(doc.api is tenant and doc.owner.api is tenant for doc in loaded)
+    assert requests_mock.call_count == 2
+    assert {r.hostname for r in requests_mock.request_history} == {
+        "tenant.example"
+    }
 
 
 def test_request_hooks_run_for_model_writes(requests_mock: Any) -> None:
