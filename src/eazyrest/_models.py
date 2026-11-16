@@ -7909,8 +7909,9 @@ class JSONObject:
         api = self._api_override
         # If the argument is a dict, we treat it as JSON.
         if isinstance(arg, dict):
-            if field is not None:
-                self._check_embedded_key(arg, ty, field)
+            # An embedded object is read as the value of a field.
+            assert field is not None
+            self._check_embedded_key(arg, ty, field)
             return ty(
                 json=_OwnedJSON(arg), api=api, write_mode=self.write_mode
             )
@@ -9207,7 +9208,11 @@ class JSONObject:
             conversion = descriptor.analyzed_type
             with _reading(type(self), field, conversion):
                 payload[descriptor.json_field] = self._to_json(
-                    self._from_json(json[descriptor.json_field], conversion),
+                    self._from_json(
+                        json[descriptor.json_field],
+                        conversion,
+                        field=field,
+                    ),
                     conversion,
                     reading=True,
                 )
