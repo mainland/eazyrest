@@ -7,7 +7,15 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from eazyrest import API, Client, JSONObject, WriteMode, json_object
+from eazyrest import (
+    API,
+    Client,
+    JSONObject,
+    ResponseShapeError,
+    Results,
+    WriteMode,
+    json_object,
+)
 from eazyrest._models import _api_registry
 
 
@@ -47,6 +55,23 @@ class Group(Base):
     id: int
     lead: Member
     members: list[Member]
+
+
+@pytest.mark.parametrize("prefetch", [None, "lead"])
+@pytest.mark.parametrize("item", [1, "ab", [["id", 1]]])
+def test_collection_items_must_be_objects(
+    requests_mock: Any, prefetch: str | None, item: Any
+) -> None:
+    """A collection cannot coerce a scalar or pairs into a resource.
+
+    Args:
+        prefetch: Whether to prefetch a related field.
+        item: Malformed collection member.
+    """
+    requests_mock.get("https://bulk.example/groups/", json=[item])
+
+    with pytest.raises(ResponseShapeError):
+        list(Group.filter(prefetch=prefetch))
 
 
 def test_prefetch_matches_returned_members_by_their_own_keys(
@@ -201,9 +226,9 @@ def test_a_query_without_prefetch_keeps_the_existing_override_arguments(
         @classmethod
         def filter(
             cls, url: str | None = None, **kwargs: Any
-        ) -> list[CustomGroup]:
+        ) -> Results[CustomGroup]:
             assert kwargs == {}
-            return list(super().filter(url))
+            return Results(list(super().filter(url)))
 
         def from_json(self, value: Any, ty: type[Any]) -> Any:
             return super().from_json(value, ty)

@@ -246,6 +246,26 @@ def _shown(
     return repr(text) if quoted else text
 
 
+def _request_name(
+    method: str | None, asked: str, page: str | None = None
+) -> str:
+    """Return the name of a request for a message.
+
+    Args:
+        method: The request's method, as ``"GET"``, or ``None`` if unknown.
+        asked: The URL as ``_shown()`` returns it unquoted.
+        page: Which page of a collection the request is for, as ``"page 3"``,
+            if it is for one that a link named, or ``None``.
+
+    Returns:
+        The method and the URL, as ``GET https://example.com/items``, or the
+        method and the page, as ``GET page 3 of https://example.com``.
+    """
+    if page is None:
+        return f"{method} {asked}"
+    return f"{method} {page} of {asked}"
+
+
 def _origin(text: str) -> _Origin | None:
     """Return the origin of an absolute URL, as requests would send it.
 
@@ -292,6 +312,24 @@ def _is_absolute(uri: str | bytes) -> bool:
     if parts is None:
         raise _unreadable_error(uri)
     return bool(parts.scheme or parts.netloc)
+
+
+def _join(base: str, link: str) -> str:
+    """Resolve a link against the URL of the page that holds it.
+
+    Args:
+        base: URL of the page.
+        link: Link, absolute or relative.
+
+    Returns:
+        The absolute URL.
+
+    Raises:
+        ValueError: If ``urljoin()`` cannot parse either. Its message can quote
+            the text, so a caller raises its own error after the handler ends
+            and attaches none.
+    """
+    return urljoin(base, link)
 
 
 def _query_names(text: str) -> set[bytes]:

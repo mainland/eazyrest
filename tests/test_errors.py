@@ -32,6 +32,7 @@ from eazyrest import (
     RedirectError,
     ResponseShapeError,
     UsageError,
+    follow_next_links,
     json_object,
 )
 from eazyrest._errors import _response_name
@@ -528,7 +529,7 @@ def test_a_hook_that_refuses_decoded_json_holds_no_response(
     """A refusal raised from decoded JSON has no response to hold."""
     requests_mock.get("https://example.com/v1/notes/", json="not a page")
 
-    with pytest.raises(ResponseShapeError, match="expected a list") as info:
+    with pytest.raises(ResponseShapeError, match="must be lists") as info:
         list(Note.filter())
 
     assert info.value.response is None
@@ -552,9 +553,149 @@ def test_a_response_shape_error_pickles_with_its_response(
     assert copy.response.text == "not json"
 
 
+def test_page_cycle_is_a_pagination_error(requests_mock: Any) -> None:
+    """A next link to a page already read raises ``PaginationError``."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/notes/?page=2",
+        json={"next": "/v1/notes/?page=2", "results": []},
+    )
+
+    with pytest.raises(PaginationError, match="already read"):
+        list(
+            follow_next_links(
+                api, {"next": "/v1/notes/?page=2", "results": []}
+            )
+        )
+
+
 def test_a_response_shape_error_may_have_no_response() -> None:
     """An error from decoded JSON in a hook holds none."""
     assert ResponseShapeError("not one object").response is None
+
+
+@pytest.fixture
+def credentialed_api() -> Iterator[tuple[API, str]]:
+    """Return an API whose base URL has a user and password.
+
+    The server answers by path: ``/fail`` with a 500, ``/html`` with a body
+    that is not JSON, ``/redirect`` with a 302, and ``/elsewhere`` with a 307
+    to another origin whose URL has a user and password too.
+
+    Yields:
+        The API, and the user and password text that no message may quote.
+    """
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def handle_any(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            path = self.path.split("?")[0]
+            body = b"<html>"
+            status = 200
+            headers: list[tuple[str, str]] = []
+            if path == "/fail":
+                status, body = 500, b'{"detail": "x"}'
+            elif path == "/redirect":
+                status, body = 302, b""
+                headers = [("Location", "/next")]
+            elif path == "/elsewhere":
+                status, body = 307, b""
+                headers = [
+                    ("Location", "http://u2:dummy-pass2@other.invalid/")
+                ]
+            self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_GET = do_POST = handle_any
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://user:dummy-pass@127.0.0.1:{server.server_port}/"
+    try:
+        with API(base) as api:
+            yield api, base
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _quoted(error: BaseException) -> list[str]:
+    """Return every text of an error that can quote a URL.
+
+    Args:
+        error: Exception to inspect.
+
+    Returns:
+        Its message, its ``repr()``, and its ``args`` as text.
+    """
+    return [str(error), repr(error), *map(str, error.args)]
+
+
+def test_error_messages_leave_out_the_user_and_password_of_a_url(
+    credentialed_api: tuple[API, str],
+) -> None:
+    """An error quotes a URL's query, but not its user and password.
+
+    Args:
+        credentialed_api: API with a user and password in its base URL, and its
+            base URL.
+    """
+    api, base = credentialed_api
+    plain = base.replace("user:dummy-pass@", "")
+    query = "?api_key=dummy-key"
+    errors: list[BaseException] = []
+
+    def collect(action: Callable[[], object]) -> None:
+        with pytest.raises(Exception, match=r"127\.0\.0\.1") as raised:
+            action()
+        errors.append(raised.value)
+
+    collect(lambda: api.get(f"/fail{query}"))
+    collect(lambda: api.json(api.get(f"/html{query}")))
+    collect(lambda: api.post(f"/redirect{query}", json={}))
+    collect(lambda: api.get(f"/elsewhere{query}"))
+    collect(
+        lambda: _check_final_response(
+            api.get("/redirect", allow_redirects=False), "the query is empty"
+        )
+    )
+    api.max_response_bytes = 1
+    collect(lambda: api.get(f"/html{query}"))
+    api.max_response_bytes = None
+    api.total_timeout = 0.0
+    collect(lambda: api.get(f"/html{query}"))
+    api.total_timeout = None
+    page = f"{base}fail{query}"
+    collect(
+        lambda: list(
+            follow_next_links(api, {"next": page, "results": []}, url=page)
+        )
+    )
+    other = "http://u3:dummy-pass3@other.invalid/p"
+    collect(
+        lambda: list(
+            follow_next_links(api, {"next": other, "results": []}, url=page)
+        )
+    )
+
+    assert len(errors) == 9
+    for error in errors:
+        for text in _quoted(error):
+            assert "dummy-pass" not in text, text
+            assert "u2:" not in text, text
+            assert "u3:" not in text, text
+    assert plain + "fail?..." in str(errors[0])
+    assert plain + "html?..." in str(errors[1])
+    assert isinstance(errors[0], APIError)
+    assert "dummy-pass" in errors[0].response.url
+    assert "dummy-pass" in str(errors[0].request.url)
 
 
 def test_error_messages_of_a_url_without_credentials_show_its_path(
@@ -589,6 +730,34 @@ def test_caller_url_shows_a_marker_for_its_query_in_each_message(
     assert str(shaped.value).startswith(
         "The response to GET https://api.test/b?..., with status 200"
     )
+
+
+def test_page_redirect_to_another_origin_names_no_origin(
+    requests_mock: Any,
+) -> None:
+    """A next-page request's redirect is refused without naming its target."""
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://evil.test\\@api.test/p?q=SECRET"},
+    )
+
+    with pytest.raises(PaginationError) as raised:
+        list(
+            follow_next_links(
+                api, {"next": "https://api.test/p", "results": []}
+            )
+        )
+
+    assert str(raised.value) == (
+        "The request for page 2 of 'https://api.test' was redirected to a "
+        "different origin from the API's base URL 'https://api.test/'. Pass "
+        "allow_other_origins=True to follow it."
+    )
+    for text in _printed(raised.value):
+        assert "SECRET" not in text
+        assert "evil" not in text
 
 
 _SIGNED = "?X-Amz-Signature=SECRETSIG#SECRETFRAG"
@@ -1185,6 +1354,36 @@ def test_redirect_refused_after_a_hook_resent_the_given_url_shows_its_marker(
     assert str(raised.value).startswith(
         "GET https://api.test/x?... was redirected with status 302 to "
         "another origin, so it was not followed."
+    )
+
+
+def test_page_link_refused_after_a_hook_resent_it_is_named_by_position(
+    requests_mock: Any,
+) -> None:
+    """A page link is named by its position after a resend."""
+    api = API("https://api.test/")
+    api.session.hooks["response"] = [_resend_with_a_new_token]
+    requests_mock.get(
+        "https://api.test/p",
+        [
+            {"status_code": 401},
+            {
+                "status_code": 302,
+                "headers": {"Location": "https://evil.test/z"},
+            },
+        ],
+    )
+
+    with pytest.raises(PaginationError) as raised:
+        list(
+            follow_next_links(
+                api, {"next": "https://api.test/p?cursor=KEPT", "results": []}
+            )
+        )
+
+    assert str(raised.value).startswith(
+        "The request for page 2 of 'https://api.test' was redirected to "
+        "a different origin"
     )
 
 

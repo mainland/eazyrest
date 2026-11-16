@@ -29,6 +29,7 @@ from eazyrest import (
     PrefetchNotSupported,
     Response,
     ResponseShapeError,
+    Results,
     UsageError,
     WriteMode,
     json_object,
@@ -465,6 +466,64 @@ def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
     assert [u.pk for u in Wrapped.all()] == [2]
 
 
+@json_object
+class PaginatedSearchResult(JSONObject):
+    """Model that follows paginated collection responses."""
+
+    class_url = "/paginated-search/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def collection_items(
+        cls, payload: Any, *, api: Client, **kwargs: Any
+    ) -> Any:
+        """Follow ``next`` links and yield items across all pages.
+
+        Args:
+            payload: Decoded JSON body of the first page.
+            api: The query's client.
+
+        Yields:
+            Each item in the ``results`` list of each page, fetching the page
+            that ``next`` names until ``next`` is ``None``.
+        """
+        while True:
+            yield from payload["results"]
+            next_url = payload["next"]
+            if next_url is None:
+                return
+            payload = api.get(next_url).json()
+
+
+PaginatedSearchResult.register_api(API("https://example.com/v1/"))
+
+
+def test_iter_collection_items_can_follow_paginated_responses(
+    requests_mock: Any,
+) -> None:
+    """Collection iterators can follow ``next`` links across pages."""
+    requests_mock.get(
+        "https://example.com/v1/paginated-search/",
+        json={
+            "next": "https://example.com/v1/paginated-search/?cursor=abc",
+            "results": [{"id": 1, "name": "Ada"}],
+        },
+    )
+    requests_mock.get(
+        "https://example.com/v1/paginated-search/?cursor=abc",
+        json={
+            "next": None,
+            "results": [{"id": 2, "name": "Grace"}],
+        },
+    )
+
+    results = list(PaginatedSearchResult.filter())
+
+    assert [item.name for item in results] == ["Ada", "Grace"]
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_class_api_is_the_registered_api_inside_a_hook(
     requests_mock: Any, explicit: bool
@@ -581,6 +640,69 @@ def test_an_item_after_a_good_one_is_refused_at_its_own_position(
         next(results)
 
 
+def test_count_comes_from_a_custom_hook(requests_mock: Any) -> None:
+    """Any iterable with an integer ``count`` gives ``filter()`` its count."""
+
+    class Counted:
+        count = 42
+
+        def __init__(self, items: list[Any]) -> None:
+            self.items = items
+
+        def __iter__(self) -> Any:
+            return iter(self.items)
+
+    @json_object
+    class Custom(JSONObject):
+        class_url = "/custom/"
+
+        id: int
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            return Counted(payload["data"])
+
+    Custom.register_api(API(ROOT))
+    requests_mock.get(ROOT + "custom/", json={"data": [{"id": 1}]})
+
+    items = Custom.filter()
+
+    assert isinstance(items, Results)
+    assert items.count == 42
+    assert [item.id for item in items] == [1]
+    assert Custom.all().count == 42
+
+
+@pytest.mark.parametrize(
+    ("given", "kept"),
+    [(5, 5), (0, 0), ("5", None), (True, None), (5.0, None), (None, None)],
+    ids=["five", "zero", "'5'", "True", "5.0", "None"],
+)
+def test_filter_keeps_an_integer_count(
+    requests_mock: Any, given: Any, kept: int | None
+) -> None:
+    """``filter().count`` is the hook's count, or ``None`` for no integer."""
+
+    @json_object
+    class Counted(JSONObject):
+        class_url = "/counted/"
+
+        id: int
+
+        @classmethod
+        def collection_items_from_response(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Results[Any]:
+            return Results([], count=given)
+
+    Counted.register_api(API(ROOT))
+    requests_mock.get(ROOT + "counted/", json=[])
+
+    assert Counted.filter().count == kept
+
+
 @pytest.mark.parametrize(
     "value", ["", b"", bytearray(), memoryview(b""), {}, 3]
 )
@@ -599,7 +721,7 @@ def test_collection_hook_requires_items(
     with pytest.raises(TypeError, match="must return an iterable of JSON"):
         list(Wrapped.filter())
     User.register_api(API(ROOT))
-    with pytest.raises(TypeError, match="expected a list"):
+    with pytest.raises(TypeError, match="no 'results' member"):
         list(User.filter())
 
 

@@ -119,6 +119,21 @@ before assigning a field that may need to load the object.
 Collection queries construct model instances as the results are iterated. Use
 `list(Model.filter(...))` to retain the results for indexing or reuse.
 
+The iterator is a `Results`, whose `count` is the size of the whole collection
+when the collection hooks report it, and `None` otherwise. It is known as soon
+as `filter()` returns, before any item is read:
+
+```python
+admins = User.filter(role="admin")
+print(f"{admins.count} admins")
+```
+
+`filter()` takes `count` from the iterable that the collection hooks return.
+The default `collection_items_from_response()` returns one with the page's
+`count` member, and a hook of your own can return any iterable with an integer
+`count` attribute. A size is an integer that is not negative, and anything else
+reads as `None`.
+
 `Model.get_or_create(defaults=..., **lookup)` returns a matching object
 unchanged. On a miss, the creation payload combines the lookup fields with the
 values in `defaults`, which take precedence.
@@ -127,12 +142,81 @@ Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
 
+A collection response may be a list or a page in Django REST Framework's shape,
+a `results` list with a `next` member. `filter()` and `all()` read it through
+`follow_next_links()`, which yields the items of a list, or of a page, then
+those of each page that it links to. It requests the next page only when
+iteration reaches it, so `filter()` and `all()` stay lazy. With `prefetch=`,
+`filter()` and `all()` read up to `prefetch_batch_size` objects ahead of
+iteration to fill each batch, so they can request later pages early. A page
+whose `next` member is null, empty, or absent is the last page. A page that has
+no `results` list, a `next` member that is not a string, and a payload that is
+neither a list nor a page raise `ResponseShapeError`. `follow_next_links()`
+takes other member names as `results_key=` and `next_key=`.
+
+A next-page URL is resolved against the URL of the page that holds it, as a
+browser resolves a link. An absolute URL, which is what Django REST Framework
+sends, is used as is. A path such as `/v1/items/?page=2` is resolved against
+the server's origin, and a query such as `?page=2` against the page's path. A
+call of `follow_next_links()` without `url=` resolves links in the first page
+against `base_url`, so pass the URL of the first page, as the default does. A
+next link to a page that was already read raises `PaginationError`, rather than
+reading the same pages forever. The default `collection_items_from_response()`
+passes the URL of the response, so a link back to the first page is a repeat.
+Without `url=`, the first page's URL is unknown, and the base URL is not a
+page.
+
+`follow_next_links()` raises `PaginationError` for a next-page URL whose
+scheme, host, or port differs from `base_url`, because the session would send
+its headers and credentials there too. A server behind a misconfigured reverse
+proxy can send such links, for example `http://` links from a server that does
+not know that TLS ended at the proxy. Pass `allow_other_origins=True` for an
+API that serves pages from another host. The same origin check applies to every
+redirect from a next-page request, before the redirect is followed, and reads
+the target as the check of any other redirect does. The error names the request
+for the page by its position, shows the origin of the link alone, and says only
+that the redirect leads to a different origin. With `allow_other_origins=True`,
+a redirect is checked as for every other request: it must lead to the origin of
+the page request or to one of the API's `redirect_origins`. A link that
+requests cannot prepare or send raises `PaginationError`, which has no
+`__cause__` or `__context__`, since the error that rejected the link can quote
+it. This holds also with `allow_other_origins=True`.
+
+A next-page request does not go through `get()`. Pagination sends it itself,
+with the session's headers, authentication, and hooks, the query's
+`request_options=`, and the API's limits, and checks the page link's origin and
+every redirect as above. An override of `get()` therefore sees no page request
+but a query's first, and cannot rewrite its URL, count it, or add a credential
+to it. Do that in the session's configuration, in its authentication handler,
+or in a session hook, which see a page request as they see any other.
+
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
 on headers. Each item must be a mapping with string keys. Both hooks receive
 the client that sent the request as `api=`. Use it for additional requests,
 including requests made while iterating a generator returned by the hook.
 `cls.api` still refers to the class's registered API.
+
+When the query has `request_options=`, `api` is a view of the API, not an
+`API`. Each request that a hook sends through it merges the call's options over
+the query's and goes through the API's own `get()`, `post()`, `put()`,
+`patch()`, or `delete()`, so a subclass of `API` that counts requests or
+refreshes a token in those methods sees every request that a hook sends through
+the view, and keeps its state on itself. It does not see a request for a page,
+which pagination sends directly with the query's options. The view adds its
+options and nothing else, so a hook that sends `allow_redirects=False` reads
+the 3xx response itself, as it does in a query without options. Reading any
+other attribute of the view, such as `api.session` or a helper that your
+subclass defines, reads the API's, but a helper that sends requests through its
+own `self` does not send the query's options. Assigning an attribute of the
+view raises `AttributeError`. Use it to send requests, not to configure, close,
+or compare the API, and do not check `isinstance(api, API)`, which is false for
+the view. A query without options passes its API itself.
+
+`max_items` counts the items that `filter()` yields, whatever hook gave them. A
+result with a size, such as a list, that holds more items than `max_items`
+raises `LimitExceeded` before `filter()` yields any, and any other iterable
+raises when it would yield the item past the limit.
 
 Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
 to set headers, a timeout, or other transport options for the query. The
@@ -541,8 +625,9 @@ run time `api` is an `API`, or a view of one if the query has
 `request_options=`, and a response is a `requests.Response`. Annotate an
 override's parameters with the protocols, because an override that annotates
 them `API` or `requests.Response` fails type checking. Cast them to use
-anything else. The query methods, `create()`, and the model constructor take a
-`Client` as `api=`, so a hook can pass its `api` on.
+anything else. The view reads `api.session` from the API. The query methods,
+`create()`, and the model constructor take a `Client` as `api=`, so a hook can
+pass its `api` on.
 
 A model field may name the model itself, including a model declared inside a
 function. In a string annotation, other names resolve in the model's module and
@@ -612,6 +697,25 @@ callback or time spent inside a retry delay.
 The JSON decoder refuses nonfinite constants and numbers that overflow to
 infinity. A model read raises `ResponseShapeError` and an HTTP error retains
 the response with `data=None`.
+
+## Page and item limits
+
+`API.max_pages` limits the pages that eazyrest requests in one traversal,
+counting the first, by `filter()`, `all()`, and `follow_next_links()`, to 1,000
+by default. A hook that requests its own pages is not bounded by it.
+`API.max_items` limits the items that one traversal yields, whichever hook gave
+them, to 100,000 by default. Set either attribute on an instance or in a
+subclass to change the limit, or set it to `None` to remove it:
+
+```python
+api = API("https://api.example.com/v1/")
+api.max_pages = None
+api.max_items = None
+```
+
+A limit is never met by truncating. A traversal that would read too many pages
+or yield too many items raises `LimitExceeded` rather than stopping early, so
+the items it yielded are never mistaken for the whole collection.
 
 ## Redirects
 

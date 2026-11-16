@@ -21,8 +21,10 @@ from ._models import (
     json_object,
 )
 from ._protocols import Client, Request, Response
+from ._results import Results
 from .api import API
 from .dateparse import parse_datetime, parse_duration
+from .pagination import follow_next_links
 from .write_mode import WriteMode
 
 try:
@@ -48,8 +50,10 @@ __all__ = [
     "Request",
     "Response",
     "ResponseShapeError",
+    "Results",
     "UsageError",
     "WriteMode",
+    "follow_next_links",
     "json_object",
     "parse_datetime",
     "parse_duration",

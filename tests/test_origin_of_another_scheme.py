@@ -6,7 +6,7 @@ import pytest
 import requests
 import requests_mock
 
-from eazyrest import API, RedirectError
+from eazyrest import API, RedirectError, follow_next_links
 from eazyrest._urls import (
     _base_origins,
     _origin,
@@ -86,6 +86,9 @@ def test_a_base_url_that_requests_cannot_prepare_is_refused(
     assert base not in str(raised.value)
 
 
+EVIL = "mock://evil.test/items/?page=2"
+
+
 def _make(base: str) -> tuple[API, Any]:
     """Return an API at base, with a mock adapter on every scheme used."""
     api = API(base)
@@ -110,6 +113,20 @@ BASES = {
         "mock://api.test:8000/items/",
     ),
 }
+
+
+@pytest.mark.parametrize(("base", "first"), BASES.values(), ids=BASES)
+def test_a_base_of_another_scheme_follows_a_link_that_allows_other_origins(
+    base: str, first: str
+) -> None:
+    """Only ``allow_other_origins=True`` lets such a link leave."""
+    api, adapter = _make(base)
+    adapter.register_uri("GET", EVIL, json={"results": [2]})
+    page = {"results": [1], "next": EVIL}
+
+    assert list(
+        follow_next_links(api, page, url=first, allow_other_origins=True)
+    ) == [1, 2]
 
 
 @pytest.mark.parametrize(("base", "start"), BASES.values(), ids=BASES)
@@ -150,5 +167,30 @@ def test_a_request_url_of_another_scheme_refuses_a_redirect(
 
     with pytest.raises(RedirectError, match="another origin"):
         api.get(start)
+
+    assert not any("evil.test" in url for url in _urls(adapter))
+
+
+def test_a_redirect_of_a_page_link_of_another_scheme_is_refused() -> None:
+    """With other origins allowed, a link's redirect still needs an origin."""
+    api, adapter = _make("https://api.test/")
+    adapter.register_uri(
+        "GET",
+        "mock:/items/",
+        status_code=302,
+        headers={"Location": "mock://evil.test/p"},
+    )
+    adapter.register_uri("GET", "mock://evil.test/p", json={"results": [3]})
+    page = {"results": [1], "next": "mock:/items/"}
+
+    with pytest.raises(RedirectError):
+        list(
+            follow_next_links(
+                api,
+                page,
+                url="https://api.test/items/",
+                allow_other_origins=True,
+            )
+        )
 
     assert not any("evil.test" in url for url in _urls(adapter))

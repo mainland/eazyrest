@@ -19,7 +19,7 @@ import pytest
 import requests
 from requests_mock import ANY
 
-from eazyrest import API, APIError, NotFound
+from eazyrest import API, APIError, NotFound, follow_next_links
 from eazyrest.api import _check_final_response
 
 PASSWORD = "PWSENT"
@@ -419,6 +419,51 @@ CALLER_CASES = {
 }
 
 
+def _walk(api: API, link: str, **kwargs: Any) -> Any:
+    """Follow a collection whose first page links to ``link``.
+
+    Args:
+        api: Client that reads the pages.
+        link: The next-page link.
+        **kwargs: Further arguments of ``follow_next_links()``.
+
+    Returns:
+        The items, which the call has read.
+    """
+    first = {"results": [1], "next": link}
+    return list(
+        follow_next_links(api, first, url="https://h.test/items", **kwargs)
+    )
+
+
+def _server_unpreparable_link(
+    link: str, *, allow: bool
+) -> Callable[[Any], object]:
+    """Return a case for a next-page link that requests cannot prepare.
+
+    Args:
+        link: The link.
+        allow: Whether the walk accepts any origin.
+
+    Returns:
+        The case's driver.
+    """
+
+    def run(mock: Any) -> object:
+        """Follow the link.
+
+        Args:
+            mock: The ``requests_mock`` fixture.
+
+        Returns:
+            The error.
+        """
+        del mock
+        return _caught(lambda: _walk(_api(), link, allow_other_origins=allow))
+
+    return run
+
+
 def _config_failure(mock: Any) -> object:
     """Fail a request that is relative to the base URL.
 
@@ -459,6 +504,32 @@ def _config_unpreparable(
         return _caught(lambda: _api(base, **attributes).get("x"))
 
     return run
+
+
+SERVER_CASES = {
+    "server-link-with-scheme-without-adapter": Case(
+        _server_unpreparable_link(
+            f"ftp://{USER}:{PASSWORD}@{HOST}/x?token={QUERY}", allow=False
+        ),
+        hides=(HOST,),
+        unreadable=True,
+        mocked=False,
+    ),
+    "server-link-with-scheme-without-adapter-any-origin": Case(
+        _server_unpreparable_link(
+            f"ftp://{USER}:{PASSWORD}@{HOST}/x?token={QUERY}", allow=True
+        ),
+        hides=(HOST,),
+        unreadable=True,
+        mocked=False,
+    ),
+    "server-link-with-port-out-of-range": Case(
+        _server_unpreparable_link(_url(f"{HOST}:99999", "x"), allow=True),
+        hides=(HOST,),
+        unreadable=True,
+        mocked=False,
+    ),
+}
 
 
 CONFIG_CASES = {
@@ -506,6 +577,7 @@ CONFIG_CASES = {
 
 CASES: dict[str, tuple[str, Case]] = {
     **{name: ("caller", case) for name, case in CALLER_CASES.items()},
+    **{name: ("server", case) for name, case in SERVER_CASES.items()},
     **{name: ("config", case) for name, case in CONFIG_CASES.items()},
 }
 

@@ -115,6 +115,7 @@ def test_scoped_view_reads_other_attributes_from_the_api() -> None:
     assert scoped.timeout == 7
     assert scoped.base_url == api.base_url
     assert scoped.resolve_url("/items/") == api.resolve_url("/items/")
+    assert scoped.max_items == api.max_items
     assert not isinstance(cast(Any, scoped), API)
 
 

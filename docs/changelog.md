@@ -199,6 +199,52 @@ the hook. `cls.api` continues to return the registered API.
   bulk lookup hooks receive. `API` still returns a `requests.Response`. An
   override annotated `requests.Response` or `API` fails type checking. Cast the
   response to use requests' other members, such as `ok` or `links`.
+- `filter()` and `all()` return a `Results` iterator. Its `count` is the size
+  of the whole collection when the iterable that the collection hooks return
+  has an integer `count` attribute that is not negative, and `None` otherwise.
+- `filter()` follows the next links of a Django REST Framework page, a
+  `results` list with a `next` link, by default, where `v1.0.0a5` raised
+  `ResponseShapeError`. It requests the next page only when iteration reaches
+  it. A relative next link is resolved against the page that holds it, as a
+  browser resolves a link. A next link must have the origin of the API's base
+  URL, as must every redirect of a page request, so that the session's headers
+  and credentials do not reach another server. Pass `allow_other_origins=True`
+  to `follow_next_links()` for an API that serves pages from another host. A
+  redirect must then still lead to the origin of the page request or to one of
+  the API's `redirect_origins`, as for every request. A link to a page that was
+  already read raises `PaginationError`. An override of `collection_items()`
+  that only read such pages can go.
+- A request for a next page does not go through `API.get()`, so an override of
+  `get()` sees none of them. `v1.0.0a5` sent a next-page request through
+  `get()`, so a subclass could count it, rewrite its URL, or add a credential
+  there. Pagination now sends the request itself, with the session's headers,
+  authentication, and hooks, the `request_options=` of a scoped query, and the
+  API's limits, and checks the page's origin and each redirect. Move what such
+  an override did to the session's configuration, its authentication handler,
+  or a session hook. A subclass that sent a next-page request through the
+  session directly now has the redirects of that request checked, and its
+  session response hooks run.
+- A next-page request to the API's origin that is answered with a redirect to
+  another origin, when the query's client does not follow redirects, raised
+  `PaginationError`, which advised `allow_other_origins=True`, though that
+  option would follow nothing. It raises `RedirectError` now. A next-page URL
+  that itself names another origin still raises `PaginationError`.
+- A `PaginationError` that refuses a redirect from a next-page request to
+  another origin names the request by the page's position and the link's
+  origin, and quotes no part of the target. A target that requests cannot
+  prepare raises the API's `RedirectError`, which quotes none of it, and not a
+  `PaginationError` that quoted it.
+- A traversal reads at most `API.max_pages` pages, 1,000 by default, counting
+  the first, and raises `LimitExceeded` rather than stop early, so a server
+  that links new pages without end cannot keep a client reading. Set
+  `API.max_pages` to change the limit or to `None` to remove it. `max_pages`
+  counts only the pages that eazyrest requests, so a `collection_items()` that
+  requests its own pages is not bounded by it.
+- `max_items` bounds the items that `filter()` and `all()` yield whichever hook
+  gave them, so a class that overrides `collection_items()` or
+  `collection_items_from_response()` raises `LimitExceeded` for more items, as
+  a class with the default hooks does. A result with a size, such as a list,
+  raises before `filter()` yields any item.
 - A hook that returns the wrong kind of result raises an error that names the
   hook and what it must return. A collection hook must return a collection of
   items, not a mapping, a string, or bytes, and `bulk_get_by_pks()` a mapping,
