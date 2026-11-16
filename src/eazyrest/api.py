@@ -393,6 +393,27 @@ def _record_asked_request(resp: requests.Response, name: str) -> None:
 _FOLLOWING_METHODS = frozenset({"GET"})
 
 
+def _carries_body(kwargs: dict[str, Any]) -> bool:
+    """Return whether requests sends a body with these request arguments.
+
+    requests sends a body for any ``json`` that is not ``None``, including an
+    empty one, and for ``data`` or ``files`` that is not empty. An empty
+    mapping, string, or list is no body, but a stream is one.
+
+    Args:
+        kwargs: Keyword arguments of the request, after the client's options
+            were merged into them.
+
+    Returns:
+        Whether the request carries a body.
+    """
+    return (
+        kwargs.get("json") is not None
+        or bool(kwargs.get("data"))
+        or bool(kwargs.get("files"))
+    )
+
+
 def _redirected_write(
     resp: requests.Response, name: str, what: str = "a write"
 ) -> RedirectError:
@@ -426,6 +447,14 @@ class API:
 
     The class wraps a ``requests.Session`` and automatically joins request
     paths against ``base_url`` while applying a default timeout.
+
+    A write or any request with a body follows no redirect. A request with any
+    method but ``GET``, or with a non-empty ``data`` or ``files`` or a ``json``
+    that is not ``None``, is sent with ``allow_redirects=False``, whatever the
+    caller passes, and a 3xx response to it raises ``RedirectError``, whose
+    ``response`` holds the ``Location``. Django's ``APPEND_SLASH`` answers a
+    URL that lacks its trailing slash with such a redirect.
+
     """
 
     base_url: str
@@ -772,7 +801,12 @@ class API:
             raise _unreadable_error(url, self.session)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         write = method.upper() not in _FOLLOWING_METHODS
-        if write:
+        # requests resends a body only for a 307 or 308, and drops it for a
+        # 301, 302, or 303 even from a GET, so a request that carries one
+        # follows no redirect, as a write does.
+        no_follow = write or _carries_body(kwargs)
+        if no_follow:
+            # Such a request follows no redirect, whatever the caller passed.
             kwargs["allow_redirects"] = False
         kwargs["hooks"] = self._guard_redirects(
             url,
@@ -787,8 +821,9 @@ class API:
             raise
         _drop_response_hooks(resp)
         _record_asked_request(resp, name)
-        if write and 300 <= resp.status_code < 400:
-            raise _redirected_write(resp, name)
+        if no_follow and 300 <= resp.status_code < 400:
+            what = "a write" if write else "a request with a body"
+            raise _redirected_write(resp, name, what)
         return self._check_response(resp)
 
     def _guard_redirects(
