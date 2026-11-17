@@ -16,6 +16,7 @@ from eazyrest import (
     APIError,
     FieldConversionError,
     JSONObject,
+    LimitExceeded,
     RedirectError,
     ResponseShapeError,
     UsageError,
@@ -547,6 +548,19 @@ def test_file_aliases_cannot_overwrite_each_other(requests_mock: Any) -> None:
         MockedDoc.create(files={"owner": ("a", b"a"), "owner_id": ("b", b"b")})
 
     assert not requests_mock.called
+
+
+def test_public_json_helper_keeps_limits_in_response_hooks(
+    requests_mock: Any,
+) -> None:
+    """Custom response decoders can use the same policy as model reads."""
+    api = API("https://mocked.example/")
+    api.max_json_depth = 1
+    requests_mock.get(DOC_URL, json={"field": ["nested"]})
+    response = api.get(DOC_URL)
+
+    with pytest.raises(LimitExceeded, match="max_json_depth"):
+        api.json(response)
 
 
 def test_mapped_write_only_field_is_created_under_its_write_key(

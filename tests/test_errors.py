@@ -34,7 +34,7 @@ from eazyrest import (
     UsageError,
     json_object,
 )
-from eazyrest._errors import _response_json, _response_name
+from eazyrest._errors import _response_name
 from eazyrest._urls import _prepare_redirect
 from eazyrest.api import _check_final_response
 
@@ -1216,11 +1216,30 @@ def test_shape_error_after_a_redirect_names_the_url_asked_for(
     resp = api.get("dl/")
 
     with pytest.raises(ResponseShapeError) as raised:
-        _response_json(resp)
+        api.json(resp)
 
     assert str(raised.value) == (
         "The response to GET https://api.test/dl/, with status 200, does "
         "not hold JSON"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_depth_limit_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """The JSON depth limit names the URL that was asked for."""
+    api = _download_api(requests_mock)
+    api.max_json_depth = 1
+    requests_mock.get("https://files.test/o", json=[[[1]]])
+    resp = api.get("dl/")
+
+    with pytest.raises(LimitExceeded, match="max_json_depth") as raised:
+        api.json(resp)
+
+    assert str(raised.value).startswith(
+        "The response to GET https://api.test/dl/, with status 200, holds "
+        "JSON nested more than 1 levels deep"
     )
     _assert_unsigned(raised.value)
 
@@ -1286,7 +1305,7 @@ def test_caller_url_shows_a_marker_for_its_query_in_each_message(
     with pytest.raises(APIError) as failed:
         api.get("a?key=GIVEN")
     with pytest.raises(ResponseShapeError) as shaped:
-        _response_json(api.get("b?key=GIVEN"))
+        api.json(api.get("b?key=GIVEN"))
     assert str(failed.value).endswith("for GET https://api.test/a?...")
     assert str(shaped.value).startswith(
         "The response to GET https://api.test/b?..., with status 200"
@@ -1634,7 +1653,7 @@ def test_hook_error_after_a_redirect_names_the_url_asked_for(
 
     def decode(resp: requests.Response, **kwargs: Any) -> requests.Response:
         if not resp.is_redirect:
-            _response_json(resp)
+            api.json(resp)
         return resp
 
     api.session.hooks["response"] = [decode]

@@ -31,7 +31,6 @@ from eazyrest import (
     RedirectError,
     ResponseShapeError,
 )
-from eazyrest._errors import _response_json
 from eazyrest._urls import _read_url, _redirect_destination
 from eazyrest.api import _ScopedAPI
 
@@ -1204,7 +1203,7 @@ def test_errors_name_the_original_request_after_response_substitution(
         return api.session.head(metadata, allow_redirects=False)
 
     with pytest.raises(error, match=r"GET https://example\.com/items"):
-        _response_json(api.get(items, hooks={"response": [substitute]}))
+        api.json(api.get(items, hooks={"response": [substitute]}))
 
     assert [
         (req.method, req.url) for req in requests_mock.request_history

@@ -41,7 +41,7 @@ class Linked(JSONObject):
         if isinstance(payload, dict) and payload.get("missing"):
             raise DoesNotExist("the referenced object does not exist")
         if isinstance(payload, dict) and payload.get("follow"):
-            return api.get(payload["follow"]).json()
+            return api.json(api.get(payload["follow"]))
         return payload
 
 
