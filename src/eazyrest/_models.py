@@ -69,7 +69,6 @@ from ._errors import (
     PrefetchNotSupported,
     ResponseShapeError,
     UsageError,
-    _response_json,
 )
 from .api import (
     _REQUEST_OPTION_NAMES,
@@ -3345,12 +3344,16 @@ class JSONObject:
                 an override must accept.
 
         Returns:
-            The previous fields with sent values applied, followed by any
-            fields in the response. Override this method for other formats.
+            The object's JSON after the write.
+
+        Raises:
+            ResponseShapeError: If the response body is not JSON, or does not
+                hold a JSON object.
+            LimitExceeded: If the response JSON exceeds the depth limit.
         """
         json = {**current, **sent}
         if resp.content:
-            json.update(self._object_from_response(resp))
+            json.update(self._object_from_response(self.api.json(resp), resp))
 
         return json
 
@@ -3402,6 +3405,17 @@ class JSONObject:
                 They cannot set the body or enable response streaming. They
                 are merged over the options of an enclosing
                 ``write_options()`` block.
+
+        Raises:
+            TypeError: If ``files`` is not a mapping of string names, or
+                ``request_options`` is not a mapping, sets the body, or streams
+                the response, its ``headers`` or ``hooks`` are not mappings of
+                names to values that can be merged, or a field cannot be sent
+                as a form field.
+            APIError: If the server returns an HTTP error status.
+            RedirectError: If the server answers the write with a redirect.
+            LimitExceeded: If a request or its JSON exceeds the API's limits.
+            FieldConversionError: If a field's value cannot be converted.
         """
         _check_files(files)
         options = self._write_request_options(request_options)
@@ -3699,7 +3713,7 @@ class JSONObject:
         """Load the detail record, keeping its key and pending writes."""
         self._queue_in_place_changes()
         resp = self._request_api().get(self.url)
-        result = self._object_from_response(resp)
+        result = self._object_from_response(self.api.json(resp), resp)
         prop = getattr(type(self), "_pk", None)
         if prop is not None and prop.json_field not in result:
             if self._json is not None and prop.json_field in self._json:
@@ -3883,7 +3897,7 @@ class JSONObject:
         Returns:
             The items from the model's decoded-payload hook.
         """
-        return cls.collection_items(_response_json(resp), api=api, **kwargs)
+        return cls.collection_items(api.json(resp), api=api, **kwargs)
 
     @classmethod
     def _collection_object(
@@ -3969,9 +3983,18 @@ class JSONObject:
         return payload
 
     @classmethod
-    def _object_from_response(cls, resp: requests.Response) -> dict[str, Any]:
-        """Return the mapping extracted by the model's single-object hook."""
-        payload = _response_json(resp)
+    def _object_from_response(
+        cls, payload: Any, resp: requests.Response
+    ) -> dict[str, Any]:
+        """Return the mapping extracted by the model's single-object hook.
+
+        Args:
+            payload: Decoded JSON payload of the response.
+            resp: The response that the payload was decoded from.
+
+        Returns:
+            The mapping that ``object_json()`` extracts.
+        """
         try:
             value = cls.object_json(payload)
         except (DoesNotExist, MultipleObjectsReturned) as err:

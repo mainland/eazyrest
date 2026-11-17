@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import gzip
 import http.server
 import json
@@ -17,7 +18,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from urllib3.util import Retry, Timeout
 
-from eazyrest import API, LimitExceeded
+from eazyrest import API, JSONObject, LimitExceeded, json_object
 from eazyrest.api import _Budget
 
 
@@ -184,6 +185,67 @@ def test_bodies_of_one_request_share_the_size_limit(
         resp = api.get("/hop0")
         held = sum(len(hop.content) for hop in (*resp.history, resp))
         assert held == 100
+
+
+def _nested(depth: int) -> str:
+    """Return JSON text of arrays nested ``depth`` levels deep.
+
+    Args:
+        depth: Number of nested arrays.
+
+    Returns:
+        JSON text.
+    """
+    return "[" * depth + "]" * depth
+
+
+class LimitBase(JSONObject):
+    """Base class of the models of these tests."""
+
+
+LimitBase.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class Box(LimitBase):
+    """Model whose responses these tests make deep."""
+
+    class_url = "/boxes/"
+
+    id: int
+    contents: list[Any]
+
+
+@pytest.mark.parametrize("depth", [130, 100_000])
+def test_deep_json_raises(requests_mock: Any, depth: int) -> None:
+    """JSON nested deeper than ``max_json_depth`` raises.
+
+    Args:
+        depth: Nesting depth of the field's value. The second is deeper than
+            Python's decoder can read.
+    """
+    # The decoder reaches the recursion limit, where a finalizer that the
+    # garbage collector ran, such as one of a connection pool that an earlier
+    # test left open, would fail.
+    gc.collect()
+    requests_mock.get(
+        "https://example.com/v1/boxes/1/",
+        text='{"id": 1, "contents": ' + _nested(depth) + "}",
+    )
+
+    with pytest.raises(LimitExceeded, match="max_json_depth"):
+        _ = Box(id=1).contents
+
+
+def test_json_within_depth_is_read(requests_mock: Any) -> None:
+    """JSON as deep as the limit allows reads as usual."""
+    requests_mock.get(
+        "https://example.com/v1/boxes/1/",
+        text='{"id": 1, "contents": ' + _nested(127) + "}",
+    )
+
+    assert Box(id=1).id == 1
+    assert Box(id=1).contents is not None
 
 
 _JSON_TREES = st.recursive(
