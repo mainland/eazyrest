@@ -7,6 +7,7 @@ builtin, not to the field's default or to a name that the class defines.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import NamedTuple
 
 from typing_extensions import TypedDict
@@ -19,6 +20,14 @@ class Page(NamedTuple):
 
     list: list[int]
     total: int = 0
+
+
+@dataclasses.dataclass
+class Box:
+    """A dataclass with fields named like the builtins that it uses."""
+
+    list: list[int] = dataclasses.field(default_factory=list)
+    type: str = ""
 
 
 class Shelf(TypedDict):
@@ -35,13 +44,27 @@ class Doc(JSONObject):
     class_url = "/docs/"
     id: int
     page: Page
+    box: Box
     shelf: Shelf
 
 
 def test_a_named_tuple_with_a_field_named_like_a_builtin_is_read() -> None:
     """The field reads as a list of integers."""
-    doc = Doc(json={"id": 1, "page": [[1, 2], 2], "shelf": {}})
+    doc = Doc(json={"id": 1, "page": [[1, 2], 2], "box": {}, "shelf": {}})
     assert doc.page == Page(list=[1, 2], total=2)
+
+
+def test_a_dataclass_with_fields_named_like_builtins_is_read() -> None:
+    """The fields read as a list and a string."""
+    doc = Doc(
+        json={
+            "id": 1,
+            "page": [[1], 0],
+            "box": {"list": [1], "type": "a"},
+            "shelf": {},
+        }
+    )
+    assert doc.box == Box(list=[1], type="a")
 
 
 def test_a_typed_dict_with_keys_named_like_builtins_is_read() -> None:
@@ -50,6 +73,7 @@ def test_a_typed_dict_with_keys_named_like_builtins_is_read() -> None:
         json={
             "id": 1,
             "page": [[1], 0],
+            "box": {},
             "shelf": {"list": [1, 2], "dict": {"a": 1}},
         }
     )
@@ -59,7 +83,7 @@ def test_a_typed_dict_with_keys_named_like_builtins_is_read() -> None:
 def test_a_named_tuple_with_a_field_named_like_a_builtin_is_written() -> None:
     """The field is written back as a list of integers."""
     doc = Doc(
-        json={"id": 1, "page": [[1], 0], "shelf": {}},
+        json={"id": 1, "page": [[1], 0], "box": {}, "shelf": {}},
         write_mode="lazy",
     )
     doc.page = Page(list=[3, 4], total=1)

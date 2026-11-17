@@ -6071,7 +6071,68 @@ def test_decorating_a_model_resolves_each_field_once(
     assert Ledger(json={"id": 1, "title": "a", "opened": "2024-04-01"}).title
 
 
+@dataclasses.dataclass
+class _ClassVarForCheckers:
+    """A dataclass whose class variable names a type unbound at run time."""
+
+    count: int
+    ratio: ClassVar[Fraction]
+
+
+@dataclasses.dataclass
+class _FieldForCheckers:
+    """A dataclass whose field names a type unbound at run time."""
+
+    count: int
+    ratio: Fraction
+
+
+def test_a_dataclass_with_a_checker_only_class_variable_type_converts() -> (
+    None
+):
+    """Only a field's annotation must resolve, not a class variable's."""
+
+    @json_object
+    class Tally(ModelBase):
+        class_url = "/tallies/"
+
+        id: int
+        entry: _ClassVarForCheckers
+
+    tally = Tally(json={"id": 1, "entry": {"count": 2}})
+
+    assert tally.entry == _ClassVarForCheckers(count=2)
+
+
+def test_a_dataclass_whose_field_names_a_checker_only_type_still_raises() -> (
+    None
+):
+    """A field's annotation that cannot resolve is an error on first use."""
+
+    @json_object
+    class Tally(ModelBase):
+        class_url = "/tallies/"
+
+        id: int
+        entry: _FieldForCheckers
+
+    tally = Tally(json={"id": 1, "entry": {"count": 2, "ratio": "1"}})
+
+    with pytest.raises(
+        FieldConversionError, match="annotations of _FieldForCheckers"
+    ):
+        tally.entry  # noqa: B018
+
+
 _ShadowedDate = datetime.date
+
+
+@dataclasses.dataclass
+class _ShadowedDateEntry:
+    """A dataclass whose class variable has the name of a module's type."""
+
+    when: _ShadowedDate
+    _ShadowedDate: ClassVar[type] = datetime.datetime
 
 
 def test_a_method_does_not_shadow_a_module_type_in_a_model_field() -> None:
@@ -6094,6 +6155,23 @@ def test_a_method_does_not_shadow_a_module_type_in_a_model_field() -> None:
     visit = Visit(json={"id": 1, "created": "2026-11-17"})
 
     assert visit.created == datetime.date(2026, 11, 17)
+
+
+def test_a_class_variable_does_not_shadow_a_module_type_in_a_dataclass() -> (
+    None
+):
+    """A dataclass member's string annotation names the module's type."""
+
+    @json_object
+    class Visit(ModelBase):
+        class_url = "/visits/"
+
+        id: int
+        entry: _ShadowedDateEntry
+
+    visit = Visit(json={"id": 1, "entry": {"when": "2026-11-17"}})
+
+    assert type(visit.entry.when) is datetime.date
 
 
 def test_unknown_name_in_quoted_alias_reports_the_alias_and_module() -> None:

@@ -595,9 +595,6 @@ field is first used. Annotate such a field `Any` to keep its JSON as it is, or
 give a bare collection its items, as `set[Any]`, `frozenset[Any]`,
 `Mapping[str, Any]`, or `Sequence[Any]`.
 
-eazyrest does not convert the members of a dataclass. Its JSON reads and writes
-as it is.
-
 To convert another type, or to convert one of the default table's types
 differently, declare `conversions` on a shared base model, mapping the type to
 a `Conversion`:

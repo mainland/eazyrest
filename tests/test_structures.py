@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 import datetime
 import sys
 import typing
+import uuid
 from collections.abc import KeysView
-from typing import Any, NewType, TypedDict
+from typing import Any, Generic, NamedTuple, NewType, TypedDict, TypeVar
 
 import pytest
 
@@ -15,6 +17,41 @@ from eazyrest import API, FieldConversionError, JSONObject, json_object
 from eazyrest._models import FixedTupleType, analyze_type
 
 BASE = "https://structures.example.com/"
+ItemT = TypeVar("ItemT")
+
+
+class Point(NamedTuple):
+    """Named tuple, whose JSON form is an array."""
+
+    x: int
+    when: datetime.date
+
+
+@dataclasses.dataclass
+class Window:
+    """Dataclass, whose JSON form is an object."""
+
+    start: datetime.datetime
+    tags: list[str] = dataclasses.field(default_factory=list)
+    note: str | None = None
+
+
+@dataclasses.dataclass
+class LongWindow(Window):
+    """Subclass of ``Window`` with a field that ``Window`` lacks."""
+
+    end: datetime.datetime | None = None
+
+
+class PlainWindow(Window):
+    """Subclass of ``Window`` that adds no fields."""
+
+
+@dataclasses.dataclass
+class Box(Generic[ItemT]):
+    """Generic dataclass, which eazyrest converts only unparameterized."""
+
+    item: ItemT
 
 
 class StructureBase(JSONObject):
@@ -31,6 +68,99 @@ class Owner(StructureBase):
     class_url = "/owners/"
 
     id: int
+
+
+@json_object
+class Shape(StructureBase):
+    """Model with tuple, NamedTuple, dataclass, and union fields."""
+
+    class_url = "/shapes/"
+
+    id: int
+    span: tuple[int, datetime.date]
+    one: tuple[uuid.UUID]
+    empty: tuple[()]
+    # A bare tuple, which the test covers, is an incomplete type to mypy.
+    loose: tuple  # type: ignore[type-arg]
+    point: Point
+    window: Window
+    number: int | str
+    maybe: int | str | None
+
+
+DAY = datetime.date(2026, 11, 7)
+TOKEN = uuid.UUID("6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40")
+START = datetime.datetime(2026, 11, 7, 9, tzinfo=datetime.UTC)
+
+SHAPE_JSON: dict[str, Any] = {
+    "id": 1,
+    "span": [3, "2026-11-07"],
+    "one": [str(TOKEN)],
+    "empty": [],
+    "loose": [1, "a", [2]],
+    "point": [4, "2026-11-07"],
+    "window": {"start": "2026-11-07T09:00:00+00:00", "tags": ["a"]},
+    "number": "five",
+    "maybe": None,
+}
+
+
+def shape(**changes: Any) -> Shape:
+    """Return a shape read from ``SHAPE_JSON``, with some values replaced.
+
+    Args:
+        **changes: JSON values to replace.
+
+    Returns:
+        The shape.
+    """
+    return Shape(json={**SHAPE_JSON, **changes})
+
+
+def test_structures_read_by_position_and_field() -> None:
+    """Tuples and NamedTuples read by position, dataclasses by field."""
+    item = shape()
+
+    assert item.span == (3, DAY)
+    assert item.one == (TOKEN,)
+    assert item.empty == ()
+    assert item.loose == (1, "a", [2])
+    assert item.point == Point(4, DAY)
+    assert isinstance(item.point, Point)
+    assert item.window == Window(START, ["a"])
+    assert item.number == "five"
+    assert item.maybe is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("span", [3], r"must have 2 items, got 1"),
+        ("span", "3", r"must be JSON arrays"),
+        ("point", [1, "2026-11-07", 3], r"must have 2 items, got 3"),
+        ("span", [3, "x"], r"^Shape\.span: \[1\]: "),
+        ("point", [1, "x"], r"^Shape\.point: \['when'\]: "),
+        ("window", {"start": "x"}, r"^Shape\.window: \['start'\]: "),
+        ("window", {"tags": []}, r"missing 1 required"),
+        ("window", {"start": START.isoformat(), "x": 1}, "does not declare"),
+        ("window", [1], r"must be JSON objects"),
+    ],
+)
+def test_structures_refuse_values_of_other_shapes(
+    field: str, value: Any, message: str
+) -> None:
+    """A value of the wrong length, shape, or keys raises when read.
+
+    A dataclass cannot keep keys that it does not declare, and writing it
+    back would delete them on the server, so it refuses them.
+
+    Args:
+        field: Name of the field read.
+        value: Its JSON value.
+        message: Pattern that the error should match.
+    """
+    with pytest.raises(FieldConversionError, match=message):
+        getattr(shape(**{field: value}), field)
 
 
 @pytest.mark.parametrize(
@@ -82,6 +212,7 @@ def test_an_empty_tuple_type_is_still_a_fixed_tuple() -> None:
     "annotation",
     [
         tuple[int, Owner],
+        Box[int],
         collections.Counter[str],
         collections.OrderedDict[str, datetime.date],
         KeysView[str],
