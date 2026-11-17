@@ -613,9 +613,9 @@ field is first used. Annotate such a field `Any` to keep its JSON as it is, or
 give a bare collection its items, as `set[Any]`, `frozenset[Any]`,
 `Mapping[str, Any]`, or `Sequence[Any]`.
 
-To convert another type, or to convert one of the default table's types
-differently, declare `conversions` on a shared base model, mapping the type to
-a `Conversion`:
+To convert another type, or to convert one of the default table's types, a
+`TypedDict`, a `NamedTuple`, or a dataclass differently, declare `conversions`
+on a shared base model, mapping the type to a `Conversion`:
 
 ```python
 import ipaddress
@@ -675,13 +675,14 @@ because a class merges and checks its table when it is defined, and raises
 an entry can reuse a default's `decode` or `encode`.
 
 An entry can also convert a class whose structure eazyrest would otherwise
-convert: a `NamedTuple` or a `TypedDict`. The entry replaces the structure, and
-eazyrest does not analyze the class's fields or keys, so the entry can convert
-one that eazyrest refuses, such as a closed `TypedDict`. A `NewType` of such a
-class converts by its own entry, else by the class's. An entry for a
-`TypedDict` converts exactly that `TypedDict`, because a `TypedDict` that
-extends it does not have it in its MRO, and its `encode` is called for any
-mapping, because a `TypedDict` has no instances.
+convert: a dataclass, a `NamedTuple`, or a `TypedDict`. The entry replaces the
+structure, so a `Money` dataclass can read and write `"12 USD"`, and eazyrest
+does not analyze the class's fields, so the entry can convert one that eazyrest
+refuses, such as a dataclass that holds a model. A `NewType` of such a class
+converts by its own entry, else by the class's. An entry for a `TypedDict`
+converts exactly that `TypedDict`, because a `TypedDict` that extends it does
+not have it in its MRO, and its `encode` is called for any mapping, because a
+`TypedDict` has no instances.
 
 Decoding accepts Unix timestamps for `datetime.datetime` fields, but encoding
 writes ISO 8601 strings. For an API that requires timestamps in requests,

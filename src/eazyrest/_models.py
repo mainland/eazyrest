@@ -774,10 +774,11 @@ class NewTypeType:
     """Type metadata for a ``NewType`` of a type that eazyrest structures.
 
     The ``NewType``, or else its supertype, may have a conversion, which
-    replaces the supertype's structure, such as a ``tuple``'s. Without one, it
-    converts as ``inner``. A ``NewType`` of a leaf type is a ``BaseType``, and
-    one whose supertype holds a model analyzes as its supertype, so that its
-    related objects read as any other field's do.
+    replaces the supertype's structure, such as a ``tuple``'s or a
+    dataclass's. Without one, it converts as ``inner``. A ``NewType`` of a
+    leaf type is a ``BaseType``, and one whose supertype holds a model
+    analyzes as its supertype, so that its related objects read as any
+    other field's do.
     """
 
     new_type: Any
@@ -3711,12 +3712,12 @@ def _class_key(analyzed: AnalyzedType) -> Any:
         analyzed: Analyzed type.
 
     Returns:
-        The ``NamedTuple`` or ``TypedDict``, or the ``NewType`` of one, which a
-        conversion table entry may convert instead. ``None`` for any other
-        type.
+        The dataclass, ``NamedTuple``, or ``TypedDict``, or the ``NewType`` of
+        one, which a conversion table entry may convert instead. ``None`` for
+        any other type.
     """
     match analyzed:
-        case NamedTupleType(key) | TypedDictType(key):
+        case DataclassType(key) | NamedTupleType(key) | TypedDictType(key):
             return key
         case NewTypeType(key, _):
             return key
@@ -4212,11 +4213,12 @@ class JSONObject:
     ones for ``datetime``, ``date``, ``time``, ``timedelta``, ``UUID``,
     ``Decimal``, and enums. A field type converts by the entry for exactly that
     type, else by the entry of the nearest class in its MRO, else, for a
-    ``NewType``, as its supertype. A key cannot be a model, or a type that
-    eazyrest converts itself: ``object``, ``bool``, ``int``, ``float``,
-    ``str``, ``None``'s type, or a collection type such as ``list`` or
-    ``dict``. Declare the mapping in the class body: the class merges and
-    checks its table when it is defined.
+    ``NewType``, as its supertype. An entry for a dataclass, a ``NamedTuple``,
+    or a ``TypedDict`` replaces its structure.
+    A key cannot be a model, or a type that eazyrest converts itself:
+    ``object``, ``bool``, ``int``, ``float``, ``str``, ``None``'s type, or a
+    collection type such as ``list`` or ``dict``. Declare the mapping in the
+    class body: the class merges and checks its table when it is defined.
     """
 
     _api_override: _AnyAPI | None

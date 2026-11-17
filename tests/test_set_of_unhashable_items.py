@@ -7,7 +7,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from eazyrest import JSONObject, json_object
+from eazyrest import Conversion, JSONObject, json_object
 
 
 @dataclasses.dataclass
@@ -95,3 +95,12 @@ def test_the_field_is_refused_naming_the_model_the_field_and_the_item(
 def test_a_set_of_items_that_have_a_hash_is_admitted(annotation: Any) -> None:
     """Only a set whose items cannot be hashed is refused."""
     declare(annotation)
+
+
+def test_an_item_that_a_conversion_reads_is_admitted() -> None:
+    """The conversion decides what the item reads as, so the class passes."""
+    entry = Conversion(
+        decode=lambda value, _: tuple(value),
+        encode=lambda value, _: list(value),
+    )
+    declare(set[Point], conversions={Point: entry})
