@@ -4,6 +4,7 @@ This module does not use ``from __future__ import annotations``, so field
 annotations follow the semantics of the Python version running the tests.
 """
 
+import datetime
 import sys
 from typing import ClassVar
 
@@ -67,3 +68,60 @@ def test_quoted_annotation_can_refer_to_local_class() -> None:
     assert node.parent is not None
     assert node.parent.id == 1
     assert node.parent.parent is None
+
+
+def _not_a_type() -> None:
+    """Function that a field annotation names by mistake."""
+
+
+def test_a_function_as_a_field_annotation_is_refused_when_decorated() -> None:
+    """A field annotated as a function raises, naming the field."""
+    with pytest.raises(TypeError, match=r"^Holder\.value: .*not a type"):
+
+        @json_object
+        class Holder(JSONObject):
+            class_url = "/holders/"
+
+            id: int
+            value: _not_a_type  # type: ignore[valid-type]
+
+
+def test_a_method_that_shadows_a_field_type_is_refused_when_decorated() -> (
+    None
+):
+    """A method named like the field's type hides the type from its class.
+
+    The annotation then evaluates to the method, which is no type, so the class
+    is refused where it would otherwise read ``created`` unconverted.
+    """
+    with pytest.raises(TypeError, match=r"^Event\.created: .*not a type"):
+
+        @json_object
+        class Event(JSONObject):
+            class_url = "/events/"
+
+            id: int
+
+            def date(self) -> str:
+                return "today"
+
+            created: date  # type: ignore[valid-type]
+
+
+def test_a_field_that_shadows_its_own_type_with_none_is_refused() -> None:
+    """A field named like its type, with a default of ``None``, is refused.
+
+    The default replaces the type in the class body, so the annotation
+    evaluates to ``None``, and the field would otherwise read its JSON
+    unconverted. The message names the shadowing.
+    """
+    date = datetime.date
+
+    with pytest.raises(TypeError, match=r"^Booking\.date: .*shadows"):
+
+        @json_object
+        class Booking(JSONObject):
+            class_url = "/bookings/"
+
+            id: int
+            date: date = None  # type: ignore[valid-type]
