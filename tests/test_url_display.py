@@ -20,7 +20,6 @@ import requests
 from requests_mock import ANY
 
 from eazyrest import API, APIError, NotFound
-from eazyrest._errors import _response_json
 from eazyrest.api import _check_final_response
 
 PASSWORD = "PWSENT"
@@ -178,7 +177,22 @@ def _caller_not_json(mock: Any) -> object:
     mock.get(ANY, text="nope")
     api = _api()
     resp = api.get(_url("h.test", "CALLERPATH"))
-    return _caught(lambda: _response_json(resp))
+    return _caught(lambda: api.json(resp))
+
+
+def _caller_too_deep(mock: Any) -> object:
+    """Decode a body that nests too deeply.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, json=[[[1]]])
+    api = _api(max_json_depth=1)
+    resp = api.get(_url("h.test", "CALLERPATH"))
+    return _caught(lambda: api.json(resp))
 
 
 def _caller_unpreparable(url: str) -> Callable[[Any], object]:
@@ -311,7 +325,41 @@ def _caller_redirect_unparsable(mock: Any) -> object:
     return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
 
 
+def _caller_too_large(mock: Any) -> object:
+    """Read a body larger than the limit.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, text="abcdefgh")
+    api = _api(max_response_bytes=2)
+    return _caught(lambda: api.get(_url("h.test", "CALLERPATH")))
+
+
+def _caller_out_of_time(mock: Any) -> object:
+    """Send a request that outlasts the total timeout.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, text="x")
+    api = _api(total_timeout=1e-9)
+    return _caught(lambda: api.get(_url("h.test", "CALLERPATH")))
+
+
 CALLER_CASES = {
+    "caller-body-too-large": Case(
+        _caller_too_large, shows=("CALLERPATH", "?...")
+    ),
+    "caller-out-of-time": Case(
+        _caller_out_of_time, shows=("CALLERPATH", "?...")
+    ),
     "caller-server-error": Case(
         _caller_status(500), shows=("CALLERPATH", "?..."), hides=(HOST,)
     ),
@@ -319,6 +367,7 @@ CALLER_CASES = {
         _caller_status(404), shows=("CALLERPATH", "?...")
     ),
     "caller-body-is-no-json": Case(_caller_not_json, shows=("CALLERPATH",)),
+    "caller-json-too-deep": Case(_caller_too_deep, shows=("CALLERPATH",)),
     "caller-redirected-away": Case(
         _caller_redirected_away,
         shows=("CALLERPATH", "?..."),

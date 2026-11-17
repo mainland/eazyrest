@@ -13,6 +13,24 @@ the hook. `cls.api` continues to return the registered API.
 - `API()` and `reset_session()` use the base URL scheme that requests reads
   when mounting a configured adapter. A base URL that requests cannot prepare
   raises `MissingSchema` or `InvalidURL`.
+- One request can hold up to 16 MiB of decoded response bodies by default.
+  Redirects and authentication challenges share the limit with the final
+  response. Set `API.max_response_bytes` to change or disable it. A declared
+  `Content-Length` refuses a body early only when the body has no content
+  coding, so a compressed body is counted once decoded, and a length such as
+  `0002` counts 2 bytes. Bounded body reads preserve Requests' transport
+  exceptions.
+- A request has a five-minute deadline by default. Set `API.total_timeout` to
+  change it or to `None` to disable it.
+- Response limits also cover intermediate retry bodies and retry delays with
+  the adapters that `API` creates. The body of an attempt that a retry discards
+  does not count toward the bodies that the request holds.
+- JSON in a response may nest arrays and objects 128 levels deep by default.
+  Deeper JSON raises `LimitExceeded` for success and error responses alike. Set
+  `API.max_json_depth` to change the limit or to `None` to disable it. Decode
+  JSON in hooks with `api.json(response)` to apply the same limits.
+- A response whose JSON contains a nonfinite number raises
+  `ResponseShapeError`. An error response with such a body has no JSON data.
 - Collection queries raise `RedirectError` on a final 3xx status, including
   when automatic redirects were disabled.
 - A raw GET with `allow_redirects=False` returns a redirect unless requests
@@ -73,8 +91,8 @@ the hook. `cls.api` continues to return the registered API.
   parameter with that name, pass it in `params=`.
 - `create(request_options=...)` sets transport options for the POST. Use
   `fields={"request_options": ...}` to send that wire field.
-- Passing `timeout=None` to an API request uses the client's timeout. Set
-  `api.timeout = None` to wait indefinitely.
+- Passing `timeout=None` to an API request uses the client's timeout. Set both
+  `api.timeout` and `api.total_timeout` to `None` to wait indefinitely.
 - Query methods accept parameters in `params=`, and `create()` accepts fields
   in `fields=`. A name supplied in a mapping goes to the server even when the
   method uses that name for an option.

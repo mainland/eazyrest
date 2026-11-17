@@ -6,6 +6,7 @@ import http.server
 import pickle
 import socket
 import threading
+import time
 import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -23,6 +24,7 @@ from eazyrest import (
     EazyrestError,
     FieldConversionError,
     JSONObject,
+    LimitExceeded,
     MultipleObjectsReturned,
     NotFound,
     PaginationError,
@@ -32,7 +34,7 @@ from eazyrest import (
     UsageError,
     json_object,
 )
-from eazyrest._errors import _response_json, _response_name
+from eazyrest._errors import _response_name
 from eazyrest._urls import _prepare_redirect
 from eazyrest.api import _check_final_response
 
@@ -40,6 +42,7 @@ from eazyrest.api import _check_final_response
 @pytest.mark.parametrize(
     ("error", "bases"),
     [
+        (LimitExceeded, ()),
         (RedirectError, (requests.HTTPError,)),
         (PaginationError, (ValueError,)),
         (ResponseShapeError, (TypeError, ValueError)),
@@ -581,7 +584,7 @@ def test_caller_url_shows_a_marker_for_its_query_in_each_message(
     with pytest.raises(APIError) as failed:
         api.get("a?key=GIVEN")
     with pytest.raises(ResponseShapeError) as shaped:
-        _response_json(api.get("b?key=GIVEN"))
+        api.json(api.get("b?key=GIVEN"))
     assert str(failed.value).endswith("for GET https://api.test/a?...")
     assert str(shaped.value).startswith(
         "The response to GET https://api.test/b?..., with status 200"
@@ -832,7 +835,7 @@ def test_errors_name_the_original_request_after_response_substitution(
         return api.session.head(metadata, allow_redirects=False)
 
     with pytest.raises(error, match=r"GET https://example\.com/items"):
-        _response_json(api.get(items, hooks={"response": [substitute]}))
+        api.json(api.get(items, hooks={"response": [substitute]}))
 
     assert [
         (req.method, req.url) for req in requests_mock.request_history
@@ -1004,13 +1007,63 @@ def test_shape_error_after_a_redirect_names_the_url_asked_for(
     resp = api.get("dl/")
 
     with pytest.raises(ResponseShapeError) as raised:
-        _response_json(resp)
+        api.json(resp)
 
     assert str(raised.value) == (
         "The response to GET https://api.test/dl/, with status 200, does "
         "not hold JSON"
     )
     _assert_unsigned(raised.value)
+
+
+def test_depth_limit_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """The JSON depth limit names the URL that was asked for."""
+    api = _download_api(requests_mock)
+    api.max_json_depth = 1
+    requests_mock.get("https://files.test/o", json=[[[1]]])
+    resp = api.get("dl/")
+
+    with pytest.raises(LimitExceeded, match="max_json_depth") as raised:
+        api.json(resp)
+
+    assert str(raised.value).startswith(
+        "The response to GET https://api.test/dl/, with status 200, holds "
+        "JSON nested more than 1 levels deep"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_error_body_depth_limit_is_not_silently_lost(
+    requests_mock: Any,
+) -> None:
+    """HTTP error parsing preserves an explicit depth-limit violation."""
+    api = API("https://mocked.example/")
+    api.max_json_depth = 1
+    requests_mock.get(
+        "https://mocked.example/docs/1/",
+        status_code=400,
+        json={"field": ["bad"]},
+    )
+
+    with pytest.raises(LimitExceeded, match="max_json_depth"):
+        api.get("https://mocked.example/docs/1/")
+
+
+def test_public_json_helper_keeps_limits_in_response_hooks(
+    requests_mock: Any,
+) -> None:
+    """Custom response decoders can use the same policy as model reads."""
+    api = API("https://mocked.example/")
+    api.max_json_depth = 1
+    requests_mock.get(
+        "https://mocked.example/docs/1/", json={"field": ["nested"]}
+    )
+    response = api.get("https://mocked.example/docs/1/")
+
+    with pytest.raises(LimitExceeded, match="max_json_depth"):
+        api.json(response)
 
 
 def test_redirect_refused_after_a_redirect_names_the_url_asked_for(
@@ -1618,3 +1671,193 @@ def test_redirect_error_of_raw_header_bytes_does_not_chain_a_cause(
             thread.join()
 
     _assert_error_holds_no_header(raised.value, header, parts)
+
+
+def test_total_timeout_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline of a request names the URL that was asked for."""
+    api = _download_api(requests_mock)
+    api.total_timeout = 100.0
+    requests_mock.get("https://files.test/o", content=b"body")
+    clock = iter([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 500.0, 500.0, 500.0, 500.0])
+    monkeypatch.setattr("eazyrest.api.time.monotonic", lambda: next(clock))
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.get("dl/")
+
+    assert str(raised.value).startswith(
+        "GET https://api.test/dl/ took at least 100.0 seconds"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_total_timeout_of_a_redirected_response_names_the_url_asked_for(
+    redirecting_server: Callable[[Callable[[Any], None]], str],
+) -> None:
+    """The adapter names the URL that was asked for, not a stalled target."""
+
+    def stalled(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "10")
+        handler.end_headers()
+        handler.wfile.write(b"01")
+        handler.wfile.flush()
+        time.sleep(0.6)
+
+    base = redirecting_server(stalled)
+    api = API(base)
+    api.timeout = None
+    api.total_timeout = 0.2
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.get("dl")
+
+    assert str(raised.value).startswith(
+        f"GET {base}dl took at least 0.2 seconds"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_hook_error_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A hook's error for a followed redirect does not quote its signed URL.
+
+    The hook runs while the request is in flight, before the response is
+    recorded as the answer to the URL asked for.
+    """
+    api = API("https://api.test/")
+
+    def decode(resp: requests.Response, **kwargs: Any) -> requests.Response:
+        if not resp.is_redirect:
+            api.json(resp)
+        return resp
+
+    api.session.hooks["response"] = [decode]
+    requests_mock.get(
+        "https://api.test/dl/",
+        status_code=302,
+        headers={"Location": f"https://api.test/blob{_SIGNED}"},
+    )
+    requests_mock.get(f"https://api.test/blob{_SIGNED}", text="not json")
+
+    with pytest.raises(ResponseShapeError) as raised:
+        api.get("dl/")
+
+    assert "GET https://api.test/dl/" in str(raised.value)
+    _assert_no_signature(raised.value)
+
+
+@pytest.mark.parametrize(
+    "body", ["NaN", "Infinity", "-Infinity", "1e999", "9" * 5000]
+)
+def test_unrepresentable_json_keeps_the_error_boundary(
+    requests_mock: Any, body: str
+) -> None:
+    """Invalid numeric responses use the public response/status errors.
+
+    Args:
+        body: Number that cannot be decoded as supported JSON.
+    """
+    requests_mock.get(
+        "https://example.com/v1/notes/1/",
+        text='{"id":1,"text":[' + body + "]}",
+    )
+    with pytest.raises(ResponseShapeError):
+        _ = Note(id=1).text
+
+    requests_mock.get(
+        "https://example.com/v1/notes/1/",
+        status_code=400,
+        text='{"error":' + body + "}",
+    )
+    with pytest.raises(APIError) as info:
+        Note.api.get("https://example.com/v1/notes/1/")
+    assert info.value.data is None
+
+
+def test_size_limit_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """The response that a redirect reached is named by the URL asked for."""
+    api = _download_api(requests_mock)
+    api.max_response_bytes = 4
+    requests_mock.get("https://files.test/o", content=b"0123456789")
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as raised:
+        api.get("dl/")
+
+    assert str(raised.value).startswith(
+        "The response to GET https://api.test/dl/ is larger than 4 bytes"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_size_limit_of_a_second_redirect_names_the_url_that_was_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A second redirect's body is named by the URL that was asked for."""
+    api = _download_api(requests_mock)
+    api.max_response_bytes = 4
+    requests_mock.get(
+        "https://files.test/o",
+        status_code=302,
+        headers={"Location": f"https://files.test/p{_SIGNED}"},
+        content=b"0123456789",
+    )
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as raised:
+        api.get("dl/")
+
+    assert str(raised.value).startswith(
+        "The response to GET https://api.test/dl/ is larger than 4 bytes"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_size_limit_of_a_redirected_response_names_the_url_asked_for(
+    redirecting_server: Callable[[Callable[[Any], None]], str],
+) -> None:
+    """The adapter names the URL that was asked for, not the target."""
+
+    def large(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "100")
+        handler.end_headers()
+        handler.wfile.write(b"x" * 100)
+
+    base = redirecting_server(large)
+    api = API(base)
+    api.max_response_bytes = 10
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as raised:
+        api.get("dl")
+
+    assert str(raised.value).startswith(
+        f"The response to GET {base}dl is larger than 10 bytes"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_size_limit_of_a_caller_url_shows_a_marker_for_its_query(
+    redirecting_server: Callable[[Callable[[Any], None]], str],
+) -> None:
+    """The adapter names the caller's URL, with ?... for a query."""
+
+    def large(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "100")
+        handler.end_headers()
+        handler.wfile.write(b"x" * 100)
+
+    base = redirecting_server(large)
+    api = API(base)
+    api.max_response_bytes = 10
+
+    with pytest.raises(LimitExceeded, match="max_response_bytes") as raised:
+        api.get("o?CALLERQ=1")
+
+    assert str(raised.value).startswith(
+        f"The response to GET {base}o?... is larger than 10 bytes"
+    )

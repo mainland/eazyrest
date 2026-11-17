@@ -48,6 +48,8 @@ api.timeout = 30
 ```
 
 urllib3 retries only idempotent methods by default, so a `POST` is not resent.
+With the adapters that `API` creates, retry delays and intermediate response
+bodies obey the same total-time and body-size budgets as the final response.
 `reset_session()` keeps the session's configuration but not its adapters, so
 pass the adapter arguments again when you call it.
 
@@ -560,6 +562,42 @@ An assignment checks its field's type before loading or changing the object. If
 the type cannot be resolved, earlier pending writes remain available to
 `save()`. Saving a change to another field does not require resolving an
 untouched field in the stored JSON or in the response.
+
+## Response size
+
+The default adapters bound the decoded bytes of all bodies held by a request.
+The bodies of redirects and authentication challenges count toward the same
+limit as the final response. Set `API.max_response_bytes` to a byte count or to
+`None` to disable the 16 MiB default. A declared `Content-Length` refuses a
+body before it is read only when the body has no content coding, because the
+limit counts decoded bytes. A successful streamed response leaves its body to
+the caller. A size violation closes the response and raises `LimitExceeded`.
+
+## JSON depth
+
+`API.max_json_depth` limits the nesting of arrays and objects in a response's
+JSON to 128 levels by default. eazyrest's conversions recurse through nested
+values, so a deeper body raises `LimitExceeded` instead of exhausting Python's
+recursion limit, for a failed response as for a successful one. A body nested
+too deeply for Python's decoder raises it too. Set the attribute to `None` to
+remove the limit, so that JSON as deep as Python's decoder accepts reaches the
+conversions, whose recursion it can exceed. Use `api.json(response)` in hooks
+to decode JSON with the client's depth limit and response-shape policy.
+
+## Request deadlines
+
+`API.total_timeout` defaults to 300 seconds. Each request caps its socket
+timeout by the time remaining and raises `LimitExceeded` if its deadline
+expires. Set it to `None` to disable the deadline. A successful response with
+`stream=True` leaves the body for the caller. The default adapter reads the
+body before response hooks run, including an authentication challenge.
+
+The deadline is checked between body reads. It does not interrupt a custom
+callback or time spent inside a retry delay.
+
+The JSON decoder refuses nonfinite constants and numbers that overflow to
+infinity. A model read raises `ResponseShapeError` and an HTTP error retains
+the response with `data=None`.
 
 ## Redirects
 

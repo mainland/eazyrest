@@ -216,6 +216,7 @@ def test_none_keeps_the_timeout_on_the_api_or_view(requests_mock: Any) -> None:
     api._scoped({"timeout": 2}).get("/items/", timeout=None)
     assert get.last_request.timeout == 2
     api.timeout = None
+    api.total_timeout = None
     api.get("/items/")
     assert get.last_request.timeout is None
 
