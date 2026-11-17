@@ -99,3 +99,5 @@ newer.
 - Model response hooks and bulk lookup hooks accept `**kwargs`. Defining a
   subclass that overrides a hook without accepting extra keywords raises
   `TypeError`.
+- An annotation that resolves to a value such as a function raises `TypeError`
+  when the model is decorated. The error names the field.

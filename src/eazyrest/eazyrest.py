@@ -941,11 +941,27 @@ def _literal_member(ty: Any, value: Any) -> Any:
     return _copy_json(value)
 
 
+def _check_declared_scalar(ty: Any) -> None:
+    """Refuse an annotation that cannot name a field type."""
+    origin = typing.get_origin(ty)
+    if origin is typing.Literal:
+        return
+    if origin is None and not isinstance(ty, type):
+        raise TypeError(
+            f"{ty!r} is not a type, so eazyrest cannot convert a field "
+            "that it annotates. Annotate a class, or Any to keep the JSON."
+        )
+
+
 def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
     """Check enum members and the hashability of set items."""
     field_type = _classify_type(ty)
     if field_type.container is None:
         scalar = field_type.value_type
+        try:
+            _check_declared_scalar(scalar)
+        except TypeError as error:
+            raise TypeError(f"{model.__name__}.{name}: {error}") from error
         if typing.get_origin(scalar) is typing.Literal:
             where = f"{model.__name__}.{name}"
             for option in typing.get_args(scalar):
@@ -1489,6 +1505,12 @@ class JSONProperty:
     def ty(self) -> Any:
         """Return the field type used by the read and write hooks."""
         resolved = self._resolve_type(include_extras=False)
+        if resolved is None or resolved is type(None):
+            raise TypeError(
+                f"{self.cls.__name__}.{self.field}: its annotation is None. "
+                "A field named like its type, as in date: date = None, "
+                "shadows that type. Rename the field or qualify its type."
+            )
         _check_field_type(resolved, self.cls, self.field)
         return resolved
 

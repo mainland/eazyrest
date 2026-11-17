@@ -396,3 +396,8 @@ named `datetime` or `uuid` can still use the modules of those names in their
 annotations. Resolving one field does not require resolving its neighbors. An
 `Annotated` field keeps its metadata and converts according to its underlying
 type.
+
+Model decoration checks the field annotations that can already be resolved. A
+function, a type variable, or a value such as `3` as the annotation of a field
+raises `TypeError` naming the model and field. If an annotation names a class
+that has yet to be defined, the field retries when it is first used.
