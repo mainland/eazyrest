@@ -753,11 +753,13 @@ class DataclassType:
         """
         cls = self.dataclass_type
 
+        names = {field.name for field in dataclasses.fields(cls)}
+
         return tuple(
             (
                 field.name,
                 _structure_member(
-                    _member_hint(cls, field.name), cls, field.name
+                    _member_hint(cls, field.name, names), cls, field.name
                 ),
                 field.default is dataclasses.MISSING
                 and field.default_factory is dataclasses.MISSING,
@@ -3143,19 +3145,25 @@ def _literal_member(
     return _copy_json(value)
 
 
-def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
+def _check_field_type(
+    ty: Any,
+    table: Mapping[Any, Conversion],
+    pending: list[type[Any]] | None = None,
+) -> None:
     """Check enum members, the hashability of set items, and the conversion.
 
     Args:
         ty: Type of a field.
         table: Conversion table of the model that owns the field.
+        pending: Receives each structure that has a member that cannot be
+            analyzed yet, which is left to the field's first use.
 
     Raises:
         TypeError: If an enum or a ``Literal`` has a value that cannot be read,
             if a set holds items that have no hash, or if eazyrest has no
             conversion for the type or an item of it.
     """
-    _check_analyzed(analyze_type(ty), table)
+    _check_analyzed(analyze_type(ty), table, pending=pending)
 
 
 def _check_analyzed(
@@ -3164,6 +3172,7 @@ def _check_analyzed(
     seen: frozenset[type[Any]] = frozenset(),
     *,
     late: bool = False,
+    pending: list[type[Any]] | None = None,
 ) -> None:
     """Check the members of an analyzed type, as ``_check_field_type()`` does.
 
@@ -3176,6 +3185,8 @@ def _check_analyzed(
         seen: The ``TypedDict`` classes being walked, to stop at a cycle.
         late: Whether the field is in use, so that a member that cannot be
             analyzed raises.
+        pending: Receives each structure that has a member that cannot be
+            analyzed yet, which is left to the field's first use.
 
     Raises:
         TypeError: As ``_check_field_type()``. If ``late``, also whatever
@@ -3185,36 +3196,49 @@ def _check_analyzed(
         return
     match analyzed:
         case OptionalType(inner_type) | NewTypeType(_, inner_type):
-            _check_analyzed(inner_type, table, seen, late=late)
+            _check_analyzed(
+                inner_type, table, seen, late=late, pending=pending
+            )
         case MappingType(value_type):
-            _check_analyzed(value_type, table, seen, late=late)
+            _check_analyzed(
+                value_type, table, seen, late=late, pending=pending
+            )
         case FixedTupleType(item_types):
             for item_type in item_types:
-                _check_analyzed(item_type, table, seen, late=late)
+                _check_analyzed(
+                    item_type, table, seen, late=late, pending=pending
+                )
         case RelatedType():
             return
-        case TypedDictType(cls) | NamedTupleType(cls):
+        case TypedDictType(cls) | NamedTupleType(cls) | DataclassType(cls):
             if isinstance(analyzed, NamedTupleType):
                 _check_named_tuple_annotated(cls)
             if cls in seen:
                 return
             try:
-                if isinstance(analyzed, TypedDictType):
-                    members = tuple(analyzed.keys.values())
-                else:
-                    members = tuple(item for _, item in analyzed.fields)
+                match analyzed:
+                    case TypedDictType():
+                        members = tuple(analyzed.keys.values())
+                    case NamedTupleType():
+                        members = tuple(item for _, item in analyzed.fields)
+                    case DataclassType():
+                        members = tuple(item for _, item, _ in analyzed.fields)
             except Exception:
                 if late:
                     raise
                 # Whatever analyzing a member raises, as for a name that is not
                 # defined yet, waits for the field's first use.
+                if pending is not None:
+                    pending.append(cls)
                 return
             for member in members:
-                _check_analyzed(member, table, seen | {cls}, late=late)
+                _check_analyzed(
+                    member, table, seen | {cls}, late=late, pending=pending
+                )
         case CollectionType(collection_type, item_type):
             if _READ_AS[collection_type] in (set, frozenset):
                 _refuse_unhashable_item(item_type, table)
-            _check_analyzed(item_type, table, seen, late=late)
+            _check_analyzed(item_type, table, seen, late=late, pending=pending)
         case BaseType(base_type):
             if (literal := _literal_of(base_type)) is not None:
                 # As for an enum, a conversion of its own decides what a member
@@ -3924,12 +3948,14 @@ class JSONProperty:
             raise TypeError(_in_field(model, self.field, error)) from error
         except Exception:  # noqa: BLE001
             return
+        pending: list[type[Any]] = []
         try:
             self._checked_type(resolved)
-            _check_field_type(resolved, _table_of(model))
+            _check_field_type(resolved, _table_of(model), pending)
         except TypeError as error:
             raise TypeError(_in_field(model, self.field, error)) from error
-        self._admitted.add(model)
+        if not pending:
+            self._admitted.add(model)
 
     def _admit(self, model: type[JSONObject]) -> None:
         """Check once that a model can have this field.

@@ -3028,6 +3028,28 @@ def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
         _ = measurement.ratio
 
 
+@dataclasses.dataclass
+class Shadowing:
+    """Dataclass whose field is named like the builtin that types it."""
+
+    int: int = 0
+
+
+def test_a_dataclass_field_named_like_its_type_resolves_to_the_type() -> None:
+    """A field's default does not hide the type that its annotation names."""
+
+    @json_object
+    class Holder(ModelBase):
+        class_url = "/holders/"
+
+        id: int
+        shadowing: Shadowing
+
+    holder = Holder(json={"id": 1, "shadowing": {"int": 3}})
+
+    assert holder.shadowing == Shadowing(3)
+
+
 def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
     """A ``TypeError`` raised by an annotation's evaluation is not a refusal.
 

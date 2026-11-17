@@ -528,22 +528,22 @@ adds fields raises `FieldConversionError`, because writing it would drop them.
 
 Some annotations raise because eazyrest cannot read them as their types. A
 mapping whose keys are not strings is one, because JSON object keys are
-strings. So is a model inside a `TypedDict`, a mapping, a fixed-length tuple,
-or a `NamedTuple`, because eazyrest does not convert related objects there yet,
-so annotate such a key or field with the model's primary key type, such as
-`int`. So are a `TypedDict` that is closed or has extra items (PEP 728) or a
-subclass of one, and a generic `TypedDict` with type arguments. Annotate its
-JSON form, such as `dict[str, Any]`. So is a tuple class whose fields have no
-annotations, as `collections.namedtuple()` makes one, unless a conversion
-converts it. Declare it with `typing.NamedTuple` instead. The field's own type
-raises `TypeError` when the class is decorated, except a `TypedDict` that is
-closed or has extra items. Such a field raises `FieldConversionError` when it
-first reads or writes a value of the `TypedDict`, also inside an optional or a
+strings. So is a model inside a `TypedDict`, a mapping, a fixed-length tuple, a
+`NamedTuple`, or a dataclass, because eazyrest does not convert related objects
+there yet, so annotate such a key or field with the model's primary key type,
+such as `int`. So are a `TypedDict` that is closed or has extra items (PEP 728)
+or a subclass of one, and a generic `TypedDict`, `NamedTuple`, or dataclass
+with type arguments. Annotate its JSON form, such as `dict[str, Any]`. So is a
+tuple class whose fields have no annotations, as `collections.namedtuple()`
+makes one, unless a conversion converts it. Declare it with `typing.NamedTuple`
+instead. The field's own type raises `TypeError` when the class is decorated,
+except a `TypedDict` that is closed or has extra items. Such a field raises
+`FieldConversionError` when it is first used, also inside an optional or a
 collection, since a conversion of the `TypedDict` may replace the check. A
-member of a `TypedDict` or `NamedTuple` that is a class that nothing converts
-raises `TypeError` when the class is decorated, and any other member that
-eazyrest cannot read raises `FieldConversionError` when the field first reads
-or writes a value of the `TypedDict` or `NamedTuple`.
+member of a `TypedDict`, `NamedTuple`, or dataclass that is a class that
+nothing converts raises `TypeError` when the class is decorated, and any other
+member that eazyrest cannot read raises `FieldConversionError` when the field
+is first used.
 
 A dataclass with an init-only field, of type `dataclasses.InitVar`, is refused
 the same way when a field's type names it, because the dataclass does not keep
@@ -559,6 +559,14 @@ a type. On Python 3.14 and later, a method with the name of a field's type, as
 a method `date` beside a field `created: date`, makes the annotation evaluate
 to the method, and the class is refused for the same reason. Annotate the type
 by a name that the class does not shadow, such as `datetime.date`.
+
+A class that nothing converts is refused too, wherever it appears in a field's
+type, at the field or inside an optional, a collection, a mapping, a union, or
+a `TypedDict`, `NamedTuple`, or dataclass. An entry of the model's
+`conversions` for the class admits it, as
+[Custom field conversion](#custom-field-conversion) describes, and a subclass's
+entries admit it for the subclass. Its message names the class and says to
+annotate `Any` or register a `Conversion`.
 
 A field has no default. A default in the class body, as in
 `name: str = "anonymous"`, raises `TypeError` naming the class and the field
