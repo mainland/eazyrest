@@ -27,10 +27,10 @@ from eazyrest import (
     API,
     APIError,
     JSONObject,
+    LimitExceeded,
     RedirectError,
     ResponseShapeError,
 )
-from eazyrest._errors import _response_json
 from eazyrest._urls import _read_url, _redirect_destination
 from eazyrest.api import _ScopedAPI
 
@@ -721,6 +721,45 @@ def test_api_redirect_guard_keeps_response_hooks(
     assert seen == [302]
 
 
+def test_redirect_guard_without_a_budget_checks_only_redirects(
+    requests_mock: Any,
+) -> None:
+    """The guard's hooks check origins even without a budget.
+
+    ``API`` passes each request's budget, which also limits the body of a
+    redirect, as ``api.get()`` shows. Hooks made without one, for a request
+    sent through the session directly, still refuse an unsafe redirect but
+    leave the body alone.
+    """
+    api = API("https://example.com/v1/")
+    api.max_response_bytes = 10
+    requests_mock.get(
+        "https://example.com/v1/a",
+        status_code=302,
+        headers={"Location": "/v1/b"},
+        text="x" * 100,
+    )
+    requests_mock.get("https://example.com/v1/b", json={"id": 1})
+    requests_mock.get(
+        "https://example.com/v1/elsewhere",
+        status_code=302,
+        headers={"Location": "https://evil.example.net/"},
+    )
+    evil = requests_mock.get("https://evil.example.net/", json={})
+
+    with pytest.raises(LimitExceeded):
+        api.get("a")
+
+    url = "https://example.com/v1/a"
+    resp = api.session.get(url, hooks=api._guard_redirects(url, None))
+    assert resp.json() == {"id": 1}
+
+    url = "https://example.com/v1/elsewhere"
+    with pytest.raises(RedirectError, match="redirect_origins"):
+        api.session.get(url, hooks=api._guard_redirects(url, None))
+    assert not evil.called
+
+
 # Origins of the generated redirect chains: the API's own, one that the API
 # allows with redirect_origins, and one that it does not.
 _CHAIN_LOCATIONS = {
@@ -1164,7 +1203,7 @@ def test_errors_name_the_original_request_after_response_substitution(
         return api.session.head(metadata, allow_redirects=False)
 
     with pytest.raises(error, match=r"GET https://example\.com/items"):
-        _response_json(api.get(items, hooks={"response": [substitute]}))
+        api.json(api.get(items, hooks={"response": [substitute]}))
 
     assert [
         (req.method, req.url) for req in requests_mock.request_history
@@ -1245,6 +1284,28 @@ def test_redirect_with_unreadable_port_is_refused(requests_mock: Any) -> None:
         api.get("/a")
 
     assert "99999" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("timeout", "expected"),
+    [(None, 5.0), (2.0, 2.0), (9.0, 5.0), ((1.0, None), (1.0, 5.0))],
+)
+def test_total_timeout_caps_request_timeout(
+    timeout: Any, expected: Any
+) -> None:
+    """Each part of a request's timeout ends by the request's deadline.
+
+    Args:
+        timeout: Timeout that the request would otherwise use.
+        expected: Timeout with the remaining time, about 5 seconds, as its
+            cap.
+    """
+    from eazyrest.api import _Budget
+
+    budget = _Budget(None, 5.0)
+
+    assert budget.timeout(timeout) == pytest.approx(expected, abs=0.5)
+    assert _Budget(None, None).timeout(timeout) == timeout
 
 
 def test_scoped_client_sends_its_options_with_every_request(

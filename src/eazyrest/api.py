@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import (
     Callable,
     Iterable,
@@ -17,12 +18,25 @@ import requests
 import requests.adapters
 import requests.cookies
 from requests.structures import CaseInsensitiveDict
+from urllib3.exceptions import (
+    DecodeError,
+    MaxRetryError,
+    ProtocolError,
+    ReadTimeoutError,
+    SSLError,
+)
+from urllib3.response import BaseHTTPResponse
+from urllib3.util import Retry, Timeout
 
 from ._errors import (
+    _DEFAULT_MAX_JSON_DEPTH,
+    LimitExceeded,
     RedirectError,
     _api_error,
     _is_failure,
     _is_unfollowed_redirect,
+    _request_budget,
+    _response_json,
     _response_name,
 )
 from ._urls import (
@@ -459,7 +473,7 @@ def _redirected_write(
     Args:
         resp: The 3xx response. It is closed, and its requests lose their
             response hooks, so that the error pickles.
-        name: The request's method and URL, as shown to the caller.
+        name: The request's method and URL, as for ``_Budget.request``.
         what: The kind of request, which the message says does not follow a
             redirect.
 
@@ -479,6 +493,12 @@ def _redirected_write(
     )
 
 
+# Bytes to read from a response body at a time. read1() returns as soon as
+# any bytes arrive, so a slow body cannot hold a read open past the deadline
+# for longer than one socket timeout.
+_READ_SIZE = 64 * 1024
+
+
 def _unquotable_redirect(
     resp: requests.Response, problem: str, name: str
 ) -> RedirectError:
@@ -492,7 +512,7 @@ def _unquotable_redirect(
         resp: Response that holds the ``Location``.
         problem: What is wrong with the location, completing "to a location
             that".
-        name: The request's method and URL, as shown to the caller.
+        name: The request's method and URL, as for ``_Budget.request``.
 
     Returns:
         The error to raise. ``resp`` is closed first.
@@ -518,7 +538,7 @@ def _unpreparable_redirect(
 
     Args:
         resp: Final response, a redirect that requests does not follow.
-        name: The request's method and URL, as shown to the caller.
+        name: The request's method and URL, as for ``_Budget.request``.
 
     Returns:
         The error to raise instead of the one that requests raised while it
@@ -529,10 +549,441 @@ def _unpreparable_redirect(
     return _unquotable_redirect(resp, "requests cannot prepare", name)
 
 
-class _RedirectState:
-    """Keep the final redirect while requests prepares its next request."""
+class _Budget:
+    """The limits of one request: its body bytes and its total time."""
 
-    unfollowed: requests.Response | None = None
+    def __init__(
+        self,
+        max_bytes: int | None,
+        total_timeout: float | None,
+        streamed: bool = False,
+        request: str | None = None,
+    ) -> None:
+        """Start the budget of a request.
+
+        Args:
+            max_bytes: Greatest decoded size of all the bodies that the request
+                keeps, those of its redirects, of the challenges that an
+                authentication handler answers, and of its final response, or
+                ``None`` for no limit.
+            total_timeout: Seconds that the request may take, including
+                redirects and reading bodies, or ``None`` for no limit.
+            streamed: Whether the caller reads the body of a successful final
+                response, so that the adapter leaves it unread.
+            request: Name of the request, as ``"GET http://host/path?..."``,
+                for the URL as the caller gave it, resolved against the base
+                URL, and shown as ``_shown()`` shows a caller's URL. An error
+                names the request by it, and never by a URL that a response
+                supplied. ``None`` if unknown.
+        """
+        self.max_bytes = max_bytes
+        self.request = request
+        self.held = 0
+        """Bytes of the bodies that the request holds so far."""
+        self.total_timeout = total_timeout
+        self.streamed = streamed
+        self.unfollowed: requests.Response | None = None
+        """Final response that is a redirect that requests does not follow."""
+        self.deadline = (
+            None if total_timeout is None else time.monotonic() + total_timeout
+        )
+
+    def remaining(self) -> float | None:
+        """Return the time that remains of the request.
+
+        This is the one place that computes it, as the deadline less the clock.
+        A caller applies its own floor, since a socket timeout of 0 does not
+        wait at all while a wait of 0 is no wait.
+
+        Returns:
+            The seconds until the deadline, which is not above 0 once it has
+            passed, or ``None`` if the request has no deadline.
+        """
+        if self.deadline is None:
+            return None
+        return self.deadline - time.monotonic()
+
+    def timeout(self, timeout: Any) -> Any:
+        """Return a request timeout that ends no later than the deadline.
+
+        Args:
+            timeout: Timeout that the request would otherwise use, as requests
+                accepts it, also a ``urllib3.Timeout``.
+
+        Returns:
+            ``timeout``, with each part reduced to the time remaining. A part
+            that waits without a limit becomes the time remaining, as does a
+            part of a ``urllib3.Timeout`` that is unset, when the socket's
+            default timeout has no limit.
+        """
+        remaining = self.remaining()
+        if remaining is None:
+            return timeout
+        remaining = max(remaining, 0.001)
+        if timeout is None:
+            return remaining
+        if isinstance(timeout, Timeout):
+
+            def cap(part: Any) -> float:
+                """Return a timeout part that ends by the deadline."""
+                part = Timeout.resolve_default_timeout(part)
+                return remaining if part is None else min(part, remaining)
+
+            # urllib3 keeps the parts in private attributes, and its properties
+            # raise or combine them with the total.
+            total = Timeout.resolve_default_timeout(timeout.total)
+            return Timeout(
+                total=None if total is None else min(total, remaining),
+                connect=cap(timeout._connect),
+                read=cap(timeout._read),
+            )
+        if isinstance(timeout, tuple):
+            return tuple(
+                remaining if part is None else min(part, remaining)
+                for part in timeout
+            )
+        return min(timeout, remaining)
+
+    def _name(self, resp: requests.Response) -> str:
+        """Return the method and URL that an error names for a response.
+
+        Args:
+            resp: Response being handled.
+
+        Returns:
+            The request's method and URL, as for ``request``, or, for a budget
+            without one, what ``_response_name()`` gives for ``resp``.
+        """
+        if self.request is not None:
+            return self.request
+        return _response_name(resp)
+
+    def check_time(self, resp: requests.Response | None = None) -> None:
+        """Raise if the request has run out of time.
+
+        Args:
+            resp: Response being handled, if any, which is closed first. An
+                error names the request of the response, or else the request
+                that the budget bounds.
+
+        Raises:
+            LimitExceeded: If the deadline has passed.
+        """
+        remaining = self.remaining()
+        if remaining is not None and remaining <= 0:
+            where = self.request or "The request"
+            if resp is not None:
+                resp.close()
+                where = self._name(resp)
+            raise LimitExceeded(
+                "total_timeout",
+                f"{where} took at least {self.total_timeout} seconds",
+            )
+
+    def read_body(self, resp: requests.Response, held: bool = True) -> None:
+        """Read a streamed response's body within the budget.
+
+        The body is read into the response, so ``resp.content`` and
+        ``resp.json()`` use it as if requests had read it. A request keeps the
+        body of each redirect in ``resp.history``, so the bodies of one request
+        count against one size limit. The length that a response declares
+        refuses its body before it is read only when the body has no content
+        coding, so that the length counts decoded bytes. It is not checked for
+        a response that has no body, a 1xx, 204, or 304 response or the
+        response to a ``HEAD`` request, which may declare the length of the
+        entity that it describes. A session hook can send a ``HEAD`` request
+        while a request of the API is in flight.
+
+        Args:
+            resp: Response sent with ``stream=True``, whose body is unread.
+            held: Whether the request keeps the body, so that it counts against
+                the size limit of the bodies the request holds. A response that
+                a retry discards does not.
+
+        Raises:
+            LimitExceeded: If the body, with the bodies read before it, is
+                larger than the limit, or reading it passes the deadline. The
+                response is closed first.
+        """
+        # requests marks a body that it has not read with False.
+        if getattr(resp, "_content", None) is not False:
+            return
+
+        allowed = (
+            None
+            if self.max_bytes is None
+            else self.max_bytes - (self.held if held else 0)
+        )
+        # A response without a body, by its status or its request, may still
+        # declare the length of the entity that it describes, as a 304 does.
+        # urllib3 reads no body for it, whatever it declares.
+        declared = (
+            ""
+            if resp.status_code < 200
+            or resp.status_code in (204, 304)
+            or resp.request.method == "HEAD"
+            else resp.headers.get("Content-Length", "")
+        )
+        # Content-Length counts the bytes as sent, which are the bytes that the
+        # limit counts only when the body has no content coding. Without its
+        # leading zeros, a length longer than the limit's has more digits than
+        # int() reads quickly, and str.isdigit() also accepts digits that int()
+        # refuses.
+        if (
+            allowed is not None
+            and resp.headers.get("Content-Encoding", "identity")
+            .strip()
+            .lower()
+            == "identity"
+            and declared.isascii()
+            and declared.isdigit()
+        ):
+            digits = declared.lstrip("0") or "0"
+            if len(digits) > len(str(allowed)) or int(digits) > allowed:
+                self._too_large(resp, held)
+
+        raw = resp.raw
+        read = getattr(raw, "read1", None) or raw.read
+        chunks = []
+        size = 0
+        try:
+            while True:
+                self.check_time(resp)
+                chunk = read(_READ_SIZE, decode_content=True)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if allowed is not None and size > allowed:
+                    self._too_large(resp, held)
+                chunks.append(chunk)
+        except (ProtocolError, DecodeError, ReadTimeoutError, SSLError) as err:
+            if isinstance(err, ReadTimeoutError):
+                # The socket timeout is at most the time that remains, so a
+                # read that timed out at the deadline ran out of total time.
+                self.check_time(resp)
+            resp.close()
+            error_type: type[requests.RequestException]
+            if isinstance(err, ProtocolError):
+                error_type = requests.exceptions.ChunkedEncodingError
+            elif isinstance(err, DecodeError):
+                error_type = requests.exceptions.ContentDecodingError
+            elif isinstance(err, ReadTimeoutError):
+                error_type = requests.ConnectionError
+            else:
+                error_type = requests.exceptions.SSLError
+            raise error_type(err, request=resp.request, response=resp) from err
+        self.check_time(resp)
+
+        if held:
+            self.held += size
+        resp._content = b"".join(chunks)
+        resp._content_consumed = True  # type: ignore[attr-defined]
+        release = getattr(raw, "release_conn", None)
+        if release is not None:
+            release()
+
+    def _too_large(self, resp: requests.Response, held: bool) -> None:
+        """Close a response whose body is too large, and raise.
+
+        Args:
+            resp: Response whose body exceeds the limit.
+            held: Whether the request keeps the body, so that the bodies read
+                before it count.
+
+        Raises:
+            LimitExceeded: Always.
+        """
+        resp.close()
+        where = self._name(resp)
+        if held and self.held:
+            raise LimitExceeded(
+                "max_response_bytes",
+                f"The response to {where}, with the {self.held} bytes of "
+                f"bodies that the request read before it, is larger than "
+                f"{self.max_bytes} bytes",
+            )
+        raise LimitExceeded(
+            "max_response_bytes",
+            f"The response to {where} is larger than {self.max_bytes} bytes",
+        )
+
+
+class _BudgetRetry(Retry):
+    """Apply the active request's budget to urllib3's internal retries."""
+
+    @classmethod
+    def wrap(cls, retry: Retry) -> Self:
+        """Copy a retry configuration without changing its policy.
+
+        Args:
+            retry: Configuration that the HTTP adapter accepted.
+
+        Returns:
+            The same settings, with budget checks around retry work.
+        """
+        return cls(
+            total=retry.total,
+            connect=retry.connect,
+            read=retry.read,
+            redirect=retry.redirect,
+            status=retry.status,
+            other=retry.other,
+            allowed_methods=retry.allowed_methods,
+            status_forcelist=retry.status_forcelist,
+            backoff_factor=retry.backoff_factor,
+            backoff_max=retry.backoff_max,
+            retry_after_max=retry.retry_after_max,
+            raise_on_redirect=retry.raise_on_redirect,
+            raise_on_status=retry.raise_on_status,
+            history=retry.history,
+            respect_retry_after_header=retry.respect_retry_after_header,
+            remove_headers_on_redirect=retry.remove_headers_on_redirect,
+            backoff_jitter=retry.backoff_jitter,
+        )
+
+    def increment(
+        self,
+        method: str | None = None,
+        url: str | None = None,
+        response: BaseHTTPResponse | None = None,
+        error: Exception | None = None,
+        _pool: Any = None,
+        _stacktrace: Any = None,
+    ) -> Self:
+        """Bound an intermediate response before urllib3 drains its body.
+
+        Args:
+            method: Request method.
+            url: Request URL.
+            response: Response that would cause a retry, if any.
+            error: Transport failure that would cause a retry, if any.
+            _pool: Connection pool, forwarded to urllib3.
+            _stacktrace: Transport failure's traceback, forwarded to urllib3.
+
+        Returns:
+            Retry configuration for the next attempt.
+
+        Raises:
+            LimitExceeded: If the response or request exceeds its budget.
+            MaxRetryError: If the retry policy has been exhausted.
+        """
+        budget = _request_budget.get()
+        wrapped = None
+        if budget is not None:
+            if response is not None:
+                wrapped = requests.Response()
+                wrapped.raw = response
+                wrapped.status_code = response.status
+                wrapped.headers.update(response.headers)
+                wrapped.url = ""
+                wrapped.request = requests.PreparedRequest()
+                wrapped.request.method = method
+            budget.check_time(wrapped)
+
+        try:
+            retry = super().increment(
+                method, url, response, error, _pool, _stacktrace
+            )
+        except MaxRetryError:
+            # With raise_on_status=False, urllib3 returns the unread response
+            # to Requests, and the adapter reads it under the same budget.
+            if (
+                budget is not None
+                and wrapped is not None
+                and self.raise_on_status
+            ):
+                budget.read_body(wrapped, held=False)
+            raise
+        if budget is not None and wrapped is not None:
+            budget.read_body(wrapped, held=False)
+        return retry
+
+    def sleep(self, response: BaseHTTPResponse | None = None) -> None:
+        """Wait between attempts without sleeping past the request deadline.
+
+        Args:
+            response: Response whose Retry-After header may set the delay.
+
+        Raises:
+            LimitExceeded: If the request deadline is reached.
+        """
+        budget = _request_budget.get()
+        if budget is None or budget.deadline is None:
+            super().sleep(response)
+            return
+        budget.check_time()
+        delay = (
+            self.get_retry_after(response)
+            if self.respect_retry_after_header and response is not None
+            else None
+        )
+        if not delay:
+            delay = self.get_backoff_time()
+        remaining = max(budget.remaining() or 0.0, 0.0)
+        if delay > 0:
+            time.sleep(min(delay, remaining))
+        budget.check_time()
+
+
+class _HTTPAdapter(requests.adapters.HTTPAdapter):
+    """Requests adapter whose standard retry policy obeys the API budget."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Configure connection pools and budget-aware retries.
+
+        Args:
+            kwargs: Arguments accepted by Requests' HTTPAdapter.
+        """
+        super().__init__(**kwargs)
+        self.max_retries = _BudgetRetry.wrap(self.max_retries)
+
+    def send(
+        self,
+        request: requests.PreparedRequest,
+        stream: bool = False,
+        timeout: Any = None,
+        verify: Any = True,
+        cert: Any = None,
+        proxies: Any = None,
+    ) -> requests.Response:
+        """Send a request, and bound the response before any hook sees it.
+
+        Requests runs its response hooks on the response that this returns, and
+        an authentication handler such as ``HTTPDigestAuth`` reads the body of
+        a 401 challenge there. Reading it here first, within the active budget,
+        keeps the size and time limits true for every handler. A body that the
+        caller asked to stream stays unread when the status reports neither a
+        failure nor a redirect. Requests reads the body of a redirect itself,
+        without a limit, even when it does not follow the redirect, so that it
+        can prepare ``Response.next``.
+
+        Args:
+            request: Prepared request to send.
+            stream: Whether to leave the body of a successful response unread,
+                as for Requests.
+            timeout: Timeout, as for Requests.
+            verify: Certificate verification, as for Requests.
+            cert: Client certificate, as for Requests.
+            proxies: Proxies for the request, as for Requests.
+
+        Returns:
+            The response.
+
+        Raises:
+            LimitExceeded: If the response body is larger than the limit, or
+                the request has run out of time.
+        """
+        budget = _request_budget.get()
+        resp = super().send(request, stream, timeout, verify, cert, proxies)
+        if budget is not None:
+            budget.check_time(resp)
+            if (
+                not budget.streamed
+                or _is_failure(resp.status_code)
+                or resp.is_redirect
+            ):
+                budget.read_body(resp)
+        return resp
 
 
 class API:
@@ -576,8 +1027,55 @@ class API:
     timeout: float | tuple[float, float] | None = 10.0
     """Default request timeout in seconds, as requests accepts it.
 
-    A pair gives the connect and read timeouts separately, and ``None`` waits
-    forever. A request's own ``timeout`` argument takes precedence.
+    This bounds the wait to connect and the wait for each read from the
+    socket, not the whole request. A server that keeps sending a byte now and
+    then never reaches it. ``total_timeout`` bounds the whole request. A pair
+    gives the connect and read timeouts separately, and ``None`` waits forever.
+    A request's own ``timeout`` argument takes precedence.
+    """
+
+    total_timeout: float | None = 300.0
+    """Seconds that a request may take in all, or ``None`` for no limit.
+
+    The time includes redirects, retries, retry delays, and reading response
+    bodies with the adapters this client creates. It is checked between the
+    reads of a body and between attempts, so a body that arrives slowly
+    overruns it by at most one ``timeout``, but response headers, or the
+    framing of a chunked or compressed body, that a server sends byte by byte
+    can overrun it without bound. A request that overruns it raises
+    ``LimitExceeded``. Each request of an operation that sends several, such as
+    reading the pages of a collection, has its own. The adapter reads a
+    response's body before any response hook runs, so the limit also holds for
+    the body of a challenge that an authentication handler such as
+    ``requests.auth.HTTPDigestAuth`` reads. Custom adapters and application
+    hooks control their own work.
+    """
+
+    max_response_bytes: int | None = 16 * 1024 * 1024
+    """Greatest size of the response bodies of one request, or ``None``.
+
+    The limit covers all the bodies that one request reads, decompressed, those
+    of the redirects that requests follows, of the 401 challenges that an
+    authentication handler answers, and the final one, which requests keeps in
+    ``resp.history``, so one request never holds more than the limit in total.
+    A challenge and a final body that together exceed it raise
+    ``LimitExceeded``, though each is within it alone. A larger body raises
+    ``LimitExceeded`` as soon as it is seen to be too large, before it is
+    decoded. The adapter reads each body before any response hook runs, so an
+    authentication handler such as ``requests.auth.HTTPDigestAuth`` cannot read
+    a challenge's body past the limit. A request sent with ``stream=True``,
+    which reads its own body, is limited only in the bodies of redirects,
+    followed or not, of a challenge, and of a failed response, which eazyrest
+    reads.
+    """
+
+    max_json_depth: int | None = _DEFAULT_MAX_JSON_DEPTH
+    """Greatest nesting depth of arrays and objects in a response's JSON.
+
+    eazyrest's conversions recurse through nested values, so a deeper value
+    raises ``LimitExceeded`` instead of exhausting Python's recursion limit.
+    ``None`` removes the limit, so JSON as deep as Python's decoder accepts
+    reaches the conversions, whose recursion it can exceed.
     """
 
     trailing_slash: bool = True
@@ -734,11 +1232,16 @@ class API:
             reading = _read_url(self.base_url)
             if reading is None:
                 raise _unreadable_error(self.base_url)
-            if kwargs and reading.scheme in {"http", "https"}:
-                scheme = reading.scheme + "://"
-                adapter = requests.adapters.HTTPAdapter(**kwargs)
-                session.adapters[scheme].close()
-                session.mount(scheme, adapter)
+            scheme = reading.scheme + "://"
+            for prefix in ("http://", "https://"):
+                previous = session.adapters[prefix]
+                session.mount(
+                    prefix,
+                    _HTTPAdapter(**kwargs)
+                    if prefix == scheme
+                    else _HTTPAdapter(),
+                )
+                previous.close()
         except BaseException:
             session.close()
             raise
@@ -807,10 +1310,34 @@ class API:
         Raises:
             NotFound: If the response status is 404.
             APIError: If the response status indicates another failure.
+            LimitExceeded: If the error body exceeds ``max_json_depth``.
         """
         if not _is_failure(resp.status_code):
             return
-        raise _api_error(resp)
+        raise _api_error(resp, self.max_json_depth)
+
+    def json(self, resp: requests.Response) -> Any:
+        """Decode response JSON with this client's depth and number policy.
+
+        Use this in collection, bulk-lookup, and error hooks that decode a
+        response themselves. Request methods already enforce body limits.
+
+        Args:
+            resp: Response whose body has been read by this client.
+
+        Returns:
+            Decoded JSON value.
+
+        Raises:
+            ResponseShapeError: If the body is not valid JSON with finite,
+                representable numbers, or does not decode as UTF-8, or as
+                UTF-16 or UTF-32 when the response declares that charset. Any
+                other declared charset is ignored and the body is decoded as
+                UTF-8. A ``Content-Type`` longer than 4 KiB makes the body one
+                that holds no JSON.
+            LimitExceeded: If JSON nesting exceeds ``max_json_depth``.
+        """
+        return _response_json(resp, self.max_json_depth)
 
     def resolve_url(self, uri: str) -> str:
         """Resolve a text or UTF-8 byte URI against the API base path.
@@ -909,6 +1436,10 @@ class API:
         headers = kwargs.get("headers")
         if headers and isinstance(self.session.headers, Mapping):
             _remove_session_header_aliases(headers, self.session.headers)
+        # A request that streams reads its own body, but not the bodies of
+        # redirects, which requests reads, or of a failure, which the error
+        # reads, so those are bounded too.
+        streamed = bool(kwargs.get("stream"))
         url = self.resolve_url(uri)
         # Prepare the URL as requests will, before anything is sent, so that an
         # error that requests raises for it, which can quote it, is not the
@@ -917,6 +1448,12 @@ class API:
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
+        budget = _Budget(
+            self.max_response_bytes, self.total_timeout, streamed, name
+        )
+        kwargs["stream"] = True
+        kwargs["timeout"] = budget.timeout(kwargs.get("timeout"))
+
         write = method.upper() not in _FOLLOWING_METHODS
         # requests resends a body only for a 307 or 308, and drops it for a
         # 301, 302, or 303 even from a GET, so a request that carries one
@@ -926,47 +1463,56 @@ class API:
         if no_follow:
             # Such a request follows no redirect, whatever the caller passed.
             kwargs["allow_redirects"] = False
-        state = _RedirectState()
         kwargs["hooks"] = self._guard_redirects(
             url,
             kwargs.get("hooks"),
             bool(kwargs.get("allow_redirects", True)),
             name,
-            state,
+            budget,
         )
+        token = _request_budget.set(budget)
         rejected: requests.Response | None = None
         try:
-            resp = send(url, *args, **kwargs)
-        except (requests.RequestException, ValueError) as err:
-            # Session.send() stores the response's cookies, and those of
-            # the responses that a hook put in its history, before it
-            # prepares Response.next. So the error of that preparation
-            # loses no cookie.
-            if isinstance(err, ValueError) and state.unfollowed is not None:
-                rejected = state.unfollowed
-            else:
-                if isinstance(err, requests.RequestException):
-                    _drop_response_hooks(err.response, err.request)
-                raise
-        # The preparation error can quote the raw header. Raise outside its
-        # handler so the header is absent from the exception chain.
-        if rejected is not None:
-            if no_follow:
-                raise _redirected_write(rejected, name, what) from None
-            raise _unpreparable_redirect(rejected, name) from None
-        _drop_response_hooks(resp)
-        _record_asked_request(resp, name)
-        if no_follow and _is_unfollowed_redirect(resp.status_code):
-            raise _redirected_write(resp, name, what)
-        return self._check_response(resp)
+            try:
+                resp = send(url, *args, **kwargs)
+            except (requests.RequestException, ValueError) as err:
+                # Session.send() stores the response's cookies, and those of
+                # the responses that a hook put in its history, before it
+                # prepares Response.next. So the error of that preparation
+                # loses no cookie.
+                if (
+                    isinstance(err, ValueError)
+                    and (unfollowed := budget.unfollowed) is not None
+                ):
+                    rejected = unfollowed
+                else:
+                    if isinstance(err, requests.RequestException):
+                        _drop_response_hooks(err.response, err.request)
+                    raise
+            if rejected is not None:
+                # The error that rejected the header can quote it, so none is
+                # attached.
+                if no_follow:
+                    raise _redirected_write(rejected, name, what) from None
+                raise _unpreparable_redirect(rejected, name) from None
+            _drop_response_hooks(resp)
+            _record_asked_request(resp, name)
+            if no_follow and _is_unfollowed_redirect(resp.status_code):
+                raise _redirected_write(resp, name, what)
+            budget.check_time(resp)
+            if not streamed or _is_failure(resp.status_code):
+                budget.read_body(resp)
+            return self._check_response(resp)
+        finally:
+            _request_budget.reset(token)
 
     def _guard_redirects(
         self,
         url: str,
         hooks: dict[str, Any] | None,
-        follow: bool,
-        name: str,
-        state: _RedirectState,
+        follow: bool = True,
+        name: str | None = None,
+        state: _Budget | None = None,
     ) -> dict[str, Any]:
         """Add a final hook that checks each redirect before following it.
 
@@ -975,8 +1521,7 @@ class API:
             hooks: Hooks passed with the request, if any.
             follow: Whether the request follows redirects.
             name: Method and displayed URL of the initiating request.
-            state: Holds an unfollowed redirect while requests prepares its
-                next request.
+            state: Deadline, initiating request name, and unfollowed redirect.
 
         Returns:
             ``hooks``, or the session's hooks if ``hooks`` has no response
@@ -988,9 +1533,15 @@ class API:
         def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
             """Refuse a redirect that is not safe to follow."""
             if not follow:
-                if resp.is_redirect:
+                if resp.is_redirect and state is not None:
                     state.unfollowed = resp
                 return
+            request_name = name
+            if request_name is None:
+                asked = _shown(
+                    _read_url(url, self.session), Source.CALLER, quoted=False
+                )
+                request_name = f"{resp.request.method} {asked}"
             try:
                 target = self.session.get_redirect_target(resp)
                 if not target:
@@ -1004,18 +1555,21 @@ class API:
                 elif all(
                     _origin_matches(item.origin, allowed) for item in prepared
                 ):
+                    if state is not None:
+                        state.check_time(resp)
+                        state.read_body(resp)
                     return
                 else:
                     resp.close()
                     raise RedirectError(
-                        f"{name} was redirected with status "
+                        f"{request_name} was redirected with status "
                         f"{resp.status_code} to another origin, so it was not "
                         "followed. The response of this error holds the "
                         "Location header. Add its origin to "
                         "API.redirect_origins to follow it.",
                         response=resp,
                     )
-            raise _unquotable_redirect(resp, problem, name) from None
+            raise _unquotable_redirect(resp, problem, request_name) from None
 
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,
@@ -1046,6 +1600,8 @@ class API:
                 allowed, or the final response is a redirect that is not
                 followed and requests raises ``ValueError`` or ``UnicodeError``
                 while it prepares the next request for it.
+            LimitExceeded: If the request exceeds ``total_timeout``, or the
+                response exceeds ``max_response_bytes``.
             requests.RequestException: If the request fails to send, as
                 ``requests.ConnectionError`` does.
             TypeError: If ``uri`` is neither ``str`` nor ``bytes``, ``headers``
@@ -1072,6 +1628,7 @@ class API:
             APIError: As for ``get()``.
             RedirectError: If the response is a redirect, since the request
                 follows none, and as for ``get()``.
+            LimitExceeded: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.
@@ -1095,6 +1652,7 @@ class API:
             APIError: As for ``get()``.
             RedirectError: If the response is a redirect, since the request
                 follows none, and as for ``get()``.
+            LimitExceeded: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.
@@ -1116,6 +1674,7 @@ class API:
             APIError: As for ``get()``.
             RedirectError: If the response is a redirect, since the request
                 follows none, and as for ``get()``.
+            LimitExceeded: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.
@@ -1139,6 +1698,7 @@ class API:
             APIError: As for ``get()``.
             RedirectError: If the response is a redirect, since the request
                 follows none, and as for ``get()``.
+            LimitExceeded: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
             ValueError: As for ``get()``.

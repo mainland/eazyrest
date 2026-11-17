@@ -305,6 +305,7 @@ def test_a_request_without_a_view_refuses_a_value_that_cannot_merge(
 SBASE = "https://absent-option.example/v1/"
 SERVER = API(SBASE)
 SERVER.timeout = 1.25
+SERVER.total_timeout = None
 SERVER.session.headers["X-Session"] = "s"
 RAN: list[str] = []
 
@@ -632,6 +633,7 @@ def test_request_options_are_independent_of_the_method_at_import(
         url = "https://request-option.example/items/"
         api = API(url)
         api.timeout = 3.5
+        api.total_timeout = None
         with Mocker() as mock:
             mock.get(url, json=[])
             mock.post(url, status_code=201)

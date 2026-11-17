@@ -901,11 +901,17 @@ Either `verify=` setting takes precedence over the `REQUESTS_CA_BUNDLE` and
 `CURL_CA_BUNDLE` environment variables. With the default, `verify=True`,
 requests uses the bundle that those variables name, if any.
 
-Requests time out after 10 seconds by default. Set the `timeout` attribute to
-change the default, or pass `timeout=` to a single request. Passing `None` to a
-request uses the client's timeout. Set `api.timeout = None` to wait
-indefinitely. Extra keyword arguments to `API()` configure a
-`requests.adapters.HTTPAdapter` for the base URL's scheme, such as
+By default, a request fails if connecting, or any single read from the socket,
+waits more than 10 seconds. That bounds each wait, not the whole request, so a
+server that sends a byte every few seconds could keep a request open
+indefinitely. Set the `timeout` attribute to change the default, or pass
+`timeout=` to a single request, as requests takes it: a number, a pair of
+connect and read timeouts, or a `urllib3.Timeout`. `timeout=None` means the
+request's own setting is absent, so the `timeout` attribute applies. To wait
+without a limit on each read, pass a `urllib3.Timeout` with no limits. While
+`total_timeout` is set, each of these is cut to the time that remains, and a
+part that has no limit waits for that time. Extra keyword arguments to `API()`
+configure a `requests.adapters.HTTPAdapter` for the base URL's scheme, such as
 `max_retries=` for retries:
 
 ```python
@@ -917,19 +923,12 @@ api.timeout = 30
 
 By default, urllib3 retries a failure to connect for every method. It resends a
 request that may have reached the server only if its method is idempotent, so
-it does not resend a `POST` then. `reset_session()` keeps the session's
+it does not resend a `POST` then. With the adapters that `API` creates, retry
+delays and intermediate response bodies obey the same total-time and body-size
+budgets as the final response. `reset_session()` keeps the session's
 configuration but not its adapters, so pass the adapter arguments again when
 you call it. If the base URL or adapter arguments prevent the reset, the
 existing session keeps its mounted adapters.
-
-Use the client as a context manager to ensure the session is closed:
-
-```python
-from eazyrest import API
-
-with API("https://api.example.com/v1/") as api:
-    response = api.get("/users/1")
-```
 
 Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
@@ -965,6 +964,15 @@ method argument. A name in the mapping goes to the server even when it is
 for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
 can accompany either mapping. Giving one name both ways raises `TypeError`.
 
+Use the client as a context manager to ensure the session is closed:
+
+```python
+from eazyrest import API
+
+with API("https://api.example.com/v1/") as api:
+    response = api.get("/users/1")
+```
+
 Supported methods:
 
 - `get()`
@@ -992,6 +1000,37 @@ sends requests with different credentials, for example one `API` per user:
 todos = Todo.filter(api=user_api, completed=False)
 ```
 
+## Response size
+
+The default adapters bound the decoded bytes of all bodies held by a request.
+The bodies of redirects and authentication challenges count toward the same
+limit as the final response. Set `API.max_response_bytes` to a byte count or to
+`None` to disable the 16 MiB default. A successful streamed response leaves its
+body to the caller. A size violation closes the response and raises
+`LimitExceeded`.
+
+## JSON depth
+
+`API.max_json_depth` limits the nesting of arrays and objects in a response's
+JSON to 128 levels by default. eazyrest's conversions recurse through nested
+values, so a deeper body raises `LimitExceeded` instead of exhausting Python's
+recursion limit, for a failed response as for a successful one. A body nested
+too deeply for Python's decoder raises it too. Set the attribute to `None` to
+remove the limit, so that JSON as deep as Python's decoder accepts reaches the
+conversions, whose recursion it can exceed. Use `api.json(response)` in hooks
+to decode JSON with the client's depth limit and response-shape policy.
+
+## Request deadlines
+
+`API.total_timeout` defaults to 300 seconds. Each request caps its socket
+timeout by the time remaining and raises `LimitExceeded` if its deadline
+expires. Set it to `None` to disable the deadline. A successful response with
+`stream=True` leaves the body for the caller. The default adapter reads the
+body before response hooks run, including an authentication challenge.
+
+The deadline is checked between body reads. It does not interrupt a custom
+callback.
+
 ## Redirects
 
 A raw GET with `allow_redirects=False` can return a redirect. A model query
@@ -1005,12 +1044,6 @@ omits the Location. The response retains the header. A response hook that
 raises its own error passes that error to the caller.
 
 ## HTTP errors
-
-The client decodes JSON as UTF-8 unless the response declares UTF-16 or UTF-32,
-with an optional BE or LE suffix. Charset names are case-insensitive. Invalid
-text or a Content-Type longer than 4 KiB raises `ResponseShapeError` on a model
-read or write. If the HTTP status indicates failure, the same decoding refusal
-leaves `APIError.data` as `None`.
 
 For exception types of your own, override `API.raise_for_response()`, and raise
 subclasses of `APIError`, and of `NotFound` for a 404, so that
@@ -1077,6 +1110,17 @@ too:
   object. `NotFound` is also a `DoesNotExist`.
 - `PrefetchNotSupported`, for a prefetch of a model without
   `bulk_get_by_pks()`.
+- `ResponseShapeError`, a `TypeError` and a `ValueError`, for a response that
+  is not JSON, holds non-finite or unrepresentable numbers, or does not have
+  the expected shape. A body is decoded as UTF-8, or as UTF-16 or UTF-32 when
+  the response declares `UTF-16`, `UTF-16BE`, `UTF-16LE`, `UTF-32`, `UTF-32BE`,
+  or `UTF-32LE`, in any case. A body that declares any other charset, or none,
+  is decoded as UTF-8, so Latin-1 text served as `application/json`, with or
+  without `charset=ISO-8859-1`, does not decode and is not JSON. A
+  `Content-Type` longer than 4 KiB makes the body one that holds no JSON. Its
+  message does not quote the body. Its `response` is the response that is
+  refused, and it may be `None`, as for an error that is raised from decoded
+  JSON in a hook such as `object_json()`, so test it before use.
 
 ## Threads
 

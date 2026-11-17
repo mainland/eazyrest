@@ -16,6 +16,7 @@ from eazyrest import (
     JSONObject,
     json_object,
 )
+from eazyrest.api import _Budget
 
 BASE = "https://edges.example.com/v1/"
 
@@ -175,6 +176,16 @@ def test_an_assigned_value_changed_later_is_sent_again(
     ]
 
 
+def test_a_body_of_exactly_the_limit_is_read(requests_mock: Any) -> None:
+    """A body of exactly ``max_response_bytes`` bytes is not too large."""
+    body = b'{"id": 1}'
+    requests_mock.get(BASE + "x", content=body)
+    api = API(BASE)
+    api.max_response_bytes = len(body)
+
+    assert api.get("x").json() == {"id": 1}
+
+
 @json_object
 class Shop(EdgeBase):
     """Model with a time field."""
@@ -198,6 +209,13 @@ def test_a_time_offset_has_fewer_than_sixty_minutes(text: str) -> None:
 
     with pytest.raises(FieldConversionError, match="offset out of range"):
         _ = shop.opens
+
+
+def test_each_part_of_a_timeout_pair_is_capped() -> None:
+    """A ``(connect, read)`` pair is reduced to the remaining budget."""
+    assert _Budget(None, 5.0).timeout((9.0, 9.0)) == pytest.approx(
+        (5.0, 5.0), abs=0.5
+    )
 
 
 SESSION_SETTINGS: dict[str, Any] = {
