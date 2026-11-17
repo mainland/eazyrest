@@ -193,6 +193,10 @@ the hook. `cls.api` continues to return the registered API.
   names a type that is imported only under `TYPE_CHECKING` raises
   `FieldConversionError` when the field is first used, where `v1.0.0a5` passed
   its JSON through. Import the type at run time.
+- A field typed by a dataclass with an init-only field, of type
+  `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
+  the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every
+  read, blaming keys that the dataclass does not declare. Make it a field.
 - `tuple[T]` is a tuple of exactly one item, so a longer array raises
   `FieldConversionError`, where 0.9.0 read an array of any length as a tuple.
   Annotate a tuple of any length as `tuple[T, ...]`. A bare `tuple` field reads

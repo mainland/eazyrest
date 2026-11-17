@@ -545,6 +545,10 @@ raises `TypeError` when the class is decorated, and any other member that
 eazyrest cannot read raises `FieldConversionError` when the field first reads
 or writes a value of the `TypedDict` or `NamedTuple`.
 
+A dataclass with an init-only field, of type `dataclasses.InitVar`, is refused
+the same way when a field's type names it, because the dataclass does not keep
+the value that the key would give. Make it a field.
+
 A field's own annotation that is not a type also raises `TypeError` when the
 class is decorated, since its JSON would pass through unconverted. That covers
 a function, a module, a value, a bare `LiteralString`, `Never`, `Self`, or
