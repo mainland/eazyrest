@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import collections
 import collections.abc
+import dataclasses
 import datetime
 import sys
 import typing
+import uuid
 from collections.abc import KeysView
-from typing import Any, NewType, TypedDict
+from typing import Any, NamedTuple, NewType, TypedDict
 
 import pytest
+import requests_mock
 
 from eazyrest import API, FieldConversionError, JSONObject, json_object
 from eazyrest._models import FixedTupleType, analyze_type
@@ -23,6 +26,241 @@ class StructureBase(JSONObject):
 
 
 StructureBase.register_api(API(BASE))
+
+
+class Point(NamedTuple):
+    """Named tuple, whose JSON form is an array."""
+
+    x: int
+    when: datetime.date
+
+
+@dataclasses.dataclass
+class Window:
+    """Dataclass, whose JSON form is an object."""
+
+    start: datetime.datetime
+    tags: list[str] = dataclasses.field(default_factory=list)
+    note: str | None = None
+
+
+@dataclasses.dataclass
+class LongWindow(Window):
+    """Subclass of ``Window`` with a field that ``Window`` lacks."""
+
+    end: datetime.datetime | None = None
+
+
+class PlainWindow(Window):
+    """Subclass of ``Window`` that adds no fields."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Pair:
+    """Frozen dataclass, which a set can hold."""
+
+    left: int
+    right: uuid.UUID
+
+
+@json_object
+class Shape(StructureBase):
+    """Model with tuple, NamedTuple, dataclass, and union fields."""
+
+    class_url = "/shapes/"
+
+    id: int
+    span: tuple[int, datetime.date]
+    one: tuple[uuid.UUID]
+    empty: tuple[()]
+    # A bare tuple, which the test covers, is an incomplete type to mypy.
+    loose: tuple  # type: ignore[type-arg]
+    point: Point
+    window: Window
+    pairs: frozenset[Pair]
+    number: int | str
+    maybe: int | str | None
+
+
+DAY = datetime.date(2026, 11, 7)
+TOKEN = uuid.UUID("6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40")
+START = datetime.datetime(2026, 11, 7, 9, tzinfo=datetime.UTC)
+
+SHAPE_JSON: dict[str, Any] = {
+    "id": 1,
+    "span": [3, "2026-11-07"],
+    "one": [str(TOKEN)],
+    "empty": [],
+    "loose": [1, "a", [2]],
+    "point": [4, "2026-11-07"],
+    "window": {"start": "2026-11-07T09:00:00+00:00", "tags": ["a"]},
+    "pairs": [{"left": 1, "right": str(TOKEN)}],
+    "number": "five",
+    "maybe": None,
+}
+
+
+def shape(**changes: Any) -> Shape:
+    """Return a shape read from ``SHAPE_JSON``, with some values replaced.
+
+    Args:
+        **changes: JSON values to replace.
+
+    Returns:
+        The shape.
+    """
+    return Shape(json={**SHAPE_JSON, **changes})
+
+
+def test_structures_read_by_position_and_field() -> None:
+    """Tuples and NamedTuples read by position, dataclasses by field."""
+    item = shape()
+
+    assert item.span == (3, DAY)
+    assert item.one == (TOKEN,)
+    assert item.empty == ()
+    assert item.loose == (1, "a", [2])
+    assert item.point == Point(4, DAY)
+    assert isinstance(item.point, Point)
+    assert item.window == Window(START, ["a"])
+    assert item.pairs == frozenset({Pair(1, TOKEN)})
+    assert item.number == "five"
+    assert item.maybe is None
+
+
+def test_structures_write_their_json_forms() -> None:
+    """Tuples and NamedTuples write arrays, and dataclasses objects."""
+    item = shape()
+
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(BASE + "shapes/1/", status_code=204)
+        item.span = (5, DAY)
+        item.point = Point(6, DAY)
+        item.window = Window(START, note="n")
+        item.number = 7
+        item.save()
+
+    assert patch.last_request.json() == {
+        "span": [5, "2026-11-07"],
+        "point": [6, "2026-11-07"],
+        "window": {
+            "start": "2026-11-07T09:00:00+00:00",
+            "tags": [],
+            "note": "n",
+        },
+        "number": 7,
+    }
+
+
+def test_changes_to_a_dataclass_in_place_are_saved() -> None:
+    """A change made in place to a dataclass value is detected and sent."""
+    item = shape()
+
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(BASE + "shapes/1/", status_code=204)
+        item.window.tags.append("b")
+        item.save()
+
+    assert patch.last_request.json() == {
+        "window": {
+            "start": "2026-11-07T09:00:00+00:00",
+            "tags": ["a", "b"],
+            "note": None,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("span", [3], r"must have 2 items, got 1"),
+        ("span", "3", r"must be JSON arrays"),
+        ("point", [1, "2026-11-07", 3], r"must have 2 items, got 3"),
+        ("span", [3, "x"], r"^Shape\.span: \[1\]: "),
+        ("point", [1, "x"], r"^Shape\.point: \['when'\]: "),
+        ("window", {"start": "x"}, r"^Shape\.window: \['start'\]: "),
+        ("window", {"tags": []}, r"missing 1 required"),
+        ("window", {"start": START.isoformat(), "x": 1}, "does not declare"),
+        ("window", [1], r"must be JSON objects"),
+    ],
+)
+def test_structures_refuse_values_of_other_shapes(
+    field: str, value: Any, message: str
+) -> None:
+    """A value of the wrong length, shape, or keys raises when read.
+
+    A dataclass cannot keep keys that it does not declare, and writing it
+    back would delete them on the server, so it refuses them.
+
+    Args:
+        field: Name of the field read.
+        value: Its JSON value.
+        message: Pattern that the error should match.
+    """
+    with pytest.raises(FieldConversionError, match=message):
+        getattr(shape(**{field: value}), field)
+
+
+def test_structure_writes_refuse_values_of_other_types() -> None:
+    """A value of the wrong length or type raises when assigned."""
+    item = shape()
+
+    with pytest.raises(FieldConversionError, match="must have 2 items"):
+        item.span = (1,)  # type: ignore[assignment]
+    with pytest.raises(FieldConversionError, match="must be Window instances"):
+        item.window = {"start": START}  # type: ignore[assignment]
+
+    # A subclass's own fields would be dropped, so it is refused, but one
+    # that adds no fields writes as the declared class.
+    with pytest.raises(FieldConversionError, match="LongWindow has fields"):
+        item.window = LongWindow(START, end=START)
+    item.window = PlainWindow(START)
+    assert item.json["window"] == {
+        "start": START.isoformat(),
+        "tags": [],
+        "note": None,
+    }
+
+
+@dataclasses.dataclass
+class _Scaled:
+    """Dataclass with an init-only field, with a default."""
+
+    x: int
+    scale: dataclasses.InitVar[int] = 1
+
+
+@dataclasses.dataclass
+class _Required(_Scaled):
+    """Dataclass that inherits an init-only field."""
+
+    y: int = 0
+
+
+@pytest.mark.parametrize("cls", [_Scaled, _Required])
+def test_dataclass_with_an_init_only_field_is_refused_when_decorated(
+    cls: type[Any],
+) -> None:
+    """A dataclass's init-only field is not kept, so the field is refused.
+
+    The message names the init-only field rather than keys that the dataclass
+    does not declare, and a field typed by a class that inherits one is refused
+    too.
+
+    Args:
+        cls: Dataclass with an init-only field.
+    """
+    namespace = {
+        "__annotations__": {"id": int, "value": cls},
+        "class_url": "/scaled/",
+        "__module__": __name__,
+    }
+
+    with pytest.raises(TypeError, match=r"^Holder\.value: ") as refused:
+        json_object(type("Holder", (StructureBase,), namespace))
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert "init-only field scale" in str(refused.value)
 
 
 def test_a_field_that_cannot_convert_is_refused_naming_the_field() -> None:

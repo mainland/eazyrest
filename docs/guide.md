@@ -857,25 +857,36 @@ which the server chose, as `[key]`.
 
 Some annotations raise because eazyrest cannot read them as their types. A
 mapping whose keys are not strings is one, because JSON object keys are
-strings. So is a model inside a `TypedDict`, a mapping, a fixed-length tuple,
-or a `NamedTuple`, because eazyrest does not convert related objects there yet,
-so annotate such a key or field with the model's primary key type, such as
-`int`. So are a `TypedDict` that is closed or has extra items (PEP 728) or a
-subclass of one, and a generic `TypedDict` with type arguments. Annotate its
-JSON form, such as `dict[str, Any]`. So is a tuple class whose fields have no
-annotations, as `collections.namedtuple()` makes one, unless a conversion
-converts it. Declare it with `typing.NamedTuple` instead. The field's own type
-raises `TypeError` when the class is decorated, except a `TypedDict` that is
-closed or has extra items. Such a field raises `FieldConversionError` when it
-is first used, also inside an optional or a collection, since a conversion of
-the `TypedDict` may replace the check. A member of a `TypedDict` or
-`NamedTuple` that is a class that nothing converts raises `TypeError` when the
-class is decorated, and any other member that eazyrest cannot read raises
-`FieldConversionError` when the field is first used.
+strings. So is a model inside a `TypedDict`, a mapping, a fixed-length tuple, a
+`NamedTuple`, or a dataclass, because eazyrest does not convert related objects
+there yet, so annotate such a key or field with the model's primary key type,
+such as `int`. So are a `TypedDict` that is closed or has extra items (PEP 728)
+or a subclass of one, and a generic `TypedDict`, `NamedTuple`, or dataclass
+with type arguments. Annotate its JSON form, such as `dict[str, Any]`. So is a
+tuple class whose fields have no annotations, as `collections.namedtuple()`
+makes one, unless a conversion converts it. Declare it with `typing.NamedTuple`
+instead. The field's own type raises `TypeError` when the class is decorated,
+except a `TypedDict` that is closed or has extra items. Such a field raises
+`FieldConversionError` when it is first used, also inside an optional or a
+collection, since a conversion of the `TypedDict` may replace the check. A
+member of a `TypedDict`, `NamedTuple`, or dataclass that is a class that
+nothing converts raises `TypeError` when the class is decorated, and any other
+member that eazyrest cannot read raises `FieldConversionError` when the field
+is first used.
+
+A dataclass with an init-only field, of type `dataclasses.InitVar`, is refused
+the same way when a field's type names it, because the dataclass does not keep
+the value that the key would give. Make it a field.
 
 A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
 of exactly that length, each position by its own annotation, and a `NamedTuple`
-reads one by its fields, in order. Both write lists.
+reads one by its fields, in order. Both write lists. A standard library
+dataclass reads a JSON object by the fields that its `__init__` takes, each by
+its annotation, and writes them all. A dataclass cannot keep keys that it does
+not declare, and writing it back would delete them on the server, so a value
+with such a key raises `FieldConversionError`, as does a value without a
+required field. For the same reason, assigning an instance of a subclass that
+adds fields raises `FieldConversionError`, because writing it would drop them.
 
 ## Custom field conversion
 
@@ -953,13 +964,14 @@ because a class merges and checks its table when it is defined, and raises
 an entry can reuse a default's `decode` or `encode`.
 
 An entry can also convert a class whose structure eazyrest would otherwise
-convert: a `NamedTuple` or a `TypedDict`. The entry replaces the structure, and
-eazyrest does not analyze the class's fields or keys, so the entry can convert
-one that eazyrest refuses, such as a closed `TypedDict`. A `NewType` of such a
-class converts by its own entry, else by the class's. An entry for a
-`TypedDict` converts exactly that `TypedDict`, because a `TypedDict` that
-extends it does not have it in its MRO, and its `encode` is called for any
-mapping, because a `TypedDict` has no instances.
+convert: a dataclass, a `NamedTuple`, or a `TypedDict`. The entry replaces the
+structure, so a `Money` dataclass can read and write `"12 USD"`, and eazyrest
+does not analyze the class's fields, so the entry can convert one that eazyrest
+refuses, such as a dataclass that holds a model. A `NewType` of such a class
+converts by its own entry, else by the class's. An entry for a `TypedDict`
+converts exactly that `TypedDict`, because a `TypedDict` that extends it does
+not have it in its MRO, and its `encode` is called for any mapping, because a
+`TypedDict` has no instances.
 
 ## Response size
 

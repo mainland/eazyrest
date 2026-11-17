@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 import datetime
 import decimal
 import enum
@@ -18,7 +19,16 @@ from collections.abc import (
     Sequence,
 )
 from collections.abc import Set as AbstractSet
-from typing import Annotated, Any, ClassVar, Literal, NewType, Protocol
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Literal,
+    NamedTuple,
+    NewType,
+    Protocol,
+    TypedDict,
+)
 
 import pytest
 
@@ -359,6 +369,184 @@ def test_subclasses_and_new_types_of_own_types_can_be_keys() -> None:
     assert price.id == 1
 
 
+@dataclasses.dataclass
+class Money:
+    """Dataclass whose JSON form is a string, such as ``"12 USD"``."""
+
+    amount: int
+    currency: str
+
+
+@dataclasses.dataclass
+class Tagged(Money):
+    """Subclass of ``Money``, which converts by ``Money``'s entry."""
+
+    tag: str = ""
+
+
+class Point(NamedTuple):
+    """``NamedTuple`` whose JSON form is a string, such as ``"1,2"``."""
+
+    x: int
+    y: int
+
+
+class Pair(TypedDict):
+    """``TypedDict`` whose JSON form is a string, such as ``"a=b"``."""
+
+    key: str
+    value: str
+
+
+class LongPair(Pair):
+    """Subclass of ``Pair``, which an exact ``TypedDict`` entry skips."""
+
+
+@dataclasses.dataclass
+class Owned:
+    """Dataclass that holds a model, which eazyrest refuses to structure."""
+
+    host: Host
+
+
+Price = NewType("Price", Money)
+
+
+Fee = NewType("Fee", Money)
+
+
+Stamps = NewType("Stamps", list[datetime.datetime])
+
+
+def _money(value: Any, cls: type[Any]) -> Money:
+    """Decode ``"12 USD"``.
+
+    Args:
+        value: The JSON string.
+        cls: The declared type.
+
+    Returns:
+        The money.
+    """
+    del cls
+    amount, currency = value.split()
+    return Money(int(amount), currency)
+
+
+class ClassBase(JSONObject):
+    """Base whose table converts classes that eazyrest would structure."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Money: Conversion(
+            decode=_money,
+            encode=lambda value, cls: f"{value.amount} {value.currency}",
+        ),
+        Point: Conversion(
+            decode=lambda value, cls: cls(*map(int, value.split(","))),
+            encode=lambda value, cls: f"{value.x},{value.y}",
+        ),
+        Pair: Conversion(
+            decode=lambda value, cls: dict(
+                zip(("key", "value"), value.split("="), strict=True)
+            ),
+            encode=lambda value, cls: f"{value['key']}={value['value']}",
+        ),
+        Fee: Conversion(
+            decode=lambda value, cls: Money(value, "USD"),
+            encode=lambda value, cls: value.amount,
+        ),
+        Owned: Conversion(
+            decode=lambda value, cls: cls(Host(id=value)),
+            encode=lambda value, cls: value.host.id,
+        ),
+    }
+
+
+@json_object
+class Item(ClassBase):
+    """Model with fields of classes that its table converts."""
+
+    class_url = "/items/"
+
+    id: int
+    price: Money
+    prices: list[Money]
+    tagged: Tagged
+    point: Point
+    pair: Pair
+    long_pair: LongPair
+    listed: Price
+    fee: Fee
+    owned: Owned
+    stamps: Stamps
+
+
+ITEM_JSON: dict[str, Any] = {
+    "id": 1,
+    "price": "12 USD",
+    "prices": ["1 EUR"],
+    "tagged": "3 GBP",
+    "point": "1,2",
+    "pair": "a=b",
+    "long_pair": {"key": "c", "value": "d"},
+    "listed": "4 USD",
+    "fee": 5,
+    "owned": 7,
+    "stamps": ["2026-01-02T03:04:05Z"],
+}
+
+
+def test_entries_replace_the_structure_of_classes() -> None:
+    """A dataclass's, ``NamedTuple``'s, or ``TypedDict``'s entry converts it.
+
+    A subclass converts by its base's entry, except that a ``TypedDict``'s
+    entry converts exactly that ``TypedDict``, whose subclasses do not have
+    it in their MRO.
+    """
+    item = Item(json=dict(ITEM_JSON))
+
+    assert item.price == Money(12, "USD")
+    assert item.prices == [Money(1, "EUR")]
+    assert item.tagged == Money(3, "GBP")
+    assert item.point == Point(1, 2)
+    assert item.pair == {"key": "a", "value": "b"}
+    assert item.long_pair == {"key": "c", "value": "d"}
+
+    item.price = Money(13, "USD")
+    item.tagged = Tagged(14, "EUR", "sale")
+    item.point = Point(3, 4)
+    item.pair = {"key": "e", "value": "f"}
+    assert item.json["price"] == "13 USD"
+    assert item.json["tagged"] == "14 EUR"
+    assert item.json["point"] == "3,4"
+    assert item.json["pair"] == "e=f"
+
+
+def test_new_types_of_classes_convert_by_their_own_entry_or_the_class() -> (
+    None
+):
+    """A ``NewType`` of a class uses its own entry, else the class's.
+
+    A ``NewType`` of a collection converts as the collection.
+    """
+    item = Item(json=dict(ITEM_JSON))
+
+    assert item.listed == Money(4, "USD")
+    assert item.fee == Money(5, "USD")
+    assert item.stamps == [WHEN]
+    item.fee = Fee(Money(6, "USD"))
+    assert item.json["fee"] == 6
+
+
+def test_an_entry_converts_a_class_that_eazyrest_would_refuse() -> None:
+    """An entry for a dataclass that holds a model replaces its structure."""
+    item = Item(json=dict(ITEM_JSON))
+
+    assert item.owned.host.id == 7
+    item.owned = Owned(Host(id=8))
+    assert item.json["owned"] == 8
+
+
 def test_collection_errors_name_the_item() -> None:
     """A failure in a collection's item names its position."""
     host = Host(json={**HOST_JSON, "allowed": ["10.0.0.1", "bad"]})
@@ -420,3 +608,6 @@ def test_a_new_type_may_hold_strings_that_name_nothing() -> None:
 
     assert described.note == 2
     assert described.choice == "a"
+
+
+ClassBase.register_api(API("https://classes.example.com/"))

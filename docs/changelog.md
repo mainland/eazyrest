@@ -168,7 +168,8 @@ the hook. `cls.api` continues to return the registered API.
 - A `TypedDict` field converts its declared keys by their annotations, and a
   `dict[str, T]` or `Mapping[str, T]` field its values, where 0.9.0 returned
   the JSON value unchanged. Undeclared keys are kept.
-- Fixed-length tuples convert as JSON arrays by position, where 0.9.0 returned
+- Fixed-length tuples and `NamedTuple`s convert as JSON arrays by position, and
+  standard library dataclasses as JSON objects by field, where 0.9.0 returned
   the JSON value unchanged. `tuple[T]` is a tuple of one item, as Python's
   types say, so annotate a tuple of any length as `tuple[T, ...]`.
 - `from_json()` and `to_json()` are no longer override points. Declare a
@@ -191,10 +192,14 @@ the hook. `cls.api` continues to return the registered API.
   `FieldConversionError` naming the field when the field is first used, also
   inside an optional or a collection, where 0.9.0 kept its JSON. Annotate the
   JSON form, such as `dict[str, Any]`.
-- A plain `TypedDict` or `NamedTuple` whose field's annotation names a type
-  that is imported only under `TYPE_CHECKING` raises `FieldConversionError`
-  when the field is first used, where `v1.0.0a5` passed its JSON through.
-  Import the type at run time.
+- A plain `TypedDict`, dataclass, or `NamedTuple` whose field's annotation
+  names a type that is imported only under `TYPE_CHECKING` raises
+  `FieldConversionError` when the field is first used, where `v1.0.0a5` passed
+  its JSON through. Import the type at run time.
+- A field typed by a dataclass with an init-only field, of type
+  `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
+  the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every
+  read, blaming keys that the dataclass does not declare. Make it a field.
 - `tuple[T]` is a tuple of exactly one item, so a longer array raises
   `FieldConversionError`, where 0.9.0 read an array of any length as a tuple.
   Annotate a tuple of any length as `tuple[T, ...]`. A bare `tuple` field reads
@@ -396,7 +401,8 @@ the hook. `cls.api` continues to return the registered API.
   it is defined, and refuses a key that is a model or a type that eazyrest
   converts itself, such as `int`, whose entry would also convert `bool`.
 - A `TypedDict` or `NamedTuple` that is declared inside a function and names
-  itself in a string annotation, as in `children: "list[Node]"`, is read.
-  `v1.0.0a5` raised `FieldConversionError` for it, saying that the name is not
-  defined. A field named like a builtin that its annotation names, as in
-  `list: list[int]` of a `NamedTuple`, is read too.
+  itself in a string annotation, as in `children: "list[Node]"`, is read, as a
+  dataclass declared there already was. `v1.0.0a5` raised
+  `FieldConversionError` for it, saying that the name is not defined. A field
+  named like a builtin that its annotation names, as in `list: list[int]` of a
+  `NamedTuple`, is read too.
