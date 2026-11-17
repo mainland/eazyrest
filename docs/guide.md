@@ -573,6 +573,17 @@ body before it is read only when the body has no content coding, because the
 limit counts decoded bytes. A successful streamed response leaves its body to
 the caller. A size violation closes the response and raises `LimitExceeded`.
 
+## JSON depth
+
+`API.max_json_depth` limits the nesting of arrays and objects in a response's
+JSON to 128 levels by default. eazyrest's conversions recurse through nested
+values, so a deeper body raises `LimitExceeded` instead of exhausting Python's
+recursion limit, for a failed response as for a successful one. A body nested
+too deeply for Python's decoder raises it too. Set the attribute to `None` to
+remove the limit, so that JSON as deep as Python's decoder accepts reaches the
+conversions, whose recursion it can exceed. Use `api.json(response)` in hooks
+to decode JSON with the client's depth limit and response-shape policy.
+
 ## Request deadlines
 
 `API.total_timeout` defaults to 300 seconds. Each request caps its socket

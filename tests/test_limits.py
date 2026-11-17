@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gc
 import gzip
 import http.server
+import json
 import socket
 import threading
 import time
@@ -12,9 +14,11 @@ from typing import Any
 
 import pytest
 import requests
+from hypothesis import given
+from hypothesis import strategies as st
 from urllib3.util import Retry, Timeout
 
-from eazyrest import API, LimitExceeded, RedirectError
+from eazyrest import API, JSONObject, LimitExceeded, RedirectError, json_object
 from eazyrest.api import _Budget
 
 
@@ -23,6 +27,7 @@ def test_limit_defaults() -> None:
     api = API("https://example.com/")
     assert api.max_response_bytes == 16 * 1024 * 1024
     assert api.total_timeout == 300.0
+    assert api.max_json_depth == 128
 
 
 @pytest.fixture
@@ -925,6 +930,132 @@ def test_bodies_of_one_request_share_the_size_limit(
         resp = api.get("/hop0")
         held = sum(len(hop.content) for hop in (*resp.history, resp))
         assert held == 100
+
+
+def _nested(depth: int) -> str:
+    """Return JSON text of arrays nested ``depth`` levels deep.
+
+    Args:
+        depth: Number of nested arrays.
+
+    Returns:
+        JSON text.
+    """
+    return "[" * depth + "]" * depth
+
+
+class LimitBase(JSONObject):
+    """Base class of the models of these tests."""
+
+
+LimitBase.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class Box(LimitBase):
+    """Model whose responses these tests make deep."""
+
+    class_url = "/boxes/"
+
+    id: int
+    contents: list[Any]
+
+
+@pytest.mark.parametrize("depth", [130, 100_000])
+def test_deep_json_raises(requests_mock: Any, depth: int) -> None:
+    """JSON nested deeper than ``max_json_depth`` raises.
+
+    Args:
+        depth: Nesting depth of the field's value. The second is deeper than
+            Python's decoder can read.
+    """
+    # The decoder reaches the recursion limit, where a finalizer that the
+    # garbage collector ran, such as one of a connection pool that an earlier
+    # test left open, would fail.
+    gc.collect()
+    requests_mock.get(
+        "https://example.com/v1/boxes/1/",
+        text='{"id": 1, "contents": ' + _nested(depth) + "}",
+    )
+
+    with pytest.raises(LimitExceeded, match="max_json_depth"):
+        _ = Box(id=1).contents
+
+
+def test_json_within_depth_is_read(requests_mock: Any) -> None:
+    """JSON as deep as the limit allows reads as usual."""
+    requests_mock.get(
+        "https://example.com/v1/boxes/1/",
+        text='{"id": 1, "contents": ' + _nested(127) + "}",
+    )
+
+    assert Box(id=1).id == 1
+    assert Box(id=1).contents is not None
+
+
+_JSON_TREES = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.text(max_size=3),
+    lambda children: (
+        st.lists(children, max_size=4)
+        | st.dictionaries(st.text(max_size=3), children, max_size=4)
+    ),
+    max_leaves=20,
+)
+
+
+def _expected_depth(value: Any) -> int:
+    """Return the nesting depth of a JSON value by its recursive definition.
+
+    Args:
+        value: Decoded JSON value.
+
+    Returns:
+        0 for a scalar, and one more than the deepest child for an array or
+        object, so 1 for an empty one.
+    """
+    if isinstance(value, dict):
+        children = list(value.values())
+    elif isinstance(value, list):
+        children = value
+    else:
+        return 0
+    return 1 + max(map(_expected_depth, children), default=0)
+
+
+def _json_response(value: Any) -> requests.Response:
+    """Return a response whose body is the JSON text of a value.
+
+    Args:
+        value: Value to encode.
+
+    Returns:
+        A successful response.
+    """
+    resp = requests.Response()
+    resp.status_code = 200
+    resp.url = "https://example.com/v1/values/"
+    resp.request = requests.Request("GET", resp.url).prepare()
+    resp._content = json.dumps(value).encode()
+    return resp
+
+
+@given(value=_JSON_TREES)
+def test_json_depth_limit_is_exact_for_any_json(value: Any) -> None:
+    """A limit equal to a value's depth accepts it, and one less refuses it.
+
+    Args:
+        value: Decoded JSON of any shape.
+    """
+    depth = _expected_depth(value)
+    api = API("https://example.com/v1/")
+    api.max_json_depth = depth
+
+    assert api.json(_json_response(value)) == value
+
+    if depth >= 1:
+        api.max_json_depth = depth - 1
+        with pytest.raises(LimitExceeded, match="max_json_depth"):
+            api.json(_json_response(value))
 
 
 def test_digest_challenge_body_obeys_the_size_limit(

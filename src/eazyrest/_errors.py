@@ -7,6 +7,7 @@ import json
 import math
 import re
 import string
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import requests
@@ -278,21 +279,91 @@ def _finite_float(value: str) -> float:
     return number
 
 
-def _response_json(resp: requests.Response) -> Any:
-    """Read a response as JSON, retaining a refused response for the caller."""
+_DEFAULT_MAX_JSON_DEPTH = 128
+"""The default of ``API.max_json_depth``, the greatest depth of a response."""
+
+
+def _json_depth(value: object, limit: int | None = None) -> int:
+    """Return the nesting depth of a JSON value.
+
+    This is the one place that counts the depth of a JSON value, whether a
+    response holds it or a caller gives it to be written.
+
+    Args:
+        value: Decoded JSON value.
+        limit: Depth at which to stop counting, or ``None`` to count the whole
+            value. The walk ends at the first level deeper than ``limit``, so a
+            value that holds itself ends it, and the walk needs no more memory
+            than ``limit`` levels allow.
+
+    Returns:
+        The number of nested arrays and objects on the deepest path, so 0 for a
+        scalar and 1 for a flat array. With a ``limit``, a depth over it is
+        reported as ``limit + 1``.
+    """
+    # The stack holds one iterator per open array or object, so memory grows
+    # with the nesting depth, not with the number of values at each level.
+    stack: list[Iterator[object]] = [iter((value,))]
+    depth = 0
+    while stack:
+        for child in stack[-1]:
+            if isinstance(child, dict):
+                stack.append(iter(child.values()))
+            elif isinstance(child, list):
+                stack.append(iter(child))
+            else:
+                continue
+            depth = max(depth, len(stack) - 1)
+            if limit is not None and depth > limit:
+                return depth
+            break
+        else:
+            stack.pop()
+    return depth
+
+
+def _response_json(
+    resp: requests.Response, max_depth: int | None = None
+) -> Any:
+    """Read a response as JSON, retaining a refused response for the caller.
+
+    Args:
+        resp: Response whose body is decoded.
+        max_depth: Greatest nesting depth of arrays and objects to accept, or
+            ``None`` for no limit.
+
+    Returns:
+        The decoded JSON value.
+
+    Raises:
+        ResponseShapeError: If the body does not hold JSON.
+        LimitExceeded: If the JSON nests more deeply than ``max_depth``, or
+            too deeply for Python's decoder.
+    """
+    where = (
+        f"The response to {_response_name(resp)}, with status "
+        f"{resp.status_code},"
+    )
     try:
-        return json.loads(
+        value = json.loads(
             _body_text(resp),
             parse_constant=_invalid_json_constant,
             parse_float=_finite_float,
         )
     except ValueError:
         pass
-    raise ResponseShapeError(
-        f"The response to {_response_name(resp)}, with status "
-        f"{resp.status_code}, does not hold JSON",
-        response=resp,
-    )
+    except RecursionError as err:
+        raise LimitExceeded(
+            "max_json_depth", f"{where} holds JSON nested too deeply to decode"
+        ) from err
+    else:
+        if max_depth is not None and _json_depth(value, max_depth) > max_depth:
+            raise LimitExceeded(
+                "max_json_depth",
+                f"{where} holds JSON nested more than {max_depth} levels deep",
+            )
+        return value
+    raise ResponseShapeError(f"{where} does not hold JSON", response=resp)
 
 
 # The longest Content-Type header that a response may send and still be read
@@ -408,11 +479,15 @@ _SHOWN_LENGTH = 40
 shows, for text that a server chose."""
 
 
-def _api_error(resp: requests.Response) -> APIError:
+def _api_error(
+    resp: requests.Response, max_depth: int | None = None
+) -> APIError:
     """Return the exception for a response whose status reports a failure.
 
     Args:
         resp: Failed response.
+        max_depth: Greatest JSON nesting depth to decode, as for
+            ``_response_json()``.
 
     Returns:
         ``NotFound`` for a 404 and ``APIError`` otherwise, with the body's
@@ -422,7 +497,7 @@ def _api_error(resp: requests.Response) -> APIError:
     data: object = None
     if resp.content:
         try:
-            data = _response_json(resp)
+            data = _response_json(resp, max_depth)
         except ResponseShapeError:
             data = None
 

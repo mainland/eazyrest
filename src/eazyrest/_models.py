@@ -68,7 +68,6 @@ from ._errors import (
     PrefetchNotSupported,
     ResponseShapeError,
     UsageError,
-    _response_json,
 )
 from .api import (
     _REQUEST_OPTION_NAMES,
@@ -3020,7 +3019,7 @@ class JSONObject:
         """Load the detail record, keeping its key and pending writes."""
         self._queue_in_place_changes()
         resp = self._request_api().get(self.url)
-        result = self._object_from_response(resp)
+        result = self._object_from_response(self.api.json(resp), resp)
         prop = getattr(type(self), "_pk", None)
         if prop is not None and prop.json_field not in result:
             if self._json is not None and prop.json_field in self._json:
@@ -3064,9 +3063,18 @@ class JSONObject:
         return payload
 
     @classmethod
-    def _object_from_response(cls, resp: requests.Response) -> dict[str, Any]:
-        """Return the mapping extracted by the model's single-object hook."""
-        payload = _response_json(resp)
+    def _object_from_response(
+        cls, payload: Any, resp: requests.Response
+    ) -> dict[str, Any]:
+        """Return the mapping extracted by the model's single-object hook.
+
+        Args:
+            payload: Decoded JSON payload of the response.
+            resp: The response that the payload was decoded from.
+
+        Returns:
+            The mapping that ``object_json()`` extracts.
+        """
         try:
             value = cls.object_json(payload)
         except (DoesNotExist, MultipleObjectsReturned) as err:
@@ -3132,7 +3140,9 @@ class JSONObject:
         """
         result = {**current, **sent}
         if resp.content:
-            result.update(self._object_from_response(resp))
+            result.update(
+                self._object_from_response(self.api.json(resp), resp)
+            )
         return result
 
     def _merged_response(
@@ -3294,7 +3304,7 @@ class JSONObject:
         Returns:
             The items from the model's decoded-payload hook.
         """
-        return cls.collection_items(_response_json(resp), api=api, **kwargs)
+        return cls.collection_items(api.json(resp), api=api, **kwargs)
 
     @classmethod
     def _collection_objects(

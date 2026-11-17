@@ -25,6 +25,10 @@ the hook. `cls.api` continues to return the registered API.
 - Response limits also cover intermediate retry bodies and retry delays with
   the adapters that `API` creates. The body of an attempt that a retry discards
   does not count toward the bodies that the request holds.
+- JSON in a response may nest arrays and objects 128 levels deep by default.
+  Deeper JSON raises `LimitExceeded` for success and error responses alike. Set
+  `API.max_json_depth` to change the limit or to `None` to disable it. Decode
+  JSON in hooks with `api.json(response)` to apply the same limits.
 - A response whose JSON contains a nonfinite number raises
   `ResponseShapeError`. An error response with such a body has no JSON data.
 - Collection queries raise `RedirectError` on a final 3xx status, including

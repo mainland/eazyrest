@@ -27,12 +27,14 @@ from urllib3.response import BaseHTTPResponse
 from urllib3.util import Retry, Timeout
 
 from ._errors import (
+    _DEFAULT_MAX_JSON_DEPTH,
     LimitExceeded,
     RedirectError,
     _api_error,
     _is_failure,
     _is_unfollowed_redirect,
     _request_budget,
+    _response_json,
     _response_name,
 )
 from ._urls import (
@@ -991,6 +993,15 @@ class API:
     total_timeout: float | None = 300.0
     """Seconds available for one request, or ``None`` for no deadline."""
 
+    max_json_depth: int | None = _DEFAULT_MAX_JSON_DEPTH
+    """Greatest nesting depth of arrays and objects in a response's JSON.
+
+    eazyrest's conversions recurse through nested values, so a deeper value
+    raises ``LimitExceeded`` instead of exhausting Python's recursion limit.
+    ``None`` removes the limit, so JSON as deep as Python's decoder accepts
+    reaches the conversions, whose recursion it can exceed.
+    """
+
     timeout: float | tuple[float, float] | None = 10.0
     """Default request timeout in seconds, as requests accepts it.
 
@@ -1189,9 +1200,33 @@ class API:
             NotFound: If the response status is 404.
             APIError: For another 4xx or 5xx status. The exception keeps the
                 response and its parsed JSON body.
+            LimitExceeded: If the error body exceeds ``max_json_depth``.
         """
         if _is_failure(resp.status_code):
-            raise _api_error(resp)
+            raise _api_error(resp, self.max_json_depth)
+
+    def json(self, resp: requests.Response) -> Any:
+        """Decode response JSON with this client's depth and number policy.
+
+        Use this in collection, bulk-lookup, and error hooks that decode a
+        response themselves. Request methods already enforce body limits.
+
+        Args:
+            resp: Response whose body has been read by this client.
+
+        Returns:
+            Decoded JSON value.
+
+        Raises:
+            ResponseShapeError: If the body is not valid JSON with finite,
+                representable numbers, or does not decode as UTF-8, or as
+                UTF-16 or UTF-32 when the response declares that charset. Any
+                other declared charset is ignored and the body is decoded as
+                UTF-8. A ``Content-Type`` longer than 4 KiB makes the body one
+                that holds no JSON.
+            LimitExceeded: If JSON nesting exceeds ``max_json_depth``.
+        """
+        return _response_json(resp, self.max_json_depth)
 
     def resolve_url(self, uri: str) -> str:
         """Resolve a text or UTF-8 byte URI against the API base path.
