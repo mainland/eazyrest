@@ -10,11 +10,19 @@ eazyrest's own message, which does not differ between Python versions.
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, NamedTuple, NewType
+from typing import Any, NamedTuple, NewType, Optional
 
 import pytest
+from typing_extensions import TypedDict
 
 from eazyrest import Conversion, FieldConversionError, JSONObject, json_object
+
+
+class Cells(NamedTuple):
+    """A tuple class with a member that has no hash."""
+
+    name: str
+    cells: list[int]
 
 
 class Plain(NamedTuple):
@@ -22,6 +30,21 @@ class Plain(NamedTuple):
 
     name: str
     total: int
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenWithList:
+    """A frozen dataclass with a member that has no hash."""
+
+    name: str
+    cells: list[int]
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenWithDict:
+    """A frozen dataclass with a member that has no hash."""
+
+    extra: dict[str, int]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -45,6 +68,27 @@ class Later(NamedTuple):
     value: Missing  # type: ignore[name-defined]  # noqa: F821
 
 
+class Row(TypedDict):
+    """A ``TypedDict``, which has no hash."""
+
+    x: int
+
+
+class Mutable:
+    """A class of the program that defines equality, so it has no hash."""
+
+    def __eq__(self, other: object) -> bool:
+        """Equal to everything."""
+        return True
+
+
+ListCells = NewType("ListCells", list)  # type: ignore[type-arg]
+DictObj = NewType("DictObj", dict)  # type: ignore[type-arg]
+Rows = NewType("Rows", tuple[list[int], ...])
+Inner = NewType("Inner", Cells)
+Outer = NewType("Outer", Inner)
+
+
 def declare(annotation: Any, base: type = JSONObject, **namespace: Any) -> Any:
     """Decorate a model with one field of the given annotation."""
     model: Any = type(
@@ -57,6 +101,39 @@ def declare(annotation: Any, base: type = JSONObject, **namespace: Any) -> Any:
         },
     )
     return json_object(model)
+
+
+REFUSED: dict[str, tuple[Any, str]] = {
+    "a NewType of list": (ListCells, "list"),
+    "a NewType of dict": (DictObj, "dict"),
+    "a NewType of a tuple of lists": (Rows, "list"),
+    "a NewType of a NewType of a NamedTuple": (Outer, "list"),
+    "a NamedTuple with a list": (Cells, "list"),
+    "an optional NamedTuple with a list": (
+        Optional[Cells],  # noqa: UP045
+        "list",
+    ),
+    "a tuple of NamedTuples with a list": (tuple[Cells, ...], "list"),
+    "a frozen dataclass with a list": (FrozenWithList, "list"),
+    "a frozen dataclass with a dict": (FrozenWithDict, "dict"),
+    "a frozenset of lists": (frozenset[list[int]], "list"),
+    "a tuple of frozensets of lists": (
+        tuple[frozenset[list[int]], ...],
+        "list",
+    ),
+    "a TypedDict": (Row, "Row"),
+    "a NewType of a TypedDict": (NewType("Typed", Row), "Row"),
+}
+
+
+@pytest.mark.parametrize("kind", [set, frozenset])
+@pytest.mark.parametrize(("item", "named"), REFUSED.values(), ids=REFUSED)
+def test_a_set_of_such_items_is_refused_naming_the_item(
+    kind: Any, item: Any, named: str
+) -> None:
+    """The error is raised at decoration and names the field and the type."""
+    with pytest.raises(TypeError, match=rf"^Shape\.value: .*{named} has none"):
+        declare(kind[item])
 
 
 ADMITTED: dict[str, Any] = {
@@ -76,6 +153,15 @@ def test_a_set_of_items_that_have_a_hash_is_admitted(
 ) -> None:
     """Only items that cannot be hashed are refused."""
     declare(kind[item])
+
+
+def test_a_class_that_a_conversion_reads_is_admitted() -> None:
+    """The conversion decides what the item reads as, so the class passes."""
+    entry = Conversion(
+        decode=lambda value, _: tuple(value),
+        encode=lambda value, _: list(value),
+    )
+    declare(set[Mutable], conversions={Mutable: entry})
 
 
 @pytest.mark.parametrize("kind", [set, frozenset])

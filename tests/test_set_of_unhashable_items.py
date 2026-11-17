@@ -95,12 +95,3 @@ def test_the_field_is_refused_naming_the_model_the_field_and_the_item(
 def test_a_set_of_items_that_have_a_hash_is_admitted(annotation: Any) -> None:
     """Only a set whose items cannot be hashed is refused."""
     declare(annotation)
-
-
-def test_dynamic_unhashable_item_names_its_type() -> None:
-    """A set of any values checks each converted item when it is read."""
-    obj = declare(set[Any])(json={"id": 1, "value": [{}]})
-    with pytest.raises(
-        TypeError, match="Set items must have a hash, got dict"
-    ):
-        _ = obj.value

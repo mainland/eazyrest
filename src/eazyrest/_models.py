@@ -1111,6 +1111,19 @@ def _check_admitted(ty: Any, table: Mapping[Any, Conversion]) -> None:
         _check_admitted(member, table)
 
 
+def _has_no_hash(cls: type[Any]) -> bool:
+    """Return whether the instances of a class have no hash.
+
+    Args:
+        cls: The class.
+
+    Returns:
+        Whether the class sets ``__hash__`` to ``None``, as ``list`` does and a
+        dataclass that is not frozen does.
+    """
+    return cast("object", cls.__hash__) is None
+
+
 def _is_default_enum_entry(found: _Found | None) -> bool:
     """Return whether a found conversion is eazyrest's own conversion of enums.
 
@@ -1126,6 +1139,97 @@ def _is_default_enum_entry(found: _Found | None) -> bool:
     """
     return found is not None and found.entry is DEFAULT_CONVERSIONS.get(
         enum.Enum
+    )
+
+
+def _unhashable_kind(
+    analyzed: AnalyzedType,
+    table: Mapping[Any, Conversion],
+    seen: frozenset[type[Any]] = frozenset(),
+) -> str | None:
+    """Return what makes the value of a type unhashable, if anything does.
+
+    A conversion of its own decides what its class reads as, so a class that
+    the table converts is taken to have a hash. So is a type whose members
+    cannot be analyzed yet. The class that a ``NewType`` stands for decides for
+    the ``NewType``, and the fields of a ``NamedTuple`` and of a dataclass that
+    has a hash decide for it, as the items of a fixed-length tuple do.
+
+    Args:
+        analyzed: Analyzed type of a set's items.
+        table: Conversion table of the model that owns the field.
+        seen: The ``NamedTuple`` and dataclass classes that are being walked,
+            so that a class that refers to itself ends the walk.
+
+    Returns:
+        A name for the kind of value that has no hash, such as ``dict`` or a
+        dataclass's name, or ``None`` if the values have one or it is unknown.
+    """
+    if _class_entry(analyzed, table) is not None:
+        return None
+    match analyzed:
+        case BaseType(base_type):
+            if _conversion_of(base_type, table) is not None:
+                return None
+            final = _final_supertype(base_type)
+            if _has_no_hash(final):
+                return str(getattr(final, "__name__", final))
+        case OptionalType(inner) | NewTypeType(_, inner):
+            return _unhashable_kind(inner, table, seen)
+        case CollectionType(collection_type, item):
+            if _READ_AS[collection_type] not in (tuple, frozenset):
+                return _READ_AS[collection_type].__name__
+            return _unhashable_kind(item, table, seen)
+        case MappingType():
+            return "dict"
+        case TypedDictType(cls):
+            return cls.__name__
+        case DataclassType(cls):
+            if _has_no_hash(cls):
+                return cls.__name__
+            if cls in seen:
+                return None
+            try:
+                members = [item for _, item, _ in analyzed.fields]
+            except Exception:  # noqa: BLE001
+                # A field that cannot be analyzed yet is left to its first use.
+                return None
+            return _first_unhashable(members, table, seen | {cls})
+        case NamedTupleType(cls):
+            if cls in seen:
+                return None
+            try:
+                members = [item for _, item in analyzed.fields]
+            except Exception:  # noqa: BLE001
+                return None
+            return _first_unhashable(members, table, seen | {cls})
+        case FixedTupleType(items):
+            return _first_unhashable(items, table, seen)
+    return None
+
+
+def _first_unhashable(
+    items: Iterable[AnalyzedType],
+    table: Mapping[Any, Conversion],
+    seen: frozenset[type[Any]],
+) -> str | None:
+    """Return what makes the first of some types unhashable, if anything does.
+
+    Args:
+        items: Analyzed types of the members of a value that is hashed whole.
+        table: Conversion table of the model that owns the field.
+        seen: As for ``_unhashable_kind()``.
+
+    Returns:
+        The kind of the first member that has no hash, or ``None``.
+    """
+    return next(
+        (
+            kind
+            for item in items
+            if (kind := _unhashable_kind(item, table, seen)) is not None
+        ),
+        None,
     )
 
 
@@ -1152,6 +1256,31 @@ def _read_collection(kind: type[Any], items: list[Any]) -> Any:
                     f"Set items must have a hash, got {type(item).__name__}"
                 ) from None
     return kind(items)
+
+
+def _refuse_unhashable_item(
+    item: AnalyzedType, table: Mapping[Any, Conversion]
+) -> None:
+    """Refuse a set whose items have no hash.
+
+    Such a field decorates and reads an empty array, but refuses any other
+    value, since a set holds only what it can hash.
+
+    Args:
+        item: Analyzed type of the set's items.
+        table: Conversion table of the model that owns the field.
+
+    Raises:
+        TypeError: If the items have no hash, naming the item type.
+    """
+    kind = _unhashable_kind(item, table)
+    if kind is not None:
+        raise TypeError(
+            f"A set holds items that have a hash, and {kind} has none, so "
+            "no item could be read or written. Declare a list, or use items "
+            "of a type that has a hash, such as a frozen dataclass or a "
+            "tuple"
+        )
 
 
 def _hints_of(cls: type[Any]) -> dict[str, Any]:
@@ -3084,12 +3213,7 @@ def _check_analyzed(
                 _check_analyzed(member, table, seen | {cls}, late=late)
         case CollectionType(collection_type, item_type):
             if _READ_AS[collection_type] in (set, frozenset):
-                kind = _unhashable_item(item_type)
-                if kind is not None:
-                    raise TypeError(
-                        f"A set holds items that have a hash, and {kind} has "
-                        "none"
-                    )
+                _refuse_unhashable_item(item_type, table)
             _check_analyzed(item_type, table, seen, late=late)
         case BaseType(base_type):
             if (literal := _literal_of(base_type)) is not None:
@@ -3482,46 +3606,6 @@ def _without_metadata(ty: Any) -> Any:
     """
     holder = type("Holder", (), {"__annotations__": {"value": ty}})
     return typing.get_type_hints(holder, include_extras=False)["value"]
-
-
-def _unhashable_item(analyzed: AnalyzedType) -> str | None:
-    """Name the first type whose decoded value cannot be hashed."""
-    match analyzed:
-        case OptionalType(inner_type) | NewTypeType(_, inner_type):
-            return _unhashable_item(inner_type)
-        case FixedTupleType(item_types):
-            for item_type in item_types:
-                if (unhashable := _unhashable_item(item_type)) is not None:
-                    return unhashable
-            return None
-        case NamedTupleType():
-            try:
-                fields = analyzed.fields
-            except Exception:  # noqa: BLE001
-                # A field that cannot be analyzed yet is left to first use.
-                return None
-            for _, item_type in fields:
-                if (unhashable := _unhashable_item(item_type)) is not None:
-                    return unhashable
-            return None
-        case CollectionType(collection_type, item_type):
-            kind = _READ_AS[collection_type]
-            if kind in (frozenset, tuple):
-                return _unhashable_item(item_type)
-            item: Any = kind
-        case MappingType():
-            item = dict
-        case TypedDictType(typed_dict):
-            item = typed_dict
-        case RelatedType(model_type):
-            item = model_type
-        case DataclassType(dataclass_type):
-            item = dataclass_type
-        case BaseType(base_type):
-            item = typing.get_origin(base_type) or base_type
-    if isinstance(item, type) and cast(object, item.__hash__) is None:
-        return item.__name__
-    return None
 
 
 def _json_order(value: Any) -> tuple[int, Any]:
