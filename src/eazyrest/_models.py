@@ -4648,8 +4648,30 @@ class JSONObject:
                         written_fields.append(self._to_json(item, item_type))
                 return written_fields
 
-            case DataclassType():
-                return value
+            case DataclassType(dataclass_type):
+                name = dataclass_type.__name__
+                if not isinstance(value, dataclass_type):
+                    raise TypeError(
+                        f"{name} field values must be {name} instances, got "
+                        f"{type(value).__name__}"
+                    )
+                declared = {field for field, _, _ in conversion.fields}
+                if any(
+                    field.init and field.name not in declared
+                    for field in dataclasses.fields(value)
+                ):
+                    # Writing only the declared fields would drop the rest.
+                    raise TypeError(
+                        f"{type(value).__name__} has fields that {name} does "
+                        f"not declare, which a {name} field cannot write"
+                    )
+                written_data = {}
+                for field_name, item_type, _ in conversion.fields:
+                    with _at_key(f"[{field_name!r}]"):
+                        written_data[field_name] = self._to_json(
+                            getattr(value, field_name), item_type
+                        )
+                return written_data
 
             case TypedDictType():
                 keys = conversion.keys

@@ -165,7 +165,8 @@ the hook. `cls.api` continues to return the registered API.
 - A `TypedDict` field converts its declared keys by their annotations, and a
   `dict[str, T]` or `Mapping[str, T]` field its values, where 0.9.0 returned
   the JSON value unchanged. Undeclared keys are kept.
-- Fixed-length tuples convert as JSON arrays by position, where 0.9.0 returned
+- Fixed-length tuples and `NamedTuple`s convert as JSON arrays by position, and
+  standard library dataclasses as JSON objects by field, where 0.9.0 returned
   the JSON value unchanged. `tuple[T]` is a tuple of one item, as Python's
   types say, so annotate a tuple of any length as `tuple[T, ...]`.
 - `from_json()` and `to_json()` are no longer override points. Declare a

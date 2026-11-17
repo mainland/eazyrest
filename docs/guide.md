@@ -518,7 +518,13 @@ which the server chose, as `[key]`.
 
 A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
 of exactly that length, each position by its own annotation, and a `NamedTuple`
-reads one by its fields, in order. Both write lists.
+reads one by its fields, in order. Both write lists. A standard library
+dataclass reads a JSON object by the fields that its `__init__` takes, each by
+its annotation, and writes them all. A dataclass cannot keep keys that it does
+not declare, and writing it back would delete them on the server, so a value
+with such a key raises `FieldConversionError`, as does a value without a
+required field. For the same reason, assigning an instance of a subclass that
+adds fields raises `FieldConversionError`, because writing it would drop them.
 
 Some annotations raise because eazyrest cannot read them as their types. A
 mapping whose keys are not strings is one, because JSON object keys are
@@ -626,8 +632,7 @@ class Host(APIObject):
 `decode` reads a JSON value as the declared type, and `encode` writes a value
 of the declared type as JSON. Both receive the declared type, so one conversion
 can serve a family of types, as the default one for enums does. The conversion
-applies to a field of its type, to each item of a list, a set, or a sequence,
-and to each value of a mapping, so `Host.allowed` converts each item. `null`
+applies wherever its type appears, so `Host.allowed` converts each item. `null`
 reads as `None` and `None` writes as `null` without a conversion, and `encode`
 is called only for instances of the type that the entry is keyed by: any other
 value, such as a string assigned to `Host.address`, is written as it is.

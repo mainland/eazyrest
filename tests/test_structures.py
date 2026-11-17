@@ -12,6 +12,7 @@ from collections.abc import KeysView
 from typing import Any, Generic, NamedTuple, NewType, TypedDict, TypeVar
 
 import pytest
+import requests_mock
 
 from eazyrest import API, FieldConversionError, JSONObject, json_object
 from eazyrest._models import FixedTupleType, analyze_type
@@ -45,6 +46,14 @@ class LongWindow(Window):
 
 class PlainWindow(Window):
     """Subclass of ``Window`` that adds no fields."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Pair:
+    """Frozen dataclass, which a set can hold."""
+
+    left: int
+    right: uuid.UUID
 
 
 @dataclasses.dataclass
@@ -84,6 +93,7 @@ class Shape(StructureBase):
     loose: tuple  # type: ignore[type-arg]
     point: Point
     window: Window
+    pairs: frozenset[Pair]
     number: int | str
     maybe: int | str | None
 
@@ -100,6 +110,7 @@ SHAPE_JSON: dict[str, Any] = {
     "loose": [1, "a", [2]],
     "point": [4, "2026-11-07"],
     "window": {"start": "2026-11-07T09:00:00+00:00", "tags": ["a"]},
+    "pairs": [{"left": 1, "right": str(TOKEN)}],
     "number": "five",
     "maybe": None,
 }
@@ -128,8 +139,51 @@ def test_structures_read_by_position_and_field() -> None:
     assert item.point == Point(4, DAY)
     assert isinstance(item.point, Point)
     assert item.window == Window(START, ["a"])
+    assert item.pairs == frozenset({Pair(1, TOKEN)})
     assert item.number == "five"
     assert item.maybe is None
+
+
+def test_structures_write_their_json_forms() -> None:
+    """Tuples and NamedTuples write arrays, and dataclasses objects."""
+    item = shape()
+
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(BASE + "shapes/1/", status_code=204)
+        item.span = (5, DAY)
+        item.point = Point(6, DAY)
+        item.window = Window(START, note="n")
+        item.number = 7
+        item.save()
+
+    assert patch.last_request.json() == {
+        "span": [5, "2026-11-07"],
+        "point": [6, "2026-11-07"],
+        "window": {
+            "start": "2026-11-07T09:00:00+00:00",
+            "tags": [],
+            "note": "n",
+        },
+        "number": 7,
+    }
+
+
+def test_changes_to_a_dataclass_in_place_are_saved() -> None:
+    """A change made in place to a dataclass value is detected and sent."""
+    item = shape()
+
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(BASE + "shapes/1/", status_code=204)
+        item.window.tags.append("b")
+        item.save()
+
+    assert patch.last_request.json() == {
+        "window": {
+            "start": "2026-11-07T09:00:00+00:00",
+            "tags": ["a", "b"],
+            "note": None,
+        }
+    }
 
 
 @pytest.mark.parametrize(
@@ -161,6 +215,27 @@ def test_structures_refuse_values_of_other_shapes(
     """
     with pytest.raises(FieldConversionError, match=message):
         getattr(shape(**{field: value}), field)
+
+
+def test_structure_writes_refuse_values_of_other_types() -> None:
+    """A value of the wrong length or type raises when assigned."""
+    item = shape()
+
+    with pytest.raises(FieldConversionError, match="must have 2 items"):
+        item.span = (1,)  # type: ignore[assignment]
+    with pytest.raises(FieldConversionError, match="must be Window instances"):
+        item.window = {"start": START}  # type: ignore[assignment]
+
+    # A subclass's own fields would be dropped, so it is refused, but one
+    # that adds no fields writes as the declared class.
+    with pytest.raises(FieldConversionError, match="LongWindow has fields"):
+        item.window = LongWindow(START, end=START)
+    item.window = PlainWindow(START)
+    assert item.json["window"] == {
+        "start": START.isoformat(),
+        "tags": [],
+        "note": None,
+    }
 
 
 @pytest.mark.parametrize(
