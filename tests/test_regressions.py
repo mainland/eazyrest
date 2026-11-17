@@ -461,6 +461,18 @@ def test_prefetch_refuses_an_unhashable_key_naming_the_field(
         list(MockedDoc.filter(prefetch="owner"))
 
 
+def test_error_body_depth_limit_is_not_silently_lost(
+    requests_mock: Any,
+) -> None:
+    """HTTP error parsing preserves an explicit depth-limit violation."""
+    api = API("https://mocked.example/")
+    api.max_json_depth = 1
+    requests_mock.get(DOC_URL, status_code=400, json={"field": ["bad"]})
+
+    with pytest.raises(LimitExceeded, match="max_json_depth"):
+        api.get(DOC_URL)
+
+
 @pytest.mark.parametrize(
     "value", ["20260401", "2026-W14-3", "2026-04-01T00:00:00"]
 )

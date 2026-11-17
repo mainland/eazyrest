@@ -1310,10 +1310,11 @@ class API:
         Raises:
             NotFound: If the response status is 404.
             APIError: If the response status indicates another failure.
+            LimitExceeded: If the error body exceeds ``max_json_depth``.
         """
         if not _is_failure(resp.status_code):
             return
-        raise _api_error(resp)
+        raise _api_error(resp, self.max_json_depth)
 
     def json(self, resp: requests.Response) -> Any:
         """Decode response JSON with this client's depth and number policy.

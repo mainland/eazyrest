@@ -502,11 +502,15 @@ _SHOWN_LENGTH = 40
 shows, for text that a server chose."""
 
 
-def _api_error(resp: requests.Response) -> APIError:
+def _api_error(
+    resp: requests.Response, max_depth: int | None = None
+) -> APIError:
     """Return the exception for a response whose status reports a failure.
 
     Args:
         resp: Failed response.
+        max_depth: Greatest JSON nesting depth to decode, as for
+            ``_response_json()``.
 
     Returns:
         ``NotFound`` for a 404 and ``APIError`` otherwise, with the body's
@@ -516,7 +520,7 @@ def _api_error(resp: requests.Response) -> APIError:
     data: object = None
     if resp.content:
         try:
-            data = _response_json(resp)
+            data = _response_json(resp, max_depth)
         except ResponseShapeError:
             data = None
 
