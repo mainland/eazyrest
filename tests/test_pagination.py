@@ -1970,6 +1970,46 @@ def _page(api: API, requests_mock: Any, url: str, **body: Any) -> Page[Any]:
     return next_links_page(api, api.get(url))
 
 
+def test_next_links_page_navigates_both_ways(requests_mock: Any) -> None:
+    """A page's links are resolved, followed, and followed back."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        json={
+            "count": 3,
+            "results": [{"id": 3}],
+            "next": None,
+            "previous": "?page=1",
+        },
+    )
+    requests_mock.get(
+        "https://example.com/v1/items/?page=1",
+        json={
+            "count": 3,
+            "results": [{"id": 1}, {"id": 2}],
+            "next": "/v1/items/?page=2",
+            "previous": "",
+        },
+    )
+
+    first = next_links_page(api, api.get("/items/?page=1"))
+
+    assert list(first) == [{"id": 1}, {"id": 2}]
+    assert len(first) == 2
+    assert first.count == 3
+    assert first.previous_url is None
+    assert first.previous_page() is None
+    assert first.next_url == "https://example.com/v1/items/?page=2"
+    second = first.next_page()
+    assert second is not None
+    assert second.items == [{"id": 3}]
+    assert second.next_page() is None
+    back = second.previous_page()
+    assert back is not None
+    assert back.items == first.items
+    assert "items=2" in repr(back)
+
+
 def test_page_repr_leaves_out_the_url_credentials(
     requests_mock: Any,
 ) -> None:
@@ -1987,6 +2027,51 @@ def test_page_repr_leaves_out_the_url_credentials(
     assert repr(page) == "<Page url='https://example.com/v1/items/' items=1>"
 
 
+def test_page_navigation_refuses_cycles_and_too_many_pages(
+    requests_mock: Any,
+) -> None:
+    """A next link back to a page read going forward, or too many, raises."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        json={"results": [], "next": "/v1/items/?page=1"},
+    )
+    first = _page(
+        api,
+        requests_mock,
+        "https://example.com/v1/items/?page=1",
+        results=[],
+        next="/v1/items/?page=2",
+    )
+    second = first.next_page()
+    assert second is not None
+
+    with pytest.raises(PaginationError, match="already read"):
+        second.next_page()
+
+    api.max_pages = 1
+    with pytest.raises(LimitExceeded, match="more than 1 pages"):
+        first.next_page()
+
+
+def test_page_link_to_another_origin_is_refused(requests_mock: Any) -> None:
+    """A link to another origin is refused before anything is sent there."""
+    api = API("https://example.com/v1/")
+    other = requests_mock.get("https://other.example/items/", json=[])
+    page = _page(
+        api,
+        requests_mock,
+        "https://example.com/v1/items/",
+        results=[],
+        next="https://other.example/items/",
+    )
+
+    with pytest.raises(PaginationError, match="different origin"):
+        page.next_page()
+
+    assert not other.called
+
+
 def test_page_larger_than_max_items_is_refused(requests_mock: Any) -> None:
     """A single page with more items than ``max_items`` raises."""
     api = API("https://example.com/v1/")
@@ -1999,6 +2084,32 @@ def test_page_larger_than_max_items_is_refused(requests_mock: Any) -> None:
             "https://example.com/v1/items/",
             results=[{"id": 1}, {"id": 2}],
         )
+
+
+def test_link_headers_page_reads_next_and_previous(requests_mock: Any) -> None:
+    """``rel="next"`` and ``rel="prev"`` name the pages around a page."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        json=[{"id": 2}],
+        headers={"Link": '</v1/items/?page=1>; rel="prev first"'},
+    )
+    requests_mock.get(
+        "https://example.com/v1/items/?page=1",
+        json=[{"id": 1}],
+        headers={"Link": '<?page=2>; rel="next", <>; rel="previous"'},
+    )
+
+    first = link_headers_page(api, api.get("/items/?page=1"))
+
+    assert first.items == [{"id": 1}]
+    assert first.count is None
+    assert first.previous_url is None
+    second = first.next_page()
+    assert second is not None
+    assert second.items == [{"id": 2}]
+    assert second.previous_url == "https://example.com/v1/items/?page=1"
+    assert second.next_url is None
 
 
 def test_link_headers_page_must_be_a_list(requests_mock: Any) -> None:
@@ -2038,6 +2149,31 @@ def _serve_two_pages(requests_mock: Any, path: str) -> None:
     )
 
 
+def test_get_page_reads_and_navigates_pages_of_objects(
+    requests_mock: Any,
+) -> None:
+    """``get_page()`` returns objects, and its links return objects too."""
+    _serve_two_pages(requests_mock, "/items/")
+
+    first = Item.get_page(request_options={"headers": {"X-Trace": "t"}})
+
+    assert [item.id for item in first] == [1, 2]
+    assert all(isinstance(item, Item) for item in first)
+    assert first.count == 3
+    assert first.previous_page() is None
+    second = first.next_page()
+    assert second is not None
+    assert [item.id for item in second] == [3]
+    assert all(item._api_override is None for item in second)
+    back = second.previous_page()
+    assert back is not None
+    assert [item.id for item in back] == [1, 2]
+    assert all(
+        request.headers["X-Trace"] == "t"
+        for request in requests_mock.request_history
+    )
+
+
 def test_get_page_refuses_a_hand_built_page_over_max_items(
     requests_mock: Any,
 ) -> None:
@@ -2064,6 +2200,48 @@ def test_get_page_refuses_a_hand_built_page_over_max_items(
 
     with pytest.raises(LimitExceeded, match="more than 2 items"):
         User.get_page()
+
+
+def test_next_page_remembers_where_a_redirect_ended(
+    requests_mock: Any,
+) -> None:
+    """A link to the URL that a redirect reached is a cycle, read once."""
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/b",
+        status_code=302,
+        headers={"Location": "https://api.test/c"},
+    )
+    requests_mock.get(
+        "https://api.test/c",
+        json={"results": [{"id": 2}], "next": "https://api.test/c"},
+    )
+    requests_mock.get(
+        "https://api.test/a",
+        json={"results": [{"id": 1}], "next": "https://api.test/b"},
+    )
+    first = next_links_page(api, api.get("/a"))
+    second = first.next_page()
+    assert second is not None
+    reads = requests_mock.call_count
+
+    with pytest.raises(PaginationError, match="already read"):
+        second.next_page()
+
+    assert requests_mock.call_count == reads
+
+
+def test_get_page_prefetches_each_page(requests_mock: Any) -> None:
+    """Prefetch applies to each page that navigation reads."""
+    _serve_two_pages(requests_mock, "/owned-items/")
+
+    first = OwnedItem.get_page(prefetch="owner")
+    second = first.next_page()
+
+    assert second is not None
+    assert [item.owner.id for item in first] == [7, 8]
+    assert [item.owner.id for item in second] == [7]
+    assert requests_mock.call_count == 2
 
 
 def test_get_page_fetches_a_page_url(requests_mock: Any) -> None:
@@ -2787,6 +2965,40 @@ def test_override_of_get_sees_a_query_request_but_no_page_request(
 
     assert [item.id for item in items] == [1, 2]
     assert api.gets == 1
+
+
+def test_override_of_get_sees_no_request_of_a_page_by_url_or_a_previous_page(
+    requests_mock: Any,
+) -> None:
+    """``get_page(url=...)`` and ``previous_page()`` skip ``get()``."""
+
+    @json_object
+    class Probe(PagedBase):
+        class_url = "/probes/"
+
+        id: int
+
+    api = _CountingAPI("https://api.test/")
+    requests_mock.get(
+        "https://api.test/probes/",
+        json={"results": [{"id": 1}], "next": None, "previous": None},
+    )
+    requests_mock.get(
+        "https://api.test/probes/?page=2",
+        json={
+            "results": [{"id": 2}],
+            "next": None,
+            "previous": "/probes/",
+        },
+    )
+
+    second = Probe.get_page(url="/probes/?page=2", api=api)
+    first = second.previous_page()
+
+    assert [item.id for item in second] == [2]
+    assert first is not None
+    assert [item.id for item in first] == [1]
+    assert api.gets == 0
 
 
 @pytest.mark.parametrize("rewrite", ["?x=1", "/", "extra/"])

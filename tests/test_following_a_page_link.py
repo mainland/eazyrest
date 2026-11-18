@@ -1,10 +1,10 @@
 """Every traversal follows a page link by the same checks.
 
-``filter()``, ``all()``, ``next_page()``, and the two ``follow_*`` helpers
-refuse a link to a page already read, then a link to another origin unless the
-page that holds the link allows it, then a page past ``max_pages``. They record
-the URL that the response came from, and follow a link by the setting of the
-page that holds it.
+``filter()``, ``all()``, ``next_page()``, ``previous_page()``, and the two
+``follow_*`` helpers refuse a link to a page already read, then a link to
+another origin unless the page that holds the link allows it, then a page past
+``max_pages``. They record the URL that the response came from, and follow a
+link by the setting of the page that holds it.
 """
 
 from __future__ import annotations
@@ -347,6 +347,40 @@ def test_a_link_to_another_origin_is_refused_before_max_pages_is_counted(
 
     with pytest.raises(PaginationError, match="different origin"):
         traverse(Plain, api)
+
+
+def test_previous_page_follows_the_same_checks(requests_mock: Any) -> None:
+    """A loop, another origin, and ``max_pages`` hold going back."""
+    requests_mock.get(
+        ITEMS,
+        json=[{"id": 2}],
+        headers={"Link": f'<{ITEMS}?page=1>; rel="prev"'},
+    )
+    requests_mock.get(
+        ITEMS + "?page=1",
+        json=[{"id": 1}],
+        headers={"Link": f'<{ITEMS}>; rel="prev"'},
+    )
+    page = Linked.get_page()
+    first = page.previous_page()
+    assert first is not None
+    with pytest.raises(PaginationError, match="already read"):
+        first.previous_page()
+
+    requests_mock.get(
+        ITEMS + "?back",
+        json=[{"id": 3}],
+        headers={"Link": f'<{EVIL}>; rel="prev"'},
+    )
+    other = requests_mock.get(EVIL, json=[])
+    with pytest.raises(PaginationError, match="different origin"):
+        Linked.get_page(url=ITEMS + "?back").previous_page()
+    assert not other.called
+
+    limited = API(BASE)
+    limited.max_pages = 1
+    with pytest.raises(LimitExceeded, match="more than 1 pages"):
+        Linked.get_page(api=limited).previous_page()
 
 
 def test_next_links_helper_follows_each_link_by_one_rule(

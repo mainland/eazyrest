@@ -334,6 +334,7 @@ def test_refused_prefetch_leaves_response_hooks_unread(server: Any) -> None:
     """A valid retry can reuse the callbacks supplied to an invalid query."""
     hooks = iter([_ran])
     options = {"hooks": {"response": hooks}}
+    server.get(SBASE + "items/", json=[])
     with pytest.raises(ValueError, match="missing is not a JSON field"):
         list(Item.filter(prefetch="missing", request_options=options))
     assert not server.called
@@ -351,7 +352,13 @@ def server(requests_mock: Any) -> Any:
     """Serve the model's collection, object, and writes without a redirect."""
     RAN.clear()
     item = {"id": 1, "text": "a"}
-    requests_mock.get(SBASE + "items/", json=[item])
+    requests_mock.get(
+        SBASE + "items/",
+        json={"results": [item], "next": SBASE + "items/?page=2"},
+    )
+    requests_mock.get(
+        SBASE + "items/?page=2", json={"results": [], "next": None}
+    )
     requests_mock.post(SBASE + "items/", json=item)
     for method in ("get", "put", "patch", "post"):
         requests_mock.register_uri(method, SBASE + "items/1/", json=item)
@@ -426,6 +433,11 @@ def _get_page(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
     return mock.last_request
 
 
+def _next_page(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    Item.get_page(api=_view(lower), request_options=top).next_page()
+    return mock.last_request
+
+
 def _view_method(method: str) -> Merge:
     def send(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
         getattr(_view(lower), method)(SBASE + "items/1/", **top)
@@ -461,6 +473,7 @@ LAYERED: dict[str, Merge] = {
     "all()": _all,
     "get()": _get,
     "get_page(url=)": _get_page,
+    "next_page()": _next_page,
     "a view's get()": _view_method("get"),
     "a view's post()": _view_method("post"),
     "a view's put()": _view_method("put"),
@@ -575,7 +588,7 @@ READS: dict[str, Callable[[Any, dict[str, Any]], list[int]]] = {
         i.id for i in Item.get_page(api=api, request_options=top)
     ],
     "a request of the API or a view": lambda api, top: [
-        o["id"] for o in api.get(SBASE + "items/", **top).json()
+        o["id"] for o in api.get(SBASE + "items/", **top).json()["results"]
     ],
 }
 
@@ -591,7 +604,9 @@ def test_none_for_allow_redirects_follows_a_redirect_as_omission_does(
     requests_mock.get(
         SBASE + "items/", status_code=302, headers={"Location": "/v1/final/"}
     )
-    requests_mock.get(SBASE + "final/", json=[{"id": 1, "text": "a"}])
+    requests_mock.get(
+        SBASE + "final/", json={"results": [{"id": 1, "text": "a"}]}
+    )
     none = {"allow_redirects": None}
 
     if under:
@@ -897,15 +912,6 @@ def test_a_query_reuses_hooks_from_an_iterator_on_later_pages(
     server: Any,
 ) -> None:
     """The separate next-page sender runs the query's hook too."""
-    server.get(
-        SBASE + "items/",
-        json={
-            "results": [{"id": 1, "text": "a"}],
-            "next": SBASE + "items/?page=2",
-        },
-    )
-    server.get(SBASE + "items/?page=2", json={"results": [], "next": None})
-
     list(Item.all(request_options={"hooks": {"response": iter([_ran])}}))
 
     assert server.call_count == len(RAN) == 2
@@ -915,8 +921,7 @@ def test_get_or_create_reuses_hooks_between_the_lookup_and_creation(
     server: Any,
 ) -> None:
     """The POST uses the hooks from the same options as the lookup."""
-    server.get(SBASE + "items/", json=[])
-    server.post(SBASE + "items/", json={"id": 1})
+    server.get(SBASE + "items/", json={"results": [], "next": None})
 
     _, created = Item.get_or_create(
         id=1, request_options={"hooks": {"response": iter([_ran])}}
@@ -983,8 +988,7 @@ def test_get_or_create_captures_hooks_after_checking_the_collection_url(
     options = {"hooks": {"response": source}}
     monkeypatch.setitem(SERVER.session.hooks, "response", [session_hook])
     results = [] if expect_creation else [{"id": 1, "text": "a"}]
-    server.get(SBASE + "items/", json=results)
-    server.post(SBASE + "items/", json={"id": 1})
+    server.get(SBASE + "items/", json={"results": results, "next": None})
     client = SERVER
     if scoped:
         client = _view({"headers": {"X-Outer": "outer"}})._scoped(
