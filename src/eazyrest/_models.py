@@ -2743,7 +2743,8 @@ def _bare_wire_key(value: Any, model_type: type[Any]) -> Any:
 
     The relation's model builds the key from the value itself, as it builds the
     key of a related object, so a value that model would not read is refused
-    here and not written.
+    here and not written. A mapping is refused, because reading it would take
+    it for an embedded object.
 
     Args:
         value: The key, as ``pk`` of the related model returns it.
@@ -2753,10 +2754,15 @@ def _bare_wire_key(value: Any, model_type: type[Any]) -> Any:
         The key's wire value, a string or an integer.
 
     Raises:
-        TypeError: If ``model_type`` cannot build the key from the value.
+        TypeError: If the value is a mapping, or ``model_type`` cannot build
+            the key from it.
         ValueError: If ``model_type`` cannot build the key from it, as from a
             string that is not a UUID for a ``UUID`` key.
     """
+    if isinstance(value, Mapping):
+        raise TypeError(
+            "A relation takes a related object or its key, not a mapping"
+        )
     return _build_key(model_type, value)
 
 
@@ -11372,6 +11378,38 @@ class JSONObject:
             ``None`` otherwise.
 
         Raises:
+            ValueError: If a ``prefetch`` field is not a JSON-backed
+                related-object field or is named twice, if a parameter has a
+                value that requests would not send intact, or if
+                ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
+            FieldConversionError: If a parameter's value is of the wrong type
+                for its field, as a text for an ``int`` key, or a related key
+                that ``prefetch`` reads from an item is.
+            ResponseShapeError: If an item of the response is not a JSON
+                object, or holds no key, or a key that is not of the key's
+                type. The message names the item's position, and the error is
+                raised when iteration reaches the item.
+            TypeError: If the model's key type is refused once it resolves. The
+                error is raised before the request only if a parameter names
+                the key, and otherwise as the first item is built, so an empty
+                collection raises nothing. Also raised if a parameter is given
+                both as a keyword argument and in ``params``,
+                ``request_options`` is not valid for a query, including
+                ``headers`` or ``hooks`` that cannot be merged, ``prefetch`` is
+                neither a ``str`` nor a sequence of ``str``, or
+                ``prefetch_batch_size`` is neither an ``int`` nor ``None`` and
+                ``prefetch`` is given.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
+            PrefetchNotSupported: If the related model of a ``prefetch`` field
+                does not implement ``bulk_get_by_pks()``.
+            RedirectError: If the response is a redirect that was not
+                followed, such as a 304.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
             LimitExceeded: If a request or the traversal exceeds a limit of the
                 API.
             PaginationError: If a next-page link leads to another origin, or to
@@ -11429,6 +11467,29 @@ class JSONObject:
             Iterator over all objects, with ``count`` as for ``filter()``.
 
         Raises:
+            ValueError: If a ``prefetch`` field is not a JSON-backed
+                related-object field or is named twice, or ``prefetch`` is
+                given and ``prefetch_batch_size`` is below 1.
+            FieldConversionError: If a related key that ``prefetch`` reads from
+                an item is of the wrong type for its field.
+            ResponseShapeError: If an item of the response is not a JSON
+                object, or holds no key, or a key that is not of the key's
+                type. The message names the item's position, and the error is
+                raised when iteration reaches the item.
+            TypeError: If ``request_options`` or ``prefetch`` is not valid for
+                a query, as for ``filter()``, or the model's key type is
+                refused.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
+            PrefetchNotSupported: If the related model of a ``prefetch`` field
+                does not implement ``bulk_get_by_pks()``.
+            RedirectError: If the response is a redirect that was not
+                followed, such as a 304.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
             LimitExceeded: If a request or the traversal exceeds a limit of the
                 API.
             PaginationError: If a next-page link leads to another origin, or to
@@ -11482,6 +11543,9 @@ class JSONObject:
                 related-object field or is named twice, if a parameter has a
                 value that requests would not send intact, or if
                 ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
+            FieldConversionError: If a parameter's value is of the wrong type
+                for its field, as a text for an ``int`` key, or a related key
+                that ``prefetch`` reads from an item is.
             ResponseShapeError: If an item of the page is not a JSON object, or
                 holds no key, or a key that is not of the key's type. The
                 message names the item's position.
@@ -11556,6 +11620,36 @@ class JSONObject:
         Raises:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
+            ValueError: If a ``prefetch`` field is not a JSON-backed
+                related-object field or is named twice, if a parameter has a
+                value that requests would not send intact, or if
+                ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
+            FieldConversionError: If a parameter's value is of the wrong type
+                for its field, as a text for an ``int`` key, or a related key
+                that ``prefetch`` reads from an item is.
+            ResponseShapeError: If an item of the response is not a JSON
+                object, or holds no key, or a key that is not of the key's
+                type. The message names the item's position.
+            TypeError: If a parameter is given both as a keyword argument and
+                in ``params``, or ``request_options`` is not valid for a query,
+                including ``headers`` or ``hooks`` that cannot be merged, or
+                ``prefetch`` is neither a ``str`` nor a sequence of ``str``.
+                Also if the model's key type is refused, as for ``filter()``,
+                or ``prefetch_batch_size`` is neither an ``int`` nor ``None``
+                and ``prefetch`` is given.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
+            PrefetchNotSupported: If the related model of a ``prefetch`` field
+                does not implement ``bulk_get_by_pks()``.
+            RedirectError: If the response is a redirect that was not
+                followed, such as a 304.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
+            LimitExceeded: If a request or the traversal exceeds a limit of the
+                API.
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """

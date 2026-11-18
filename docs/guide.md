@@ -734,6 +734,14 @@ reads any other integer, a negative one included, as it is, so a response
 cannot grow the enum. A flag with a `_missing_()` of its own is asked, since
 the enum's rule decides what that method maps.
 
+Related-object writes send the key that the related model builds, as every key
+is built. An object whose class is neither the field's model nor a subclass of
+it raises `FieldConversionError`, naming the field, the expected model, and the
+given class, when it is assigned, given to `create()` or to a query by the
+field's Python name, or is an item of a collection of relations. Prefetch
+lookups and `update_from_json()` compare canonical keys, so equivalent UUID
+spellings identify the same object.
+
 Collection annotations are converted recursively, so item annotations are
 honored inside `list`, `tuple`, `set`, `frozenset`, and `deque` fields, and
 inside the abstract `Iterable`, `Collection`, `Sequence`, `MutableSequence`,
@@ -825,9 +833,9 @@ have no key as a `TypedDict` or a dataclass, which need none.
 
 A related object that a field returns keeps your unsaved changes for as long as
 the field's JSON is unchanged. Loading missing fields and merging a payload
-with `update_from_json()` keep related objects whose JSON is unchanged.
-Prefetch lookups and `update_from_json()` compare canonical keys. An embedded
-record must keep its raw values, including their types and shared references.
+with `update_from_json()` keep related objects whose JSON is unchanged. An
+embedded record must keep its raw values, including their types and shared
+references. A bare key may change spelling if it still builds to the same key.
 An opaque Python value, such as an instance of a user-defined class, matches
 only the same instance.
 
