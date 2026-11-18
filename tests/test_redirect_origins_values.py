@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 import requests_mock
 
-from eazyrest import API
+from eazyrest import API, link_headers_page
 
 BASE = "https://api.example.com/"
 ORIGIN = "https://cdn.example.com"
@@ -46,12 +46,18 @@ ACCEPTED: dict[str, Any] = {
 }
 
 
+def first_page(api: API) -> Any:
+    """Request the first page of a collection."""
+    return link_headers_page(api, api.get("/items/"))
+
+
 REQUESTS: dict[str, Callable[[API], Any]] = {
     "get": lambda api: api.get("/items/"),
     "post": lambda api: api.post("/items/", json={}),
     "patch": lambda api: api.patch("/items/1/", json={}),
     "put": lambda api: api.put("/items/1/", json={}),
     "delete": lambda api: api.delete("/items/1/"),
+    "first page": first_page,
 }
 
 
@@ -81,6 +87,24 @@ def test_a_value_of_another_kind_is_refused_before_the_request(
             request_(api)
         assert mocker.call_count == 0
     assert found in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("value", "found"), REFUSED.values(), ids=REFUSED.keys()
+)
+def test_a_next_page_refuses_a_value_of_another_kind(
+    value: Any, found: str
+) -> None:
+    """A page that has a link to follow reads the attribute as well."""
+    api = API(BASE)
+    with requests_mock.Mocker() as mocker:
+        serve(mocker)
+        page = first_page(api)
+        api.redirect_origins = value
+        before = mocker.call_count
+        with pytest.raises(TypeError, match="redirect_origins"):
+            page.next_page()
+        assert mocker.call_count == before
 
 
 @pytest.mark.parametrize("request_", REQUESTS.values(), ids=REQUESTS.keys())

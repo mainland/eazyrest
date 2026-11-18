@@ -5,9 +5,18 @@ from typing import Any
 import pytest
 import requests
 
-from eazyrest import API, PaginationError, follow_next_links, next_links_page
+from eazyrest import (
+    API,
+    LimitExceeded,
+    Page,
+    PaginationError,
+    follow_next_links,
+    link_headers_page,
+    next_links_page,
+)
 
 BASE = "https://edges.example.com/v1/"
+OTHER = "https://other.example.net/items/?page=2"
 
 SESSION_SETTINGS: dict[str, Any] = {
     "headers": {"X-Key": "k"},
@@ -53,6 +62,81 @@ def test_a_scheme_relative_uri_is_not_a_path(requests_mock: Any) -> None:
         api.get("//other.example.net/x")
 
     assert requests_mock.call_count == 0
+
+
+def test_link_headers_page_refuses_another_origin_by_default(
+    requests_mock: Any,
+) -> None:
+    """A Link header to another origin is not followed unless allowed."""
+    api = API(BASE)
+    requests_mock.get(
+        BASE + "items/", json=[1], headers={"Link": f'<{OTHER}>; rel="next"'}
+    )
+    other = requests_mock.get(OTHER, json=[2])
+    page = link_headers_page(api, api.get("items/"))
+
+    with pytest.raises(PaginationError, match="different origin"):
+        page.next_page()
+
+    assert not other.called
+
+
+@pytest.mark.parametrize("build", ["next_links", "link_headers"])
+def test_pages_follow_another_origin_when_allowed(
+    requests_mock: Any, build: str
+) -> None:
+    """``allow_other_origins=True`` holds for each page navigated to.
+
+    Args:
+        build: Which page helper reads the first page.
+    """
+    api = API(BASE)
+    api.redirect_origins = ["https://other.example.net"]
+    if build == "next_links":
+        requests_mock.get(
+            BASE + "items/", json={"results": [1], "next": OTHER}
+        )
+        requests_mock.get(OTHER, json={"results": [2], "next": None})
+        page = next_links_page(
+            api, api.get("items/"), allow_other_origins=True
+        )
+    else:
+        requests_mock.get(
+            BASE + "items/",
+            json=[1],
+            headers={"Link": f'<{OTHER}>; rel="next"'},
+        )
+        requests_mock.get(OTHER, json=[2])
+        page = link_headers_page(
+            api, api.get("items/"), allow_other_origins=True
+        )
+
+    following = page.next_page()
+
+    assert following is not None
+    assert list(following) == [2]
+
+
+def test_page_navigation_counts_every_page(requests_mock: Any) -> None:
+    """Each page that navigation reads counts toward ``max_pages``."""
+    api = API(BASE)
+    api.max_pages = 3
+    for number in range(1, 6):
+        requests_mock.get(
+            f"{BASE}items/?page={number}",
+            json={
+                "results": [number],
+                "next": f"{BASE}items/?page={number + 1}",
+            },
+        )
+    page: Page[Any] | None = next_links_page(api, api.get("items/?page=1"))
+    for _ in range(2):
+        assert page is not None
+        page = page.next_page()
+    assert page is not None
+
+    with pytest.raises(LimitExceeded, match="more than 3 pages"):
+        page.next_page()
 
 
 def test_a_link_to_where_a_redirect_ended_is_a_cycle(

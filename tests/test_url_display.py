@@ -613,6 +613,72 @@ def _server_link_that_normalizes(mock: Any) -> object:
     return _caught(lambda: next_links_page(api, resp))
 
 
+def _server_next_page_fails(mock: Any) -> object:
+    """Request the page that a page links to, which fails.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    api = _api()
+    page = _page(api, mock, _url("h.test", "SERVERPATH"))
+    mock.get(ANY, status_code=500, reason="Boom")
+    return _caught(page.next_page)
+
+
+def _server_next_page_other_origin(mock: Any) -> object:
+    """Request the page that a page links to, at another origin.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    page = _page(_api(), mock, _url("other.test", "SERVERPATH"))
+    return _caught(page.next_page)
+
+
+def _server_next_page_read_twice(mock: Any) -> object:
+    """Walk to a page whose link names a page that was read.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    link = _url("h.test", "SERVERPATH")
+    api = _api()
+    page = _page(api, mock, link)
+    mock.get(
+        ANY,
+        json={"results": [2], "next": link},
+    )
+    second = page.next_page()
+    assert second is not None
+    return _caught(second.next_page)
+
+
+def _server_page_repr(mock: Any) -> object:
+    """Show a page that a link named.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The page.
+    """
+    api = _api()
+    page = _page(api, mock, _url("h.test", "SERVERPATH"))
+    mock.get(ANY, json={"results": [2]})
+    second = page.next_page()
+    assert second is not None
+    return second
+
+
 def _server_link_header_fails(mock: Any) -> object:
     """Request a link of a ``Link`` header, which fails.
 
@@ -752,6 +818,26 @@ SERVER_CASES = {
     ),
     "server-link-with-host-that-normalizes": Case(
         _server_link_that_normalizes, hides=(HOST,), unreadable=True
+    ),
+    "server-next-page-fails": Case(
+        _server_next_page_fails,
+        shows=("GET the next page of https://h.test",),
+        hides=("SERVERPATH",),
+    ),
+    "server-next-page-at-other-origin": Case(
+        _server_next_page_other_origin,
+        shows=("other.test",),
+        hides=("SERVERPATH",),
+    ),
+    "server-next-page-read-twice": Case(
+        _server_next_page_read_twice,
+        shows=("the next page of 'https://h.test'",),
+        hides=("SERVERPATH",),
+    ),
+    "server-page-repr": Case(
+        _server_page_repr,
+        shows=("url='https://h.test'",),
+        hides=("SERVERPATH",),
     ),
     "server-link-header-fails": Case(
         _server_link_header_fails,
