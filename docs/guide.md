@@ -72,6 +72,11 @@ does not annotate, so a misspelled option does not go unnoticed. It also raises
 because each field caches its own value and assigning one would leave the other
 stale.
 
+An assignment checks its field's type before loading or changing the object. If
+the type cannot be resolved, earlier pending writes remain available to
+`save()`. Saving a change to another field does not require resolving an
+untouched field in the stored JSON or in the response.
+
 A field must not replace a `JSONObject` attribute such as `url`, `json`, `pk`,
 or `save`, and `@json_object` raises `ValueError` for such a field. Use
 `field_map=` to give the JSON key another attribute name:
