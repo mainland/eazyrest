@@ -108,19 +108,6 @@ account.password = "correct horse battery staple"
 account.save()  # PATCH {"password": "..."}, without loading the account
 ```
 
-Some annotations raise because eazyrest cannot read them as their types. A
-mapping whose keys are not strings is one, because JSON object keys are
-strings. So is a model inside a `TypedDict` or a mapping, because eazyrest does
-not convert related objects there yet, so annotate such a key or field with the
-model's primary key type, such as `int`. So are a `TypedDict` that is closed or
-has extra items (PEP 728) or a subclass of one, and a generic `TypedDict` with
-type arguments. Annotate its JSON form, such as `dict[str, Any]`. The field's
-own type raises `TypeError` when the class is decorated, except a `TypedDict`
-that is closed or has extra items. Such a field raises `FieldConversionError`
-when it first reads or writes a value of the `TypedDict`, also inside an
-optional or a collection, since a conversion of the `TypedDict` may replace the
-check.
-
 A decorated subclass of a decorated model keeps the fields of its base class
 and adds its own. Redeclaring a field preserves its `field_map` and `write_map`
 keys unless an explicit mapping replaces them. It also inherits `write_only`
@@ -528,6 +515,22 @@ field, a key declared `int` that holds a string reads the string. An error
 names a declared key, as in `Reservation.window: ['start']: ...`, and a
 collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
 which the server chose, as `[key]`.
+
+Some annotations raise because eazyrest cannot read them as their types. A
+mapping whose keys are not strings is one, because JSON object keys are
+strings. So is a model inside a `TypedDict` or a mapping, because eazyrest does
+not convert related objects there yet, so annotate such a key or field with the
+model's primary key type, such as `int`. So are a `TypedDict` that is closed or
+has extra items (PEP 728) or a subclass of one, and a generic `TypedDict` with
+type arguments. Annotate its JSON form, such as `dict[str, Any]`. The field's
+own type raises `TypeError` when the class is decorated, except a `TypedDict`
+that is closed or has extra items. Such a field raises `FieldConversionError`
+when it first reads or writes a value of the `TypedDict`, also inside an
+optional or a collection, since a conversion of the `TypedDict` may replace the
+check. A member of a `TypedDict` that is a class that nothing converts raises
+`TypeError` when the class is decorated, and any other member that eazyrest
+cannot read raises `FieldConversionError` when the field first reads or writes
+a value of the `TypedDict`.
 
 A field's own annotation that is not a type also raises `TypeError` when the
 class is decorated, since its JSON would pass through unconverted. That covers

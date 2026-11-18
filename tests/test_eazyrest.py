@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import decimal
 import email
@@ -39,7 +40,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 import requests
 from requests_mock import ANY as requests_mock_ANY
-from typing_extensions import TypeAliasType
+from typing_extensions import TypeAliasType, TypedDict
 
 from eazyrest import (
     API,
@@ -59,14 +60,13 @@ from eazyrest import (
 )
 from eazyrest._models import _api_registry, analyze_type
 
-if typing.TYPE_CHECKING:
-    # Imported only for type checkers, so the name is unbound at run time.
-    from builtins import int as LaterOwner
-    from fractions import Fraction
-
-
 ROOT = "https://example.com/"
 URL = ROOT + "users/"
+
+
+if typing.TYPE_CHECKING:
+    # Imported only for type checkers, so the name is unbound at run time.
+    from fractions import Fraction
 
 
 class ModelBase(JSONObject):
@@ -5489,6 +5489,79 @@ def test_full_save_uploads_a_read_only_file(requests_mock: Any) -> None:
     assert avatar.image == "/b"
 
 
+def _form_keyed_by(shape: str, member: Any) -> tuple[Any, Any]:
+    """Return a key form with one member, and the JSON of a value of it.
+
+    Args:
+        shape: ``"typed-dict"``, ``"named-tuple"``, or ``"dataclass"``.
+        member: The annotation of the form's one field.
+
+    Returns:
+        The form, and the JSON of a value whose field holds ``1``.
+    """
+    match shape:
+        case "typed-dict":
+            return TypedDict("Rec", {"n": member}), {"n": 1}  # type: ignore[operator]
+        case "named-tuple":
+            return typing.NamedTuple("Pair", [("n", member)]), [1]
+    return dataclasses.make_dataclass("Entry", [("n", member)]), {"n": 1}
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="The type statement is new in 3.12."
+)
+@pytest.mark.parametrize("field", ["alias", "nested", "items", "mapping"])
+def test_a_field_that_is_not_the_key_raises_the_name_error_of_a_later_alias(
+    field: str,
+) -> None:
+    """A type alias that names a later class raises its own error in a field.
+
+    The alias is nested at any depth in a field that is not the key. Reading
+    the field raises the ``NameError`` of the undefined name, not a
+    ``FieldConversionError``, which says that a value failed to convert, and
+    not a ``TypeError`` that a handler of bad data would take. Once the class
+    is defined, the field reads.
+
+    Args:
+        field: Whether the field is the alias itself, a structure that holds
+            it, a list of the structure, or a mapping of it.
+    """
+    namespace: dict[str, Any] = {}
+    exec("type PendingNested = LaterNested", namespace)  # noqa: S102
+    inner: Any = _form_keyed_by("typed-dict", namespace["PendingNested"])[0]
+    outer: Any = _form_keyed_by("typed-dict", inner)[0]
+    annotations: dict[str, Any] = {
+        "alias": namespace["PendingNested"],
+        "nested": outer,
+        "items": list[inner],
+        "mapping": dict[str, inner],
+    }
+    values = {
+        "alias": 1,
+        "nested": {"n": {"n": 1}},
+        "items": [{"n": 1}],
+        "mapping": {"a": {"n": 1}},
+    }
+    note: Any = json_object(
+        type(
+            "Note",
+            (ModelBase,),
+            {
+                "__annotations__": {"id": int, field: annotations[field]},
+                "class_url": "/notes/",
+            },
+        )
+    )
+    obj = note(json={"id": 1, field: values[field]})
+
+    with pytest.raises(NameError, match="LaterNested") as undefined:
+        getattr(obj, field)
+    assert not isinstance(undefined.value, TypeError)
+
+    namespace["LaterNested"] = int
+    assert getattr(obj, field) == values[field]
+
+
 @pytest.mark.parametrize("status", [300, 304])
 def test_filter_refuses_a_collection_redirect(
     requests_mock: Any, status: int
@@ -6021,34 +6094,6 @@ def test_a_method_does_not_shadow_a_module_type_in_a_model_field() -> None:
     visit = Visit(json={"id": 1, "created": "2026-11-17"})
 
     assert visit.created == datetime.date(2026, 11, 17)
-
-
-def test_a_field_naming_a_class_defined_later_is_decorated(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A name that is not defined yet does not refuse the class.
-
-    The field raises the undefined name when it is first used, and converts
-    once the class exists.
-
-    Args:
-        monkeypatch: Defines the class as a global, after decoration.
-    """
-
-    @json_object
-    class Entry(JSONObject):
-        class_url = "/entries/"
-
-        id: int
-        owner: LaterOwner
-
-    entry = Entry(json={"id": 1, "owner": 2})
-    with pytest.raises(NameError, match="LaterOwner"):
-        _ = entry.owner
-
-    monkeypatch.setitem(globals(), "LaterOwner", int)
-
-    assert entry.owner == 2
 
 
 def test_unknown_name_in_quoted_alias_reports_the_alias_and_module() -> None:

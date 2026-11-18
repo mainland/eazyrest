@@ -2795,24 +2795,48 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
 
 
 def _check_analyzed(
-    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+    analyzed: AnalyzedType,
+    table: Mapping[Any, Conversion],
+    seen: frozenset[type[Any]] = frozenset(),
+    *,
+    late: bool = False,
 ) -> None:
     """Check the members of an analyzed type, as ``_check_field_type()`` does.
+
+    A member of a ``TypedDict`` whose annotations cannot be analyzed yet waits
+    for the field's first use, unless ``late`` says that this is it.
 
     Args:
         analyzed: Analyzed type of a field, or of an item or a value of one.
         table: Conversion table of the model that owns the field.
+        seen: The ``TypedDict`` classes being walked, to stop at a cycle.
+        late: Whether the field is in use, so that a member that cannot be
+            analyzed raises.
 
     Raises:
-        TypeError: As ``_check_field_type()``.
+        TypeError: As ``_check_field_type()``. If ``late``, also whatever
+            analyzing a member of a ``TypedDict`` raises.
     """
     match analyzed:
         case OptionalType(inner_type):
-            _check_analyzed(inner_type, table)
+            _check_analyzed(inner_type, table, seen, late=late)
         case MappingType(value_type):
-            _check_analyzed(value_type, table)
+            _check_analyzed(value_type, table, seen, late=late)
         case RelatedType():
             return
+        case TypedDictType(typed_dict):
+            if typed_dict in seen:
+                return
+            try:
+                members = tuple(analyzed.keys.values())
+            except Exception:
+                if late:
+                    raise
+                # Whatever analyzing a member raises, as for a name that is not
+                # defined yet, waits for the field's first use.
+                return
+            for member in members:
+                _check_analyzed(member, table, seen | {typed_dict}, late=late)
         case CollectionType(collection_type, item_type):
             if _READ_AS[collection_type] in (set, frozenset):
                 kind = _unhashable_item(item_type)
@@ -2821,7 +2845,7 @@ def _check_analyzed(
                         f"A set holds items that have a hash, and {kind} has "
                         "none"
                     )
-            _check_analyzed(item_type, table)
+            _check_analyzed(item_type, table, seen, late=late)
         case BaseType(base_type):
             if (literal := _literal_of(base_type)) is not None:
                 # As for an enum, a conversion of its own decides what a member
@@ -3497,7 +3521,7 @@ class JSONProperty:
                 read.
         """
         if model not in self._admitted:
-            _check_analyzed(self.analyzed_type, _table_of(model))
+            _check_analyzed(self.analyzed_type, _table_of(model), late=True)
             self._admitted.add(model)
 
     def _checked_type(self, resolved: Any) -> Any:
