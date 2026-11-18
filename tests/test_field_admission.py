@@ -12,7 +12,7 @@ import ipaddress
 import pathlib
 import typing
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 
@@ -54,6 +54,25 @@ _REFUSED: dict[str, Any] = {
     "new_type_of_bytes": typing.NewType("Blob", bytes),
 }
 
+
+class Holding(TypedDict):
+    """``TypedDict`` that is the vehicle for a nested member."""
+
+    inner: Any
+
+
+def _in_typed_dict(ty: Any) -> Any:
+    """Return a ``TypedDict`` that has a key of a type.
+
+    Args:
+        ty: Type of the key.
+
+    Returns:
+        The ``TypedDict``.
+    """
+    return typing.cast(Any, TypedDict)("Holding", {"inner": ty})
+
+
 _PLACES: dict[str, Callable[[Any], Any]] = {
     "root": lambda ty: ty,
     "optional": lambda ty: ty | None,
@@ -62,6 +81,7 @@ _PLACES: dict[str, Callable[[Any], Any]] = {
     "fixed_tuple": lambda ty: tuple[int, ty],  # type: ignore[valid-type]
     "union": lambda ty: int | ty,
     "new_type": lambda ty: typing.NewType("Wrapped", ty),
+    "typed_dict": _in_typed_dict,
 }
 
 

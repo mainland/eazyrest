@@ -815,13 +815,27 @@ the type cannot be resolved, earlier pending writes remain available to
 `save()`. Saving a change to another field does not require resolving an
 untouched field in the stored JSON or in the response.
 
-`dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read a JSON
-object whose values all convert as `T`, as a `dict`:
+A `TypedDict` field reads a JSON object whose declared keys convert by their
+annotations, as fields do, and writes each declared key in its JSON form. A key
+that the `TypedDict` does not declare is kept as JSON, so that writing the
+value back does not delete it on the server. A key may be missing, as a field
+may, and reading it from the dictionary then raises `KeyError`, so `Required`,
+`NotRequired`, and `ReadOnly` do not change conversion. A `TypedDict` may refer
+to itself. `dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read
+a JSON object whose values all convert as `T`, as a `dict`:
 
 ```python
 import datetime
 
+from typing import TypedDict
+
 from eazyrest import JSONObject, json_object
+
+
+class Window(TypedDict):
+    start: datetime.datetime
+    length: datetime.timedelta
+    note: str
 
 
 @json_object
@@ -829,17 +843,32 @@ class Reservation(JSONObject):
     class_url = "/reservations/"
 
     id: int
+    window: Window
     holidays: dict[str, datetime.date]
 ```
 
-Here each value of `reservation.holidays` is a `datetime.date`. eazyrest
-converts these types but does not validate them: as for a field, a value
-declared `int` that holds a string reads the string. An error shows a key of a
-`dict[str, T]`, which the server chose, as `[key]`. A mapping whose keys are
-not strings, such as `dict[int, str]`, or one that holds a model raises
-`TypeError`, because JSON object keys are strings, and eazyrest does not
-convert related objects inside a mapping. Annotate such a field
-`dict[str, Any]`, or the model's primary key type.
+Here `reservation.window["start"]` is a `datetime.datetime`, and after
+`reservation.window["length"] = datetime.timedelta(hours=2)`, `save()` sends
+`"PT2H"`. eazyrest converts these types but does not validate them: as for a
+field, a key declared `int` that holds a string reads the string. An error
+names a declared key, as in `Reservation.window: ['start']: ...`, and a
+collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
+which the server chose, as `[key]`.
+
+Some annotations raise because eazyrest cannot read them as their types. A
+mapping whose keys are not strings is one, because JSON object keys are
+strings. So is a model inside a `TypedDict` or a mapping, because eazyrest does
+not convert related objects there yet, so annotate such a key or field with the
+model's primary key type, such as `int`. So are a `TypedDict` that is closed or
+has extra items (PEP 728) or a subclass of one, and a generic `TypedDict` with
+type arguments. Annotate its JSON form, such as `dict[str, Any]`. The field's
+own type raises `TypeError` when the class is decorated, except a `TypedDict`
+that is closed or has extra items. Such a field raises `FieldConversionError`
+when it is first used, also inside an optional or a collection, since a
+conversion of the `TypedDict` may replace the check. A member of a `TypedDict`
+that is a class that nothing converts raises `TypeError` when the class is
+decorated, and any other member that eazyrest cannot read raises
+`FieldConversionError` when the field is first used.
 
 ## Custom field conversion
 

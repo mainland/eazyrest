@@ -26,6 +26,7 @@ from collections import deque
 from collections.abc import (
     Callable,
     Collection,
+    Container,
     Generator,
     Iterable,
     Iterator,
@@ -58,7 +59,11 @@ from urllib.parse import quote
 
 import requests
 
-from ._aliases import _expand_aliases, _UnresolvedAliasError
+from ._aliases import (
+    _expand_aliases,
+    _resolve_in_module,
+    _UnresolvedAliasError,
+)
 from ._conversion import (
     DEFAULT_CONVERSIONS,
     Conversion,
@@ -68,6 +73,7 @@ from ._conversion import (
     _final_supertype,
     _Found,
     _is_instance,
+    _is_typed_dict,
     _keeps_members,
     _names_member_value,
     _supertype,
@@ -109,6 +115,17 @@ from .write_mode import WriteMode, validate_write_mode
 
 if sys.version_info >= (3, 14):
     from annotationlib import Format
+
+# typing_extensions recognizes its own TypedDicts as well as typing's, and
+# reads the qualifiers of their keys on every supported Python. The package
+# does not require it, so it is optional here.
+_typing_extensions: types.ModuleType | None
+try:
+    import typing_extensions as _typing_extensions_module
+except ImportError:  # pragma: no cover
+    _typing_extensions = None
+else:
+    _typing_extensions = _typing_extensions_module
 
 
 _api_registry: dict[type[JSONObject], API] = {}
@@ -1327,6 +1344,28 @@ class CollectionType:
 
 
 @dataclass(frozen=True)
+class TypedDictType:
+    """Type metadata for a ``TypedDict``, whose keys convert by annotation.
+
+    Each declared key converts by its annotation, and an undeclared key is
+    kept as JSON. A missing key is not an error. The keys are analyzed when
+    they are first needed, so a ``TypedDict`` can refer to itself.
+    """
+
+    typed_dict: type[Any]
+
+    @cached_property
+    def keys(self) -> Mapping[str, AnalyzedType]:
+        """Return the analyzed type of each declared key.
+
+        Raises:
+            TypeError: If a key's annotation cannot be resolved or converted,
+                or holds a model.
+        """
+        return _typed_dict_keys(self.typed_dict)
+
+
+@dataclass(frozen=True)
 class MappingType:
     """Type metadata for a JSON object whose values all have one type.
 
@@ -1338,7 +1377,12 @@ class MappingType:
 
 
 AnalyzedType: TypeAlias = (
-    BaseType | RelatedType | OptionalType | CollectionType | MappingType
+    BaseType
+    | RelatedType
+    | OptionalType
+    | CollectionType
+    | MappingType
+    | TypedDictType
 )
 
 
@@ -1532,9 +1576,9 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
 
     A named type alias, such as one that the ``type`` statement creates,
     analyzes as the type it stands for, and so does a bare alias from
-    ``typing``, such as ``typing.List``, which analyzes as ``list``. A mapping
-    with string keys, such as ``dict[str, T]``, analyzes as structure whose
-    values eazyrest converts.
+    ``typing``, such as ``typing.List``, which analyzes as ``list``. A
+    ``TypedDict`` and a mapping with string keys, such as ``dict[str, T]``,
+    analyze as structure whose keys or values eazyrest converts.
 
     Args:
         ty: Declared field type.
@@ -1546,7 +1590,10 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         TypeError: If ``ty`` holds a named type alias that refers to itself, or
             whose type parameters cannot be substituted. Also raised for a
             mapping whose keys are not strings, whose JSON form would read them
-            as strings, and for a model inside a mapping.
+            as strings, for a model inside a mapping, for a union that holds a
+            ``TypedDict``, and for a ``TypedDict`` that is parameterized. A
+            closed ``TypedDict`` raises when its keys are first analyzed, since
+            a conversion may replace it.
         NameError: If ``ty`` holds a named type alias whose value names a class
             that is not defined yet. Evaluating the value raises whatever the
             name raises, so an attribute of a module that does not have it yet
@@ -1568,6 +1615,12 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         non_none_args = tuple(arg for arg in ty_args if arg is not type(None))
         if len(non_none_args) == 1 and len(non_none_args) != len(ty_args):
             return OptionalType(analyze_type(non_none_args[0]))
+        if any(_names_typed_dict(arg) for arg in non_none_args):
+            raise TypeError(
+                f"{ty!r} is a union that holds a TypedDict, which eazyrest "
+                "cannot convert, because a JSON object does not say which "
+                "member it is. Annotate the field as Any to keep its JSON."
+            )
         return BaseType(ty)
 
     if (supertype := _supertype(ty)) is not None:
@@ -1604,6 +1657,14 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         value_type = analyze_type(ty_args[1])
         _check_no_models(value_type, ty)
         return MappingType(value_type)
+
+    if _is_typed_dict(ty_origin):
+        raise TypeError(
+            f"{ty!r} is a parameterized generic TypedDict, which eazyrest "
+            "cannot convert. Annotate the TypedDict that it stands for."
+        )
+    if _is_typed_dict(ty):
+        return TypedDictType(ty)
 
     _check_json_form(ty, ty_origin)
     return BaseType(ty)
@@ -1642,7 +1703,9 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
 def _check_json_form(ty: Any, ty_origin: Any) -> None:
     """Refuse a type whose JSON form eazyrest cannot read as the type.
 
-    A mapping with keys other than strings has string keys in JSON.
+    A mapping with keys other than strings has string keys in JSON, and a
+    parameterized type that eazyrest does not convert would pass its items
+    through unconverted.
 
     Args:
         ty: Declared type, which eazyrest would otherwise pass through.
@@ -1657,6 +1720,243 @@ def _check_json_form(ty: Any, ty_origin: Any) -> None:
             "eazyrest would read as another type. Annotate its JSON form, "
             "such as dict[str, Any]."
         )
+    if ty_origin is not None and ty_origin is not Literal:
+        raise TypeError(
+            f"{ty!r} is a parameterized type that eazyrest does not convert, "
+            "whose items would pass through unconverted. Annotate a type that "
+            "it converts, such as list[T] or dict[str, T]."
+        )
+
+
+def _hints_of(cls: type[Any]) -> dict[str, Any]:
+    """Resolve the annotations of a class whose fields eazyrest converts.
+
+    Args:
+        cls: ``TypedDict``.
+
+    Returns:
+        Each annotation, resolved, with its ``Annotated`` metadata.
+
+    Raises:
+        TypeError: If an annotation cannot be resolved.
+    """
+    names = tuple(_annotations(cls))
+    return {name: _member_hint(cls, name, names) for name in names}
+
+
+def _member_hint(
+    cls: type[Any], name: str, hidden: Container[str] = ()
+) -> Any:
+    """Resolve the annotation of one member of a structure.
+
+    Every member of a ``TypedDict`` resolves here, by
+    ``_resolve_annotation()``, so that a structure declared inside a function
+    can name itself, whatever its form.
+
+    Args:
+        cls: ``TypedDict``.
+        name: Name of one of its members.
+        hidden: Names of the class's attributes that must not resolve, as for
+            ``_resolve_annotation()``.
+
+    Returns:
+        The annotation, resolved, with its ``Annotated`` metadata.
+
+    Raises:
+        TypeError: If the annotation cannot be resolved.
+    """
+    try:
+        return _resolve_annotation(_annotation_owner(cls, name), name, hidden)
+    except Exception as err:
+        raise TypeError(
+            f"The annotations of {cls.__name__} cannot be resolved: {err}"
+        ) from err
+
+
+def _annotation_owner(cls: type[Any], name: str) -> type[Any]:
+    """Return the class in a class's MRO that annotates a name.
+
+    Args:
+        cls: Class whose annotation is wanted.
+        name: Name that a class in its MRO annotates.
+
+    Returns:
+        The first class in ``cls``'s MRO that annotates ``name`` itself.
+    """
+    return next(base for base in cls.__mro__ if name in _annotations(base))
+
+
+def _resolve_annotation(
+    owner: type[Any], name: str, hidden: Container[str] = ()
+) -> Any:
+    """Resolve one annotation of a class, with its ``Annotated`` metadata.
+
+    Only this annotation is evaluated. Another one, such as a ``ClassVar`` or
+    an excluded field, may name a type that exists only for type checkers, and
+    it must not make this one unresolvable.
+
+    A name resolves to the owner itself if it is the owner's own name, so that
+    a class can name itself whatever its module binds the name to. Otherwise it
+    resolves in the owner's module, and only then in the owner's namespace
+    without ``hidden``, which lets a class defined inside a function name
+    others from that function. This is the order of ``get_type_hints()`` on a
+    class, so an attribute of the class that is not a field, such as a method
+    named ``date``, does not shadow the module's ``date`` in a string
+    annotation.
+
+    Args:
+        owner: Class that declares the annotation.
+        name: Name that it annotates.
+        hidden: Names of the owner's attributes that must not resolve, such as
+            the descriptors or defaults of its fields, which could hide the
+            types that annotations name.
+
+    Returns:
+        The annotation, resolved.
+
+    Raises:
+        Exception: If the annotation names something undefined, whatever
+            resolving it raises.
+    """
+    module = sys.modules.get(owner.__module__)
+    module_names = vars(module) if module is not None else {}
+    localns = {
+        key: value
+        for key, value in vars(owner).items()
+        if key not in hidden and key not in module_names
+    }
+    localns[owner.__name__] = owner
+    return _resolve_in_module(
+        _annotations(owner)[name], owner.__module__, owner.__name__, localns
+    )
+
+
+def _names_typed_dict(ty: Any) -> bool:
+    """Return whether a union member is a ``TypedDict``.
+
+    Args:
+        ty: Member of a union, which may be a named type alias or
+            ``Annotated``.
+
+    Returns:
+        Whether ``ty`` is a ``TypedDict``, or a parameterized one.
+    """
+    ty = _expand_aliases(ty)
+    if typing.get_origin(ty) is Annotated:
+        ty = typing.get_args(ty)[0]
+    cls = typing.get_origin(ty) or ty
+    return _is_typed_dict(cls)
+
+
+_NO_EXTRA_ITEMS: tuple[Any, ...] = (
+    None,
+    getattr(typing, "NoExtraItems", None),
+    getattr(_typing_extensions, "NoExtraItems", None),
+)
+"""Values of ``__extra_items__`` for a ``TypedDict`` without extra items."""
+
+
+def _has_extra_items_rule(ty: type[Any]) -> bool:
+    """Return whether a ``TypedDict`` is closed or has extra items.
+
+    PEP 728 inherits both from a superclass, but the class attributes
+    ``__closed__`` and ``__extra_items__`` reflect only what the class itself
+    passed. So a subclass of a closed ``TypedDict`` is closed, though its own
+    attributes say it is not.
+
+    Args:
+        ty: ``TypedDict`` class.
+
+    Returns:
+        Whether ``ty`` or a ``TypedDict`` that it inherits from is closed or
+        has extra items.
+    """
+    if getattr(ty, "__closed__", None) or not any(
+        getattr(ty, "__extra_items__", None) is marker
+        for marker in _NO_EXTRA_ITEMS
+    ):
+        return True
+    for base in getattr(ty, "__orig_bases__", ()):
+        base = typing.get_origin(base) or base
+        if _is_typed_dict(base) and _has_extra_items_rule(base):
+            return True
+    return False
+
+
+def _key_qualifiers() -> frozenset[Any]:
+    """Return the qualifiers that a ``TypedDict`` key's annotation may have.
+
+    Returns:
+        ``Required``, ``NotRequired``, and ``ReadOnly``, from ``typing`` and
+        ``typing_extensions``, as far as each has them.
+    """
+    modules = [typing]
+    if _typing_extensions is not None:
+        modules.append(_typing_extensions)
+    return frozenset(
+        getattr(module, name)
+        for module in modules
+        for name in ("Required", "NotRequired", "ReadOnly")
+        if hasattr(module, name)
+    )
+
+
+_KEY_QUALIFIERS = _key_qualifiers()
+
+
+def _without_key_qualifiers(hint: Any) -> Any:
+    """Remove a ``TypedDict`` key's qualifiers, inside ``Annotated`` too.
+
+    PEP 655 allows ``Annotated[NotRequired[T], ...]`` as well as
+    ``NotRequired[Annotated[T, ...]]``, and both mean the same key.
+
+    Args:
+        hint: The key's annotation.
+
+    Returns:
+        ``hint`` without ``Required``, ``NotRequired``, and ``ReadOnly``, with
+        the metadata of any ``Annotated`` kept.
+    """
+    origin = typing.get_origin(hint)
+    if origin in _KEY_QUALIFIERS:
+        return _without_key_qualifiers(typing.get_args(hint)[0])
+    if origin is Annotated:
+        inner, *metadata = typing.get_args(hint)
+        stripped = _without_key_qualifiers(inner)
+        if stripped is not inner:
+            return Annotated[(stripped, *metadata)]
+    return hint
+
+
+def _typed_dict_keys(ty: type[Any]) -> dict[str, AnalyzedType]:
+    """Analyze the declared keys of a ``TypedDict``.
+
+    ``Required``, ``NotRequired``, and ``ReadOnly`` say whether a key may be
+    missing or changed, which conversion does not check, so they are removed.
+
+    Args:
+        ty: ``TypedDict`` class.
+
+    Returns:
+        The analyzed type of each declared key.
+
+    Raises:
+        TypeError: If ``ty`` is closed or has extra items (PEP 728), also by
+            inheritance, or if an annotation cannot be resolved or converted,
+            or holds a model.
+    """
+    if _has_extra_items_rule(ty):
+        raise TypeError(
+            f"{ty.__name__} is closed or declares extra items, which eazyrest "
+            "does not convert yet. Remove closed= and extra_items=, or give "
+            "it a Conversion."
+        )
+    keys: dict[str, AnalyzedType] = {}
+    for key, hint in _hints_of(ty).items():
+        analyzed = analyze_type(_without_key_qualifiers(hint))
+        _check_no_models(analyzed, ty)
+        keys[key] = analyzed
+    return keys
 
 
 def _unwrap_optional_type(analyzed_type: AnalyzedType) -> AnalyzedType:
@@ -1686,6 +1986,8 @@ def _unhashable_item(analyzed: AnalyzedType) -> str | None:
             item: Any = kind
         case MappingType():
             item = dict
+        case TypedDictType(typed_dict):
+            item = typed_dict
         case RelatedType(model_type):
             item = model_type
         case BaseType(base_type):
@@ -1787,21 +2089,19 @@ def _refuse_unconverted_class(ty: Any) -> None:
 
 
 def _is_structure(ty: Any) -> bool:
-    """Return whether a class is a dataclass, ``NamedTuple``, or ``TypedDict``.
+    """Return whether a class is a dataclass or a ``NamedTuple``.
 
     Args:
         ty: Declared type.
 
     Returns:
-        Whether ``ty`` is a class of one of those three kinds, whose JSON a
+        Whether ``ty`` is a class of one of those two kinds, whose JSON a
         field reads and writes as it is.
     """
     if not isinstance(ty, type):
         return False
-    return (
-        dataclasses.is_dataclass(ty)
-        or (issubclass(ty, tuple) and hasattr(ty, "_fields"))
-        or (issubclass(ty, dict) and hasattr(ty, "__total__"))
+    return dataclasses.is_dataclass(ty) or (
+        issubclass(ty, tuple) and hasattr(ty, "_fields")
     )
 
 
@@ -1810,9 +2110,9 @@ def _check_admitted(ty: Any, table: Mapping[Any, Conversion]) -> None:
 
     A type is admitted if an entry of the table converts it, or it is a
     ``Literal``, ``Any`` or ``object``, a JSON primitive, a bare ``dict`` or
-    ``list``, a dataclass, a ``NamedTuple``, or a ``TypedDict``. A ``NewType``
-    is admitted as its supertype is, and a union, a mapping, and a fixed-length
-    tuple as their members are.
+    ``list``, a dataclass, or a ``NamedTuple``. A ``NewType`` is admitted as
+    its supertype is, and a union, a mapping, and a fixed-length tuple as their
+    members are.
 
     Args:
         ty: Type of a field, or of an item of one.
@@ -1878,24 +2178,48 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
 
 
 def _check_analyzed(
-    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+    analyzed: AnalyzedType,
+    table: Mapping[Any, Conversion],
+    seen: frozenset[type[Any]] = frozenset(),
+    *,
+    late: bool = False,
 ) -> None:
     """Check the members of an analyzed type, as ``_check_field_type()`` does.
+
+    A member of a ``TypedDict`` whose annotations cannot be analyzed yet waits
+    for the field's first use, unless ``late`` says that this is it.
 
     Args:
         analyzed: Analyzed type of a field, or of an item or a value of one.
         table: Conversion table of the model that owns the field.
+        seen: The ``TypedDict`` classes being walked, to stop at a cycle.
+        late: Whether the field is in use, so that a member that cannot be
+            analyzed raises.
 
     Raises:
-        TypeError: As ``_check_field_type()``.
+        TypeError: As ``_check_field_type()``. If ``late``, also whatever
+            analyzing a member of a ``TypedDict`` raises.
     """
     match analyzed:
         case OptionalType(inner_type):
-            _check_analyzed(inner_type, table)
+            _check_analyzed(inner_type, table, seen, late=late)
         case MappingType(value_type):
-            _check_analyzed(value_type, table)
+            _check_analyzed(value_type, table, seen, late=late)
         case RelatedType():
             return
+        case TypedDictType(typed_dict):
+            if typed_dict in seen:
+                return
+            try:
+                members = tuple(analyzed.keys.values())
+            except Exception:
+                if late:
+                    raise
+                # Whatever analyzing a member raises, as for a name that is not
+                # defined yet, waits for the field's first use.
+                return
+            for member in members:
+                _check_analyzed(member, table, seen | {typed_dict}, late=late)
         case CollectionType(collection_type, item_type):
             if _READ_AS[collection_type] in (set, frozenset):
                 kind = _unhashable_item(item_type)
@@ -1904,7 +2228,7 @@ def _check_analyzed(
                         f"A set holds items that have a hash, and {kind} has "
                         "none"
                     )
-            _check_analyzed(item_type, table)
+            _check_analyzed(item_type, table, seen, late=late)
         case BaseType(scalar):
             _check_declared_scalar(scalar)
             literal = _literal_of(scalar)
@@ -2546,11 +2870,11 @@ _MISSING = object()
 
 @contextlib.contextmanager
 def _at_key(where: str) -> Generator[None, None, None]:
-    """Name the key of a mapping in a conversion error.
+    """Name the key of a ``TypedDict`` or mapping in a conversion error.
 
     Args:
-        where: The key, such as ``[key]`` for a key that the input chose, which
-            the message does not quote.
+        where: The key, such as ``['start']``, or ``[key]`` for a key that the
+            input chose, which the message does not quote.
 
     Yields:
         Nothing. A ``TypeError`` or ``ValueError`` raised inside the block is
@@ -2575,11 +2899,14 @@ def _at_key(where: str) -> Generator[None, None, None]:
         raise ValueError(f"{where}: {err}") from err
 
 
-def _check_mapping(value: Any) -> None:
-    """Check that a value can be a mapping field's value.
+def _check_mapping(
+    value: Any, conversion: TypedDictType | MappingType
+) -> None:
+    """Check that a value can be a ``TypedDict`` or mapping field's value.
 
     Args:
         value: JSON value read, or Python value written.
+        conversion: The field's ``TypedDict`` or mapping type.
 
     Raises:
         TypeError: If ``value`` is not a mapping, or has a key that is not a
@@ -2587,12 +2914,28 @@ def _check_mapping(value: Any) -> None:
     """
     if not isinstance(value, Mapping):
         raise TypeError(
-            f"Mapping values must be mappings, got {type(value).__name__}"
+            f"{_mapping_name(conversion)} values must be mappings, "
+            f"got {type(value).__name__}"
         )
     if not all(isinstance(key, str) for key in value):
         raise TypeError(
-            "Mapping keys must be strings, which JSON object keys are"
+            f"{_mapping_name(conversion)} keys must be strings, which JSON "
+            "object keys are"
         )
+
+
+def _mapping_name(conversion: TypedDictType | MappingType) -> str:
+    """Return the name of a ``TypedDict`` or mapping type, for messages.
+
+    Args:
+        conversion: The type.
+
+    Returns:
+        The ``TypedDict``'s name, or ``Mapping``.
+    """
+    if isinstance(conversion, TypedDictType):
+        return conversion.typed_dict.__name__
+    return "Mapping"
 
 
 class JSONProperty:
@@ -2757,7 +3100,7 @@ class JSONProperty:
                 read.
         """
         if model not in self._admitted:
-            _check_analyzed(self.analyzed_type, _table_of(model))
+            _check_analyzed(self.analyzed_type, _table_of(model), late=True)
             self._admitted.add(model)
 
     def _checked_type(self, resolved: Any) -> Any:
@@ -3239,8 +3582,20 @@ class JSONObject:
             case RelatedType(model_type):
                 return self.create_related(value, model_type)
 
+            case TypedDictType():
+                keys = conversion.keys
+                _check_mapping(value, conversion)
+                read: dict[str, Any] = {}
+                for key, item in value.items():
+                    if key not in keys:
+                        read[key] = _copy_json(item)
+                        continue
+                    with _at_key(f"[{key!r}]"):
+                        read[key] = self._from_json(item, keys[key])
+                return read
+
             case MappingType(value_type):
-                _check_mapping(value)
+                _check_mapping(value, conversion)
                 read = {}
                 for key, item in value.items():
                     # The input chose the key, so the message does not name it.
@@ -3306,8 +3661,21 @@ class JSONObject:
             case RelatedType():
                 return value.pk if isinstance(value, JSONObject) else value
 
+            case TypedDictType():
+                keys = conversion.keys
+                _check_mapping(value, conversion)
+                written: dict[str, Any] = {}
+                for key, item in value.items():
+                    if key in keys:
+                        with _at_key(f"[{key!r}]"):
+                            written[key] = self._to_json(item, keys[key])
+                    else:
+                        # An undeclared key is written as it is.
+                        written[key] = item
+                return written
+
             case MappingType(value_type):
-                _check_mapping(value)
+                _check_mapping(value, conversion)
                 written = {}
                 for key, item in value.items():
                     with _at_key("[key]"):

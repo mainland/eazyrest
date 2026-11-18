@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import collections
+import datetime
 import sys
-from typing import Any
+from collections.abc import KeysView
+from typing import Any, NewType, TypedDict
 
 import pytest
 
@@ -36,6 +38,93 @@ def test_a_field_that_cannot_convert_is_refused_naming_the_field() -> None:
 
     assert not isinstance(refused.value, FieldConversionError)
     assert isinstance(refused.value.__cause__, TypeError)
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        collections.Counter[str],
+        collections.OrderedDict[str, datetime.date],
+        KeysView[str],
+    ],
+)
+def test_types_that_cannot_convert_are_refused(annotation: Any) -> None:
+    """A parameterized type that eazyrest does not convert is refused.
+
+    The class is refused when it is decorated, and the message names the field.
+    Its items would otherwise pass through unconverted.
+
+    Args:
+        annotation: The field's annotation.
+    """
+    namespace = {
+        "__annotations__": {"id": int, "value": annotation},
+        "class_url": "/refused/",
+        "__module__": __name__,
+    }
+
+    with pytest.raises(TypeError) as refused:
+        json_object(type("Refused", (StructureBase,), namespace))
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert str(refused.value).startswith("Refused.value: ")
+
+
+def test_a_field_naming_a_class_defined_later_is_decorated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name that is not defined yet does not refuse the class.
+
+    The field raises the undefined name when it is first used, and converts
+    once the class exists.
+
+    Args:
+        monkeypatch: Defines the class as a global, after decoration.
+    """
+
+    @json_object
+    class Entry(StructureBase):
+        class_url = "/entries/"
+
+        id: int
+        owner: LaterOwner
+
+    entry = Entry(json={"id": 1, "owner": 2})
+    with pytest.raises(NameError, match="LaterOwner"):
+        _ = entry.owner
+
+    LaterOwner = NewType("LaterOwner", int)
+
+    monkeypatch.setitem(globals(), "LaterOwner", LaterOwner)
+
+    assert entry.owner == 2
+
+
+class _Counted(TypedDict):
+    """A ``TypedDict`` whose member eazyrest does not convert."""
+
+    counts: collections.Counter[str]
+
+
+def test_a_typed_dict_member_that_cannot_convert_is_refused_when_used() -> (
+    None
+):
+    """A structure's members are analyzed when the field is first used.
+
+    So the class is decorated, and the field raises ``FieldConversionError``.
+    """
+
+    @json_object
+    class Census(StructureBase):
+        class_url = "/censuses/"
+
+        id: int
+        counted: _Counted
+
+    census = Census(json={"id": 1, "counted": {"counts": {"a": 1}}})
+
+    with pytest.raises(FieldConversionError, match=r"^Census\.counted: "):
+        _ = census.counted
 
 
 @pytest.mark.skipif(

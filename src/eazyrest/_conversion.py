@@ -15,6 +15,7 @@ import enum
 import math
 import re
 import sys
+import types
 import typing
 import uuid
 import weakref
@@ -37,6 +38,14 @@ import isodate
 
 from ._aliases import _expand_aliases, _names_by_string
 from .dateparse import parse_datetime, parse_duration
+
+_typing_extensions: types.ModuleType | None
+try:
+    import typing_extensions as _typing_extensions_module
+except ImportError:  # pragma: no cover
+    _typing_extensions = None
+else:
+    _typing_extensions = _typing_extensions_module
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -716,6 +725,21 @@ def _is_class(ty: Any) -> bool:
         ``list[int]`` is not.
     """
     return isinstance(ty, type)
+
+
+def _is_typed_dict(ty: Any) -> bool:
+    """Return whether a type is a ``TypedDict`` class.
+
+    Args:
+        ty: Type to test.
+
+    Returns:
+        Whether ``ty`` is a ``TypedDict``, from ``typing`` or
+        ``typing_extensions``.
+    """
+    if _typing_extensions is not None:
+        return bool(_typing_extensions.is_typeddict(ty))
+    return typing.is_typeddict(ty)  # pragma: no cover
 
 
 def _final_supertype(ty: Any) -> Any:
