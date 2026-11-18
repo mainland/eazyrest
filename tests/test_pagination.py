@@ -286,6 +286,45 @@ def _assert_error_quotes_no_link(error: PaginationError, message: str) -> None:
             assert secret not in text
 
 
+@pytest.mark.parametrize("allow_other_origins", [False, True])
+@pytest.mark.parametrize(("link", "parsed", "requested"), UNUSABLE_LINKS)
+def test_next_link_that_cannot_be_used_is_not_quoted_or_chained(
+    requests_mock: Any,
+    link: str,
+    parsed: str,
+    requested: str,
+    allow_other_origins: bool,
+) -> None:
+    """The error for a next link quotes nothing of it and has no cause.
+
+    The rejecting error can quote the link, as the one for a port that is not a
+    number does, and a traceback prints it.
+
+    Args:
+        link: The next link in the page's JSON.
+        parsed: The message when links to other origins are refused.
+        requested: The message when links to other origins are allowed.
+        allow_other_origins: Whether links to other origins are followed.
+    """
+    api = API("http://api.test/")
+    first_page = {"next": link, "results": []}
+
+    with pytest.raises(PaginationError) as raised:
+        list(
+            follow_next_links(
+                api,
+                first_page,
+                url="http://api.test/p",
+                allow_other_origins=allow_other_origins,
+            )
+        )
+
+    _assert_error_quotes_no_link(
+        raised.value, requested if allow_other_origins else parsed
+    )
+    assert requests_mock.call_count == 0
+
+
 def test_next_link_without_a_host_is_refused_without_quoting_it(
     requests_mock: Any,
 ) -> None:
@@ -306,6 +345,64 @@ def test_next_link_without_a_host_is_refused_without_quoting_it(
     )
     assert "alice" not in repr(raised.value)
     assert requests_mock.call_count == 0
+
+
+def test_next_link_with_a_host_is_quoted_by_its_origin_alone(
+    requests_mock: Any,
+) -> None:
+    """A link to another origin is quoted by the origin that requests reads."""
+    api = API("http://api.test/")
+    first_page = {
+        "next": "https://alice:hunter2@H.test:8443/x[1]",
+        "results": [],
+    }
+
+    with pytest.raises(PaginationError) as raised:
+        list(follow_next_links(api, first_page, url="http://api.test/p"))
+
+    assert str(raised.value).startswith(
+        "The request for page 2 of 'https://h.test:8443' has a"
+    )
+    assert "hunter2" not in repr(raised.value)
+    assert "x%5B1%5D" not in repr(raised.value)
+
+
+@pytest.mark.parametrize("allow_other_origins", [False, True])
+@pytest.mark.parametrize(("link", "parsed", "requested"), UNUSABLE_LINKS)
+def test_page_object_link_that_cannot_be_used_is_not_quoted_or_chained(
+    requests_mock: Any,
+    link: str,
+    parsed: str,
+    requested: str,
+    allow_other_origins: bool,
+) -> None:
+    """A page's link, read by ``Page.next_page()``, is refused the same way.
+
+    Args:
+        link: The next link in the page's JSON.
+        parsed: The message when links to other origins are refused.
+        requested: The message when links to other origins are allowed.
+        allow_other_origins: Whether links to other origins are followed.
+    """
+    api = API("http://api.test/")
+    requests_mock.get(
+        "http://api.test/p", json={"next": link, "results": [{"id": 1}]}
+    )
+
+    def read_next_page() -> None:
+        # A link that urljoin() rejects fails when the page is built, and any
+        # other when the page reads it.
+        page = next_links_page(
+            api, api.get("/p"), allow_other_origins=allow_other_origins
+        )
+        page.next_page()
+
+    with pytest.raises(PaginationError) as raised:
+        read_next_page()
+
+    _assert_error_quotes_no_link(
+        raised.value, requested if allow_other_origins else parsed
+    )
 
 
 READ_LINKS = [
@@ -451,39 +548,6 @@ def test_link_that_is_not_http_is_refused_without_quoting_it(
     )
 
 
-@pytest.mark.parametrize(
-    "link",
-    [
-        "http://[alice:hunter2@api.test/x",
-        "http://[SECRET/x",
-        "//[SECRET/x",
-    ],
-)
-def test_next_link_that_urljoin_cannot_parse_is_not_quoted_or_chained(
-    requests_mock: Any, link: str
-) -> None:
-    """A link that cannot be joined to its page raises before it is sent.
-
-    Args:
-        link: Next link that ``urljoin()`` rejects.
-    """
-    api = API("http://api.test/")
-    first_page = {"next": link, "results": [{"id": 1}]}
-    items = follow_next_links(api, first_page, url="http://api.test/p")
-
-    assert next(items) == {"id": 1}
-    with pytest.raises(PaginationError) as raised:
-        next(items)
-
-    assert str(raised.value) == PARSED
-    assert raised.value.__cause__ is None
-    assert raised.value.__context__ is None
-    for text in _printed_by(raised.value):
-        for secret in ("alice", "hunter2", "SECRET"):
-            assert secret not in text
-    assert requests_mock.call_count == 0
-
-
 @pytest.mark.parametrize("how", READ_LINKS)
 @pytest.mark.parametrize(
     "link",
@@ -608,6 +672,26 @@ def test_server_link_to_another_origin_is_quoted_as_requests_reads_it(
         assert "alice" not in text
 
 
+def test_next_link_to_a_page_already_read_is_quoted_by_its_origin_alone(
+    requests_mock: Any,
+) -> None:
+    """A cycle's message quotes the origin of the link that closes it."""
+    api = API("http://api.test/")
+    link = "http://alice:hunter2@api.test/p?cursor=KEPT"
+    first_page = {"next": link, "results": []}
+
+    with pytest.raises(PaginationError) as raised:
+        list(follow_next_links(api, first_page, url=link))
+
+    assert str(raised.value) == (
+        "The request for page 2 of 'http://api.test' names a page that was "
+        "already read, so following it would never end"
+    )
+    for text in _printed_by(raised.value):
+        assert "hunter2" not in text
+        assert "KEPT" not in text
+
+
 def test_next_link_to_an_unpreparable_page_already_read_is_not_quoted(
     requests_mock: Any,
 ) -> None:
@@ -626,6 +710,26 @@ def test_next_link_to_an_unpreparable_page_already_read_is_not_quoted(
     for text in _printed_by(raised.value):
         for secret in ("alice", "hunter2", "SECRET"):
             assert secret not in text
+
+
+def test_page_link_to_a_page_already_read_is_quoted_by_its_origin_alone(
+    requests_mock: Any,
+) -> None:
+    """``Page.next_page()`` reports a cycle by the origin of its link."""
+    api = API("http://api.test/")
+    link = "http://api.test/p?cursor=SECRETCURSOR"
+    requests_mock.get(link, json={"next": link, "results": [{"id": 1}]})
+    page = next_links_page(api, api.get(link))
+
+    with pytest.raises(PaginationError) as raised:
+        page.next_page()
+
+    assert str(raised.value) == (
+        "The request for the next page of 'http://api.test' names a page "
+        "that was already read, so following it would never end"
+    )
+    for text in _printed_by(raised.value):
+        assert "SECRETCURSOR" not in text
 
 
 def test_page_redirected_to_a_signed_url_names_no_part_of_it(
@@ -682,6 +786,36 @@ def _serve_link_header(link: bytes) -> tuple[socket.socket, threading.Thread]:
     thread = threading.Thread(target=serve, args=(listener,))
     thread.start()
     return listener, thread
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "http://alice:hunter2@h\u2100/x".encode(),
+        b"http://[alice:hunter2@h\xe5/x",
+        b"http://[alice:hunter2@api.test/x",
+    ],
+)
+def test_link_header_that_cannot_be_parsed_is_not_quoted_or_chained(
+    link: bytes,
+) -> None:
+    """A ``Link`` header's bytes appear in no part of the page error.
+
+    Args:
+        link: The bytes of the link in the header, which may not be UTF-8.
+    """
+    listener, thread = _serve_link_header(b"<" + link + b'>; rel="next"')
+    with listener:
+        api = API(f"http://127.0.0.1:{listener.getsockname()[1]}/")
+        try:
+            resp = api.get("/p")
+        finally:
+            thread.join()
+
+    with pytest.raises(PaginationError) as raised:
+        link_headers_page(api, resp).next_page()
+
+    _assert_error_quotes_no_link(raised.value, PARSED)
 
 
 @pytest.mark.parametrize("allow_other_origins", [False, True])
@@ -2072,6 +2206,31 @@ def test_page_link_to_another_origin_is_refused(requests_mock: Any) -> None:
     assert not other.called
 
 
+@pytest.mark.parametrize("space", ["\xa0", "\u3000", "\x85", "\u2028"])
+def test_origin_error_leaves_out_base_url_credentials_after_unicode_space(
+    requests_mock: Any, space: str
+) -> None:
+    """A base URL after Unicode whitespace is quoted without credentials.
+
+    Args:
+        space: Unicode whitespace character before the base URL.
+    """
+    api = API(space + "https://user:dummy-pass@example.com/v1/")
+    page = _page(
+        api,
+        requests_mock,
+        "https://example.com/v1/items/",
+        results=[],
+        next="https://other.example/items/",
+    )
+
+    with pytest.raises(PaginationError, match="different origin") as raised:
+        page.next_page()
+
+    assert "dummy-pass" not in str(raised.value)
+    assert "dummy-pass" not in repr(raised.value)
+
+
 def test_page_larger_than_max_items_is_refused(requests_mock: Any) -> None:
     """A single page with more items than ``max_items`` raises."""
     api = API("https://example.com/v1/")
@@ -2172,6 +2331,19 @@ def test_get_page_reads_and_navigates_pages_of_objects(
         request.headers["X-Trace"] == "t"
         for request in requests_mock.request_history
     )
+
+
+def test_filter_refuses_a_page_whose_next_link_is_malformed(
+    requests_mock: Any,
+) -> None:
+    """A malformed ``next`` still fails, as the link ``filter()`` follows."""
+    requests_mock.get(
+        "https://example.com/v1/items/",
+        json={"results": [{"id": 1}], "next": 5, "previous": None},
+    )
+
+    with pytest.raises(ResponseShapeError, match="must be a URL"):
+        list(Item.filter())
 
 
 def test_get_page_refuses_a_hand_built_page_over_max_items(
@@ -2648,6 +2820,68 @@ def test_page_repr_after_a_redirect_shows_the_url_that_was_asked_for(
 
     assert page.url == "https://files.test/o?sig=SECRETSIG"
     assert repr(page) == "<Page url='https://api.test/items/' items=1>"
+
+
+def test_page_repr_shows_only_the_origin_of_a_link(
+    requests_mock: Any,
+) -> None:
+    """A page that was read from a link, or built by hand, shows its origin."""
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/items/",
+        json={"results": [1], "next": "https://api.test/items/?page=2"},
+    )
+    requests_mock.get(
+        "https://api.test/items/?page=2", json={"results": [2], "next": None}
+    )
+
+    first = next_links_page(api, api.get("items/"))
+    second = first.next_page()
+
+    assert second is not None
+    assert repr(second) == "<Page url='https://api.test' items=1>"
+    assert repr(Page([1], url="https://api.test/a?k=1")) == (
+        "<Page url='https://api.test' items=1>"
+    )
+
+
+def test_model_page_repr_after_a_redirect_shows_the_url_that_was_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A model's page that a redirect reached shows the URL asked for."""
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/users/",
+        status_code=302,
+        headers={"Location": "/u2/?sig=SECRETSIG"},
+    )
+    requests_mock.get(
+        "https://api.test/u2/",
+        json={"results": [{"id": 1}], "next": "https://api.test/u2/?page=2"},
+    )
+    requests_mock.get(
+        "https://api.test/u2/?page=2",
+        json={"results": [{"id": 2}], "next": None},
+    )
+
+    @json_object
+    class User(JSONObject):
+        class_url = "/users/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            return next_links_page(api, resp)
+
+    first = User.get_page(api=api)
+    second = first.next_page()
+
+    assert repr(first) == "<Page url='https://api.test/users/' items=1>"
+    assert second is not None
+    assert repr(second) == "<Page url='https://api.test' items=1>"
 
 
 def test_model_page_built_by_a_hook_after_a_redirect_shows_the_url_asked_for(
