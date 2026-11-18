@@ -559,8 +559,7 @@ give a bare collection its items, as `set[Any]`, `frozenset[Any]`,
 `Mapping[str, Any]`, or `Sequence[Any]`.
 
 A bare `tuple` reads as a list. eazyrest does not convert the members of a
-`TypedDict`, a `NamedTuple`, or a dataclass. Its JSON reads and writes as it
-is.
+`NamedTuple` or a dataclass. Its JSON reads and writes as it is.
 
 To convert another type, or to convert one of the default table's types
 differently, declare `conversions` on a shared base model, mapping the type to

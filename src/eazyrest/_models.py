@@ -3045,11 +3045,11 @@ def json_object(
 
 @contextlib.contextmanager
 def _at_key(where: str) -> Generator[None, None, None]:
-    """Name the key of a mapping in a conversion error.
+    """Name the key of a ``TypedDict`` or mapping in a conversion error.
 
     Args:
-        where: The key, such as ``[key]`` for a key that the input chose, which
-            the message does not quote.
+        where: The key, such as ``['start']``, or ``[key]`` for a key that the
+            input chose, which the message does not quote.
 
     Yields:
         Nothing. A ``TypeError`` or ``ValueError`` raised inside the block is
@@ -3202,11 +3202,14 @@ def _set_order_number(token: str) -> int | float:
     return int(number) if number.is_integer() else number
 
 
-def _check_mapping(value: Any) -> None:
-    """Check that a value can be a mapping field's value.
+def _check_mapping(
+    value: Any, conversion: TypedDictType | MappingType
+) -> None:
+    """Check that a value can be a ``TypedDict`` or mapping field's value.
 
     Args:
         value: JSON value read, or Python value written.
+        conversion: The field's ``TypedDict`` or mapping type.
 
     Raises:
         TypeError: If ``value`` is not a mapping, or has a key that is not a
@@ -3214,12 +3217,28 @@ def _check_mapping(value: Any) -> None:
     """
     if not isinstance(value, Mapping):
         raise TypeError(
-            f"Mapping values must be mappings, got {type(value).__name__}"
+            f"{_mapping_name(conversion)} values must be mappings, "
+            f"got {type(value).__name__}"
         )
     if not all(isinstance(key, str) for key in value):
         raise TypeError(
-            "Mapping keys must be strings, which JSON object keys are"
+            f"{_mapping_name(conversion)} keys must be strings, which JSON "
+            "object keys are"
         )
+
+
+def _mapping_name(conversion: TypedDictType | MappingType) -> str:
+    """Return the name of a ``TypedDict`` or mapping type, for messages.
+
+    Args:
+        conversion: The type.
+
+    Returns:
+        The ``TypedDict``'s name, or ``Mapping``.
+    """
+    if isinstance(conversion, TypedDictType):
+        return conversion.typed_dict.__name__
+    return "Mapping"
 
 
 class JSONProperty:
@@ -3982,8 +4001,9 @@ class JSONObject:
         Raises:
             TypeError: If ``conversion`` is a collection type and ``value`` is
                 not iterable or is a string, bytes, or dict, if ``conversion``
-                is a mapping type and ``value`` is not a mapping with string
-                keys, or if ``conversion`` is not a supported analyzed type.
+                is a ``TypedDict`` or mapping type and ``value`` is not a
+                mapping with string keys, or if ``conversion`` is not a
+                supported analyzed type.
         """
         if value is None:
             return value
@@ -4011,10 +4031,21 @@ class JSONObject:
                 return self._create_related(value, model_type, field=field)
 
             case TypedDictType():
-                return _copy_json(value)
+                keys = conversion.keys
+                _check_mapping(value, conversion)
+                read: dict[str, Any] = {}
+                for key, item in value.items():
+                    if key not in keys:
+                        read[key] = _copy_json(item)
+                        continue
+                    with _at_key(f"[{key!r}]"):
+                        read[key] = self._from_json(
+                            item, keys[key], field=field
+                        )
+                return read
 
             case MappingType(value_type):
-                _check_mapping(value)
+                _check_mapping(value, conversion)
                 read = {}
                 for key, item in value.items():
                     # The input chose the key, so the message does not name it.
@@ -4081,9 +4112,8 @@ class JSONObject:
 
             case TypedDictType():
                 return value
-
             case MappingType(value_type):
-                _check_mapping(value)
+                _check_mapping(value, conversion)
                 written = {}
                 for key, item in value.items():
                     with _at_key("[key]"):
