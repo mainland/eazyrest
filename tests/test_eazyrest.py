@@ -2252,3 +2252,28 @@ def test_decorating_a_model_resolves_each_field_once(
 
     assert len(calls) == 3
     assert Ledger(json={"id": 1, "title": "a", "opened": "2024-04-01"}).title
+
+
+def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
+    """A ``TypeError`` raised by an annotation's evaluation is not a refusal.
+
+    Decoration refuses a type that eazyrest does not convert. An annotation
+    that cannot be evaluated is not one, so the class is defined and the field
+    reports the evaluation error as its cause when it is first read.
+    """
+
+    @json_object
+    class Broken(JSONObject):
+        class_url = "/broken/"
+
+        id: int
+        value: 1 + None  # type: ignore[valid-type]
+
+    broken = Broken(json={"id": 1, "value": 2})
+
+    with pytest.raises(
+        FieldConversionError, match="unsupported operand"
+    ) as error:
+        _ = broken.value
+    assert type(error.value.__cause__) is TypeError
+    assert broken.id == 1

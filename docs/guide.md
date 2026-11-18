@@ -401,3 +401,18 @@ Model decoration checks the field annotations that can already be resolved. A
 function, a type variable, or a value such as `3` as the annotation of a field
 raises `TypeError` naming the model and field. If an annotation names a class
 that has yet to be defined, the field retries when it is first used.
+
+Python must be able to supply the class's annotations before eazyrest can check
+any field, so an annotation that Python cannot evaluate stops the whole class,
+not one field. Without postponed annotations, a partially quoted union such as
+`"datetime.date" | None` raises `TypeError` in the class body on Python 3.11
+through 3.13, or when the decorator asks for the annotations on Python 3.14 and
+later. Quote the whole expression, `"datetime.date | None"`, or use
+`datetime.date | None` when the type is already defined.
+
+A read checks the field's annotation before loading a missing field. If a name
+is undefined, the read raises `NameError`. If a module lacks an attribute named
+by an ordinary field, the read raises `FieldConversionError` with the
+`AttributeError` as its cause. Other fields remain usable. Once the name or
+attribute exists, the same object can retry. The descriptor caches a successful
+resolution on first use.

@@ -101,3 +101,6 @@ newer.
   `TypeError`.
 - An annotation that resolves to a value such as a function raises `TypeError`
   when the model is decorated. The error names the field.
+- Reading an ordinary field whose dotted annotation names a missing attribute
+  raises `FieldConversionError` before loading the field. Reading another field
+  still works.

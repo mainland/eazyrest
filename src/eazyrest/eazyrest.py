@@ -1274,8 +1274,7 @@ def json_object(
                 field,
                 is_primary_key=field == pk_field,
             )
-            with contextlib.suppress(NameError, AttributeError):
-                _ = prop.ty
+            prop._check_declaration()
             setattr(cls, field, prop)
             fields.add(field)
 
@@ -1501,10 +1500,16 @@ class JSONProperty:
             holder, localns=localns, include_extras=include_extras
         )["value"]
 
-    @cached_property
-    def ty(self) -> Any:
-        """Return the field type used by the read and write hooks."""
-        resolved = self._resolve_type(include_extras=False)
+    def _check_declaration(self) -> None:
+        """Check an available annotation and retry a failed lookup at use."""
+        try:
+            resolved = self._resolve_type(include_extras=False)
+        except Exception:  # noqa: BLE001
+            return
+        self._checked_type(resolved)
+
+    def _checked_type(self, resolved: Any) -> Any:
+        """Check the resolved annotation for this field."""
         if resolved is None or resolved is type(None):
             raise TypeError(
                 f"{self.cls.__name__}.{self.field}: its annotation is None. "
@@ -1513,6 +1518,20 @@ class JSONProperty:
             )
         _check_field_type(resolved, self.cls, self.field)
         return resolved
+
+    @cached_property
+    def ty(self) -> Any:
+        """Resolve the type at first use and cache a successful result."""
+        try:
+            return self._checked_type(self._resolve_type(include_extras=False))
+        except Exception as err:
+            if (
+                isinstance(err, (NameError, EazyrestError))
+                or getattr(err, _RAISED_AS_IS, False)
+                or (self.is_primary_key and isinstance(err, AttributeError))
+            ):
+                raise
+            raise FieldConversionError(self.cls, self.field, err) from err
 
     def __get__(
         self,
@@ -1539,10 +1558,10 @@ class JSONProperty:
 
         if self._is_key_of(obj) and obj._json is None:
             return getattr(obj, "_pk_value", None)
-        elif (raw := obj._json_having(self.json_field)) is _MISSING:
+        ty = self.ty
+        if (raw := obj._json_having(self.json_field)) is _MISSING:
             raise AttributeError
         else:
-            assert self.ty is not None
             if self.field not in obj._field_cache:
                 # Keep both conversion hooks' call signatures. A nested read
                 # gets its own field and restores this one before returning.
@@ -1550,13 +1569,13 @@ class JSONProperty:
                 _field_read.current = (obj, self.field)
                 try:
                     with _converting(type(obj), self.field):
-                        value = obj.from_json(raw, self.ty)
+                        value = obj.from_json(raw, ty)
                         if not isinstance(
                             value, (*_UNCHANGEABLE_VALUES, JSONObject)
                         ):
                             # Compare encodings so that alternate spellings
                             # of unchanged values do not cause writes.
-                            encoded = obj.to_json(value, self.ty)
+                            encoded = obj.to_json(value, ty)
                             obj._field_snapshots[self.field] = _copy_json(
                                 encoded
                             )
