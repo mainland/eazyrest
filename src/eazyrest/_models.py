@@ -983,6 +983,9 @@ AnalyzedType: TypeAlias = (
 def analyze_type(ty: type[Any]) -> AnalyzedType:
     """Analyze a declared field type into recursive type metadata.
 
+    ``Annotated[T, ...]`` analyzes as ``T``, and its metadata does not change
+    the conversion.
+
     A named type alias, such as one that the ``type`` statement creates,
     analyzes as the type it stands for, and so does a bare alias from
     ``typing``, such as ``typing.List``, which analyzes as ``list``. A
@@ -1311,6 +1314,62 @@ def _check_field_unions(
             _check_field_unions(inner, table)
 
 
+def _pydantic_class(ty: Any) -> type[Any] | None:
+    """Return the class of a type that Pydantic configures, if it is one.
+
+    A class is Pydantic's if it carries ``__pydantic_config__``, as a
+    ``TypedDict`` or a dataclass does after ``pydantic.with_config()``, or has
+    Pydantic's schema hook ``__get_pydantic_core_schema__``, as a type written
+    for Pydantic does, or derives from a ``BaseModel`` or ``RootModel`` of the
+    ``pydantic`` package. The test goes by attribute and name, so it does not
+    import Pydantic.
+
+    Args:
+        ty: Type to test, which may be a ``NewType`` or a parameterized
+            generic.
+
+    Returns:
+        The class, or ``None`` if ``ty`` is not one that Pydantic configures.
+    """
+    cls = _final_supertype(ty)
+    cls = typing.get_origin(cls) or cls
+    if not isinstance(cls, type) or cls.__module__ == "builtins":
+        return None
+    if hasattr(cls, "__pydantic_config__") or hasattr(
+        cls, "__get_pydantic_core_schema__"
+    ):
+        return cls
+    for base in cls.__mro__:
+        if base.__name__ in ("BaseModel", "RootModel") and (
+            base.__module__ == "pydantic"
+            or base.__module__.startswith("pydantic.")
+        ):
+            return cls
+    return None
+
+
+def _refuse_pydantic_class(ty: Any) -> None:
+    """Refuse a class that Pydantic configures and no conversion owns.
+
+    eazyrest does not apply Pydantic's validation, so a field of such a class
+    would read its JSON without the validation that its declaration implies.
+
+    Args:
+        ty: Type of a field or of a member that eazyrest walks.
+
+    Raises:
+        TypeError: If ``ty`` is a class that Pydantic configures.
+    """
+    cls = _pydantic_class(ty)
+    if cls is not None:
+        raise TypeError(
+            f"{cls.__name__} is configured for Pydantic, which eazyrest does "
+            "not apply, so a field of that type would read its JSON without "
+            "validation. Register a Conversion for it in the model's "
+            "conversions, or remove the Pydantic configuration."
+        )
+
+
 _RAW_JSON_CLASSES: frozenset[Any] = frozenset(
     {Any, object, str, int, float, bool, dict, list, type(None)}
 )
@@ -1423,7 +1482,8 @@ def _check_admitted(
     The walk goes through optionals, unions, collections, mappings,
     fixed-length tuples, ``NewType``, and the members of a ``TypedDict``, a
     ``NamedTuple``, and a dataclass. A class that an entry of the table
-    converts is not entered. It refuses a class that nothing converts.
+    converts is not entered. It refuses a leaf class that Pydantic configures
+    and a class that nothing converts.
 
     A member whose annotations cannot be analyzed yet waits for the field's
     first use, unless ``late`` says that this is it. So does the check of a
@@ -1500,6 +1560,7 @@ def _check_admitted(
                             "optional."
                         )
             if found is None:
+                _refuse_pydantic_class(base_type)
                 if (supertype := _supertype(base_type)) is not None:
                     _check_admitted(
                         analyze_type(supertype), table, seen, late=late

@@ -1,4 +1,12 @@
-"""Tests of declarations that are written for Pydantic."""
+"""Tests of the refusal of declarations that are written for Pydantic.
+
+eazyrest does not apply Pydantic's validation, so a field of a leaf class that
+Pydantic configures would read its JSON as it is. The model refuses such a
+class, at the root of a field and inside the types that eazyrest walks, unless
+an entry of the model's conversions owns the class. These tests build real
+Pydantic classes. The tests that need no Pydantic are in
+``test_pydantic_markers.py``.
+"""
 
 import dataclasses
 import typing
@@ -10,6 +18,7 @@ import pytest
 from eazyrest import (
     API,
     Conversion,
+    FieldConversionError,
     JSONObject,
     json_object,
 )
@@ -177,6 +186,32 @@ def _model(hint: Any, conversions: dict[Any, Conversion] | None = None) -> Any:
     return model
 
 
+@pytest.mark.parametrize("place", sorted(_PLACES))
+@pytest.mark.parametrize("name", ["model", "root_model"])
+def test_a_class_configured_for_pydantic_is_refused_at_decoration(
+    name: str, place: str
+) -> None:
+    """A field of such a class, at the root or inside, is refused.
+
+    Args:
+        name: Which class.
+        place: Where the class appears in the field's annotation.
+    """
+    cls, _ = _CLASSES[name]
+    hint = _PLACES[place](cls)
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            rf"^Holder\.value: {cls.__name__} is configured for Pydantic, "
+            r"which eazyrest does not apply.* Register a Conversion for it "
+            r"in the model's conversions, or remove the Pydantic "
+            r"configuration\.$"
+        ),
+    ):
+        _model(hint)
+
+
 @pytest.mark.parametrize("place", ["root", "optional", "list", "dataclass"])
 @pytest.mark.parametrize("name", sorted(_CLASSES))
 def test_a_class_configured_for_pydantic_is_accepted_with_a_conversion(
@@ -203,6 +238,61 @@ def test_a_class_configured_for_pydantic_is_accepted_with_a_conversion(
 
     assert value is not None
     assert obj.json == {"id": 1, "value": json}
+
+
+def test_a_nested_class_is_refused_when_its_annotation_resolves_late() -> None:
+    """A member whose annotation names a class defined later is checked then.
+
+    Decoration cannot analyze the member yet, so the first read refuses it.
+    """
+
+    @dataclasses.dataclass
+    class Waiting:
+        inner: "LaterPoint"  # type: ignore[name-defined]  # noqa: F821
+
+    model = _model(Waiting)
+    obj = model(json={"id": 1, "value": {"inner": {"x": 1}}})
+    globals()["LaterPoint"] = Point
+    try:
+        with pytest.raises(
+            FieldConversionError, match="Point is configured for Pydantic"
+        ):
+            _ = obj.value
+    finally:
+        del globals()["LaterPoint"]
+
+
+def test_a_subclass_of_a_pydantic_model_is_refused() -> None:
+    """A class that derives from a model is refused, as the model is."""
+
+    class Child(Point):
+        """Subclass of a Pydantic model."""
+
+    with pytest.raises(TypeError, match="Child is configured for Pydantic"):
+        _model(Child)
+
+
+def test_a_late_member_is_refused_though_no_value_uses_it() -> None:
+    """A member that resolves late is refused when its field is first used.
+
+    The refusal belongs to the declaration, so a value that holds no instance
+    of the member, such as an empty list, does not escape it.
+    """
+
+    @dataclasses.dataclass
+    class Waiting:
+        inner: "LaterPoint"  # type: ignore[name-defined]  # noqa: F821
+
+    model = _model(list[Waiting])
+    obj = model(json={"id": 1, "value": []})
+    globals()["LaterPoint"] = Point
+    try:
+        with pytest.raises(
+            FieldConversionError, match="Point is configured for Pydantic"
+        ):
+            _ = obj.value
+    finally:
+        del globals()["LaterPoint"]
 
 
 class _CountingMeta(type):
@@ -251,6 +341,38 @@ def test_a_late_member_is_checked_once_and_not_for_each_value() -> None:
         del globals()["LaterCounted"]
 
     assert _CountingMeta.lookups == after_first_use
+
+
+def test_a_subclass_that_converts_a_late_member_reads_it() -> None:
+    """A conversion in a subclass admits a late member that its base refuses.
+
+    The base's decision about the inherited field is not the subclass's.
+    """
+
+    @dataclasses.dataclass
+    class Waiting:
+        inner: "LaterPoint"  # type: ignore[name-defined]  # noqa: F821
+
+    base = _model(Waiting)
+    conversion = _CLASSES["model"][1]
+    child: Any = json_object(
+        type(
+            "Child",
+            (base,),
+            {"__module__": __name__, "conversions": {Point: conversion}},
+        )
+    )
+    globals()["LaterPoint"] = Point
+    try:
+        value = child(json={"id": 1, "value": {"inner": {"x": 1}}}).value
+        with pytest.raises(
+            FieldConversionError, match="Point is configured for Pydantic"
+        ):
+            _ = base(json={"id": 1, "value": {"inner": {"x": 1}}}).value
+    finally:
+        del globals()["LaterPoint"]
+
+    assert value.inner == Point(x=1)
 
 
 def test_annotated_types_constraints_are_accepted() -> None:
