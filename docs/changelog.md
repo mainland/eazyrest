@@ -670,6 +670,36 @@ the hook. `cls.api` continues to return the registered API.
   field is read, where `v1.0.0a5` read it as an object whose `pk` was `None`.
   Declare items that have no key as a `TypedDict` or a dataclass. The read JSON
   schema of such an item requires the related model's key.
+- A related object's key that the JSON holds in a form that the key's type
+  cannot build, such as `7.0` for an `int` key, equals no key that a program
+  writes, so assigning the key or an object of that key over it sends the
+  write, for a relation, a sequence of relations, and a set of them. It
+  compared equal to `7`, and nothing was sent, so the field kept raising.
+- A relation refuses an object of a subclass that chose another primary key
+  with `pk=`, with `FieldConversionError` naming the field, in an assignment,
+  `create()`, and a query. Prefetch raises `TypeError` for such an object that
+  `bulk_get_by_pks()` returns. They used to write the subclass's key, which
+  names another resource of the related model. Give the relation an object of
+  the related model's own key.
+- A relation builds the key of a related object that the program gives it with
+  the related model's key constructor, as it builds one that it reads. An
+  assignment, `save()`, `create()`, a query, and a lookup such as `owner__in`
+  refuse an object whose key that model would not read, with
+  `FieldConversionError` naming the relation field, where `v1.0.0a5` wrote the
+  key's JSON as it was, which could be `true`, a list, or a mapping that a
+  server may read as an embedded object. A `save(full=True)` that reads an
+  embedded key of another JSON type from the object's own JSON raises the same
+  error before the `PUT`, where it sent the key. A key that the program gives
+  to a relation as it is, as in `post.owner = 7`, `create(owner=7)`, or
+  `filter(owner=7)`, is built by the same constructor. Where `v1.0.0a5` sent
+  `"7"`, `true`, or a list for an `int` key, and read a mapping back as an
+  embedded object, they now raise `FieldConversionError` naming the relation
+  field before any request, and in the `__in` and `__exact` lookups of a
+  relation, which sent a bare value as it was given. A query that compares the
+  model's own key, such as `User.get_or_create(id="7")`,
+  `User.filter(pk__in=["7"])`, or `User.filter(id__range=["1", "9"])`, raises
+  before its request, where it sent the request first or sent the text as
+  given.
 - A model object given alone as the value of a collection of related objects,
   as in `Team.create(members=user)` or `team.members = user`, raises
   `FieldConversionError` even if the model defines `__iter__`. It was written
@@ -737,6 +767,17 @@ the hook. `cls.api` continues to return the registered API.
   of the object or query that sends it. A model with no registered API still
   takes the `api=` of its parent. Read the key of a relation to a model of
   another API and call that model's `get()`.
+- A prefetched relation matches the objects that `bulk_get_by_pks()` returns by
+  the key that each object holds, compared as `==` compares keys, not by the
+  key of the returned dictionary, so `str` keys `"a"` and `"A"` get two
+  objects.
+- Prefetch builds each key that the parent payloads hold with the related
+  model's key constructor before it calls `bulk_get_by_pks()`, each distinct
+  value once. A value that model cannot build as a key, such as `"7"` or `true`
+  for an `int` key, or a list, raises `FieldConversionError` naming the
+  relation field before the method and its request. `v1.0.0a5` passed `"7"` and
+  `true` on, where `true` and `1` were one key, and raised `ResponseShapeError`
+  for a list. The method receives the keys as the related model writes them.
 - Prefetch raises `TypeError` when `bulk_get_by_pks()` returns an object that
   is not an instance of the related model or of a subclass of it, naming the
   hook, the model, the field, and the class returned. A parent whose key

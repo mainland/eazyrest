@@ -415,6 +415,19 @@ def none_is_sent_as_null(world: World) -> None:
 
 
 @row(OWNER)
+def a_key_of_the_wrong_type_is_refused_for_a_relation(world: World) -> None:
+    for value in ("8", True, 8.0):
+        obj = post()
+        refuses_assignment(world, obj, "owner", value, "Post.owner")
+        raises(
+            world,
+            FieldConversionError,
+            lambda: Post.create(owner=value),
+            "Post.owner",
+        )
+
+
+@row(OWNER)
 def a_key_in_json_reads_as_an_object(world: World) -> None:
     obj = post(owner=7)
     assert isinstance(obj.owner, User)
@@ -1062,6 +1075,34 @@ SCHEMA = "keys-in-the-json-schema"
 
 def schema_property(model: type[Any], mode: str, name: str) -> Any:
     return model.json_schema(mode)["properties"][name]
+
+
+def alternatives(schema: Any) -> list[Any]:
+    """Return the schemas that a schema allows, through nested ``anyOf``."""
+    if not isinstance(schema, dict) or "anyOf" not in schema:
+        return [schema]
+    return [alt for item in schema["anyOf"] for alt in alternatives(item)]
+
+
+@row(SCHEMA)
+def a_relation_is_read_as_a_key_or_an_object_with_its_key(
+    world: World,
+) -> None:
+    keyed_object = {
+        "type": "object",
+        "required": ["ID"],
+        "properties": {"ID": {"type": "integer"}},
+    }
+    found = alternatives(schema_property(Post, "read", "owner"))
+    expected = [{"type": "integer"}, keyed_object, {"type": "null"}]
+    assert sorted(found, key=json.dumps) == sorted(expected, key=json.dumps)
+
+
+@row(SCHEMA)
+def a_relation_is_written_as_a_key(world: World) -> None:
+    assert schema_property(Post, "write", "owner") == {
+        "anyOf": [{"type": "integer"}, {"type": "null"}]
+    }
 
 
 @row(SCHEMA)
@@ -2232,6 +2273,16 @@ def a_str_key_of_the_wrong_type_is_refused_in_a_query(world: World) -> None:
 
 
 REL = "queries-on-a-relation"
+
+
+@row(REL)
+def a_key_of_the_wrong_type_is_refused_for_the_relation(
+    world: World,
+) -> None:
+    for value in ("7", True):
+        refuses_query(
+            world, Post, FieldConversionError, "Post.owner", owner=value
+        )
 
 
 @row(REL)

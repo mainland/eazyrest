@@ -3021,7 +3021,8 @@ def _bare_wire_key(value: Any, model_type: type[Any]) -> Any:
 
     The relation's model builds the key from the value itself, as it builds the
     key of a related object, so a value that model would not read is refused
-    here and not written.
+    here and not written. A mapping is refused, because reading it would take
+    it for an embedded object.
 
     Args:
         value: The key, as ``pk`` of the related model returns it.
@@ -3031,10 +3032,15 @@ def _bare_wire_key(value: Any, model_type: type[Any]) -> Any:
         The key's wire value, a string or an integer.
 
     Raises:
-        TypeError: If ``model_type`` cannot build the key from the value.
+        TypeError: If the value is a mapping, or ``model_type`` cannot build
+            the key from it.
         ValueError: If ``model_type`` cannot build the key from it, as from a
             string that is not a UUID for a ``UUID`` key.
     """
+    if isinstance(value, Mapping):
+        raise TypeError(
+            "A relation takes a related object or its key, not a mapping"
+        )
     return _build_key(model_type, value)
 
 
@@ -3127,6 +3133,30 @@ def _has_key_of(cls: type[Any], model_type: type[Any]) -> bool:
         and related_key is not None
         and key.field == related_key.field
     )
+
+
+def _check_related_key(value: JSONObject, model_type: type[Any]) -> None:
+    """Refuse a related object whose class is keyed by another field.
+
+    Writing the key of such an object would name a resource of the related
+    model by a key that it does not have.
+
+    Args:
+        value: Object written as a relation whose class is ``model_type`` or a
+            subclass.
+        model_type: Model that the relation's field names.
+
+    Raises:
+        TypeError: If the key of ``value``'s class is not the key of
+            ``model_type``. The field's name is added where the conversion
+            runs.
+    """
+    if not _has_key_of(type(value), model_type):
+        raise TypeError(
+            f"A relation to {model_type.__name__} cannot take an object of "
+            f"{type(value).__name__}, which chose another primary key than "
+            f"{model_type.__name__}'s"
+        )
 
 
 def _class_key(analyzed: AnalyzedType) -> Any:
@@ -7510,6 +7540,7 @@ class JSONObject:
             case RelatedType(model_type):
                 if isinstance(value, JSONObject):
                     _check_related_class(value, model_type)
+                    _check_related_key(value, model_type)
                     return _related_wire_key(value, model_type)
                 return _bare_wire_key(value, model_type)
 
@@ -10021,6 +10052,13 @@ class JSONObject:
                             f"{model.__name__}.bulk_get_by_pks() returned an "
                             f"object of {type(child).__name__} for "
                             f"{cls.__name__}.{prop.field}"
+                        )
+                    if not _has_key_of(type(child), model):
+                        raise TypeError(
+                            f"{model.__name__}.bulk_get_by_pks() returned an "
+                            f"object of {type(child).__name__} for "
+                            f"{cls.__name__}.{prop.field}, which is not keyed "
+                            f"as {model.__name__} is"
                         )
                     by_key[child._key] = child
                 # A hook builds its objects with the client that it was given,
