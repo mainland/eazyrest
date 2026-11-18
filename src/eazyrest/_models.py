@@ -3299,7 +3299,9 @@ def _check_analyzed(
     """Check the members of an analyzed type, as ``_check_field_type()`` does.
 
     A member of a ``TypedDict`` whose annotations cannot be analyzed yet waits
-    for the field's first use, unless ``late`` says that this is it.
+    for the field's first use, unless ``late`` says that this is it. So does
+    the check of a union that holds a member that converts, which decoration
+    makes only for a field's own type.
 
     Args:
         analyzed: Analyzed type of a field, or of an item or a value of one.
@@ -3333,6 +3335,13 @@ def _check_analyzed(
         case RelatedType():
             return
         case UnionType(leaves):
+            if late:
+                # A structure's union is refused whatever the value, so a value
+                # that holds none of it, such as an empty list, is refused too.
+                _check_union(analyzed, table)
+            elif seen and pending is not None:
+                # A union inside a structure is checked at the first use.
+                pending.append(next(iter(seen)))
             for leaf in leaves:
                 _check_analyzed(leaf, table, seen, late=late, pending=pending)
         case TypedDictType(cls) | NamedTupleType(cls) | DataclassType(cls):

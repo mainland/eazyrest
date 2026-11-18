@@ -520,6 +520,33 @@ def test_union_of_members_that_pass_through_is_decorated() -> None:
     assert item.literal == "dark"
 
 
+class _MixedMembers(TypedDict):
+    """A ``TypedDict`` whose members are unions that convert."""
+
+    when: str | datetime.datetime
+    maybe: str | datetime.datetime | None
+
+
+def test_union_in_a_typed_dict_is_refused_when_used() -> None:
+    """A structure's members are checked when the field is first used."""
+
+    @json_object
+    class Holder(StructureBase):
+        class_url = "/holders/"
+
+        id: int
+        record: _MixedMembers
+
+    item = Holder(
+        json={"id": 1, "record": {"when": "2026-11-07", "maybe": None}}
+    )
+
+    with pytest.raises(FieldConversionError, match="do not all pass through"):
+        _ = item.record
+    with pytest.raises(FieldConversionError, match="do not all pass through"):
+        item.record = {"when": "2026-11-07", "maybe": None}
+
+
 @pytest.mark.parametrize(
     "annotation",
     [
