@@ -129,6 +129,8 @@ class Entry(Base):
 
 @json_object
 class Labeled(Base):
+    """Sequences of plain values, a fixed-length tuple, and a set."""
+
     class_url = "/labeled/"
     id: int
     labels: list[str]
@@ -136,6 +138,7 @@ class Labeled(Base):
     queue: deque[str]
     pair: tuple[int, int]
     grid: list[list[str]]
+    labelset: set[str]
 
 
 LABELED: dict[str, Any] = {
@@ -713,6 +716,15 @@ def a_set_given_to_a_fixed_length_tuple_is_refused(world: World) -> None:
     refuses_assignment(
         world, labeled(), "pair", {1, 2}, "Labeled.pair", "Fixed-length"
     )
+
+
+@row(SETSEQ)
+def a_set_field_and_a_query_send_sets_sorted(world: World) -> None:
+    obj = labeled()
+    obj.labelset = {"b", "a"}
+    assert world.body(obj.save, "PATCH") == {"labelset": ["a", "b"]}
+    query = world.query(lambda: list(Labeled.filter(labels={"b", "a"})))
+    assert query == "labels=a&labels=b"
 
 
 @row(OWNER)
