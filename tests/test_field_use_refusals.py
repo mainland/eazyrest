@@ -4,8 +4,9 @@ A field's type may be admitted when its class is decorated and still be
 unusable when the field is first used, because it names something that is not
 defined yet or something eazyrest refuses only then. Reading the field raises
 an error of the field, and every other field of the object still reads and
-writes. Each kind of failure is crossed with the first read of an unloaded
-object and with the load of a partial one.
+writes. Each kind of failure is crossed with each entry point that can reach
+the field, so that a new entry point that skips the one access point fails
+here.
 """
 
 import collections
@@ -336,6 +337,23 @@ def scenario(
     return Scenario(request.param, monkeypatch, requests_mock)
 
 
+def _bodies(session: Any, method: str) -> list[Any]:
+    """Return the JSON bodies of the requests of a method.
+
+    Args:
+        session: Mock of the transport.
+        method: HTTP method.
+
+    Returns:
+        Each body, in order.
+    """
+    return [
+        request.json()
+        for request in session.request_history
+        if request.method == method
+    ]
+
+
 def _methods(session: Any) -> list[str]:
     """Return the methods of the requests sent, in order.
 
@@ -384,6 +402,269 @@ def test_the_load_of_a_partial_object_replaces_every_cached_value(
         obj, bad=scenario.other_json, first="loaded", second="y", third=3
     )
     assert _methods(session) == ["GET"]
+
+
+def test_a_lazy_save_sends_the_other_updates_and_records_the_response(
+    scenario: Scenario,
+) -> None:
+    """A response that changes the field's JSON leaves the others coherent."""
+    session = scenario.session
+    session.patch(
+        BASE + "things/1/",
+        json=scenario.json(
+            scenario.other_json, first="server", second="y", third=6
+        ),
+    )
+    obj = scenario.loaded()
+    assert obj.first == "a"
+    obj.first = "new"
+    obj.third = 5
+
+    obj.save()
+
+    assert _bodies(session, "PATCH") == [{"first": "new", "third": 5}]
+    scenario.check_intact(
+        obj, bad=scenario.other_json, first="server", second="y", third=6
+    )
+    obj.save()
+    assert _methods(session) == ["PATCH"]
+
+
+def test_an_eager_assignment_sends_the_value_and_records_the_response(
+    scenario: Scenario,
+) -> None:
+    """The write succeeds, and the response leaves the others coherent."""
+    session = scenario.session
+    session.patch(
+        BASE + "things/1/",
+        json=scenario.json(
+            scenario.other_json, first="server", second="y", third=6
+        ),
+    )
+    obj = scenario.loaded()
+    obj.set_write_mode("eager")
+    assert obj.first == "a"
+
+    obj.first = "new"
+
+    assert _bodies(session, "PATCH") == [{"first": "new"}]
+    scenario.check_intact(
+        obj, bad=scenario.other_json, first="server", second="y", third=6
+    )
+
+
+def test_a_lazy_assignment_of_the_field_raises_and_queues_nothing(
+    scenario: Scenario,
+) -> None:
+    """The other pending updates stay, and a later save sends only them."""
+    session = scenario.session
+    session.patch(BASE + "things/1/", json=scenario.json(first="new"))
+    obj = scenario.loaded()
+    obj.first = "new"
+
+    with scenario.refused() as caught:
+        obj.bad = scenario.assigned
+
+    scenario.check_error(caught.value)
+    assert not session.called
+    obj.save()
+    assert _bodies(session, "PATCH") == [{"first": "new"}]
+    scenario.check_intact(obj, first="new")
+
+
+def test_an_eager_assignment_of_the_field_raises_before_any_request(
+    scenario: Scenario,
+) -> None:
+    """Nothing is sent, and the pending updates stay."""
+    session = scenario.session
+    session.patch(BASE + "things/1/", json=scenario.json(third=2))
+    obj = scenario.loaded()
+    obj.third = 2
+    obj.set_write_mode("eager")
+
+    with scenario.refused() as caught:
+        obj.bad = scenario.assigned
+
+    scenario.check_error(caught.value)
+    assert not session.called
+    obj.save()
+    assert _bodies(session, "PATCH") == [{"third": 2}]
+
+
+def test_a_full_save_of_an_object_that_holds_the_field_raises_before_sending(
+    scenario: Scenario,
+) -> None:
+    """The other pending updates stay, and the save works once it can."""
+    session = scenario.session
+    session.put(BASE + "things/1/", json=scenario.json(first="new"))
+    session.patch(BASE + "things/1/", json=scenario.json(first="new"))
+    obj = scenario.loaded()
+    obj.first = "new"
+
+    with scenario.refused() as caught:
+        obj.save(full=True)
+
+    scenario.check_error(caught.value)
+    assert not session.called
+    assert obj.first == "new"
+    if scenario.kind.fixable:
+        scenario.define()
+        obj.save(full=True)
+        assert _methods(session) == ["PUT"]
+        assert _bodies(session, "PUT")[0]["first"] == "new"
+        assert "bad" in _bodies(session, "PUT")[0]
+    else:
+        obj.save()
+        assert _bodies(session, "PATCH") == [{"first": "new"}]
+
+
+def test_a_full_save_of_an_object_without_the_field_sends_the_others(
+    scenario: Scenario,
+) -> None:
+    """The field is not used, so it raises nothing."""
+    session = scenario.session
+    session.put(BASE + "things/1/", json={"id": 1, **_OTHERS, "first": "new"})
+    json = scenario.json()
+    del json["bad"]
+    obj = scenario.model(json=json)
+    obj.first = "new"
+
+    obj.save(full=True)
+
+    body = _bodies(session, "PUT")[0]
+    assert body["first"] == "new"
+    assert "bad" not in body
+
+
+def test_update_from_json_merges_the_others_and_drops_their_caches(
+    scenario: Scenario,
+) -> None:
+    """A payload that changes the field's JSON leaves the others coherent."""
+    obj = scenario.loaded()
+    assert (obj.first, obj.second) == ("a", "b")
+    obj.third = 3
+
+    obj.update_from_json(
+        {"first": "x", "second": "y", "bad": scenario.other_json}
+    )
+
+    assert not scenario.session.called
+    scenario.check_intact(
+        obj, bad=scenario.other_json, first="x", second="y", third=3
+    )
+
+
+def test_update_from_json_of_an_unloaded_object_keeps_the_field_unread(
+    scenario: Scenario,
+) -> None:
+    """The payload becomes the object's JSON, and nothing is requested."""
+    obj = scenario.model(id=1)
+
+    obj.update_from_json(
+        {"first": "x", "second": "y", "third": 4, "bad": scenario.bad_json}
+    )
+
+    assert not scenario.session.called
+    scenario.check_intact(obj, first="x", second="y", third=4)
+
+
+def _list(scenario: Scenario, **query: Any) -> Any:
+    """Query with ``filter()``.
+
+    Args:
+        scenario: The scenario.
+        **query: The lookup.
+
+    Returns:
+        The objects.
+    """
+    return list(scenario.model.filter(**query))
+
+
+def _all(scenario: Scenario, **query: Any) -> Any:
+    return list(scenario.model.all())
+
+
+def _get(scenario: Scenario, **query: Any) -> Any:
+    return [scenario.model.get(**query)]
+
+
+def _get_page(scenario: Scenario, **query: Any) -> Any:
+    return list(scenario.model.get_page(**query).items)
+
+
+QUERIES = {"filter": _list, "get": _get, "get_page": _get_page}
+
+
+@pytest.mark.parametrize("entry_point", [*QUERIES, "all"])
+def test_a_query_builds_objects_whose_other_fields_read(
+    scenario: Scenario, entry_point: str
+) -> None:
+    """The objects hold a field that cannot be used yet, and read the rest."""
+    scenario.session.get(
+        BASE + "things/", json=[scenario.json(), scenario.json(id=2)][:1]
+    )
+    query = {} if entry_point == "all" else {"first": "a"}
+    run = _all if entry_point == "all" else QUERIES[entry_point]
+
+    (obj,) = run(scenario, **query)
+
+    scenario.check_intact(obj)
+
+
+def test_a_prefetch_of_another_field_loads_objects_that_hold_the_field(
+    scenario: Scenario,
+) -> None:
+    """The prefetch uses the relation, not the field."""
+    session = scenario.session
+    session.get(BASE + "things/", json=[scenario.json()])
+    session.get(BASE + "friends/", json=[{"id": 9, "name": "f"}])
+    session.get(BASE + "friends/9/", json={"id": 9, "name": "f"})
+
+    (obj,) = list(scenario.model.filter(prefetch="friend"))
+
+    assert obj.friend.name == "f"
+    scenario.check_intact(obj)
+
+
+def test_create_of_the_others_builds_an_object_that_holds_the_field(
+    scenario: Scenario,
+) -> None:
+    """The response's JSON holds the field, and the object reads the rest."""
+    session = scenario.session
+    session.post(BASE + "things/", json=scenario.json())
+
+    obj = scenario.model.create(first="a", second="b", third=1)
+
+    assert _bodies(session, "POST") == [
+        {"first": "a", "second": "b", "third": 1}
+    ]
+    scenario.check_intact(obj)
+
+
+def test_create_with_the_field_raises_before_any_request(
+    scenario: Scenario,
+) -> None:
+    """The value of the field cannot be encoded yet."""
+    scenario.session.post(BASE + "things/", json=scenario.json())
+
+    with scenario.refused() as caught:
+        scenario.model.create(first="a", bad=scenario.assigned)
+
+    scenario.check_error(caught.value)
+    assert not scenario.session.called
+
+
+def test_get_or_create_finds_an_object_that_holds_the_field(
+    scenario: Scenario,
+) -> None:
+    """The lookup does not use the field."""
+    scenario.session.get(BASE + "things/", json=[scenario.json()])
+
+    obj, created = scenario.model.get_or_create(first="a")
+
+    assert not created
+    scenario.check_intact(obj)
 
 
 Point = collections.namedtuple("Point", "x y")
