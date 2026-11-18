@@ -667,6 +667,12 @@ the hook. `cls.api` continues to return the registered API.
   field is read, where `v1.0.0a5` read it as an object whose `pk` was `None`.
   Declare items that have no key as a `TypedDict` or a dataclass. The read JSON
   schema of such an item requires the related model's key.
+- A relation refuses an object of a subclass that chose another primary key
+  with `pk=`, with `FieldConversionError` naming the field, in an assignment,
+  `create()`, and a query. Prefetch raises `TypeError` for such an object that
+  `bulk_get_by_pks()` returns. They used to write the subclass's key, which
+  names another resource of the related model. Give the relation an object of
+  the related model's own key.
 - A model object given alone as the value of a collection of related objects,
   as in `Team.create(members=user)` or `team.members = user`, raises
   `FieldConversionError` even if the model defines `__iter__`. It was written

@@ -2289,6 +2289,30 @@ def _has_key_of(cls: type[Any], model_type: type[Any]) -> bool:
     )
 
 
+def _check_related_key(value: JSONObject, model_type: type[Any]) -> None:
+    """Refuse a related object whose class is keyed by another field.
+
+    Writing the key of such an object would name a resource of the related
+    model by a key that it does not have.
+
+    Args:
+        value: Object written as a relation whose class is ``model_type`` or a
+            subclass.
+        model_type: Model that the relation's field names.
+
+    Raises:
+        TypeError: If the key of ``value``'s class is not the key of
+            ``model_type``. The field's name is added where the conversion
+            runs.
+    """
+    if not _has_key_of(type(value), model_type):
+        raise TypeError(
+            f"A relation to {model_type.__name__} cannot take an object of "
+            f"{type(value).__name__}, which chose another primary key than "
+            f"{model_type.__name__}'s"
+        )
+
+
 def _check_prefetched_class(
     obj: Any,
     model_type: type[Any],
@@ -8301,6 +8325,7 @@ class JSONObject:
             case RelatedType(model_type):
                 if isinstance(value, JSONObject):
                     _check_related_class(value, model_type)
+                    _check_related_key(value, model_type)
                     return _related_wire_key(value, model_type)
 
                 return _bare_wire_key(value, model_type)
@@ -11172,6 +11197,13 @@ class JSONObject:
                 _check_prefetched_class(
                     obj, model_type, "bulk_get_by_pks", cls, field
                 )
+                if not _has_key_of(type(obj), model_type):
+                    raise TypeError(
+                        f"{model_type.__name__}.bulk_get_by_pks() returned an "
+                        f"object of {type(obj).__name__} for "
+                        f"{cls.__name__}.{field}, which is not keyed as "
+                        f"{model_type.__name__} is"
+                    )
             # A hook builds its objects with the client that it was given,
             # which carries the query's request options, and a relation that it
             # reads gives the same client to the related object. Each object
