@@ -65,32 +65,6 @@ the type cannot be resolved, earlier pending writes remain available to
 `save()`. Saving a change to another field does not require resolving an
 untouched field in the stored JSON or in the response.
 
-`dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read a JSON
-object whose values all convert as `T`, as a `dict`:
-
-```python
-import datetime
-
-from eazyrest import JSONObject, json_object
-
-
-@json_object
-class Reservation(JSONObject):
-    class_url = "/reservations/"
-
-    id: int
-    holidays: dict[str, datetime.date]
-```
-
-Here each value of `reservation.holidays` is a `datetime.date`. eazyrest
-converts these types but does not validate them: as for a field, a value
-declared `int` that holds a string reads the string. An error shows a key of a
-`dict[str, T]`, which the server chose, as `[key]`. A mapping whose keys are
-not strings, such as `dict[int, str]`, or one that holds a model raises
-`TypeError`, because JSON object keys are strings, and eazyrest does not
-convert related objects inside a mapping. Annotate such a field
-`dict[str, Any]`, or the model's primary key type.
-
 A field must not replace a `JSONObject` attribute such as `url`, `json`, `pk`,
 or `save`, and `@json_object` raises `ValueError` for such a field. Use
 `field_map=` to give the JSON key another attribute name:
@@ -133,6 +107,12 @@ account = Account(id=1)
 account.password = "correct horse battery staple"
 account.save()  # PATCH {"password": "..."}, without loading the account
 ```
+
+Some annotations raise because eazyrest cannot read them as their types. A
+mapping whose keys are not strings is one, because JSON object keys are
+strings. So is a model inside a `TypedDict` or a mapping, because eazyrest does
+not convert related objects there yet, so annotate such a key or field with the
+model's primary key type, such as `int`.
 
 A decorated subclass of a decorated model keeps the fields of its base class
 and adds its own. Redeclaring a field preserves its `field_map` and `write_map`
@@ -501,6 +481,46 @@ arrays and objects by their JSON text with sorted keys. Assigning the same set
 in a different order leaves the field unchanged. A set's item type must have a
 hash. A known unhashable item type is refused at decoration, and a forward
 reference is checked when it resolves.
+
+A `TypedDict` field reads a JSON object whose declared keys convert by their
+annotations, as fields do, and writes each declared key in its JSON form. A key
+that the `TypedDict` does not declare is kept as JSON, so that writing the
+value back does not delete it on the server. A key may be missing, as a field
+may, and reading it from the dictionary then raises `KeyError`, so `Required`,
+`NotRequired`, and `ReadOnly` do not change conversion. A `TypedDict` may refer
+to itself. `dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read
+a JSON object whose values all convert as `T`, as a `dict`:
+
+```python
+import datetime
+
+from typing import TypedDict
+
+from eazyrest import JSONObject, json_object
+
+
+class Window(TypedDict):
+    start: datetime.datetime
+    length: datetime.timedelta
+    note: str
+
+
+@json_object
+class Reservation(JSONObject):
+    class_url = "/reservations/"
+
+    id: int
+    window: Window
+    holidays: dict[str, datetime.date]
+```
+
+Here `reservation.window["start"]` is a `datetime.datetime`, and after
+`reservation.window["length"] = datetime.timedelta(hours=2)`, `save()` sends
+`"PT2H"`. eazyrest converts these types but does not validate them: as for a
+field, a key declared `int` that holds a string reads the string. An error
+names a declared key, as in `Reservation.window: ['start']: ...`, and a
+collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
+which the server chose, as `[key]`.
 
 A field's own annotation that is not a type also raises `TypeError` when the
 class is decorated, since its JSON would pass through unconverted. That covers

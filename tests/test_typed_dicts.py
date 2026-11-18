@@ -11,6 +11,7 @@ from typing import (
     Any,
     NotRequired,
     Required,
+    cast,
 )
 
 import pytest
@@ -195,6 +196,57 @@ def test_typed_dict_reads_declared_keys_and_keeps_others() -> None:
     assert "note" not in item.window
 
 
+def test_typed_dict_writes_declared_keys_and_keeps_others(
+    requests_mock: Any,
+) -> None:
+    """Assigning a ``TypedDict`` value writes each key in its JSON form."""
+    requests_mock.patch(URL, json={})
+    item = job()
+
+    item.window = cast(
+        "Window", {**WINDOW, "length": datetime.timedelta(minutes=90)}
+    )
+    item.days = {"end": datetime.date(2026, 11, 8)}
+    item.save()
+
+    assert requests_mock.last_request.json() == {
+        "window": {
+            **WINDOW_JSON,
+            "start": "2026-11-07T09:00:00+00:00",
+            "length": "PT1H30M",
+        },
+        "days": {"end": "2026-11-08"},
+    }
+
+
+def test_typed_dict_changed_in_place_is_saved(requests_mock: Any) -> None:
+    """A change to a converted value in place is detected and written."""
+    requests_mock.patch(URL, json={})
+    item = job()
+
+    item.window["length"] = datetime.timedelta(hours=2)
+    item.tree["children"].append({"name": "new", "children": []})
+    item.save()
+
+    sent = requests_mock.last_request.json()
+    assert sent["window"]["length"] == "PT2H"
+    assert sent["tree"]["children"][-1] == {"name": "new", "children": []}
+
+
+def test_typed_dict_round_trips_unchanged(requests_mock: Any) -> None:
+    """Reading and saving without a change sends nothing.
+
+    The JSON's ``Z`` reads as UTC, which writes as ``+00:00``, so the
+    comparison is between encodings, not spellings.
+    """
+    item = job()
+
+    _ = item.window, item.tree, item.days
+    item.save()
+
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
@@ -217,6 +269,37 @@ def test_typed_dict_reads_reject_other_shapes(
 
     with pytest.raises(FieldConversionError, match=message):
         getattr(item, field)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("window", ["a"], "Window values must be mappings"),
+        ("days", {1: datetime.date(2026, 1, 1)}, "keys must be strings"),
+        (
+            "window",
+            {"day": datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)},
+            "must be dates",
+        ),
+    ],
+)
+def test_typed_dict_writes_reject_other_shapes(
+    requests_mock: Any, field: str, value: Any, message: str
+) -> None:
+    """A value that cannot be written raises, and sends nothing.
+
+    Args:
+        requests_mock: Mocked HTTP transport.
+        field: Name of the field assigned.
+        value: The value assigned.
+        message: Pattern that the error should match.
+    """
+    item = job()
+
+    with pytest.raises(FieldConversionError, match=message):
+        setattr(item, field, value)
+
+    assert requests_mock.call_count == 0
 
 
 @json_object

@@ -4111,7 +4111,17 @@ class JSONObject:
                 return value.pk if isinstance(value, JSONObject) else value
 
             case TypedDictType():
-                return value
+                keys = conversion.keys
+                _check_mapping(value, conversion)
+                written: dict[str, Any] = {}
+                for key, item in value.items():
+                    if key in keys:
+                        with _at_key(f"[{key!r}]"):
+                            written[key] = self._to_json(item, keys[key])
+                    else:
+                        # An undeclared key is written as it is.
+                        written[key] = item
+                return written
             case MappingType(value_type):
                 _check_mapping(value, conversion)
                 written = {}
