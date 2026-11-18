@@ -1,11 +1,10 @@
 """Tests of the refusal of declarations that are written for Pydantic.
 
-eazyrest does not apply Pydantic's validation, so a field of a leaf class that
-Pydantic configures would read its JSON as it is. The model refuses such a
-class, at the root of a field and inside the types that eazyrest walks, unless
-an entry of the model's conversions owns the class. These tests build real
-Pydantic classes. The tests that need no Pydantic are in
-``test_pydantic_markers.py``.
+eazyrest does not apply Pydantic's validation, so a field type that Pydantic
+configures would read its JSON as it is. The model refuses such a type, at the
+root of a field and inside the types that eazyrest walks, unless an entry of
+the model's conversions owns the class. These tests build real Pydantic
+classes. The tests that need no Pydantic are in ``test_pydantic_markers.py``.
 """
 
 import dataclasses
@@ -187,7 +186,7 @@ def _model(hint: Any, conversions: dict[Any, Conversion] | None = None) -> Any:
 
 
 @pytest.mark.parametrize("place", sorted(_PLACES))
-@pytest.mark.parametrize("name", ["model", "root_model"])
+@pytest.mark.parametrize("name", sorted(_CLASSES))
 def test_a_class_configured_for_pydantic_is_refused_at_decoration(
     name: str, place: str
 ) -> None:

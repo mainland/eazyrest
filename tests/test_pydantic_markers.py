@@ -83,6 +83,20 @@ def test_a_class_with_another_name_or_module_is_not_refused(
     assert model(json={"id": 1, "value": {"x": 1}}).value == child(1)
 
 
+def test_a_typed_dict_with_a_pydantic_config_is_refused() -> None:
+    """The attribute that ``with_config()`` sets marks a ``TypedDict``."""
+
+    class Configured(TypedDict):
+        """``TypedDict`` with the attribute that ``with_config()`` sets."""
+
+        theme: str
+
+    Configured.__pydantic_config__ = {}  # type: ignore[attr-defined]
+
+    with pytest.raises(TypeError, match="Configured is configured for"):
+        _model(Configured)
+
+
 def test_a_conversion_owns_a_class_with_a_pydantic_config() -> None:
     """An entry for the class makes the field convert by the entry."""
 

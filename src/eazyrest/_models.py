@@ -1482,8 +1482,8 @@ def _check_admitted(
     The walk goes through optionals, unions, collections, mappings,
     fixed-length tuples, ``NewType``, and the members of a ``TypedDict``, a
     ``NamedTuple``, and a dataclass. A class that an entry of the table
-    converts is not entered. It refuses a leaf class that Pydantic configures
-    and a class that nothing converts.
+    converts is not entered. It refuses a class that Pydantic configures and a
+    class that nothing converts.
 
     A member whose annotations cannot be analyzed yet waits for the field's
     first use, unless ``late`` says that this is it. So does the check of a
@@ -1584,6 +1584,7 @@ def _check_admitted(
         case FixedTupleType(items):
             members = items
         case TypedDictType(cls) | NamedTupleType(cls) | DataclassType(cls):
+            _refuse_pydantic_class(cls)
             if isinstance(analyzed, NamedTupleType):
                 _check_named_tuple_annotated(cls)
             if cls in seen:
