@@ -6,6 +6,7 @@ import collections
 import datetime
 import sys
 import typing
+from collections.abc import KeysView
 from typing import Any
 
 import pytest
@@ -20,6 +21,36 @@ class StructureBase(JSONObject):
 
 
 StructureBase.register_api(API(BASE))
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        collections.Counter[str],
+        collections.OrderedDict[str, datetime.date],
+        KeysView[str],
+    ],
+)
+def test_types_that_cannot_convert_are_refused(annotation: Any) -> None:
+    """A parameterized type that eazyrest does not convert is refused.
+
+    The class is refused when it is decorated, and the message names the field.
+    Its items would otherwise pass through unconverted.
+
+    Args:
+        annotation: The field's annotation.
+    """
+    namespace = {
+        "__annotations__": {"id": int, "value": annotation},
+        "class_url": "/refused/",
+        "__module__": __name__,
+    }
+
+    with pytest.raises(TypeError) as refused:
+        json_object(type("Refused", (StructureBase,), namespace))
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert str(refused.value).startswith("Refused.value: ")
 
 
 def test_a_field_that_cannot_convert_is_refused_naming_the_field() -> None:

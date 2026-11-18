@@ -718,9 +718,12 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         TypeError: If ``ty`` holds a named type alias that refers to itself, or
             whose type parameters cannot be substituted. Also raised for a
             mapping whose keys are not strings, whose JSON form would read them
-            as strings, and for a model inside a mapping. A string in a named
-            type alias that names nothing in the alias's module raises one that
-            says the annotations cannot be resolved.
+            as strings, for a model inside a mapping, for a union that holds a
+            ``TypedDict``, and for a ``TypedDict`` that is parameterized. A
+            closed ``TypedDict`` raises when its keys are first analyzed, since
+            a conversion may replace it. A string in a named type alias that
+            names nothing in the alias's module raises one that says the
+            annotations cannot be resolved.
         NameError: If ``ty`` holds a named type alias whose value names a class
             that is not defined yet. Evaluating the value raises whatever the
             name raises, so an attribute of a module that does not have it yet
@@ -742,6 +745,12 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         non_none_args = tuple(arg for arg in ty_args if arg is not type(None))
         if len(non_none_args) == 1 and len(non_none_args) != len(ty_args):
             return OptionalType(analyze_type(non_none_args[0]))
+        if any(_names_typed_dict(arg) for arg in non_none_args):
+            raise TypeError(
+                f"{ty!r} is a union that holds a TypedDict, which eazyrest "
+                "cannot convert, because a JSON object does not say which "
+                "member it is. Annotate the field as Any to keep its JSON."
+            )
         return BaseType(ty)
 
     if (supertype := _supertype(ty)) is not None:
@@ -779,6 +788,11 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         _check_no_models(value_type, ty)
         return MappingType(value_type)
 
+    if _is_typed_dict(ty_origin):
+        raise TypeError(
+            f"{ty!r} is a parameterized generic TypedDict, which eazyrest "
+            "cannot convert. Annotate the TypedDict that it stands for."
+        )
     if _is_typed_dict(ty):
         return TypedDictType(ty)
 
@@ -1072,6 +1086,58 @@ def _resolve_annotation(
     )
 
 
+def _names_typed_dict(ty: Any) -> bool:
+    """Return whether a union member is a ``TypedDict``.
+
+    Args:
+        ty: Member of a union, which may be a named type alias or
+            ``Annotated``.
+
+    Returns:
+        Whether ``ty`` is a ``TypedDict``, or a parameterized one.
+    """
+    ty = _expand_aliases(ty)
+    if typing.get_origin(ty) is Annotated:
+        ty = typing.get_args(ty)[0]
+    cls = typing.get_origin(ty) or ty
+    return _is_typed_dict(cls)
+
+
+_NO_EXTRA_ITEMS: tuple[Any, ...] = (
+    None,
+    getattr(typing, "NoExtraItems", None),
+    getattr(_typing_extensions, "NoExtraItems", None),
+)
+"""Values of ``__extra_items__`` for a ``TypedDict`` without extra items."""
+
+
+def _has_extra_items_rule(ty: type[Any]) -> bool:
+    """Return whether a ``TypedDict`` is closed or has extra items.
+
+    PEP 728 inherits both from a superclass, but the class attributes
+    ``__closed__`` and ``__extra_items__`` reflect only what the class itself
+    passed. So a subclass of a closed ``TypedDict`` is closed, though its own
+    attributes say it is not.
+
+    Args:
+        ty: ``TypedDict`` class.
+
+    Returns:
+        Whether ``ty`` or a ``TypedDict`` that it inherits from is closed or
+        has extra items.
+    """
+    if getattr(ty, "__closed__", None) or not any(
+        getattr(ty, "__extra_items__", None) is marker
+        for marker in _NO_EXTRA_ITEMS
+    ):
+        return True
+    for base in getattr(ty, "__orig_bases__", ()):
+        base = typing.get_origin(base) or base
+        if _is_typed_dict(base) and _has_extra_items_rule(base):
+            return True
+    return False
+
+
 def _key_qualifiers() -> frozenset[Any]:
     """Return the qualifiers that a ``TypedDict`` key's annotation may have.
 
@@ -1130,9 +1196,16 @@ def _typed_dict_keys(ty: type[Any]) -> dict[str, AnalyzedType]:
         The analyzed type of each declared key.
 
     Raises:
-        TypeError: If an annotation cannot be resolved or converted, or holds a
-            model.
+        TypeError: If ``ty`` is closed or has extra items (PEP 728), also by
+            inheritance, or if an annotation cannot be resolved or converted,
+            or holds a model.
     """
+    if _has_extra_items_rule(ty):
+        raise TypeError(
+            f"{ty.__name__} is closed or declares extra items, which eazyrest "
+            "does not convert yet. Remove closed= and extra_items=, or give "
+            "it a Conversion."
+        )
     keys: dict[str, AnalyzedType] = {}
     for key, hint in _hints_of(ty).items():
         analyzed = analyze_type(_without_key_qualifiers(hint))
@@ -1205,7 +1278,9 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
 def _check_json_form(ty: Any, ty_origin: Any) -> None:
     """Refuse a type whose JSON form eazyrest cannot read as the type.
 
-    A mapping with keys other than strings has string keys in JSON.
+    A mapping with keys other than strings has string keys in JSON, and a
+    parameterized type that eazyrest does not convert would pass its items
+    through unconverted.
 
     Args:
         ty: Declared type, which eazyrest would otherwise pass through.
@@ -1219,6 +1294,12 @@ def _check_json_form(ty: Any, ty_origin: Any) -> None:
             f"{ty!r} is a mapping whose keys are not strings, whose JSON form "
             "eazyrest would read as another type. Annotate its JSON form, "
             "such as dict[str, Any]."
+        )
+    if ty_origin is not None and ty_origin is not Literal:
+        raise TypeError(
+            f"{ty!r} is a parameterized type that eazyrest does not convert, "
+            "whose items would pass through unconverted. Annotate a type that "
+            "it converts, such as list[T] or dict[str, T]."
         )
 
 

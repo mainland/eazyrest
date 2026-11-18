@@ -112,7 +112,14 @@ Some annotations raise because eazyrest cannot read them as their types. A
 mapping whose keys are not strings is one, because JSON object keys are
 strings. So is a model inside a `TypedDict` or a mapping, because eazyrest does
 not convert related objects there yet, so annotate such a key or field with the
-model's primary key type, such as `int`.
+model's primary key type, such as `int`. So are a `TypedDict` that is closed or
+has extra items (PEP 728) or a subclass of one, and a generic `TypedDict` with
+type arguments. Annotate its JSON form, such as `dict[str, Any]`. The field's
+own type raises `TypeError` when the class is decorated, except a `TypedDict`
+that is closed or has extra items. Such a field raises `FieldConversionError`
+when it first reads or writes a value of the `TypedDict`, also inside an
+optional or a collection, since a conversion of the `TypedDict` may replace the
+check.
 
 A decorated subclass of a decorated model keeps the fields of its base class
 and adds its own. Redeclaring a field preserves its `field_map` and `write_map`

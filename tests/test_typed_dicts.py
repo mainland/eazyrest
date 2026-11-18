@@ -9,8 +9,10 @@ from collections.abc import Callable, Mapping
 from typing import (
     Annotated,
     Any,
+    Generic,
     NotRequired,
     Required,
+    TypeVar,
     cast,
 )
 
@@ -33,6 +35,8 @@ from eazyrest._models import (
 )
 
 URL = "https://typed.example.com/jobs/1/"
+
+KeyT = TypeVar("KeyT")
 
 
 class Window(TypedDict):
@@ -62,6 +66,38 @@ class Unresolved(TypedDict):
     """Mapping whose annotation names nothing."""
 
     missing: Nowhere  # type: ignore[name-defined]  # noqa: F821
+
+
+class GenericWindow(TypedDict, Generic[KeyT]):
+    """Generic mapping, which eazyrest converts only unparameterized."""
+
+    value: KeyT
+
+
+class Closed(TypedDict, closed=True):
+    """Closed mapping (PEP 728)."""
+
+    name: str
+
+
+class Extra(TypedDict, extra_items=int):  # type: ignore[call-arg]
+    """Mapping with extra items (PEP 728)."""
+
+    name: str
+
+
+class ClosedChild(Closed):
+    """Subclass of a closed mapping, which PEP 728 closes too."""
+
+
+class ExtraChild(Extra):
+    """Subclass of a mapping with extra items, which keeps them."""
+
+    extra: int
+
+
+class ClosedGrandchild(ClosedChild):
+    """Subclass of a subclass of a closed mapping."""
 
 
 class TypedBase(JSONObject):
@@ -300,6 +336,47 @@ def test_typed_dict_writes_reject_other_shapes(
         setattr(item, field, value)
 
     assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("ty", "message"),
+    [
+        (dict[str, Owner], "holds the model Owner"),
+        (dict[str, list[Owner | None]], "holds the model Owner"),
+        (dict[str, dict[str, Owner]], "holds the model Owner"),
+        (GenericWindow[int], "parameterized generic TypedDict"),
+        (dict[int, str], "keys are not strings"),
+    ],
+)
+def test_types_read_as_another_type_are_refused(ty: Any, message: str) -> None:
+    """A type whose JSON form would read as another type raises.
+
+    So does a model inside a mapping, which eazyrest does not convert yet.
+
+    Args:
+        ty: Field annotation.
+        message: Pattern that the error should match.
+    """
+    with pytest.raises(TypeError, match=message):
+        analyze_type(ty)
+
+
+@pytest.mark.parametrize(
+    "ty", [Closed, Extra, ClosedChild, ExtraChild, ClosedGrandchild]
+)
+def test_closed_typed_dicts_are_refused_when_converted(ty: Any) -> None:
+    """A closed ``TypedDict``, or one with extra items, raises on first use.
+
+    So does a subclass of one, which inherits what its base declares. It does
+    not raise when analyzed, because a conversion may replace it.
+
+    Args:
+        ty: ``TypedDict`` class.
+    """
+    analyzed = analyze_type(ty)
+    assert isinstance(analyzed, TypedDictType)
+    with pytest.raises(TypeError, match="closed or declares extra items"):
+        _ = analyzed.keys
 
 
 @json_object
