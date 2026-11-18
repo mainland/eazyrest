@@ -1266,55 +1266,57 @@ sends requests with different credentials, for example one `API` per user:
 todos = Todo.filter(api=user_api, completed=False)
 ```
 
-## Response size
+### Limits
 
-The default adapters bound the decoded bytes of all bodies held by a request.
-The bodies of redirects and authentication challenges count toward the same
-limit as the final response. Set `API.max_response_bytes` to a byte count or to
-`None` to disable the 16 MiB default. A successful streamed response leaves its
-body to the caller. A size violation closes the response and raises
-`LimitExceeded`.
+A server can send more than a client should accept, by mistake or on purpose.
+Each `API` limits what one response or traversal can cost, and raises
+`LimitExceeded` when a limit is reached. Its `limit` attribute names the `API`
+attribute that sets it:
 
-## JSON depth
+| Attribute | Default | Limits |
+| --- | --- | --- |
+| `max_response_bytes` | 16 MiB | The decompressed size of all the response bodies that one request reads, those of its redirects and challenges included, checked as they are read. |
+| `total_timeout` | 300 seconds | The time of each request, including redirects, retries, retry delays, and reading response bodies. |
+| `max_json_depth` | 128 | The nesting depth of arrays and objects in a response's JSON. |
+| `max_pages` | 1,000 | The pages that eazyrest requests in one traversal, counting the first, by `filter()`, `all()`, `follow_next_links()`, `follow_link_headers()`, `next_page()`, or `previous_page()`. A hook that requests its own pages is not bounded by it. |
+| `max_items` | 100,000 | The items that one traversal yields, whichever hook gave them. |
 
-`API.max_json_depth` limits the nesting of arrays and objects in a response's
-JSON to 128 levels by default. eazyrest's conversions recurse through nested
-values, so a deeper body raises `LimitExceeded` instead of exhausting Python's
-recursion limit, for a failed response as for a successful one. A body nested
-too deeply for Python's decoder raises it too. Set the attribute to `None` to
-remove the limit, so that JSON as deep as Python's decoder accepts reaches the
-conversions, whose recursion it can exceed. Use `api.json(response)` in hooks
-to decode JSON with the client's depth limit and response-shape policy.
-
-## Request deadlines
-
-`API.total_timeout` defaults to 300 seconds. Each request caps its socket
-timeout by the time remaining and raises `LimitExceeded` if its deadline
-expires. Set it to `None` to disable the deadline. A successful response with
-`stream=True` leaves the body for the caller. The default adapter reads the
-body before response hooks run, including an authentication challenge.
-
-The deadline is checked between body reads. It does not interrupt a custom
-callback.
-
-## Page and item limits
-
-`API.max_pages` limits the pages that eazyrest requests in one traversal,
-counting the first, by `filter()`, `all()`, and `follow_next_links()`, to 1,000
-by default. A hook that requests its own pages is not bounded by it.
-`API.max_items` limits the items that one traversal yields, whichever hook gave
-them, to 100,000 by default. Set either attribute on an instance or in a
-subclass to change the limit, or set it to `None` to remove it:
+Set an attribute on an instance or in a subclass to change a limit, or set it
+to `None` to remove it:
 
 ```python
 api = API("https://api.example.com/v1/")
+api.max_response_bytes = 64 * 1024 * 1024
 api.max_pages = None
-api.max_items = None
 ```
 
 A limit is never met by truncating. A traversal that would read too many pages
-or yield too many items raises `LimitExceeded` rather than stopping early, so
-the items it yielded are never mistaken for the whole collection.
+raises rather than stopping early, so the items it yielded are never mistaken
+for the whole collection. `total_timeout` is checked between the reads of a
+body and between retry attempts. A server that sends a body's bytes no slower
+than `timeout` allows can therefore make a request overrun it by at most one
+`timeout`, but not one that sends the response's headers, a chunk's size, or a
+compressed body's header byte by byte, which `http.client` and urllib3 read in
+one call. So `total_timeout` bounds a slow body, not a hostile server, and
+`timeout` bounds each wait. It cannot interrupt your own code either, such as a
+validator or a hook. Each request of a traversal has its own `total_timeout`,
+because a traversal is lazy and the time between pages is yours. Requests keeps
+the body of each redirect that it follows, and of each 401 challenge that an
+authentication handler answers, so `max_response_bytes` covers all the bodies
+that one request reads, redirects and challenges included, and a request never
+holds more than that in total. A challenge and a final body that together
+exceed it raise `LimitExceeded`, though each is within it alone. The
+`Content-Length` of a response that has no body, such as a 304, or the response
+to a `HEAD` request, is not checked, though it may name the size of the entity
+that it describes. A raw `API` request that passes `stream=True` reads its own
+body, so `max_response_bytes` does not apply to a successful response, though
+it does to the bodies of redirects, followed or not, and of a failed response,
+which eazyrest reads, because requests reads a redirect's body itself to
+prepare `Response.next`. The adapter reads each body before any response hook
+runs, so an authentication handler such as `requests.auth.HTTPDigestAuth`
+cannot read the body of a challenge past the limits either. Custom adapters and
+application hooks control their own work. Use `api.json(response)` in hooks to
+decode JSON with the client's depth limit and response-shape policy.
 
 ## Redirects
 
@@ -1413,6 +1415,8 @@ too:
   message does not quote the body. Its `response` is the response that is
   refused, and it may be `None`, as for an error that is raised from decoded
   JSON in a hook such as `object_json()`, so test it before use.
+- `LimitExceeded`, for a response or traversal that exceeds one of the API's
+  [limits](#limits).
 
 ## Threads
 
