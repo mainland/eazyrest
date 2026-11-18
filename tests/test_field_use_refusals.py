@@ -667,6 +667,20 @@ def test_get_or_create_finds_an_object_that_holds_the_field(
     scenario.check_intact(obj)
 
 
+@pytest.mark.parametrize("mode", ["read", "write"])
+def test_json_schema_raises_the_error_of_the_field(
+    scenario: Scenario, mode: str
+) -> None:
+    """The schema is built once the field can be used."""
+    with scenario.refused() as caught:
+        scenario.model.json_schema(mode)
+
+    scenario.check_error(caught.value)
+    if scenario.kind.fixable:
+        scenario.define()
+        assert "bad" in scenario.model.json_schema(mode)["properties"]
+
+
 Point = collections.namedtuple("Point", "x y")
 
 

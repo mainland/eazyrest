@@ -226,6 +226,23 @@ def test_a_union_in_a_typed_dict_is_refused_when_its_key_is_missing() -> None:
 
 
 @pytest.mark.parametrize("structure", _STRUCTURES)
+def test_json_schema_refuses_a_union_in_a_structure(
+    structure: type[Any],
+) -> None:
+    """The schema of a field with such a union is refused too.
+
+    Args:
+        structure: Structure with a union that has a converting member.
+    """
+    model = _model(structure)
+
+    with pytest.raises(
+        FieldConversionError, match=r"Holder\.value.*do not all pass through"
+    ):
+        model.json_schema()
+
+
+@pytest.mark.parametrize("structure", _STRUCTURES)
 def test_encode_json_refuses_a_union_in_a_structure_for_an_empty_list(
     structure: type[Any],
 ) -> None:
