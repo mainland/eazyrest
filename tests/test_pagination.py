@@ -25,6 +25,7 @@ from eazyrest import (
     Response,
     ResponseShapeError,
     Results,
+    UsageError,
     follow_link_headers,
     follow_next_links,
     json_object,
@@ -2161,6 +2162,19 @@ def test_page_repr_leaves_out_the_url_credentials(
     assert repr(page) == "<Page url='https://example.com/v1/items/' items=1>"
 
 
+def test_list_payload_is_a_page_without_links(requests_mock: Any) -> None:
+    """A list payload is one page with no links and no count."""
+    api = API("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/items/", json=[{"id": 1}])
+
+    page = next_links_page(api, api.get("/items/"))
+
+    assert page.items == [{"id": 1}]
+    assert page.count is None
+    assert page.next_page() is None
+    assert page.previous_page() is None
+
+
 def test_page_navigation_refuses_cycles_and_too_many_pages(
     requests_mock: Any,
 ) -> None:
@@ -2243,6 +2257,14 @@ def test_page_larger_than_max_items_is_refused(requests_mock: Any) -> None:
             "https://example.com/v1/items/",
             results=[{"id": 1}, {"id": 2}],
         )
+
+
+def test_built_page_cannot_read_other_pages() -> None:
+    """A page that a hook builds itself has no way to read its links."""
+    page = Page([1], url="https://example.com/v1/items/", next_url="x")
+
+    with pytest.raises(UsageError, match="cannot read other pages"):
+        page.next_page()
 
 
 def test_link_headers_page_reads_next_and_previous(requests_mock: Any) -> None:
@@ -2429,6 +2451,45 @@ def test_get_page_fetches_a_page_url(requests_mock: Any) -> None:
     with pytest.raises(PaginationError, match="different origin"):
         Item.get_page(url="https://other.example/items/")
     assert not other.called
+
+
+def test_collection_page_hook_reads_link_headers(requests_mock: Any) -> None:
+    """A model reads Link-header pages by returning ``link_headers_page()``."""
+    seen: list[tuple[API, Client]] = []
+    tenant = API("https://example.com/v1/")
+
+    @json_object
+    class Linked(PagedBase):
+        class_url = "/linked/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            seen.append((cls.api, api))
+            return link_headers_page(api, resp)
+
+    requests_mock.get(
+        "https://example.com/v1/linked/",
+        json=[{"id": 1}],
+        headers={"Link": '<?page=2>; rel="next"'},
+    )
+    requests_mock.get(
+        "https://example.com/v1/linked/?page=2",
+        json=[{"id": 2}],
+        headers={"Link": '</v1/linked/>; rel="prev"'},
+    )
+
+    page = Linked.get_page(api=tenant)
+    second = page.next_page()
+
+    assert second is not None
+    assert [item.id for item in second] == [2]
+    assert all(item.api is tenant for item in second)
+    assert seen == [(Linked.api, tenant), (Linked.api, tenant)]
+    assert Linked.api is not tenant
 
 
 class PageHookBase(JSONObject):
@@ -2708,6 +2769,32 @@ def test_collection_page_hook_must_return_a_page(requests_mock: Any) -> None:
 
     with pytest.raises(TypeError, match="must return a Page"):
         Wrong.get_page()
+
+
+def test_page_built_by_a_hook_holds_objects_but_cannot_navigate(
+    requests_mock: Any,
+) -> None:
+    """A hook may build its own page, which then cannot read its links."""
+
+    @json_object
+    class Built(PagedBase):
+        class_url = "/built/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            return Page(api.json(resp), url=resp.url, next_url="?page=2")
+
+    requests_mock.get("https://example.com/v1/built/", json=[{"id": 1}])
+
+    page = Built.get_page()
+
+    assert [item.id for item in page] == [1]
+    with pytest.raises(UsageError, match="cannot read other pages"):
+        page.next_page()
 
 
 def test_page_request_redirected_twice_is_named_by_its_position(
