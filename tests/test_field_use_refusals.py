@@ -1,16 +1,390 @@
-"""Tests of tuple classes that a field names."""
+"""A field whose type cannot be used yet breaks nothing but itself.
+
+A field's type may be admitted when its class is decorated and still be
+unusable when the field is first used, because it names something that is not
+defined yet or something eazyrest refuses only then. Reading the field raises
+an error of the field, and every other field of the object still reads and
+writes. Each kind of failure is crossed with the first read of an unloaded
+object and with the load of a partial one.
+"""
 
 import collections
+import dataclasses
+import types
+from collections.abc import Callable, Collection
 from typing import Any, NamedTuple
 
 import pytest
+from typing_extensions import TypeAliasType, TypedDict
 
 from eazyrest import (
+    API,
     Conversion,
     FieldConversionError,
     JSONObject,
     json_object,
 )
+
+BASE = "https://field-use.example.com/"
+_LATER_MODULE = types.ModuleType("_field_use_later_module")
+
+_OTHERS = {"first": "a", "second": "b", "third": 1}
+"""The values of the fields that work, in the JSON that the server sends."""
+
+
+@json_object
+class Friend(JSONObject):
+    """Related model that works, so that a prefetch has a relation to load."""
+
+    class_url = "/friends/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: Any, *, api: Any = None, **kwargs: Any
+    ) -> dict[Any, "Friend"]:
+        """Return friends without a request.
+
+        Args:
+            pks: Keys of the friends.
+            api: Unused.
+            **kwargs: Unused.
+
+        Returns:
+            One friend for each key, by key.
+        """
+        return {pk: cls(json={"id": pk, "name": "f"}) for pk in pks}
+
+
+class _Closed(TypedDict, closed=True):
+    """``TypedDict`` that eazyrest does not convert yet."""
+
+    a: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Kind:
+    """One way in which a field's type cannot be used yet.
+
+    Attributes:
+        error: The class of the error that using the field raises.
+        fixable: Whether defining a name makes the field work.
+    """
+
+    error: type[Exception]
+    fixable: bool
+
+
+KINDS = {
+    "undefined_name": Kind(NameError, True),
+    "dotted_attribute": Kind(FieldConversionError, True),
+    "member_for_type_checkers": Kind(FieldConversionError, True),
+    "alias_string": Kind(FieldConversionError, True),
+    "closed_typed_dict": Kind(FieldConversionError, False),
+    "collection_of_relations": Kind(FieldConversionError, False),
+    "refused_member": Kind(FieldConversionError, False),
+}
+
+
+class Scenario:
+    """A model with one field that cannot be used yet, and its fixtures.
+
+    Attributes:
+        kind: The kind of failure.
+        model: The model, with the fields ``first``, ``second``, and ``third``,
+            the relation ``friend``, and the field ``bad``.
+        bad_json: What the server sends for ``bad``.
+        other_json: Another thing that the server sends for ``bad``.
+        assigned: A value to assign to ``bad``.
+        fixed: What ``bad`` reads as once the name is defined.
+    """
+
+    def __init__(
+        self, kind: str, monkeypatch: pytest.MonkeyPatch, session: Any
+    ) -> None:
+        """Build the model, and decorate it before the name is defined.
+
+        Args:
+            kind: Key of ``KINDS``.
+            monkeypatch: Defines the names and the model's name for pickling.
+            session: Mock of the transport.
+        """
+        self.kind = KINDS[kind]
+        self.name = kind
+        self._monkeypatch = monkeypatch
+        self.session = session
+        self.bad_json: Any = 5
+        self.other_json: Any = 6
+        self.assigned: Any = 7
+        self._define: Callable[[], None] = lambda: None
+        self._after_decoration: Callable[[], None] = lambda: None
+        self.decode: Callable[[Any], Any] = lambda value: value
+        hint = getattr(self, f"_{kind}")()
+        self.model = self._decorate(hint)
+        self._after_decoration()
+
+    def _decorate(self, hint: Any) -> Any:
+        """Decorate the model that holds the field.
+
+        Args:
+            hint: Annotation of ``bad``.
+
+        Returns:
+            The decorated class, with an API registered, which pickle finds by
+            its name in this module.
+        """
+        name = f"Thing_{self.name}"
+        model: Any = json_object(
+            type(
+                name,
+                (JSONObject,),
+                {
+                    "__module__": __name__,
+                    "class_url": "/things/",
+                    "__annotations__": {
+                        "id": int,
+                        "first": str,
+                        "second": str,
+                        "third": int,
+                        "bad": hint,
+                        "friend": Friend,
+                    },
+                },
+            )
+        )
+        api = API(BASE)
+        model.register_api(api)
+        Friend.register_api(api)
+        self._monkeypatch.setitem(globals(), name, model)
+        return model
+
+    def _name(self, name: str) -> None:
+        """Arrange for a global name to be defined later.
+
+        Args:
+            name: The name, which the module does not have yet.
+        """
+        self._monkeypatch.delitem(globals(), name, raising=False)
+        self._define = lambda: self._monkeypatch.setitem(globals(), name, int)
+
+    def _undefined_name(self) -> Any:
+        self._name("_UndefinedName")
+        return "_UndefinedName"
+
+    def _dotted_attribute(self) -> Any:
+        self._monkeypatch.delattr(_LATER_MODULE, "Thing", raising=False)
+        self._monkeypatch.setitem(
+            globals(), "_field_use_later_module", _LATER_MODULE
+        )
+        self._define = lambda: self._monkeypatch.setattr(
+            _LATER_MODULE, "Thing", int, raising=False
+        )
+        return "_field_use_later_module.Thing"
+
+    def _member_for_type_checkers(self) -> Any:
+        self._name("_ForTypeCheckers")
+        member = dataclasses.make_dataclass(
+            "Member", [("inner", "_ForTypeCheckers")]
+        )
+        member.__module__ = __name__
+        self.bad_json = {"inner": 5}
+        self.other_json = {"inner": 6}
+        self.assigned = member(inner=7)
+        self.decode = lambda value: member(**value)
+        return member
+
+    def _alias_string(self) -> Any:
+        self._name("_AliasMember")
+        self.bad_json = [5]
+        self.other_json = [6]
+        self.assigned = [7]
+        return TypeAliasType("LaterAlias", "list[_AliasMember]")  # noqa: F821
+
+    def _collection_of_relations(self) -> Any:
+        """Declare a collection that is refused once its model is defined.
+
+        Decoration cannot tell that the items are relations while the name is
+        undefined, so the refusal waits for the field's first use.
+        """
+        name = "_LateRelated"
+        self._monkeypatch.delitem(globals(), name, raising=False)
+        self._after_decoration = lambda: self._monkeypatch.setitem(
+            globals(), name, Friend
+        )
+        self.bad_json = [5]
+        self.other_json = [6]
+        self.assigned = [Friend(id=7)]
+        return Collection["_LateRelated"]  # type: ignore[name-defined]  # noqa: F821
+
+    def _closed_typed_dict(self) -> Any:
+        self.bad_json = {"a": 5}
+        self.other_json = {"a": 6}
+        self.assigned = {"a": 7}
+        return _Closed
+
+    def _refused_member(self) -> Any:
+        member = dataclasses.make_dataclass(
+            "Refused", [("inner", dict[int, str])]
+        )
+        member.__module__ = __name__
+        self.bad_json = {"inner": {}}
+        self.other_json = {"inner": {}}
+        self.assigned = member(inner={})
+        return member
+
+    def json(self, bad: Any = None, **fields: Any) -> dict[str, Any]:
+        """Return the server's JSON for object 1.
+
+        Args:
+            bad: What the server sends for ``bad``, or ``bad_json``.
+            **fields: Values that replace those of the other fields.
+
+        Returns:
+            The JSON object.
+        """
+        return {
+            "id": 1,
+            **_OTHERS,
+            "friend": 9,
+            "bad": self.bad_json if bad is None else bad,
+            **fields,
+        }
+
+    def loaded(self, **fields: Any) -> Any:
+        """Return an object that holds its JSON.
+
+        Args:
+            **fields: Values that replace those of the other fields.
+
+        Returns:
+            The object.
+        """
+        return self.model(json=self.json(**fields))
+
+    def define(self) -> None:
+        """Define what the field names, so that it can be used."""
+        self._define()
+
+    def refused(self) -> Any:
+        """Return the context manager that expects the field's error.
+
+        Returns:
+            The context manager of ``pytest.raises()``, whose value holds the
+            error.
+        """
+        return pytest.raises(self.kind.error)
+
+    def check_error(self, err: Exception) -> None:
+        """Check that an error names the field, if it can.
+
+        Args:
+            err: The error that using the field raised.
+        """
+        if isinstance(err, FieldConversionError):
+            assert err.field == "bad"
+            assert err.model.__name__ == self.model.__name__
+            assert err.__cause__ is not None
+
+    def check_intact(
+        self, obj: Any, *, bad: Any = None, define: bool = True, **fields: Any
+    ) -> None:
+        """Check that every other field reads, and the field raises still.
+
+        Once the name is defined, the field reads, if defining makes it work.
+
+        Args:
+            obj: The object.
+            bad: What the server sent for ``bad``, or ``bad_json``.
+            define: Whether to define the name, if that makes the field work.
+            **fields: Values that replace those of the other fields.
+        """
+        expected = {**_OTHERS, **fields}
+        assert obj.first == expected["first"]
+        assert obj.second == expected["second"]
+        assert obj.third == expected["third"]
+        for _ in range(2):
+            with self.refused() as caught:
+                _ = obj.bad
+            self.check_error(caught.value)
+        assert not hasattr(obj, "never_a_field")
+        if not (self.kind.fixable and define):
+            return
+
+        self.define()
+        assert obj.bad == self.decode(self.bad_json if bad is None else bad)
+        assert obj.first == expected["first"]
+
+
+@pytest.fixture(params=KINDS)
+def scenario(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: Any,
+) -> Scenario:
+    """Build a model whose field cannot be used yet, for each kind.
+
+    Args:
+        request: The fixture's request, which holds the kind.
+        monkeypatch: Defines the names that the field waits for.
+        requests_mock: Mock of the transport.
+
+    Returns:
+        The scenario.
+    """
+    return Scenario(request.param, monkeypatch, requests_mock)
+
+
+def _methods(session: Any) -> list[str]:
+    """Return the methods of the requests sent, in order.
+
+    Args:
+        session: Mock of the transport.
+
+    Returns:
+        The methods.
+    """
+    return [request.method for request in session.request_history]
+
+
+def test_the_first_read_of_an_unloaded_object_loads_it(
+    scenario: Scenario,
+) -> None:
+    """The load succeeds, and only the field raises."""
+    session = scenario.session
+    session.get(BASE + "things/1/", json=scenario.json())
+    obj = scenario.model(id=1)
+
+    assert obj.first == "a"
+
+    assert _methods(session) == ["GET"]
+    scenario.check_intact(obj)
+    assert _methods(session) == ["GET"]
+
+
+def test_the_load_of_a_partial_object_replaces_every_cached_value(
+    scenario: Scenario,
+) -> None:
+    """No field keeps a value that the load replaced."""
+    session = scenario.session
+    session.get(
+        BASE + "things/1/",
+        json=scenario.json(
+            scenario.other_json, first="loaded", second="y", third=3
+        ),
+    )
+    obj = scenario.model(id=1)
+    obj.update_from_json({"first": "old", "second": "z"})
+    assert (obj.first, obj.second) == ("old", "z")
+
+    assert obj.third == 3
+
+    scenario.check_intact(
+        obj, bad=scenario.other_json, first="loaded", second="y", third=3
+    )
+    assert _methods(session) == ["GET"]
+
 
 Point = collections.namedtuple("Point", "x y")
 
