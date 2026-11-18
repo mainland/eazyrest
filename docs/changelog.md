@@ -214,13 +214,18 @@ the hook. `cls.api` continues to return the registered API.
   `pydantic.with_config()` gives one, raises `TypeError` when the class is
   decorated, naming the class, unless an entry of the model's conversions
   converts that class. The same holds for such a class inside the type. A class
-  with Pydantic's schema hook is refused the same way. A native `TypedDict`
-  keeps the keys that it does not declare, where a Pydantic model dropped them,
-  and a dataclass refuses them. Validation belongs to the application: check a
-  value before it is assigned, or in the `decode` and `encode` of a conversion,
-  which report a bad value by raising `TypeError` or `ValueError`. To give a
-  type its wire format, register a `Conversion` for it, as for bytes that the
-  server sends as base64:
+  with Pydantic's schema hook is refused the same way. `Annotated` metadata for
+  Pydantic, such as `Field(gt=0)`, `Field(alias=...)`, `AfterValidator`, or the
+  encoders in `Base64Bytes`, raises `TypeError` when the class is decorated, at
+  the root of a field and at every member that eazyrest walks, and a conversion
+  for the underlying type does not exempt it. Remove the metadata, or register
+  a conversion for the type. The constraints of `annotated_types` are not
+  refused. A native `TypedDict` keeps the keys that it does not declare, where
+  a Pydantic model dropped them, and a dataclass refuses them. Validation
+  belongs to the application: check a value before it is assigned, or in the
+  `decode` and `encode` of a conversion, which report a bad value by raising
+  `TypeError` or `ValueError`. To give a type its wire format, register a
+  `Conversion` for it, as for bytes that the server sends as base64:
 
   ```python
   import base64

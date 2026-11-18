@@ -898,7 +898,9 @@ which the server chose, as `[key]`. A value under an undeclared key is written
 as it is, so assigning one that is not JSON, such as a `datetime`, raises
 `FieldConversionError`. Validate a `TypedDict` in the application, or register
 a conversion for it, as [Custom field conversion](#custom-field-conversion)
-describes.
+describes. eazyrest reads and writes keys by their own names, so a key whose
+`Annotated` metadata is for Pydantic, such as `Field(alias=...)`, raises
+`TypeError` when the class is decorated.
 
 A union reads and writes its JSON value as it is when every member does, as
 `int | str`'s members do. A union with a member that converts, such as
@@ -1105,6 +1107,36 @@ class Marker(ModelObject):
     id: int
     anchor: Point
 ```
+
+`Annotated` metadata for Pydantic is refused the same way, at the root of a
+field and at every member that eazyrest walks, such as a `TypedDict` key or a
+dataclass field. That is metadata that has Pydantic's schema hook, or whose
+type comes from the `pydantic` package, such as `pydantic.Field()`, with or
+without an alias, `pydantic.AfterValidator()`, and the encoders inside
+`pydantic.Base64Bytes`. The error is a `TypeError` that names the member, and a
+member that cannot be analyzed until the field is first used raises
+`FieldConversionError` then. A conversion for the underlying type does not
+exempt the metadata. Remove it. A class that has Pydantic's schema hook, a type
+written for Pydantic, is refused like a Pydantic model unless an entry converts
+it. The constraints of `annotated_types` are not refused, because other
+libraries use them too, but eazyrest does not apply them. To read and write
+bytes that the server sends as base64, as `pydantic.Base64Bytes` does, register
+a conversion for `bytes`:
+
+```python
+import base64
+
+from eazyrest import Conversion
+
+base64_bytes = Conversion(
+    decode=lambda value, cls: base64.b64decode(value),
+    encode=lambda value, cls: base64.b64encode(value).decode("ascii"),
+    schema={"type": "string", "format": "base64"},
+)
+```
+
+Declare `conversions = {bytes: base64_bytes}` on the model whose field is
+annotated `bytes`.
 
 ## JSON schemas
 

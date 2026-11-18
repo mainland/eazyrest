@@ -68,6 +68,7 @@ from ._aliases import (
 from ._conversion import (
     DEFAULT_CONVERSIONS,
     Conversion,
+    _annotated_supertype,
     _conversion_of,
     _decode_enum,
     _definition_reference,
@@ -1689,6 +1690,37 @@ def _without_metadata(ty: Any) -> Any:
     return typing.get_type_hints(holder, include_extras=False)["value"]
 
 
+class _PydanticMetadataError(TypeError):
+    """``Annotated`` metadata that is for Pydantic, which eazyrest ignores."""
+
+
+def _check_not_pydantic_metadata(metadata: Any) -> None:
+    """Refuse ``Annotated`` metadata that is for Pydantic.
+
+    Metadata is for Pydantic if it has Pydantic's schema hook, or its type
+    comes from the ``pydantic`` package. That covers ``Field()``, the
+    validators and serializers, and the encoders in ``Base64Bytes``. The
+    constraints of ``annotated_types``, which other libraries use too, are not.
+    eazyrest does not apply any of it, so it would change nothing. A conversion
+    for the underlying type does not make it apply.
+
+    Args:
+        metadata: One item of ``Annotated`` metadata.
+
+    Raises:
+        TypeError: If ``metadata`` is for Pydantic.
+    """
+    module = type(metadata).__module__
+    if hasattr(metadata, "__get_pydantic_core_schema__") or (
+        module == "pydantic" or module.startswith("pydantic.")
+    ):
+        raise _PydanticMetadataError(
+            f"The Annotated metadata {type(metadata).__name__} is for "
+            "Pydantic, which eazyrest does not apply, so it would change "
+            "nothing. Remove the Pydantic metadata."
+        )
+
+
 def analyze_type(ty: type[Any]) -> AnalyzedType:
     """Analyze a declared field type into recursive type metadata.
 
@@ -1734,6 +1766,8 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         ty_origin = None
 
     if ty_origin is Annotated:
+        for metadata in ty_args[1:]:
+            _check_not_pydantic_metadata(metadata)
         return analyze_type(ty_args[0])
 
     if ty_origin in (Union, types.UnionType):
@@ -1751,10 +1785,9 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
             return OptionalType(union)
         return union
 
-    if (supertype := _supertype(ty)) is not None:
-        # A NewType of a scalar converts by its own lookup. One of a type that
-        # eazyrest structures may have an entry that replaces it.
-        inner = analyze_type(_without_metadata(supertype))
+    supertype = _annotated_supertype(ty)
+    if supertype is not None:
+        inner = analyze_type(supertype)
         if isinstance(inner, BaseType):
             return BaseType(ty)
         if _class_key(inner) is not None or not _holds_model(inner):
@@ -2076,8 +2109,10 @@ def _structure_member(hint: Any, container: Any, name: str) -> AnalyzedType:
     Raises:
         TypeError: If the annotation cannot be converted, or holds a model.
     """
-    del name
-    analyzed = analyze_type(hint)
+    try:
+        analyzed = analyze_type(hint)
+    except _PydanticMetadataError as err:
+        raise _PydanticMetadataError(_in_field(container, name, err)) from err
     _check_no_models(analyzed, container)
     return analyzed
 
@@ -2312,7 +2347,11 @@ def _typed_dict_keys(ty: type[Any]) -> dict[str, AnalyzedType]:
         )
     keys: dict[str, AnalyzedType] = {}
     for key, hint in _hints_of(ty).items():
-        analyzed = analyze_type(_without_key_qualifiers(hint))
+        hint = _without_key_qualifiers(hint)
+        try:
+            analyzed = analyze_type(hint)
+        except _PydanticMetadataError as err:
+            raise _PydanticMetadataError(_in_field(ty, key, err)) from err
         _check_no_models(analyzed, ty)
         keys[key] = analyzed
     return keys
@@ -2868,6 +2907,8 @@ def _check_admitted(
                         members = tuple(item for _, item in analyzed.fields)
                     case DataclassType():
                         members = tuple(item for _, item, _ in analyzed.fields)
+            except _PydanticMetadataError:
+                raise
             except Exception:
                 if late:
                     raise
@@ -4618,13 +4659,11 @@ class JSONProperty:
         """
         model = self.cls if model is None else model
         try:
-            declared = self._declared_type(False)
+            declared = self._declared_type(True)
         except Exception:  # noqa: BLE001
             return
         try:
             resolved = _expand_aliases(declared)
-            if resolved is not declared:
-                resolved = _without_metadata(resolved)
         except _UnresolvedAliasError:
             return
         except TypeError as error:
