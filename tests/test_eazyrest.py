@@ -311,7 +311,7 @@ class Team(ModelBase):
 
 
 @json_object
-class TupleTeam(JSONObject):
+class TupleTeam(ModelBase):
     """Model with a tuple of related users."""
 
     class_url = "/tuple-teams/"
@@ -880,7 +880,7 @@ def test_related_tuple_is_materialized(
         json={"id": 3, "name": "Grace"},
     )
 
-    team = TupleTeam(id=1, api=API("https://example.com/v1/"))
+    team = TupleTeam(id=1)
     members = team.members
 
     assert isinstance(members, tuple)
@@ -2511,6 +2511,16 @@ def test_session(requests_mock: Any) -> None:
     with pytest.raises(requests.HTTPError):
         api.get(url)
     api.close()
+
+
+@json_object
+class TodoNote(ModelBase):
+    """Model with a relation to a todo, for relation-write tests."""
+
+    class_url = "/todo-notes/"
+
+    id: int
+    todo: Todo
 
 
 def test_a_collection_item_without_its_key_is_refused(
@@ -7082,6 +7092,87 @@ def test_full_save_uploads_a_read_only_file(requests_mock: Any) -> None:
         "image": [("b.png", b"PNG")],
     }
     assert avatar.image == "/b"
+
+
+_RELATIONS = [
+    (
+        Todo,
+        {"id": 1, "userId": 2, "title": "t", "completed": False},
+        "user",
+        "User",
+    ),
+    (TodoNote, {"id": 1, "todo": 2}, "todo", "Todo"),
+    (TupleTeam, {"id": 1, "members": []}, "members", "User"),
+    (SetTeam, {"id": 1, "members": []}, "members", "User"),
+]
+
+
+@pytest.mark.parametrize(
+    ("model", "json", "field", "expected"),
+    _RELATIONS,
+    ids=["renamed", "related", "tuple", "set"],
+)
+def test_a_relation_refuses_an_object_of_another_model(
+    requests_mock: Any,
+    model: type[JSONObject],
+    json: dict[str, Any],
+    field: str,
+    expected: str,
+) -> None:
+    """Assignment and ``create()`` refuse an object of another model.
+
+    The key or URL of such an object would name a resource of the wrong
+    collection. The other model here is ``Todo``, or ``User`` for a ``Todo``
+    relation.
+
+    Args:
+        model: Model with the relation.
+        json: JSON of an object of the model.
+        field: Name of the relation field.
+        expected: Name of the related model.
+    """
+    other: JSONObject = User(id=7) if expected == "Todo" else Todo(id=7)
+    value: Any = [other] if field in ("members", "readers") else other
+    message = (
+        rf"{model.__name__}\.{field}: (\[0\]: )?A relation to {expected} "
+        rf"cannot take an object of {type(other).__name__}"
+    )
+    holder = model(json=json)
+
+    with pytest.raises(FieldConversionError, match=message):
+        setattr(holder, field, value)
+    with pytest.raises(FieldConversionError, match=message):
+        model.create(**{field: value})
+    if field == "user":
+        with pytest.raises(FieldConversionError, match=message):
+            model.filter(**{field: value})
+        with pytest.raises(FieldConversionError, match=message):
+            model.filter(params={"user": value})
+
+    assert requests_mock.call_count == 0
+    assert holder._pending_updates == {}
+
+
+def test_encode_json_refuses_an_object_of_another_model() -> None:
+    """``encode_json()`` refuses an object of another model."""
+    with pytest.raises(TypeError, match="cannot take an object of Todo"):
+        encode_json(Todo(id=7), User)
+    assert encode_json(Admin(id=7), User) == 7
+
+
+def test_a_relation_refuses_an_object_of_another_model_in_a_list(
+    requests_mock: Any,
+) -> None:
+    """A list element of another model is refused, and a subclass is not."""
+    team = TupleTeam(json={"id": 1, "members": []})
+
+    with pytest.raises(FieldConversionError, match="cannot take an object of"):
+        team.members = (User(id=1), Todo(id=7))  # type: ignore[assignment]
+    assert team._pending_updates == {}
+
+    team.members = (User(id=1), Admin(id=2))
+    assert team._pending_updates == {"members": [1, 2]}
+    assert requests_mock.call_count == 0
 
 
 def test_a_relation_takes_an_object_of_a_subclass(requests_mock: Any) -> None:
