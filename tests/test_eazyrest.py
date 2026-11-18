@@ -2866,6 +2866,93 @@ def test_query_rejects_unsendable_other_parameters(
     assert requests_mock.call_count == 0
 
 
+@pytest.mark.parametrize(
+    ("make", "match"),
+    [
+        (lambda: iter(()), "empty collection"),
+        (deque, "empty collection"),
+        (lambda: range(0), "empty collection"),
+        (lambda: {}.keys(), "empty collection"),
+        (lambda: iter([None]), "contains None"),
+        (lambda: deque([1, None]), "contains None"),
+        (lambda: [iter([1])], "contains a collection"),
+        (lambda: (deque([1]),), "contains a collection"),
+    ],
+)
+@pytest.mark.parametrize("name", ["userId__in", "ordering"])
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_rejects_unsendable_iterables(
+    requests_mock: Any, make: Any, match: str, name: str, method: str
+) -> None:
+    """Any iterable is checked as a collection, whatever its type.
+
+    requests iterates every value that is not a string or bytes, so an empty
+    iterator or ``deque`` would be omitted and ``get()`` would return an
+    unrelated object.
+
+    Args:
+        make: Callable that returns a fresh iterable query value.
+        match: Pattern that the ``ValueError`` message should match.
+        name: Parameter name, a lookup of several values under a JSON key or a
+            name that is not a field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/todos/", json=[{"id": 99}])
+
+    # filter() sends its request, and so checks its parameters, when called.
+    with pytest.raises(ValueError, match=match):
+        getattr(Todo, method)(**{name: make()})
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "make", [lambda: iter([1, 2]), lambda: deque([1, 2]), lambda: range(1, 3)]
+)
+def test_query_sends_every_item_of_an_iterable(
+    requests_mock: Any, make: Any
+) -> None:
+    """An iterable query value is read once and sent as its items.
+
+    A name that is no field's repeats.
+
+    Args:
+        make: Callable that returns a fresh iterable of two items.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    list(Todo.filter(ordering=make()))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "ordering": ["1", "2"]
+    }
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: {1, 2},
+        lambda: frozenset({1, 2}),
+        lambda: {1: "a", 2: "b"}.keys(),
+        lambda: {"a": 1, "b": 2}.values(),
+    ],
+)
+def test_query_repeats_a_set_or_view_for_a_name_that_is_no_field(
+    requests_mock: Any, make: Any
+) -> None:
+    """A set or a dictionary view repeats a parameter that names no field.
+
+    Args:
+        make: Callable that returns a fresh set or view of two integers.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    list(Todo.filter(ordering=make()))
+
+    sent = parse_qs(urlparse(lookup.last_request.url).query)
+    assert sorted(sent["ordering"]) == ["1", "2"]
+
+
 def test_get_or_create_sends_none_defaults(requests_mock: Any) -> None:
     """``None`` in ``defaults`` is sent only in the creation payload."""
     requests_mock.get("https://example.com/v1/maybe-todos/", json=[])
@@ -2960,9 +3047,20 @@ def test_string_annotation_naming_its_field_resolves_to_the_type() -> None:
 _QUERY_SCALARS = st.one_of(
     st.none(), st.booleans(), st.integers(), st.text(max_size=3)
 )
+_QUERY_VALUES = st.recursive(
+    _QUERY_SCALARS,
+    lambda items: st.one_of(
+        st.lists(items, max_size=3),
+        st.lists(items, max_size=3).map(tuple),
+        st.lists(items, max_size=3).map(iter),
+        st.lists(items, max_size=3).map(deque),
+        st.dictionaries(st.text(max_size=2), items, max_size=2),
+    ),
+    max_leaves=6,
+)
 
 
-@given(value=_QUERY_SCALARS, name=st.sampled_from(["userId", "ordering"]))
+@given(value=_QUERY_VALUES, name=st.sampled_from(["userId", "ordering"]))
 def test_query_encoding_sends_constraint_or_raises(
     value: Any, name: str
 ) -> None:
@@ -2982,7 +3080,7 @@ def test_query_encoding_sends_constraint_or_raises(
         urlparse(str(url.prepare().url)).query,
         keep_blank_values=True,
     )
-    items = params[name]
+    items = params[name] if isinstance(params[name], list) else [params[name]]
     assert len(sent[name]) == len(items)
 
 

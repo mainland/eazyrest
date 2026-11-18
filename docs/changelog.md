@@ -48,6 +48,10 @@ the hook. `cls.api` continues to return the registered API.
   as keyword arguments. Pass a query parameter with one of these names in
   `params=`. `create()` reserves `api`, `fields`, `files`, and
   `request_options` and takes field values with those names in `fields=`.
+- A set given to a query, whether a `set`, a `frozenset`, or any other
+  `collections.abc.Set` such as a dict's key view, is sent sorted, so the same
+  query gives the same URL in every process, where `v1.0.0a5` sent it in its
+  own order.
 - A query argument is read the same way whether or not its name is a field's.
   An iterable other than a string, bytes, or a mapping repeats the parameter,
   and its items are encoded by the field's conversion. A generator, `deque`,

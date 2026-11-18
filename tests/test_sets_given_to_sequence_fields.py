@@ -188,3 +188,13 @@ def test_encode_json_refuses_a_set_for_a_sequence_annotation(
 def test_encode_json_sorts_a_set_for_a_set_annotation() -> None:
     """A set annotation writes the items sorted."""
     assert encode_json({"d", "b", "a"}, set[str]) == ["a", "b", "d"]
+
+
+def test_a_query_of_a_set_in_a_nested_sequence_keeps_its_own_error() -> None:
+    """A query is no write, so it refuses the nested collection as before."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(requests_mock.ANY, json=[])
+        with pytest.raises(ValueError, match="contains a collection") as info:
+            list(Labeled.filter(grid=[{"b", "a"}]))
+        assert type(info.value) is ValueError
+        assert mocker.call_count == 0

@@ -414,10 +414,12 @@ does not match. These methods raise `ValueError` instead of sending such a
 query. Any iterable other than a string, bytes, or a mapping, such as a
 generator, a `deque`, a `range`, or a set, counts as a collection, and is read
 once, whether or not the name is a field's. A field's conversion encodes each
-item. A collection must be finite, because eazyrest reads all of it before it
-sends the request, so an endless generator never returns. Use the API's own
-null filter, such as `parent__isnull=True` in django-filter, to match objects
-whose field is null.
+item. A set, which is any `collections.abc.Set`, as a dict's key view is, is
+sent in sorted order, so the same query gives the same URL in every process. A
+collection must be finite, because eazyrest reads all of it before it sends the
+request, so an endless generator never returns. Use the API's own null filter,
+such as `parent__isnull=True` in django-filter, to match objects whose field is
+null.
 
 Other keywords can accompany either mapping. Giving one name both ways raises
 `TypeError`.

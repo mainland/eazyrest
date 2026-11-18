@@ -633,6 +633,22 @@ class _Parameter:
     """A collection field's own type, for its own parameter."""
 
 
+def _lookup_operand_order(value: Any) -> tuple[int, Any]:
+    """Return a key that orders the operands of a lookup given a set.
+
+    Args:
+        value: Encoded operand, which is not always JSON, since a name that
+            names no field is not converted.
+
+    Returns:
+        The key of ``_json_order()`` for a JSON scalar, and for any other value
+        the key of its ``str()``.
+    """
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return _json_order(value)
+    return _json_order(str(value))
+
+
 def _query_operand_text(operand: Any) -> Any:
     """Return an operand of a query as the text that the query sends.
 
@@ -8011,6 +8027,12 @@ class JSONObject:
                     parameter.collection.collection_type
                 ] in (set, frozenset):
                     operands = _distinct_sorted(operands)
+                elif isinstance(value, AbstractSet):
+                    # A set has no order, so the same query would otherwise
+                    # give another URL in another process. Any set is one, a
+                    # dict's key view and a class of the program's own among
+                    # them.
+                    operands.sort(key=_lookup_operand_order)
         problem = None
         if not repeated and operands[0] is None:
             problem = "is None, and requests omits it"
