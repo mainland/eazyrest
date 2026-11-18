@@ -558,7 +558,9 @@ example, the key `a/b` becomes `a%2Fb`.
 
 The keys `""`, `"."`, and `".."` have no resource URL. Accessing `url` raises
 `ValueError` because those keys could address the collection or another
-resource, and so do `delete()` and `refresh()`.
+resource, and so do `delete()` and `refresh()`, and `save()` when it has
+something to send. A `save()` with no pending update and no `files=` sends
+nothing and returns.
 
 Reading `pk` never sends a request, because the object has its key from
 construction, whether or not it has loaded.
