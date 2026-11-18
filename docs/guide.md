@@ -39,11 +39,26 @@ class User(JSONObject):
     display_label: str
 ```
 
+Python must be able to supply the class's annotations before eazyrest can check
+any field, so an annotation that Python cannot evaluate stops the whole class,
+not one field. Without postponed annotations, a partially quoted union such as
+`"datetime.date" | None` raises `TypeError` in the class body on Python 3.11
+through 3.13, or when the decorator asks for the annotations on Python 3.14 and
+later. Quote the whole expression, `"datetime.date | None"`, or use
+`datetime.date | None` when the type is already defined.
+
 Override a collection, detail, merge, or bulk lookup hook with a method that
 accepts `**kwargs` so future keyword arguments can reach it. Forward them when
 calling the corresponding base hook. The class checks an override when it is
 defined, including one inherited from a mixin. The error names the owner and
 the hook. The bulk lookup hook also receives the query client as `api=`.
+
+A read checks the field's annotation before loading a missing field. If a name
+is undefined, the read raises `NameError`. If a module lacks an attribute named
+by an ordinary field, the read raises `FieldConversionError` with the
+`AttributeError` as its cause. Other fields remain usable. Once the name or
+attribute exists, the same object can retry. The descriptor caches a successful
+resolution on first use.
 
 Use `field_map=` when the Python attribute name should differ from the JSON
 key. Use `exclude=` for annotated attributes that should not become JSON-backed
@@ -391,12 +406,14 @@ reference is checked when it resolves.
 
 A field's own annotation that is not a type also raises `TypeError` when the
 class is decorated, since its JSON would pass through unconverted. That covers
-a function, a module, a value, a bare special form such as `LiteralString`,
-`Never`, `Self`, or `Final`, and a `TypeVar`. `Literal[...]` is a type. On
-Python 3.14 and later, a method with the name of a field's type, as a method
-`date` beside a field `created: date`, makes the annotation evaluate to the
-method, and the class is refused for the same reason. Annotate the type by a
-name that the class does not shadow, such as `datetime.date`.
+a function, a module, a value, a bare `LiteralString`, `Never`, `Self`, or
+`Final`, and a `TypeVar`. On Python 3.13 and earlier, a bare `Optional`,
+`Union`, or `Literal` in a quoted or postponed annotation raises
+`FieldConversionError` when the field is first used instead. `Literal[...]` is
+a type. On Python 3.14 and later, a method with the name of a field's type, as
+a method `date` beside a field `created: date`, makes the annotation evaluate
+to the method, and the class is refused for the same reason. Annotate the type
+by a name that the class does not shadow, such as `datetime.date`.
 
 If an annotation names a class that has yet to be defined, the field retries
 when it is first used.

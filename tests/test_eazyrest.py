@@ -8,6 +8,8 @@ import enum
 import json
 import math
 import re
+import sys
+import types
 import typing
 import uuid
 from collections import deque
@@ -2477,6 +2479,28 @@ def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
         _ = measurement.ratio
 
 
+def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
+    """A ``TypeError`` raised by an annotation's evaluation is not a refusal.
+
+    Decoration refuses a type that eazyrest does not convert. An annotation
+    that cannot be evaluated is not one, so the class is defined and the field
+    raises what the evaluation raised when it is first read.
+    """
+
+    @json_object
+    class Broken(JSONObject):
+        class_url = "/broken/"
+
+        id: int
+        value: 1 + None  # type: ignore[valid-type]
+
+    broken = Broken(json={"id": 1, "value": 2})
+
+    with pytest.raises(TypeError, match="unsupported operand"):
+        _ = broken.value
+    assert broken.id == 1
+
+
 def test_class_var_annotations_are_not_fields() -> None:
     """``ClassVar`` annotations declare class attributes, not fields."""
 
@@ -3957,3 +3981,56 @@ def test_an_annotation_that_is_not_a_type_is_refused_when_decorated(
 
     with pytest.raises(TypeError, match=r"^Refused\.value: .*not a type"):
         json_object(type("Refused", (JSONObject,), namespace))
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+@pytest.mark.parametrize(
+    "hint", ["CalendarDay", "calendar.Day", "types_by_name['day']"]
+)
+def test_a_deferred_field_retries_before_loading(
+    hint: str,
+    loaded: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    requests_mock: Any,
+) -> None:
+    """A failed lookup leaves the other fields and the later retry usable."""
+    module = sys.modules[__name__]
+    calendar = types.ModuleType("calendar_types")
+    by_name: dict[str, type] = {}
+    monkeypatch.setattr(module, "calendar", calendar, raising=False)
+    monkeypatch.setattr(module, "types_by_name", by_name, raising=False)
+    model: Any = json_object(
+        type(
+            "Record",
+            (JSONObject,),
+            {
+                "__module__": __name__,
+                "class_url": "/records/",
+                "__annotations__": {"id": int, "title": str, "day": hint},
+            },
+        )
+    )
+    model.register_api(API("https://days.example/"))
+    data = {"id": 1, "title": "a", "day": "2024-01-02"}
+    requests_mock.get("https://days.example/records/1/", json=data)
+    record = model(json=data) if loaded else model(id=1)
+    if hint == "CalendarDay":
+        with pytest.raises(NameError, match="CalendarDay"):
+            _ = record.day
+    else:
+        with pytest.raises(
+            FieldConversionError, match=r"^Record\.day:"
+        ) as error:
+            _ = record.day
+        assert error.value.field == "day"
+        assert error.value.model is model
+        assert type(error.value.__cause__) is (
+            AttributeError if hint == "calendar.Day" else KeyError
+        )
+    assert requests_mock.call_count == 0
+    assert record.title == "a"
+    monkeypatch.setattr(module, "CalendarDay", datetime.date, raising=False)
+    monkeypatch.setattr(calendar, "Day", datetime.date, raising=False)
+    by_name["day"] = datetime.date
+    assert record.day == datetime.date(2024, 1, 2)
+    assert requests_mock.call_count == (0 if loaded else 1)
