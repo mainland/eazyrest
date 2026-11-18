@@ -415,6 +415,26 @@ def test_typed_dict_keys_are_checked_when_first_used(
         getattr(item, field)
 
 
+class Other(TypedDict):
+    """Second mapping, for unions."""
+
+    name: str
+
+
+@pytest.mark.parametrize(
+    "ty",
+    [Window | Other, list[Window | Other | None], dict[str, Window | int]],
+)
+def test_unions_that_hold_a_typed_dict_are_refused(ty: Any) -> None:
+    """A union that holds a ``TypedDict`` raises rather than pass through.
+
+    Args:
+        ty: Field annotation.
+    """
+    with pytest.raises(TypeError, match="union that holds a TypedDict"):
+        analyze_type(ty)
+
+
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [

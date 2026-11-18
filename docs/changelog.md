@@ -171,7 +171,9 @@ the hook. `cls.api` continues to return the registered API.
 - Fixed-length tuples and `NamedTuple`s convert as JSON arrays by position, and
   standard library dataclasses as JSON objects by field, where 0.9.0 returned
   the JSON value unchanged. `tuple[T]` is a tuple of one item, as Python's
-  types say, so annotate a tuple of any length as `tuple[T, ...]`.
+  types say, so annotate a tuple of any length as `tuple[T, ...]`. A union
+  converts only if each of its members passes through unchanged, as
+  `int | str`'s do.
 - `from_json()` and `to_json()` are no longer override points. Declare a
   model's `conversions` instead, mapping each type to a `Conversion` that
   decodes and encodes it, as the guide's Custom field conversion section shows.
@@ -187,6 +189,22 @@ the hook. `cls.api` continues to return the registered API.
   `Any` to keep its JSON, give a bare collection its items, as `set[Any]` or
   `Mapping[str, Any]`, or register a `Conversion` for the class. A subclass's
   `conversions` decide for the fields that it inherits.
+- A plain `TypedDict`, `dict[str, T]`, fixed-length tuple, `NamedTuple`, or
+  dataclass field converts its keys, items, or fields, where `v1.0.0a5` kept
+  their JSON, so a `datetime.datetime` under a `TypedDict` key reads as a
+  `datetime`. Annotate the JSON form, such as `dict[str, Any]`, to keep the
+  JSON, or `Any` to keep any JSON, since `dict[str, Any]` now requires a JSON
+  object. Types whose JSON would read as another type, such as a mapping whose
+  keys are not strings, a model inside a mapping, or a union with a member that
+  is not a JSON scalar, such as `list[str] | str` or
+  `dict[str, Any] | list[Any]`, raise `TypeError` when the class is defined,
+  naming the field, or `FieldConversionError` when the field is first used if
+  they are members of a `TypedDict`, dataclass, or `NamedTuple`. Annotate such
+  a union `Any`. A dataclass field reads an instance, where `v1.0.0a5` read a
+  `dict`, and refuses a key that the dataclass lacks and a `dict` assigned to
+  it. A `NamedTuple` with defaults refuses a shorter array. A parameterized
+  generic `TypedDict`, and a parameterized type whose items eazyrest does not
+  convert, such as `Counter[str]`, raise `TypeError` when the class is defined.
 - A field whose type is a `TypedDict` that is closed or has extra items (PEP
   728), or a subclass of one, which PEP 728 closes too, raises
   `FieldConversionError` naming the field when the field is first used, also
@@ -200,6 +218,17 @@ the hook. `cls.api` continues to return the registered API.
   `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
   the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every
   read, blaming keys that the dataclass does not declare. Make it a field.
+- A field whose own type is a union with a member that converts, such as
+  `str | datetime.datetime`, also inside an optional, a collection, a mapping,
+  a fixed-length tuple, or a `NewType`, raises `TypeError` when the class is
+  decorated, naming the field, where `v1.0.0a5` raised `FieldConversionError`
+  when the field was first used. The model's `conversions` decide which members
+  convert, so a subclass whose `conversions` make an inherited field's union
+  one that converts is refused when the subclass is decorated. A subclass that
+  sets `conversions` and is not decorated raises `TypeError` when it is first
+  used, naming the class and saying to decorate it. A union inside a
+  `TypedDict`, dataclass, or `NamedTuple` still raises when the field is first
+  used.
 - `tuple[T]` is a tuple of exactly one item, so a longer array raises
   `FieldConversionError`, where 0.9.0 read an array of any length as a tuple.
   Annotate a tuple of any length as `tuple[T, ...]`. A bare `tuple` field reads

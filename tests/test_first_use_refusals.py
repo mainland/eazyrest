@@ -7,8 +7,9 @@ it.
 """
 
 import dataclasses
+import datetime
 from collections.abc import Callable
-from typing import Any, ClassVar, NewType
+from typing import Any, ClassVar, NamedTuple, NewType, TypedDict
 
 import pytest
 
@@ -21,6 +22,108 @@ from eazyrest import (
 )
 
 BASE = "https://first-use.example.com/"
+
+
+def _model(hint: Any) -> Any:
+    """Decorate a model with one field ``value`` of a type.
+
+    Args:
+        hint: Annotation of the field.
+
+    Returns:
+        The decorated class, with an API registered.
+    """
+    model: Any = json_object(
+        type(
+            "Holder",
+            (JSONObject,),
+            {
+                "__module__": __name__,
+                "class_url": "/holders/",
+                "__annotations__": {"id": int, "value": hint},
+            },
+        )
+    )
+    model.register_api(API(BASE))
+    return model
+
+
+class _Mixed(TypedDict):
+    """``TypedDict`` with a union that has a converting member."""
+
+    when: str | datetime.datetime
+
+
+class _MixedTuple(NamedTuple):
+    """``NamedTuple`` with a union that has a converting member."""
+
+    when: str | datetime.datetime
+
+
+@dataclasses.dataclass
+class _MixedDataclass:
+    """Dataclass with a union that has a converting member."""
+
+    when: str | datetime.datetime
+
+
+_STRUCTURES = [_Mixed, _MixedTuple, _MixedDataclass]
+
+
+@pytest.mark.parametrize("structure", _STRUCTURES)
+def test_a_union_in_a_structure_is_not_refused_when_decorated(
+    structure: type[Any],
+) -> None:
+    """The class decorates, and the refusal waits for the field's use.
+
+    Args:
+        structure: Structure with a union that has a converting member.
+    """
+    _model(structure)
+    _model(list[structure])  # type: ignore[valid-type]
+    _model(structure | None)
+
+
+@pytest.mark.parametrize("structure", _STRUCTURES)
+@pytest.mark.parametrize(
+    ("hint", "value"),
+    [
+        (lambda cls: list[cls], []),  # type: ignore[valid-type]
+        (lambda cls: dict[str, cls], {}),  # type: ignore[valid-type]
+        (lambda cls: cls | None, None),
+    ],
+    ids=["empty_list", "empty_mapping", "null"],
+)
+def test_a_union_in_a_structure_is_refused_whatever_the_value(
+    structure: type[Any], hint: Callable[[Any], Any], value: Any
+) -> None:
+    """A read of a value that holds no instance of the structure raises.
+
+    Args:
+        structure: Structure with a union that has a converting member.
+        hint: Builds the field's annotation from the structure.
+        value: JSON that holds no instance of the structure.
+    """
+    model = _model(hint(structure))
+    obj = model(json={"id": 1, "value": value})
+
+    with pytest.raises(FieldConversionError, match=r"Holder\.value"):
+        _ = obj.value
+
+
+class _Partial(TypedDict, total=False):
+    """``TypedDict`` whose union member may be missing."""
+
+    when: str | datetime.datetime
+
+
+def test_a_union_in_a_typed_dict_is_refused_when_its_key_is_missing() -> None:
+    """A value without the key, or an empty one, still raises."""
+    model = _model(_Partial)
+
+    for value in ({}, {"other": 1}):
+        with pytest.raises(FieldConversionError, match=r"Holder\.value"):
+            _ = model(json={"id": 1, "value": value}).value
 
 
 _Code = NewType("_Code", str)

@@ -15,6 +15,7 @@ import inspect
 import itertools
 import json
 import math
+import operator
 import re
 import struct
 import sys
@@ -1470,6 +1471,18 @@ class DataclassType:
         )
 
 
+@dataclass(frozen=True)
+class UnionType:
+    """Type metadata for a union whose members are leaf types.
+
+    It converts only if every member passes through unchanged, which a
+    class's conversion table decides, since a JSON value does not say which
+    member it is.
+    """
+
+    members: tuple[BaseType, ...]
+
+
 AnalyzedType: TypeAlias = (
     BaseType
     | RelatedType
@@ -1481,6 +1494,7 @@ AnalyzedType: TypeAlias = (
     | FixedTupleType
     | NamedTupleType
     | DataclassType
+    | UnionType
 )
 
 
@@ -1698,6 +1712,10 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
             raises an ``AttributeError``, and that is raised as it is.
     """
     ty = _expand_aliases(ty)
+    if cast(Any, ty) is None:
+        # typing spells None as its type in a type argument, as in List[None],
+        # and the builtin generics keep it as None.
+        ty = type(None)
     ty_origin = typing.get_origin(ty)
     ty_args = typing.get_args(ty)
     if ty_origin is not None and not ty_args and not hasattr(ty, "__args__"):
@@ -1719,7 +1737,10 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
                 "cannot convert, because a JSON object does not say which "
                 "member it is. Annotate the field as Any to keep its JSON."
             )
-        return BaseType(ty)
+        union = _union_type(ty, non_none_args)
+        if len(non_none_args) != len(ty_args):
+            return OptionalType(union)
+        return union
 
     if (supertype := _supertype(ty)) is not None:
         # A NewType of a scalar converts by its own lookup. One of a type that
@@ -1851,6 +1872,108 @@ def _check_json_form(ty: Any, ty_origin: Any) -> None:
             "whose items would pass through unconverted. Annotate a type that "
             "it converts, such as list[T] or dict[str, T]."
         )
+
+
+def _union_type(ty: Any, members: tuple[Any, ...]) -> UnionType:
+    """Analyze a union of the types that a JSON value could be.
+
+    Args:
+        ty: The union, for the message.
+        members: Its members other than ``None``.
+
+    Returns:
+        The union's type metadata.
+
+    Raises:
+        TypeError: If a member is not a leaf type, such as a collection or a
+            model, which a union cannot convert.
+    """
+    analyzed = tuple(analyze_type(member) for member in members)
+    leaves = tuple(
+        member for member in analyzed if isinstance(member, BaseType)
+    )
+    if len(leaves) != len(analyzed):
+        raise TypeError(_union_message(ty))
+    return UnionType(leaves)
+
+
+def _union_message(ty: Any) -> str:
+    """Return the message for a union that eazyrest cannot convert.
+
+    Args:
+        ty: The union.
+
+    Returns:
+        The message.
+    """
+    return (
+        f"{ty!r} is a union whose members do not all pass through "
+        "unchanged, which eazyrest cannot convert, because a JSON value does "
+        "not say which member it is. Annotate the field as Any to keep "
+        "its JSON."
+    )
+
+
+def _check_union(union: UnionType, table: Mapping[Any, Conversion]) -> None:
+    """Check that every member of a union passes through unchanged.
+
+    Args:
+        union: The union's type metadata.
+        table: Conversion table of the model whose field it is.
+
+    Raises:
+        TypeError: If a member has a conversion, or is a ``Literal`` with an
+            enum member, which reads as the member rather than its value.
+    """
+    for member in union.members:
+        ty = member.base_type
+        literal = _literal_of(ty)
+        if _conversion_of(ty, table) is not None or (
+            literal is not None
+            and any(
+                isinstance(arg, enum.Enum) for arg in typing.get_args(literal)
+            )
+        ):
+            raise TypeError(
+                _union_message(
+                    functools.reduce(
+                        operator.or_,
+                        (member.base_type for member in union.members),
+                    )
+                )
+            )
+
+
+def _check_field_unions(
+    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+) -> None:
+    """Check each union in a field's own type, as reading the field would.
+
+    The walk goes through optionals, unions, collections, mappings,
+    fixed-length tuples, and ``NewType``. It does not enter a structure or a
+    model, whose members are checked when the field is first used.
+
+    Args:
+        analyzed: Analyzed type of a field.
+        table: Conversion table of the model that declares the field.
+
+    Raises:
+        TypeError: If a union has a member that converts.
+    """
+    match analyzed:
+        case UnionType():
+            _check_union(analyzed, table)
+        case OptionalType(inner):
+            _check_field_unions(inner, table)
+        case CollectionType(_, item):
+            _check_field_unions(item, table)
+        case MappingType(value):
+            _check_field_unions(value, table)
+        case FixedTupleType(items):
+            for item in items:
+                _check_field_unions(item, table)
+        case NewTypeType(_, inner):
+            _check_field_unions(inner, table)
 
 
 def _is_dataclass(ty: Any) -> bool:
@@ -2605,7 +2728,9 @@ def _check_field_type(
             if a set holds items that have no hash, or if eazyrest has no
             conversion for the type or an item of it.
     """
-    _check_analyzed(analyze_type(ty), table, pending=pending)
+    analyzed = analyze_type(ty)
+    _check_field_unions(analyzed, table)
+    _check_analyzed(analyzed, table, pending=pending)
 
 
 def _check_analyzed(
@@ -2619,7 +2744,9 @@ def _check_analyzed(
     """Check the members of an analyzed type, as ``_check_field_type()`` does.
 
     A member of a ``TypedDict`` whose annotations cannot be analyzed yet waits
-    for the field's first use, unless ``late`` says that this is it.
+    for the field's first use, unless ``late`` says that this is it. So does
+    the check of a union that holds a member that converts, which decoration
+    makes only for a field's own type.
 
     Args:
         analyzed: Analyzed type of a field, or of an item or a value of one.
@@ -2652,6 +2779,16 @@ def _check_analyzed(
                 )
         case RelatedType():
             return
+        case UnionType(leaves):
+            if late:
+                # A structure's union is refused whatever the value, so a value
+                # that holds none of it, such as an empty list, is refused too.
+                _check_union(analyzed, table)
+            elif seen and pending is not None:
+                # A union inside a structure is checked at the first use.
+                pending.append(next(iter(seen)))
+            for leaf in leaves:
+                _check_analyzed(leaf, table, seen, late=late, pending=pending)
         case TypedDictType(cls) | NamedTupleType(cls) | DataclassType(cls):
             if isinstance(analyzed, NamedTupleType):
                 _check_named_tuple_annotated(cls)
@@ -4036,6 +4173,9 @@ class JSONObject:
             case OptionalType(inner_type) | NewTypeType(_, inner_type):
                 return self._from_json(value, inner_type)
 
+            case UnionType():
+                return _copy_json(value)
+
             case RelatedType(model_type):
                 return self.create_related(value, model_type)
 
@@ -4164,6 +4304,9 @@ class JSONObject:
         match conversion:
             case OptionalType(inner_type) | NewTypeType(_, inner_type):
                 return self._to_json(value, inner_type)
+
+            case UnionType():
+                return value
 
             case RelatedType():
                 return value.pk if isinstance(value, JSONObject) else value

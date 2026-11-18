@@ -855,6 +855,19 @@ names a declared key, as in `Reservation.window: ['start']: ...`, and a
 collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
 which the server chose, as `[key]`.
 
+A union reads and writes its JSON value as it is when every member does, as
+`int | str`'s members do. A union with a member that converts, such as
+`str | datetime.datetime`, or with a `Literal` that holds an enum member, which
+reads as the member, raises `TypeError` when the class is decorated, because a
+JSON value does not say which member it is. That holds for a union in the
+field's own type, also inside an optional, a collection, a mapping, a
+fixed-length tuple, or a `NewType`, and the model's conversions decide which
+members convert. A subclass whose conversions change an inherited field's union
+into one that converts is refused when the subclass is decorated. In a
+`TypedDict`, `NamedTuple`, or dataclass, it raises `FieldConversionError` when
+the field is first used. Annotate such a field as `Any` to keep its JSON, and
+convert it in the application.
+
 Some annotations raise because eazyrest cannot read them as their types. A
 mapping whose keys are not strings is one, because JSON object keys are
 strings. So is a model inside a `TypedDict`, a mapping, a fixed-length tuple, a

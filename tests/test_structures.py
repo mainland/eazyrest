@@ -6,19 +6,32 @@ import collections
 import collections.abc
 import dataclasses
 import datetime
+import enum
 import sys
 import typing
 import uuid
 from collections.abc import KeysView
-from typing import Any, NamedTuple, NewType, TypedDict
+from typing import Any, Literal, NamedTuple, NewType, TypedDict
 
 import pytest
 import requests_mock
 
-from eazyrest import API, FieldConversionError, JSONObject, json_object
+from eazyrest import (
+    API,
+    Conversion,
+    FieldConversionError,
+    JSONObject,
+    json_object,
+)
 from eazyrest._models import FixedTupleType, analyze_type
 
 BASE = "https://structures.example.com/"
+
+
+class Shade(enum.Enum):
+    """Enum, which converts, so a union cannot hold it."""
+
+    DARK = "dark"
 
 
 class StructureBase(JSONObject):
@@ -220,6 +233,45 @@ def test_structure_writes_refuse_values_of_other_types() -> None:
         "tags": [],
         "note": None,
     }
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        str | datetime.datetime,
+        Shade | int,
+        str | datetime.datetime | None,
+        # A Literal with an enum member reads the member, so it converts too.
+        Literal[Shade.DARK] | int,
+        list[str | datetime.datetime],
+        dict[str, str | datetime.datetime],
+        tuple[int, str | datetime.datetime],
+    ],
+    ids=repr,
+)
+def test_union_of_converting_members_is_refused_when_decorated(
+    annotation: Any,
+) -> None:
+    """A union passes through only if every member does, even when null.
+
+    The class is refused when it is decorated, and the message names the field,
+    also for a union inside an optional, a collection, a mapping, or a
+    fixed-length tuple.
+
+    Args:
+        annotation: The field's annotation.
+    """
+    namespace = {
+        "__annotations__": {"id": int, "value": annotation},
+        "class_url": "/mixed/",
+        "__module__": __name__,
+    }
+
+    with pytest.raises(TypeError, match=r"^Mixed\.value: ") as refused:
+        json_object(type("Mixed", (StructureBase,), namespace))
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert "do not all pass through" in str(refused.value)
 
 
 @dataclasses.dataclass
@@ -442,3 +494,178 @@ def test_a_bare_typing_alias_is_a_field_type() -> None:
 def test_an_empty_tuple_type_is_still_a_fixed_tuple() -> None:
     """``tuple[()]`` has no arguments but is not a bare alias."""
     assert analyze_type(tuple[()]) == FixedTupleType(())
+
+
+_Code = NewType("_Code", str)
+
+
+_Address = NewType("_Address", str)
+
+
+_CODE_CONVERSION = Conversion(
+    decode=lambda value, _: _Code(value), encode=lambda value, _: str(value)
+)
+
+
+def test_inherited_union_is_refused_when_a_subclass_converts_it() -> None:
+    """A subclass's conversions can make an inherited union one that converts.
+
+    The base passes the ``NewType`` ``_Code`` through, and the subclass
+    converts it, so the subclass is refused when it is decorated, as it would
+    be if it declared the field itself.
+    """
+
+    @json_object
+    class Base(StructureBase):
+        class_url = "/bases/"
+
+        id: int
+        value: int | _Code
+
+    namespace = {
+        "conversions": {_Code: _CODE_CONVERSION},
+        "__module__": __name__,
+    }
+    with pytest.raises(TypeError, match=r"^Sub\.value: ") as refused:
+        json_object(type("Sub", (Base,), namespace))
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert "do not all pass through" in str(refused.value)
+
+
+def test_inherited_union_is_kept_when_a_subclass_converts_other_types() -> (
+    None
+):
+    """A subclass that converts other types keeps an inherited union."""
+
+    @json_object
+    class Base(StructureBase):
+        class_url = "/bases/"
+
+        id: int
+        value: int | _Code
+
+    namespace = {
+        "conversions": {_Address: _CODE_CONVERSION},
+        "__module__": __name__,
+    }
+    sub: Any = json_object(type("Sub", (Base,), namespace))
+
+    assert sub(json={"id": 1, "value": "a"}).value == "a"
+
+
+_WhenName = NewType(  # type: ignore[valid-newtype]
+    "_WhenName", str | datetime.datetime
+)
+
+
+def test_union_inside_a_new_type_is_refused_when_decorated() -> None:
+    """A ``NewType`` of a union with a converting member is refused."""
+    with pytest.raises(TypeError, match=r"^Named\.value: ") as refused:
+
+        @json_object
+        class Named(StructureBase):
+            class_url = "/named/"
+
+            id: int
+            value: _WhenName
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert "do not all pass through" in str(refused.value)
+
+
+_WHEN = datetime.datetime(2026, 11, 7, 1, 2, 3, tzinfo=datetime.UTC)
+
+
+_WHEN_JSON = "2026-11-07T01:02:03+00:00"
+
+
+_OPTIONAL = typing.Optional[datetime.datetime]  # noqa: UP045
+
+
+_UNION = typing.Union[None, datetime.datetime]  # noqa: UP007
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "expected"),
+    [
+        (_OPTIONAL, _WHEN_JSON, _WHEN),
+        (datetime.datetime | None, _WHEN_JSON, _WHEN),
+        (_UNION, _WHEN_JSON, _WHEN),
+        (
+            list[datetime.datetime] | None,
+            [_WHEN_JSON],
+            [_WHEN],
+        ),
+    ],
+    ids=["Optional", "pipe", "Union", "list"],
+)
+def test_an_optional_type_is_not_a_refused_union(
+    annotation: Any, value: Any, expected: Any
+) -> None:
+    """``T | None`` in any spelling is an optional, which converts ``T``.
+
+    Args:
+        annotation: The field's annotation.
+        value: JSON value that the field reads.
+        expected: The converted value.
+    """
+    namespace = {
+        "__annotations__": {"id": int, "value": annotation},
+        "class_url": "/optionals/",
+        "__module__": __name__,
+    }
+    model: Any = json_object(type("Optional_", (StructureBase,), namespace))
+
+    assert model(json={"id": 1, "value": value}).value == expected
+    assert model(json={"id": 1, "value": None}).value is None
+
+
+def test_union_of_members_that_pass_through_is_decorated() -> None:
+    """A union whose members all pass through unchanged converts."""
+
+    @json_object
+    class Plain(StructureBase):
+        class_url = "/plain/"
+
+        id: int
+        either: int | str
+        literal: Literal["dark", 1] | None
+
+    item = Plain(json={"id": 1, "either": "a", "literal": "dark"})
+
+    assert item.either == "a"
+    assert item.literal == "dark"
+
+
+class _MixedMembers(TypedDict):
+    """A ``TypedDict`` whose members are unions that convert."""
+
+    when: str | datetime.datetime
+    maybe: str | datetime.datetime | None
+
+
+def test_union_in_a_typed_dict_is_refused_when_used() -> None:
+    """A structure's members are checked when the field is first used."""
+
+    @json_object
+    class Holder(StructureBase):
+        class_url = "/holders/"
+
+        id: int
+        record: _MixedMembers
+
+    item = Holder(
+        json={"id": 1, "record": {"when": "2026-11-07", "maybe": None}}
+    )
+
+    with pytest.raises(FieldConversionError, match="do not all pass through"):
+        _ = item.record
+    with pytest.raises(FieldConversionError, match="do not all pass through"):
+        item.record = {"when": "2026-11-07", "maybe": None}
+
+
+"""String type that a subclass's conversions may convert."""
+
+
+"""Another string type, which a subclass converts, off the union."""
