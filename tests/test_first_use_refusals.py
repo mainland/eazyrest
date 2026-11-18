@@ -1,14 +1,14 @@
-"""Tests of the refusals that wait for a model's first use.
+"""Tests of the refusals that wait for a field's first use.
 
-An undecorated subclass of a decorated model that sets conversions is refused
-when it is first used, since the fields that it inherits were checked against
-another table. Each operation that uses the class raises ``TypeError`` naming
-it.
+A member of a structure that names a class defined later, a late class that has
+no conversion, and a union that holds a converting member are refused when the
+field is first used. Each operation that uses the field raises
+``FieldConversionError`` naming it, as a read does.
 """
 
 import dataclasses
 import datetime
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, ClassVar, NamedTuple, NewType, TypedDict
 
 import pytest
@@ -23,6 +23,24 @@ from eazyrest import (
 )
 
 BASE = "https://first-use.example.com/"
+
+
+class Plain:
+    """Class of an application that nothing converts."""
+
+
+@dataclasses.dataclass
+class Waiting:
+    """Dataclass whose member names a class that is defined later."""
+
+    inner: "LaterPlain"  # type: ignore[name-defined]  # noqa: F821
+
+
+@dataclasses.dataclass
+class Missing:
+    """Dataclass whose member names a class that is never defined."""
+
+    inner: "NeverDefined"  # type: ignore[name-defined]  # noqa: F821
 
 
 def _model(hint: Any) -> Any:
@@ -47,6 +65,86 @@ def _model(hint: Any) -> Any:
     )
     model.register_api(API(BASE))
     return model
+
+
+def _save_in_full(model: Any) -> Any:
+    model(json={"id": 1, "value": {"inner": 1}}).save(full=True)
+
+
+_ENTRY_POINTS: dict[str, Callable[[Any], Any]] = {
+    "save_in_full": _save_in_full,
+}
+
+
+@pytest.fixture
+def define_late_plain() -> Iterator[Callable[[], None]]:
+    """Yield a function that defines the class that ``Waiting`` names.
+
+    The model decorates before the class exists, so the test calls the function
+    after it decorates one.
+
+    Yields:
+        The function that defines the class.
+    """
+
+    def define() -> None:
+        globals()["LaterPlain"] = Plain
+
+    yield define
+    globals().pop("LaterPlain", None)
+
+
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
+@pytest.mark.parametrize(
+    ("member", "reason"),
+    [
+        (Missing, "name 'NeverDefined' is not defined"),
+        (Waiting, "Plain has no conversion"),
+    ],
+    ids=["undefined_member", "late_class_without_a_conversion"],
+)
+def test_an_operation_refuses_a_member_that_is_refused_at_first_use(
+    entry_point: str,
+    member: type[Any],
+    reason: str,
+    define_late_plain: Callable[[], None],
+    requests_mock: Any,
+) -> None:
+    """Each operation raises ``FieldConversionError`` naming the field.
+
+    Nothing is sent.
+
+    Args:
+        entry_point: Name of the operation.
+        member: Structure whose member is refused when its field is first used.
+        reason: Text of the reason that the error gives.
+        define_late_plain: Fixture that defines the late class.
+        requests_mock: Mock of the transport.
+    """
+    model = _model(member)
+    define_late_plain()
+
+    with pytest.raises(
+        FieldConversionError, match=rf"Holder\.value.*{reason}"
+    ):
+        _ENTRY_POINTS[entry_point](model)
+
+    assert not requests_mock.called
+
+
+@pytest.mark.parametrize("value", [[], [{"inner": 1}]], ids=["empty", "item"])
+def test_an_unanalyzable_member_is_refused_for_any_value(
+    value: list[Any],
+) -> None:
+    """A read of a list of such a structure raises, though it may be empty.
+
+    Args:
+        value: JSON of the field.
+    """
+    obj = _model(list[Missing])(json={"id": 1, "value": value})
+
+    with pytest.raises(FieldConversionError, match=r"Holder\.value"):
+        _ = obj.value
 
 
 class _Mixed(TypedDict):
@@ -125,6 +223,23 @@ def test_a_union_in_a_typed_dict_is_refused_when_its_key_is_missing() -> None:
     for value in ({}, {"other": 1}):
         with pytest.raises(FieldConversionError, match=r"Holder\.value"):
             _ = model(json={"id": 1, "value": value}).value
+
+
+@pytest.mark.parametrize("structure", _STRUCTURES)
+def test_json_schema_refuses_a_union_in_a_structure(
+    structure: type[Any],
+) -> None:
+    """The schema of a field with such a union is refused too.
+
+    Args:
+        structure: Structure with a union that has a converting member.
+    """
+    model = _model(structure)
+
+    with pytest.raises(
+        FieldConversionError, match=r"Holder\.value.*do not all pass through"
+    ):
+        model.json_schema()
 
 
 @pytest.mark.parametrize("structure", _STRUCTURES)

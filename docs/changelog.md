@@ -205,6 +205,47 @@ the hook. `cls.api` continues to return the registered API.
   `Any` to keep its JSON, give a bare collection its items, as `set[Any]` or
   `Mapping[str, Any]`, or register a `Conversion` for the class. A subclass's
   `conversions` decide for the fields that it inherits.
+- eazyrest has no Pydantic integration. The `pydantic` extra and the
+  `eazyrest.pydantic` module, with its types `Datetime`, `Date`, `Time`,
+  `Duration`, `UUID`, and `Decimal`, are gone, and a field converts by its
+  declaration and its model's conversions alone, whether or not Pydantic is
+  installed. A field whose type is a Pydantic model, a class derived from
+  `BaseModel` or `RootModel`, or whose class has a Pydantic config, as
+  `pydantic.with_config()` gives one, raises `TypeError` when the class is
+  decorated, naming the class, unless an entry of the model's conversions
+  converts that class. The same holds for such a class inside the type. A class
+  with Pydantic's schema hook is refused the same way. A native `TypedDict`
+  keeps the keys that it does not declare, where a Pydantic model dropped them,
+  and a dataclass refuses them. Validation belongs to the application: check a
+  value before it is assigned, or in the `decode` and `encode` of a conversion,
+  which report a bad value by raising `TypeError` or `ValueError`. To give a
+  type its wire format, register a `Conversion` for it, as for bytes that the
+  server sends as base64:
+
+  ```python
+  import base64
+
+  from eazyrest import Conversion, JSONObject, json_object
+
+
+  class APIObject(JSONObject):
+      conversions = {
+          bytes: Conversion(
+              decode=lambda value, cls: base64.b64decode(value),
+              encode=lambda value, cls: base64.b64encode(value).decode("ascii"),
+              schema={"type": "string", "format": "base64"},
+          ),
+      }
+
+
+  @json_object
+  class Logo(APIObject):
+      class_url = "/logos/"
+
+      id: int
+      image: bytes
+  ```
+
 - A plain `TypedDict`, `dict[str, T]`, fixed-length tuple, `NamedTuple`, or
   dataclass field converts its keys, items, or fields, where `v1.0.0a5` kept
   their JSON, so a `datetime.datetime` under a `TypedDict` key reads as a
