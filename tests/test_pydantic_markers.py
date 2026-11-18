@@ -120,6 +120,24 @@ def test_a_conversion_owns_a_class_with_a_pydantic_config() -> None:
     assert model(json={"id": 1, "value": 3}).value == Configured(3)
 
 
+def _metadata(module: str, hook: bool = False) -> Any:
+    """Return an object that looks like metadata from a module.
+
+    Args:
+        module: The module that the object's class claims.
+        hook: Whether the class has Pydantic's schema hook.
+
+    Returns:
+        The metadata object.
+    """
+    body: dict[str, Any] = {"__module__": module}
+    if hook:
+        body["__get_pydantic_core_schema__"] = classmethod(
+            lambda cls, source, handler: None
+        )
+    return type("Marker", (), body)()
+
+
 _SHAPES: dict[str, Callable[[Any], Any]] = {
     "root": lambda ty: ty,
     "list": lambda ty: list[ty],  # type: ignore[valid-type]
@@ -130,6 +148,43 @@ _SHAPES: dict[str, Callable[[Any], Any]] = {
         "Holding", [("inner", ty)]
     ),
 }
+
+
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+@pytest.mark.parametrize(
+    "marker",
+    [
+        _metadata("pydantic"),
+        _metadata("pydantic.fields"),
+        _metadata("other", hook=True),
+    ],
+    ids=["pydantic", "submodule", "hook"],
+)
+def test_metadata_from_pydantic_is_refused(marker: Any, shape: str) -> None:
+    """Metadata by module, or with the schema hook, is refused anywhere.
+
+    Args:
+        marker: The metadata.
+        shape: Where the annotated type appears.
+    """
+    Cents = typing.NewType("Cents", int)
+    conversion = Conversion(decode=lambda v, c: v, encode=lambda v, c: v)
+    hint = _SHAPES[shape](typing.Annotated[Cents, marker])
+
+    with pytest.raises(TypeError, match="The Annotated metadata Marker"):
+        _model(hint, {Cents: conversion})
+
+
+@pytest.mark.parametrize("module", ["annotated_types", "pydantic_like"])
+def test_metadata_from_another_library_is_accepted(module: str) -> None:
+    """Only the ``pydantic`` package and the schema hook count.
+
+    Args:
+        module: The module that the metadata's class claims.
+    """
+    model = _model(typing.Annotated[int, _metadata(module)])
+
+    assert model(json={"id": 1, "value": 5}).value == 5
 
 
 class _Hooked:

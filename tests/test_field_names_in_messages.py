@@ -7,9 +7,11 @@ and never repeats it.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import enum
-from typing import Any
+from collections.abc import Callable
+from typing import Annotated, Any, TypedDict
 
 import pytest
 
@@ -69,16 +71,48 @@ class _Pair(enum.Enum):
     ORIGIN = (0, 0)
 
 
-def test_a_refusal_of_a_declaration_names_its_field_once() -> None:
-    """A failure at decoration leaves the reason in the cause."""
-    with pytest.raises(TypeError, match=r"^Holder\.value: ") as caught:
-        json_object(
-            type(
-                "Holder", (JSONObject,), {"__annotations__": {"value": _Pair}}
-            )
-        )
-    assert str(caught.value).count("Holder.value: ") == 1
-    assert "Holder.value: " not in str(caught.value.__cause__)
+def _field() -> Any:
+    pydantic = pytest.importorskip("pydantic")
+    return Annotated[int, pydantic.Field(gt=0)]
+
+
+def _dataclass_member() -> Any:
+    pydantic = pytest.importorskip("pydantic")
+    return dataclasses.make_dataclass(
+        "Point", [("x", Annotated[int, pydantic.Field(gt=0)])]
+    )
+
+
+def _typed_dict_key() -> Any:
+    pydantic = pytest.importorskip("pydantic")
+    return TypedDict(  # type: ignore[operator]
+        "Keyed", {"name": Annotated[str, pydantic.Field(alias="label")]}
+    )
+
+
+@pytest.mark.parametrize(
+    ("annotation", "prefix"),
+    [
+        (_field, "Holder.value: "),
+        (_dataclass_member, "Holder.value: Point.x: "),
+        (_typed_dict_key, "Holder.value: Keyed.name: "),
+        (lambda: int | datetime.date, "Holder.value: "),
+    ],
+    ids=["field", "dataclass member", "typed dict key", "union"],
+)
+def test_a_refusal_of_a_declaration_names_its_field_once(
+    annotation: Callable[[], Any], prefix: str
+) -> None:
+    """Each refusal begins with the field or member that it names."""
+    body = {
+        "__module__": __name__,
+        "__annotations__": {"id": int, "value": annotation()},
+    }
+    with pytest.raises(TypeError) as caught:
+        json_object(type("Holder", (JSONObject,), body))
+    message = str(caught.value)
+    assert message.startswith(prefix)
+    assert message.count("Holder.value: ") == 1
 
 
 def test_a_deferred_refusal_names_the_model_that_reads_it_once(
