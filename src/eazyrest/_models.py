@@ -66,6 +66,7 @@ from ._aliases import (
 from ._conversion import (
     DEFAULT_CONVERSIONS,
     Conversion,
+    _annotated_supertype,
     _conversion_of,
     _definition_reference,
     _final_supertype,
@@ -980,8 +981,42 @@ AnalyzedType: TypeAlias = (
 )
 
 
+class _PydanticMetadataError(TypeError):
+    """``Annotated`` metadata that is for Pydantic, which eazyrest ignores."""
+
+
+def _check_not_pydantic_metadata(metadata: Any) -> None:
+    """Refuse ``Annotated`` metadata that is for Pydantic.
+
+    Metadata is for Pydantic if it has Pydantic's schema hook, or its type
+    comes from the ``pydantic`` package. That covers ``Field()``, the
+    validators and serializers, and the encoders in ``Base64Bytes``. The
+    constraints of ``annotated_types``, which other libraries use too, are not.
+    eazyrest does not apply any of it, so it would change nothing. A conversion
+    for the underlying type does not make it apply.
+
+    Args:
+        metadata: One item of ``Annotated`` metadata.
+
+    Raises:
+        TypeError: If ``metadata`` is for Pydantic.
+    """
+    module = type(metadata).__module__
+    if hasattr(metadata, "__get_pydantic_core_schema__") or (
+        module == "pydantic" or module.startswith("pydantic.")
+    ):
+        raise _PydanticMetadataError(
+            f"The Annotated metadata {type(metadata).__name__} is for "
+            "Pydantic, which eazyrest does not apply, so it would change "
+            "nothing. Remove the Pydantic metadata."
+        )
+
+
 def analyze_type(ty: type[Any]) -> AnalyzedType:
     """Analyze a declared field type into recursive type metadata.
+
+    ``Annotated[T, ...]`` analyzes as ``T``, and its metadata does not change
+    the conversion.
 
     A named type alias, such as one that the ``type`` statement creates,
     analyzes as the type it stands for, and so does a bare alias from
@@ -1024,6 +1059,8 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         ty_origin = None
 
     if ty_origin is Annotated:
+        for metadata in ty_args[1:]:
+            _check_not_pydantic_metadata(metadata)
         return analyze_type(ty_args[0])
 
     if ty_origin in (Union, types.UnionType):
@@ -1041,10 +1078,9 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
             return OptionalType(union)
         return union
 
-    if (supertype := _supertype(ty)) is not None:
-        # A NewType of a scalar converts by its own lookup. One of a type that
-        # eazyrest structures may have an entry that replaces it.
-        inner = analyze_type(_without_metadata(supertype))
+    supertype = _annotated_supertype(ty)
+    if supertype is not None:
+        inner = analyze_type(supertype)
         if isinstance(inner, BaseType):
             return BaseType(ty)
         if _class_key(inner) is not None or not _holds_model(inner):
@@ -1311,6 +1347,62 @@ def _check_field_unions(
             _check_field_unions(inner, table)
 
 
+def _pydantic_class(ty: Any) -> type[Any] | None:
+    """Return the class of a type that Pydantic configures, if it is one.
+
+    A class is Pydantic's if it carries ``__pydantic_config__``, as a
+    ``TypedDict`` or a dataclass does after ``pydantic.with_config()``, or has
+    Pydantic's schema hook ``__get_pydantic_core_schema__``, as a type written
+    for Pydantic does, or derives from a ``BaseModel`` or ``RootModel`` of the
+    ``pydantic`` package. The test goes by attribute and name, so it does not
+    import Pydantic.
+
+    Args:
+        ty: Type to test, which may be a ``NewType`` or a parameterized
+            generic.
+
+    Returns:
+        The class, or ``None`` if ``ty`` is not one that Pydantic configures.
+    """
+    cls = _final_supertype(ty)
+    cls = typing.get_origin(cls) or cls
+    if not isinstance(cls, type) or cls.__module__ == "builtins":
+        return None
+    if hasattr(cls, "__pydantic_config__") or hasattr(
+        cls, "__get_pydantic_core_schema__"
+    ):
+        return cls
+    for base in cls.__mro__:
+        if base.__name__ in ("BaseModel", "RootModel") and (
+            base.__module__ == "pydantic"
+            or base.__module__.startswith("pydantic.")
+        ):
+            return cls
+    return None
+
+
+def _refuse_pydantic_class(ty: Any) -> None:
+    """Refuse a class that Pydantic configures and no conversion owns.
+
+    eazyrest does not apply Pydantic's validation, so a field of such a class
+    would read its JSON without the validation that its declaration implies.
+
+    Args:
+        ty: Type of a field or of a member that eazyrest walks.
+
+    Raises:
+        TypeError: If ``ty`` is a class that Pydantic configures.
+    """
+    cls = _pydantic_class(ty)
+    if cls is not None:
+        raise TypeError(
+            f"{cls.__name__} is configured for Pydantic, which eazyrest does "
+            "not apply, so a field of that type would read its JSON without "
+            "validation. Register a Conversion for it in the model's "
+            "conversions, or remove the Pydantic configuration."
+        )
+
+
 _RAW_JSON_CLASSES: frozenset[Any] = frozenset(
     {Any, object, str, int, float, bool, dict, list, type(None)}
 )
@@ -1411,42 +1503,144 @@ def _literal_of(ty: Any) -> Any | None:
     return ty if typing.get_origin(ty) is Literal else None
 
 
-def _check_admitted(ty: Any, table: Mapping[Any, Conversion]) -> None:
-    """Check that eazyrest can convert a type that a field declares.
+def _check_admitted(
+    analyzed: AnalyzedType,
+    table: Mapping[Any, Conversion],
+    seen: frozenset[type[Any]] = frozenset(),
+    *,
+    late: bool = False,
+) -> None:
+    """Check that eazyrest can convert a type and each member that it walks.
 
-    A type is admitted if an entry of the table converts it, or it is a
-    ``Literal``, ``Any`` or ``object``, a JSON primitive, a bare ``dict`` or
-    ``list``. A ``NewType`` is admitted as its supertype is, and a union, a
-    mapping, and a fixed-length tuple as their members are.
+    The walk goes through optionals, unions, collections, mappings,
+    fixed-length tuples, ``NewType``, and the members of a ``TypedDict``, a
+    ``NamedTuple``, and a dataclass. A class that an entry of the table
+    converts is not entered. It refuses a class that Pydantic configures and a
+    class that nothing converts.
+
+    A member whose annotations cannot be analyzed yet waits for the field's
+    first use, unless ``late`` says that this is it. So does the check of a
+    union that holds a member that converts, which decoration makes only for a
+    field's own type.
 
     Args:
-        ty: Type of a field, or of an item of one.
+        analyzed: Analyzed type of a field.
         table: Conversion table of the model that owns the field.
+        seen: Structures being walked, to stop at a cycle.
+        late: Whether the field is in use, so that a member that cannot be
+            analyzed raises.
 
     Raises:
-        TypeError: If the type, or a member of it, has no conversion.
+        TypeError: If a member is refused, a tuple class has fields without
+            annotations, an enum has a member whose value is ``None``, or a
+            ``Literal`` holds such a member. If ``late``, also a union with a
+            member that converts, and whatever analyzing a member raises.
     """
-    if _conversion_of(ty, table) is not None:
+    if _class_entry(analyzed, table) is not None:
         return
-    if (supertype := _supertype(ty)) is not None:
-        _check_admitted(supertype, table)
-        return
-    origin = typing.get_origin(ty)
-    args = typing.get_args(ty)
-    if origin in (Union, types.UnionType):
-        members = args
-    elif origin in (dict, Mapping, MutableMapping) and len(args) == 2:
-        members = args[1:]
-    elif origin is tuple and args:
-        members = tuple(arg for arg in args if arg is not Ellipsis)
-    elif origin is not None and not args and origin in (dict, list, tuple):
-        # A bare typing.Dict, typing.List, or typing.Tuple.
-        return
-    else:
-        _refuse_unconverted_class(ty)
-        return
+    members: Iterable[AnalyzedType] = ()
+    match analyzed:
+        case BaseType(base_type):
+            if (literal := _literal_of(base_type)) is not None:
+                # As for an enum, a conversion of its own decides what a member
+                # writes, so only eazyrest's conversion of enums is checked.
+                _check_json_scalars(
+                    "A Literal",
+                    (
+                        _literal_json(member, table)
+                        for member in typing.get_args(literal)
+                        if not isinstance(member, enum.Enum)
+                        or _is_default_enum_entry(
+                            _conversion_of(type(member), table)
+                        )
+                    ),
+                )
+                for member in typing.get_args(literal):
+                    if not isinstance(member, enum.Enum):
+                        continue
+                    held = _conversion_of(type(member), table)
+                    if (
+                        held is not None
+                        and _is_default_enum_entry(held)
+                        and held.entry.encode(member, held.declared) is None
+                    ):
+                        raise TypeError(
+                            f"The member {type(member).__name__}."
+                            f"{member.name} in a Literal has the value "
+                            "None, which every field reads as no value, so "
+                            "the member would never be read. Give it "
+                            "another value, or write None in the Literal "
+                            "instead."
+                        )
+            found = _conversion_of(base_type, table)
+            if _is_default_enum_entry(found):
+                assert found is not None
+                _check_json_scalars(
+                    found.declared.__name__,
+                    (
+                        found.entry.encode(member, found.declared)
+                        for member in found.declared
+                    ),
+                )
+                for member in found.declared:
+                    if found.entry.encode(member, found.declared) is None:
+                        raise TypeError(
+                            f"The member {member.name} of "
+                            f"{found.declared.__name__} has the value None, "
+                            "which every field reads as no value, so the "
+                            "member would never be read. Give it another "
+                            "value, or leave it out and declare the field "
+                            "optional."
+                        )
+            if found is None:
+                _refuse_pydantic_class(base_type)
+                if (supertype := _supertype(base_type)) is not None:
+                    _check_admitted(
+                        analyze_type(supertype), table, seen, late=late
+                    )
+                else:
+                    _refuse_unconverted_class(base_type)
+        case UnionType(leaves):
+            if late:
+                # A structure's union is refused whatever the value, so a value
+                # that holds none of it, such as an empty list, is refused too.
+                _check_union(analyzed, table)
+            members = leaves
+        case OptionalType(inner) | NewTypeType(_, inner):
+            members = (inner,)
+        case CollectionType(collection_type, item):
+            if _READ_AS[collection_type] in (set, frozenset):
+                _refuse_unhashable_item(item, table)
+            members = (item,)
+        case MappingType(item):
+            members = (item,)
+        case FixedTupleType(items):
+            members = items
+        case TypedDictType(cls) | NamedTupleType(cls) | DataclassType(cls):
+            _refuse_pydantic_class(cls)
+            if isinstance(analyzed, NamedTupleType):
+                _check_named_tuple_annotated(cls)
+            if cls in seen:
+                return
+            seen |= {cls}
+            try:
+                match analyzed:
+                    case TypedDictType():
+                        members = tuple(analyzed.keys.values())
+                    case NamedTupleType():
+                        members = tuple(item for _, item in analyzed.fields)
+                    case DataclassType():
+                        members = tuple(item for _, item, _ in analyzed.fields)
+            except _PydanticMetadataError:
+                raise
+            except Exception:
+                if late:
+                    raise
+                # Whatever analyzing a member raises, as for a name that is not
+                # defined yet, waits for the field's first use.
+                return
     for member in members:
-        _check_admitted(member, table)
+        _check_admitted(member, table, seen, late=late)
 
 
 def _has_no_hash(cls: type[Any]) -> bool:
@@ -1743,8 +1937,10 @@ def _structure_member(hint: Any, container: Any, name: str) -> AnalyzedType:
     Raises:
         TypeError: If the annotation cannot be converted, or holds a model.
     """
-    del name
-    analyzed = analyze_type(hint)
+    try:
+        analyzed = analyze_type(hint)
+    except _PydanticMetadataError as err:
+        raise _PydanticMetadataError(_in_field(container, name, err)) from err
     _check_no_models(analyzed, container)
     return analyzed
 
@@ -1871,7 +2067,11 @@ def _typed_dict_keys(ty: type[Any]) -> dict[str, AnalyzedType]:
         )
     keys: dict[str, AnalyzedType] = {}
     for key, hint in _hints_of(ty).items():
-        analyzed = analyze_type(_without_key_qualifiers(hint))
+        hint = _without_key_qualifiers(hint)
+        try:
+            analyzed = analyze_type(hint)
+        except _PydanticMetadataError as err:
+            raise _PydanticMetadataError(_in_field(ty, key, err)) from err
         _check_no_models(analyzed, ty)
         keys[key] = analyzed
     return keys
@@ -3410,7 +3610,7 @@ def encode_json(
             f"encode_json(model=) must be a JSONObject subclass, got {model!r}"
         )
     analyzed = analyze_type(annotation)
-    _check_analyzed(analyzed, _table_of(model), late=True)
+    _check_admitted(analyzed, _table_of(model), late=True)
     return model._to_written_json(value, analyzed)
 
 
@@ -3821,18 +4021,12 @@ def _literal_member(
     return _copy_json(value)
 
 
-def _check_field_type(
-    ty: Any,
-    table: Mapping[Any, Conversion],
-    pending: list[type[Any]] | None = None,
-) -> None:
+def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
     """Check enum members, the hashability of set items, and the conversion.
 
     Args:
         ty: Type of a field.
         table: Conversion table of the model that owns the field.
-        pending: Receives each structure that has a member that cannot be
-            analyzed yet, which is left to the field's first use.
 
     Raises:
         TypeError: If an enum or a ``Literal`` has a value that cannot be read,
@@ -3841,148 +4035,7 @@ def _check_field_type(
     """
     analyzed = analyze_type(ty)
     _check_field_unions(analyzed, table)
-    _check_analyzed(analyzed, table, pending=pending)
-
-
-def _check_analyzed(
-    analyzed: AnalyzedType,
-    table: Mapping[Any, Conversion],
-    seen: frozenset[type[Any]] = frozenset(),
-    *,
-    late: bool = False,
-    pending: list[type[Any]] | None = None,
-) -> None:
-    """Check the members of an analyzed type, as ``_check_field_type()`` does.
-
-    A member of a ``TypedDict`` whose annotations cannot be analyzed yet waits
-    for the field's first use, unless ``late`` says that this is it. So does
-    the check of a union that holds a member that converts, which decoration
-    makes only for a field's own type.
-
-    Args:
-        analyzed: Analyzed type of a field, or of an item or a value of one.
-        table: Conversion table of the model that owns the field.
-        seen: The ``TypedDict`` classes being walked, to stop at a cycle.
-        late: Whether the field is in use, so that a member that cannot be
-            analyzed raises.
-        pending: Receives each structure that has a member that cannot be
-            analyzed yet, which is left to the field's first use.
-
-    Raises:
-        TypeError: As ``_check_field_type()``. If ``late``, also whatever
-            analyzing a member of a ``TypedDict`` raises.
-    """
-    if _class_entry(analyzed, table) is not None:
-        return
-    match analyzed:
-        case OptionalType(inner_type) | NewTypeType(_, inner_type):
-            _check_analyzed(
-                inner_type, table, seen, late=late, pending=pending
-            )
-        case MappingType(value_type):
-            _check_analyzed(
-                value_type, table, seen, late=late, pending=pending
-            )
-        case FixedTupleType(item_types):
-            for item_type in item_types:
-                _check_analyzed(
-                    item_type, table, seen, late=late, pending=pending
-                )
-        case RelatedType():
-            return
-        case UnionType(leaves):
-            if late:
-                # A structure's union is refused whatever the value, so a value
-                # that holds none of it, such as an empty list, is refused too.
-                _check_union(analyzed, table)
-            elif seen and pending is not None:
-                # A union inside a structure is checked at the first use.
-                pending.append(next(iter(seen)))
-            for leaf in leaves:
-                _check_analyzed(leaf, table, seen, late=late, pending=pending)
-        case TypedDictType(cls) | NamedTupleType(cls) | DataclassType(cls):
-            if isinstance(analyzed, NamedTupleType):
-                _check_named_tuple_annotated(cls)
-            if cls in seen:
-                return
-            try:
-                match analyzed:
-                    case TypedDictType():
-                        members = tuple(analyzed.keys.values())
-                    case NamedTupleType():
-                        members = tuple(item for _, item in analyzed.fields)
-                    case DataclassType():
-                        members = tuple(item for _, item, _ in analyzed.fields)
-            except Exception:
-                if late:
-                    raise
-                # Whatever analyzing a member raises, as for a name that is not
-                # defined yet, waits for the field's first use.
-                if pending is not None:
-                    pending.append(cls)
-                return
-            for member in members:
-                _check_analyzed(
-                    member, table, seen | {cls}, late=late, pending=pending
-                )
-        case CollectionType(collection_type, item_type):
-            if _READ_AS[collection_type] in (set, frozenset):
-                _refuse_unhashable_item(item_type, table)
-            _check_analyzed(item_type, table, seen, late=late, pending=pending)
-        case BaseType(base_type):
-            if (literal := _literal_of(base_type)) is not None:
-                # As for an enum, a conversion of its own decides what a member
-                # writes, so only eazyrest's conversion of enums is checked.
-                _check_json_scalars(
-                    "A Literal",
-                    (
-                        _literal_json(member, table)
-                        for member in typing.get_args(literal)
-                        if not isinstance(member, enum.Enum)
-                        or _is_default_enum_entry(
-                            _conversion_of(type(member), table)
-                        )
-                    ),
-                )
-                for member in typing.get_args(literal):
-                    if not isinstance(member, enum.Enum):
-                        continue
-                    held = _conversion_of(type(member), table)
-                    if (
-                        held is not None
-                        and _is_default_enum_entry(held)
-                        and held.entry.encode(member, held.declared) is None
-                    ):
-                        raise TypeError(
-                            f"The member {type(member).__name__}."
-                            f"{member.name} in a Literal has the value "
-                            "None, which every field reads as no value, so "
-                            "the member would never be read. Give it "
-                            "another value, or write None in the Literal "
-                            "instead."
-                        )
-            found = _conversion_of(base_type, table)
-            if _is_default_enum_entry(found):
-                assert found is not None
-                _check_json_scalars(
-                    found.declared.__name__,
-                    (
-                        found.entry.encode(member, found.declared)
-                        for member in found.declared
-                    ),
-                )
-                for member in found.declared:
-                    if found.entry.encode(member, found.declared) is None:
-                        raise TypeError(
-                            f"The member {member.name} of "
-                            f"{found.declared.__name__} has the value None, "
-                            "which every field reads as no value, so the "
-                            "member would never be read. Give it another "
-                            "value, or leave it out and declare the field "
-                            "optional."
-                        )
-            elif found is None:
-                _check_admitted(base_type, table)
+    _check_admitted(analyzed, table)
 
 
 def _checked_json(value: Any, path: str = "") -> Any:
@@ -5024,27 +5077,22 @@ class JSONProperty:
         """
         model = self.cls if model is None else model
         try:
-            declared = self._declared_type(False)
+            declared = self._declared_type(True)
         except Exception:  # noqa: BLE001
             return
         try:
             resolved = _expand_aliases(declared)
-            if resolved is not declared:
-                resolved = _without_metadata(resolved)
         except _UnresolvedAliasError:
             return
         except TypeError as error:
             raise TypeError(_in_field(model, self.field, error)) from error
         except Exception:  # noqa: BLE001
             return
-        pending: list[type[Any]] = []
         try:
             self._checked_type(resolved)
-            _check_field_type(resolved, _table_of(model), pending)
+            _check_field_type(resolved, _table_of(model))
         except TypeError as error:
             raise TypeError(_in_field(model, self.field, error)) from error
-        if not pending:
-            self._admitted.add(model)
 
     def _admit(self, model: type[JSONObject]) -> None:
         """Check once that a model can have this field.
@@ -5063,7 +5111,7 @@ class JSONProperty:
                 read.
         """
         if model not in self._admitted:
-            _check_analyzed(self.analyzed_type, _table_of(model), late=True)
+            _check_admitted(self.analyzed_type, _table_of(model), late=True)
             self._admitted.add(model)
 
     def _checked_type(self, resolved: Any) -> Any:
@@ -7326,6 +7374,7 @@ class JSONObject:
                     continue
                 key = descriptor.write_field
             with _converting(cls, field):
+                descriptor._admit(cls)
                 properties[key] = (
                     _key_schema(cls, mode)
                     if descriptor._is_key_of_class(cls)

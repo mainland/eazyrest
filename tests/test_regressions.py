@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 import io
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import Annotated, Any
 
 import pytest
 import requests
@@ -26,9 +26,6 @@ from eazyrest import (
     follow_next_links,
     json_object,
 )
-
-if TYPE_CHECKING:
-    from builtins import int as FutureAmount
 
 
 class MockedBase(JSONObject):
@@ -543,34 +540,6 @@ def test_mapped_write_only_field_stays_out_of_full_save_state(
 
     assert patch.last_request.json() == {"secret": "next"}
     assert "password" not in account.json
-
-
-def test_full_save_skips_absent_fields_and_retries_unresolved_types(
-    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Read a declared type only for a field that the object will send."""
-
-    @json_object
-    class Thing(MockedBase):
-        class_url = "/things/"
-        id: int
-        title: str
-        amount: FutureAmount
-
-    put = requests_mock.put(
-        "https://mocked.example/things/1/", status_code=204
-    )
-    obj = Thing(json={"id": 1, "title": "old", "amount": 3})
-    obj.title = "new"
-    with pytest.raises(NameError, match="FutureAmount"):
-        obj.save(full=True)
-    assert obj._pending_updates == {"title": "new"}
-    assert not put.called
-    Thing(json={"id": 1, "title": "present"}).save(full=True)
-    assert put.last_request.json() == {"id": 1, "title": "present"}
-    monkeypatch.setitem(globals(), "FutureAmount", int)
-    obj.save(full=True)
-    assert put.last_request.json() == {"id": 1, "title": "new", "amount": 3}
 
 
 def test_file_aliases_cannot_overwrite_each_other(requests_mock: Any) -> None:

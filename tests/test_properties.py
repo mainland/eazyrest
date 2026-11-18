@@ -679,6 +679,101 @@ def test_query_sends_each_name_under_its_own_key(
     assert sorted(int(value) for _, value in query) == sorted(call.values())
 
 
+class Pet(typing.TypedDict):
+    """Structure whose keys convert by annotation."""
+
+    kind: str
+    lives: int
+
+
+@dataclasses.dataclass
+class Strict:
+    """Dataclass that rejects undeclared keys."""
+
+    name: str
+    size: int
+
+
+@json_object
+class Validated(PropertyBase):
+    """Model whose structured fields convert by annotation."""
+
+    class_url = "/validated/"
+
+    id: int
+    text: dict[str, int]
+    pet: Pet
+    nested: list[dict[str, int]]
+    keyed: dict[str, Strict]
+    strict: Strict
+
+
+_SENTINEL = "Zq9SENTINEL"
+"""Text that no message would contain unless it quoted the input."""
+
+
+def _with_sentinel(depth: int = 2) -> st.SearchStrategy[Any]:
+    """Return JSON values that hold the sentinel as keys and strings.
+
+    Args:
+        depth: Greatest nesting depth of the generated values.
+
+    Returns:
+        Strategy for JSON values in which the sentinel appears.
+    """
+    leaves = st.one_of(
+        st.just(_SENTINEL),
+        st.integers(-2, 2),
+        st.booleans(),
+        st.none(),
+        st.sampled_from(["cat", "dog", "name", "label", "size"]),
+    )
+    keys = st.sampled_from(
+        [_SENTINEL, "kind", "lives", "good", "name", "label", "size", "1"]
+    )
+    return st.recursive(
+        leaves,
+        lambda items: st.one_of(
+            st.lists(items, max_size=3),
+            st.dictionaries(keys, items, max_size=3),
+        ),
+        max_leaves=8,
+    )
+
+
+@settings(max_examples=200)
+@given(
+    field=st.sampled_from(["text", "pet", "nested", "keyed", "strict"]),
+    value=st.deferred(_with_sentinel),
+    as_text=st.booleans(),
+)
+def test_conversion_errors_never_quote_the_input(
+    field: str, value: Any, as_text: bool
+) -> None:
+    """A conversion error never quotes a key or value from the input.
+
+    The error of a structure, a mapping, or a dataclass could copy input
+    mapping keys and values. ``FieldConversionError`` must redact them.
+
+    Args:
+        field: Name of the ``Validated`` field to read.
+        value: Generated JSON value that holds the sentinel.
+        as_text: Whether to send the value as JSON text, which no field
+            decodes.
+    """
+    if as_text:
+        value = json.dumps(value)
+    obj = Validated(json={"id": 1, field: value})
+
+    message = ""
+    try:
+        getattr(obj, field)
+    except FieldConversionError as err:
+        message = str(err)
+
+    assert _SENTINEL not in message
+
+
 _ALIAS_NAMES = (f"Alias{n}" for n in itertools.count())
 """Names for the aliases that the type strategies create."""
 
