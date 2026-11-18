@@ -770,6 +770,18 @@ class DataclassType:
 
 
 @dataclass(frozen=True)
+class UnionType:
+    """Type metadata for a union whose members are leaf types.
+
+    It converts only if every member passes through unchanged, which a
+    class's conversion table decides, since a JSON value does not say which
+    member it is.
+    """
+
+    members: tuple[BaseType, ...]
+
+
+@dataclass(frozen=True)
 class NewTypeType:
     """Type metadata for a ``NewType`` of a type that eazyrest structures.
 
@@ -796,6 +808,7 @@ AnalyzedType: TypeAlias = (
     | FixedTupleType
     | NamedTupleType
     | DataclassType
+    | UnionType
 )
 
 
@@ -851,7 +864,10 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
                 "cannot convert, because a JSON object does not say which "
                 "member it is. Annotate the field as Any to keep its JSON."
             )
-        return BaseType(ty)
+        union = _union_type(ty, non_none_args)
+        if len(non_none_args) != len(ty_args):
+            return OptionalType(union)
+        return union
 
     if (supertype := _supertype(ty)) is not None:
         # A NewType of a scalar converts by its own lookup. One of a type that
@@ -1019,6 +1035,46 @@ def _check_no_init_only(ty: type[Any]) -> None:
                 "dataclass does not keep, so eazyrest cannot read or write "
                 "it. Make it a field."
             )
+
+
+def _union_type(ty: Any, members: tuple[Any, ...]) -> UnionType:
+    """Analyze a union of the types that a JSON value could be.
+
+    Args:
+        ty: The union, for the message.
+        members: Its members other than ``None``.
+
+    Returns:
+        The union's type metadata.
+
+    Raises:
+        TypeError: If a member is not a leaf type, such as a collection or a
+            model, which a union cannot convert.
+    """
+    analyzed = tuple(analyze_type(member) for member in members)
+    leaves = tuple(
+        member for member in analyzed if isinstance(member, BaseType)
+    )
+    if len(leaves) != len(analyzed):
+        raise TypeError(_union_message(ty))
+    return UnionType(leaves)
+
+
+def _union_message(ty: Any) -> str:
+    """Return the message for a union that eazyrest cannot convert.
+
+    Args:
+        ty: The union.
+
+    Returns:
+        The message.
+    """
+    return (
+        f"{ty!r} is a union whose members do not all pass through "
+        "unchanged, which eazyrest cannot convert, because a JSON value does "
+        "not say which member it is. Annotate the field as Any to keep "
+        "its JSON."
+    )
 
 
 _RAW_JSON_CLASSES: frozenset[Any] = frozenset(
@@ -3211,6 +3267,9 @@ def _check_analyzed(
                 )
         case RelatedType():
             return
+        case UnionType(leaves):
+            for leaf in leaves:
+                _check_analyzed(leaf, table, seen, late=late, pending=pending)
         case TypedDictType(cls) | NamedTupleType(cls) | DataclassType(cls):
             if isinstance(analyzed, NamedTupleType):
                 _check_named_tuple_annotated(cls)
@@ -4685,6 +4744,9 @@ class JSONObject:
                 }
                 return dataclass_type(**read_fields)
 
+            case UnionType():
+                return _copy_json(value)
+
             case CollectionType(collection_type, item_type):
                 if not _is_collection_value(value):
                     expected = (
@@ -4745,7 +4807,6 @@ class JSONObject:
                 return self._to_json(value, inner_type)
             case NewTypeType(_, inner_type):
                 return self._to_json(value, inner_type)
-
             case RelatedType():
                 return value.pk if isinstance(value, JSONObject) else value
 
@@ -4807,7 +4868,8 @@ class JSONObject:
                             getattr(value, field_name), item_type
                         )
                 return written_data
-
+            case UnionType():
+                return value
             case TypedDictType():
                 keys = conversion.keys
                 _check_mapping(value, conversion)
@@ -4845,6 +4907,10 @@ class JSONObject:
                     )
                 return _ordered_items(
                     value, lambda arg: self._to_json(arg, item_type)
+                )
+            case _:
+                raise TypeError(
+                    f"Unsupported analyzed type {type(conversion).__name__}"
                 )
 
     def delete(

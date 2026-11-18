@@ -1,4 +1,4 @@
-"""Tests of the refusal of a field type that eazyrest cannot convert."""
+"""Tests of tuples, NamedTuples, dataclasses, and unions as field types."""
 
 from __future__ import annotations
 
@@ -9,7 +9,15 @@ import sys
 import typing
 import uuid
 from collections.abc import KeysView
-from typing import Any, Generic, NamedTuple, NewType, TypedDict, TypeVar
+from typing import (
+    Any,
+    Generic,
+    Literal,
+    NamedTuple,
+    NewType,
+    TypedDict,
+    TypeVar,
+)
 
 import pytest
 import requests_mock
@@ -324,9 +332,68 @@ def test_an_empty_tuple_type_is_still_a_fixed_tuple() -> None:
     assert analyze_type(tuple[()]) == FixedTupleType(())
 
 
+_WHEN = datetime.datetime(2026, 11, 7, 1, 2, 3, tzinfo=datetime.UTC)
+_WHEN_JSON = "2026-11-07T01:02:03+00:00"
+_OPTIONAL = typing.Optional[datetime.datetime]  # noqa: UP045
+_UNION = typing.Union[None, datetime.datetime]  # noqa: UP007
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "expected"),
+    [
+        (_OPTIONAL, _WHEN_JSON, _WHEN),
+        (datetime.datetime | None, _WHEN_JSON, _WHEN),
+        (_UNION, _WHEN_JSON, _WHEN),
+        (
+            list[datetime.datetime] | None,
+            [_WHEN_JSON],
+            [_WHEN],
+        ),
+    ],
+    ids=["Optional", "pipe", "Union", "list"],
+)
+def test_an_optional_type_is_not_a_refused_union(
+    annotation: Any, value: Any, expected: Any
+) -> None:
+    """``T | None`` in any spelling is an optional, which converts ``T``.
+
+    Args:
+        annotation: The field's annotation.
+        value: JSON value that the field reads.
+        expected: The converted value.
+    """
+    namespace = {
+        "__annotations__": {"id": int, "value": annotation},
+        "class_url": "/optionals/",
+        "__module__": __name__,
+    }
+    model: Any = json_object(type("Optional_", (StructureBase,), namespace))
+
+    assert model(json={"id": 1, "value": value}).value == expected
+    assert model(json={"id": 1, "value": None}).value is None
+
+
+def test_union_of_members_that_pass_through_is_decorated() -> None:
+    """A union whose members all pass through unchanged converts."""
+
+    @json_object
+    class Plain(StructureBase):
+        class_url = "/plain/"
+
+        id: int
+        either: int | str
+        literal: Literal["dark", 1] | None
+
+    item = Plain(json={"id": 1, "either": "a", "literal": "dark"})
+
+    assert item.either == "a"
+    assert item.literal == "dark"
+
+
 @pytest.mark.parametrize(
     "annotation",
     [
+        int | list[int],
         tuple[int, Owner],
         Box[int],
         collections.Counter[str],
@@ -335,10 +402,12 @@ def test_an_empty_tuple_type_is_still_a_fixed_tuple() -> None:
     ],
 )
 def test_types_that_cannot_convert_are_refused(annotation: Any) -> None:
-    """A parameterized type that eazyrest does not convert is refused.
+    """A union with a structure, a model in a tuple, and a generic dataclass.
 
     The class is refused when it is decorated, and the message names the field.
-    Its items would otherwise pass through unconverted.
+
+    So is any other parameterized type that eazyrest does not convert,
+    whose items would otherwise pass through unconverted.
 
     Args:
         annotation: The field's annotation.
