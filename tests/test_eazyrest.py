@@ -8580,6 +8580,29 @@ def test_a_payload_without_the_key_is_accepted() -> None:
     assert user in members
 
 
+def test_a_load_that_spells_a_uuid_key_another_way_keeps_the_url(
+    requests_mock: Any,
+) -> None:
+    """The URL names the key, whichever way a response spells it."""
+    requests_mock.get(
+        "https://example.com/v1/token-owners/12345678-1234-5678-1234-567812345678/",
+        json={"id": "12345678-1234-5678-1234-567812345678", "name": "a"},
+    )
+    owner = NamedTokenOwner(
+        json={"id": "{12345678-1234-5678-1234-567812345678}"}
+    )
+    url = owner.url
+    owner.refresh()
+
+    assert owner.name == "a"
+
+    assert (
+        owner.url
+        == url
+        == "/token-owners/12345678-1234-5678-1234-567812345678/"
+    )
+
+
 @json_object(write_only={"password"})
 class Operator(ModelBase):
     """Model with a write-only field."""

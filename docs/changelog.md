@@ -667,6 +667,11 @@ the hook. `cls.api` continues to return the registered API.
   field is read, where `v1.0.0a5` read it as an object whose `pk` was `None`.
   Declare items that have no key as a `TypedDict` or a dataclass. The read JSON
   schema of such an item requires the related model's key.
+- A related object's key that the JSON holds in a form that the key's type
+  cannot build, such as `7.0` for an `int` key, equals no key that a program
+  writes, so assigning the key or an object of that key over it sends the
+  write, for a relation, a sequence of relations, and a set of them. It
+  compared equal to `7`, and nothing was sent, so the field kept raising.
 - A relation refuses an object of a subclass that chose another primary key
   with `pk=`, with `FieldConversionError` naming the field, in an assignment,
   `create()`, and a query. Prefetch raises `TypeError` for such an object that
