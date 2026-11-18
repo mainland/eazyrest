@@ -416,3 +416,8 @@ by an ordinary field, the read raises `FieldConversionError` with the
 `AttributeError` as its cause. Other fields remain usable. Once the name or
 attribute exists, the same object can retry. The descriptor caches a successful
 resolution on first use.
+
+An assignment checks its field's type before loading or changing the object. If
+the type cannot be resolved, earlier pending writes remain available to
+`save()`. Saving a change to another field does not require resolving an
+untouched field in the stored JSON or in the response.

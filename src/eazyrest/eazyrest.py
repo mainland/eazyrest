@@ -1597,13 +1597,13 @@ class JSONProperty:
         if self._is_key_of(obj) and obj._json is None:
             obj._pk_value = value
             return
-        self._apply_assignment(obj, value, self._encode_assignment(obj, value))
+        self._apply_assignment(obj, value, self._encode_value(obj, value))
 
-    def _encode_assignment(self, obj: JSONObject, value: Any) -> Any:
-        """Convert the assigned value before looking up the stored field."""
-        assert self.ty is not None
+    def _encode_value(self, obj: JSONObject, value: Any) -> Any:
+        """Resolve the field before encoding an assignment or a cached edit."""
+        ty = self.ty
         with _converting(type(obj), self.field):
-            return obj.to_json(value, self.ty)
+            return obj.to_json(value, ty)
 
     def _apply_assignment(
         self, obj: JSONObject, value: Any, new_value: Any
@@ -1770,7 +1770,7 @@ class JSONObject:
                 if prop is primary and self._json is None:
                     self._pk_value = value
                     continue
-                encoded = prop._encode_assignment(self, value)
+                encoded = prop._encode_value(self, value)
                 assignments.append((name, value, prop, encoded))
             else:
                 assignments.append((name, value, None, None))
@@ -2059,8 +2059,8 @@ class JSONObject:
             name = descriptor.json_field
             if name == replacing:
                 continue
+            encoded = descriptor._encode_value(self, self._field_cache[field])
             with _converting(type(self), field):
-                encoded = self.to_json(self._field_cache[field], descriptor.ty)
                 if not _json_equal(snapshot, encoded):
                     changes[name] = _copy_json(encoded)
                     snapshots[field] = _copy_json(encoded)
