@@ -579,7 +579,20 @@ def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
     field_type = _classify_type(ty)
     if field_type.container is None:
         scalar = field_type.value_type
-        if isinstance(scalar, type) and issubclass(scalar, enum.Enum):
+        if typing.get_origin(scalar) is typing.Literal:
+            where = f"{model.__name__}.{name}"
+            for option in typing.get_args(scalar):
+                value = option
+                if isinstance(option, enum.Enum):
+                    value = option.value
+                    if value is None:
+                        raise TypeError(
+                            f"{where}: The member {type(option).__name__}."
+                            f"{option.name} in a Literal has the value None, "
+                            "which every field reads as no value"
+                        )
+                _check_member_values(f"{where}: A Literal", (value,))
+        elif isinstance(scalar, type) and issubclass(scalar, enum.Enum):
             where = f"{model.__name__}.{name}"
             _check_member_values(
                 f"{where}: {scalar.__name__}",
@@ -590,7 +603,9 @@ def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
                     raise TypeError(
                         f"{where}: The member {member.name} of "
                         f"{scalar.__name__} has the value None, which "
-                        "every field reads as no value"
+                        "every field reads as no value, so the member "
+                        "would never be read. Give it another value, or "
+                        "leave it out and declare the field optional."
                     )
         return
     if field_type.container in (set, frozenset):

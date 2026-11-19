@@ -1,11 +1,11 @@
-"""An enum with a float that is not finite is refused."""
+"""An enum or a ``Literal`` with a float that is not finite is refused."""
 
 from __future__ import annotations
 
 import enum
 import math
 import sys
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -52,12 +52,20 @@ def declare(annotation: Any) -> Any:
         Unknown,
         Unbounded | None,
         list[Unbounded],
+        Literal[1.5, math.inf],
+        Literal[-math.inf],
+        Literal[math.nan],
+        list[Literal[math.inf]],  # type: ignore[valid-type]
     ],
     ids=[
         "inf_enum",
         "nan_enum",
         "optional_enum",
         "list_of_enums",
+        "literal_with_inf",
+        "literal_of_minus_inf",
+        "literal_of_nan",
+        "list_of_literals",
     ],
 )
 def test_a_value_that_is_not_finite_is_refused_at_decoration(
@@ -68,10 +76,14 @@ def test_a_value_that_is_not_finite_is_refused_at_decoration(
         declare(annotation)
 
 
-def test_finite_floats_are_admitted() -> None:
+@pytest.mark.parametrize("annotation", [Level, Literal[1.5, 2.5]])
+def test_finite_floats_are_admitted(annotation: Any) -> None:
     """A finite float is a JSON number."""
-    model = declare(Level)
-    assert model(json={"id": 1, "reading": 1.5}).reading is Level.LOW
+    model = declare(annotation)
+    assert model(json={"id": 1, "reading": 1.5}).reading in (
+        1.5,
+        Level.LOW,
+    )
 
 
 def test_a_tuple_valued_enum_is_refused() -> None:

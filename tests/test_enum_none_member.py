@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import enum
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -57,7 +57,45 @@ def test_the_member_is_refused_naming_the_field_and_the_member(
     assert "Status" in message
 
 
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        Literal[Status.UNKNOWN],
+        Literal[Status.OPEN, Status.UNKNOWN],
+        Literal["closed", Status.UNKNOWN],
+        Literal[Status.UNKNOWN] | None,
+        list[Literal[Status.UNKNOWN]],
+    ],
+    ids=[
+        "plain",
+        "with-another-member",
+        "with-a-string",
+        "optional",
+        "list",
+    ],
+)
+def test_a_literal_holding_the_member_is_refused_naming_it(
+    annotation: Any,
+) -> None:
+    """The error names the field and the member, as for the enum."""
+    with pytest.raises(TypeError, match=r"Ticket\.status") as caught:
+        declare(annotation)
+    assert "Status.UNKNOWN" in str(caught.value)
+
+
+def test_a_literal_holding_other_members_is_admitted() -> None:
+    """The refusal is for the member, not for a Literal of an enum."""
+    declare(Literal[Status.OPEN])
+    declare(Literal[Plain.OPEN] | None)
+
+
 def test_an_enum_without_the_member_is_admitted() -> None:
     """The refusal is for the member, not for enums."""
     declare(Plain)
     declare(Plain | None)
+
+
+def test_a_literal_may_hold_none() -> None:
+    """``Literal[None]`` is not an enum member and reads ``None``."""
+    ticket = declare(Literal["open"] | None)(json={"id": 1, "status": None})
+    assert ticket.status is None
