@@ -360,8 +360,8 @@ def test_a_relation_on_one_api_or_none_is_not_refused(
 
 @pytest.mark.parametrize(
     "owner",
-    [7],
-    ids=["a key"],
+    [7, Owner(id=7)],
+    ids=["a key", "an object"],
 )
 def test_a_query_on_a_relation_across_apis_is_sent_through_the_models_api(
     mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch, owner: Any
@@ -615,3 +615,25 @@ def test_a_generator_that_yields_another_apis_object_is_taken(
     write(new, "owners", (Owner(id=n, api=A) for n in (1, 2)))
 
     assert new._pending_updates == {"owners": [1, 2]}
+
+
+def test_a_generator_that_runs_a_query_on_a_related_object_is_taken(
+    mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A query that a generator runs sends what it sends, as outside a write.
+
+    Its parameter is a related object of the query's API, which the object that
+    is written to does not use.
+    """
+    register(monkeypatch)
+
+    def names() -> Iterator[Any]:
+        for thing in Thing.filter(api=A, owner=Owner(id=5, api=A)):
+            yield thing.name
+
+    new = Thing(json=dict(THING, owners=[]), api=B)
+    write(new, "names", names())
+
+    assert new._pending_updates == {"names": ["t"]}
+    assert "owner=5" in mock.request_history[0].url
+    assert mock.request_history[0].hostname == "a.test"

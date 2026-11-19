@@ -330,18 +330,6 @@ class Item(JSONObject):
 Item.register_api(SERVER)
 
 
-def test_refused_prefetch_leaves_response_hooks_unread(server: Any) -> None:
-    """A valid retry can reuse the callbacks supplied to an invalid query."""
-    hooks = iter([_ran])
-    options = {"hooks": {"response": hooks}}
-    server.get(SBASE + "items/", json=[])
-    with pytest.raises(ValueError, match="missing is not a JSON field"):
-        list(Item.filter(prefetch="missing", request_options=options))
-    assert not server.called
-    list(Item.filter(request_options=options))
-    assert RAN == ["ran"]
-
-
 def _ran(resp: Any, **kwargs: Any) -> None:
     """Response hook that records that it ran."""
     RAN.append("ran")
@@ -881,6 +869,30 @@ def test_response_hook_selection_uses_the_callbacks(
     assert [expected] == RAN
 
 
+def test_a_refused_query_leaves_its_response_hook_iterator_unread(
+    server: Any,
+) -> None:
+    """A corrected query can reuse the options of a refused lookup."""
+    reads = []
+
+    def hooks() -> Iterator[Callable[..., None]]:
+        reads.append("read")
+        yield _ran
+
+    options = {"hooks": {"response": hooks()}}
+    with pytest.raises(ValueError, match="value is None"):
+        Item.filter(id=None, request_options=options)
+
+    assert not server.called
+    assert not reads
+
+    list(Item.filter(id=1, request_options=options))
+
+    assert server.call_count == 2
+    assert reads == ["read"]
+    assert RAN == ["ran", "ran"]
+
+
 def test_an_unreadable_page_leaves_its_response_hook_iterator_unread(
     server: Any,
 ) -> None:
@@ -1027,36 +1039,6 @@ def test_get_or_create_captures_hooks_after_checking_the_collection_url(
         for request in server.request_history:
             assert request.headers["X-Outer"] == "outer"
             assert request.headers["X-Inner"] == "inner"
-
-
-@pytest.mark.parametrize("initial", [None, b"/items/"])
-@pytest.mark.parametrize("create_on_miss", [False, True])
-def test_invalid_collection_leaves_callbacks_available_for_retry(
-    server: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    initial: object,
-    create_on_miss: bool,
-) -> None:
-    """Correcting the collection preserves the callbacks on every request."""
-    monkeypatch.setattr(Item, "class_url", initial)
-    options = {"hooks": {"response": iter([_ran])}}
-    server.get(SBASE + "items/", json=[])
-    server.post(SBASE + "items/", json={"id": 1})
-
-    def lookup() -> None:
-        if create_on_miss:
-            Item.get_or_create(id=1, request_options=options)
-        else:
-            list(Item.filter(request_options=options))
-
-    with pytest.raises(UsageError, match="class_url"):
-        lookup()
-    assert not server.called
-    monkeypatch.setattr(Item, "class_url", "/items/")
-    lookup()
-    methods = ["GET", "POST"] if create_on_miss else ["GET"]
-    assert [r.method for r in server.request_history] == methods
-    assert ["ran"] * len(methods) == RAN
 
 
 def test_a_write_block_reuses_hooks_from_an_iterator(server: Any) -> None:

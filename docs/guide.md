@@ -85,8 +85,8 @@ as above.
 
 Use `write_map=` for a field that the API returns under one key and accepts
 under another, such as a related object returned nested under `user` and
-written as its primary key under `user_id`. Reads and the object's JSON use the
-field's key, and writes send it under the mapped key. The
+written as its primary key under `user_id`. Reads, queries, and the object's
+JSON use the field's key, and writes send it under the mapped key. The
 [Django REST Framework guide](drf.md#map-serializer-names-and-relation-shapes)
 shows an example.
 
@@ -279,9 +279,11 @@ A field of a plain type writes a subclass's plain value. A member of an enum
 that mixes in `str`, `int`, or `float`, and any other subclass of those types
 except `bool`, is written as the `str`, `int`, or `float` that it holds,
 whatever its `__str__()` gives. That is so wherever a value is encoded: in a
-JSON body, in a form field of a write with `files=`, in a value inside `Any`,
-`list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
-from `encode_json()`. The caller's value is not changed.
+JSON body, in a form field of a write with `files=`, in a query by the field's
+name, alone or in a lookup of several values, in a value inside `Any`, `list`,
+`dict`, a `TypedDict`, or a dataclass, including a mapping key, and from
+`encode_json()`. The caller's value is not changed. A name that is no field is
+sent as given in a query.
 
 Call `refresh()` to discard cached JSON, converted field values, prefetched
 related objects, and pending lazy updates. The next field read reloads the
@@ -437,13 +439,14 @@ a field's own type holds it, at decoration, and `FieldConversionError` when a
 member of a `TypedDict`, dataclass, or `NamedTuple` does, at first use.
 
 A value that a field cannot convert, when it is read, assigned, or passed to
-`create()`, raises `FieldConversionError`. Its message names the model and
-field, as in `Booking.day: Date has a year, month, or day out of range`, but
-not the value, the same on every Python version, and the conversion's own error
-is its `__cause__`. It is both a `TypeError` and a `ValueError`, so code that
-catches either one keeps working. Assigning a string or a number to a field of
-another scalar type, such as `"x"` to a `datetime.date` field, does not raise.
-The value is sent as it is.
+`create()` or a query, raises `FieldConversionError`. Its message names the
+model and field, as in
+`Booking.day: Date has a year, month, or day out of range`, but not the value,
+the same on every Python version, and the conversion's own error is its
+`__cause__`. It is both a `TypeError` and a `ValueError`, so code that catches
+either one keeps working. Assigning a string or a number to a field of another
+scalar type, such as `"x"` to a `datetime.date` field, does not raise. The
+value is sent as it is.
 
 A JSON value that an enum lacks, such as a status that the server added after
 the client was written, raises `FieldConversionError`. Python calls an enum's
@@ -600,6 +603,9 @@ before they can be interpreted item by item. The same holds for values assigned
 to collection fields or passed to `create()`, which raise `TypeError` unless
 they are collections. A single model object is refused for a collection of
 related objects even if it defines `__iter__`, so pass `[user]` and not `user`.
+In `filter()` and `get()`, a single value for a collection field, such as
+`Team.filter(members=user)`, is sent as one item and matches the objects whose
+collection holds it.
 
 A `TypedDict` field reads a JSON object whose declared keys convert by their
 annotations, as fields do, and writes each declared key in its JSON form. A key
@@ -1045,6 +1051,76 @@ The default `collection_items_from_response()`, which reads pages through
 `collection_page()`, returns one with the first page's `count` member, and a
 hook of your own can return any iterable with an integer `count` attribute.
 
+`filter()` and `get()` encode a keyword argument named after a JSON-backed
+field with the same conversion as `create()`, under the field's JSON key, not
+its `write_map` key. For example, `Todo.filter(user=user)` sends the user's
+primary key under the field's JSON key, a `datetime.datetime` value is sent as
+an ISO 8601 string, and a boolean is sent as `true` or `false`, as JSON writes
+it.
+
+A parameter that compares one value of a field, which is the field's name or a
+lookup with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, takes no
+collection, as in `Todo.filter(id=[1, 2])` or `Todo.filter(due__gt=[a, b])`.
+The query would send the parameter repeated, and django-filter applies only the
+last value, so the call raises `ValueError` naming the parameter before any
+request. Use a lookup that takes several values, such as `id__in`. A value that
+the field's conversion takes whole, such as an iterable class that
+`conversions` registers, is one value and is sent. The name of a field that is
+a collection, or a lookup on it with one of these suffixes, takes a collection,
+and sends each item, and a set field sends its distinct items in sorted order.
+A path through a relation that compares one value takes no collection either:
+one that ends with `exact`, `gt`, `gte`, `lt`, or `lte`, or names the related
+model's key, as `owner__id` and `owner__id__gt` do, raises `ValueError` naming
+the parameter.
+
+A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
+field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
+`range`, `gt`, `gte`, `lt`, and `lte` compare values of the field, so each
+value is encoded as the field's own parameter encodes it: `status__in` sends an
+enum member's `value`, `due__gte` sends an ISO 8601 string, and
+`flag__exact=True` sends `true`. A value that the field refuses raises
+`FieldConversionError` naming the field, and one that the field accepts as it
+is, such as `"done"` for an enum, is sent as given. A field whose conversion
+writes every value as a list or an object has no query string for its value, so
+a lookup on it, such as `point__exact=Point(1, 2)`, raises `ValueError` naming
+the parameter. Text such as `point__exact="1,2"` raises `FieldConversionError`
+for a type that eazyrest converts itself, such as a `NamedTuple`, since the
+field cannot read it, and is sent as given for a type that `conversions`
+registers. Filter such a field through a server filter under another name, as
+in `Todo.filter(point_text="1,2")`. A lookup is sent under the field's JSON
+key, with any suffix, so `field_map={"type_": "type"}` sends `type___in` as
+`type__in`. If two fields' names fit, the longer one is the field. Any other
+keyword argument, and a lookup whose suffix does not compare values of its
+field, such as `ordering`, `title__iexact`, or `due__isnull`, is sent
+unchanged, a `str` or `bytes` as its text and any other value as its `str()`,
+except that a model instance, also as an item of a collection, is sent as its
+primary key.
+
+A lookup whose name ends in `__in` or `__range`, such as `user__in` or
+`due__range`, takes an iterable of values that is not a string, bytes, a
+mapping, or a model, read once, and sends them as one comma-separated
+parameter, which django-filter reads: `Todo.filter(user__in=users)` sends
+`userId__in=3,5`, and `due__range=(start, end)` sends the two bounds. Each
+value is encoded as the field's own parameter encodes it. A set, of any class,
+is sent in sorted order, so the same query gives the same URL in every process.
+A value that is no such iterable, such as `"1,2"` or `7`, one value that the
+field's conversion takes whole, such as an iterable class that `conversions`
+registers, an empty iterable, which django-filter would read as no filter, an
+item that is `None` or a collection, an item whose text is empty, which reads
+as no filter too, a `__range` of other than two items, and an item whose text
+holds a comma, which the server would split, raise `ValueError` naming the
+parameter. django-filter sees only the last of repeated `__in` values, and
+refuses repeated `__range` values.
+
+A server that reads repeated values of such a lookup, as `getlist()` does,
+needs the other form. Set `list_lookup_style = "repeat"` on the `API`, on an
+instance or in a subclass, and `Todo.filter(user__in=users)` sends
+`userId__in=3&userId__in=5`. The setting is read from the API that sends the
+query, and applies to every lookup whose name ends in `__in` or `__range`, not
+to a field's own parameter. Another parameter that the server reads as a joined
+value, such as DRF's `ordering`, is yours to join, as in
+`Todo.filter(ordering="due,-priority")`.
+
 Creation encodes declared fields with the same conversion used by assignment.
 Pass them by their Python names. The POST uses their write keys. For example,
 creating a task with `owner=user` sends the related user's key. An extra key
@@ -1219,14 +1295,15 @@ calls the hook.
 The hooks are typed by two protocols rather than by requests' classes, so that
 a later 1.x release can send requests with another HTTP library without
 changing them. `api` is a `Client`, which has the request methods, `base_url`,
-`resolve_url()`, `json()`, and the limits, and a response is a `Response`. At
-run time `api` is an `API`, or a view of one if the query has
-`request_options=`, and a response is a `requests.Response`. Annotate an
-override's parameters with the protocols, because an override that annotates
-them `API` or `requests.Response` fails type checking. Cast them to use
-anything else. The view reads `api.session` from the API. The query methods,
-`create()`, and the model constructor take a `Client` as `api=`, so a hook can
-pass its `api` on.
+`resolve_url()`, `json()`, the limits, and `list_lookup_style`, and a response
+is a `Response`, which has the status, reason, headers, body, URL, request
+method, and redirect history. At run time `api` is an `API`, or a view of one
+if the query has `request_options=`, and a response is a `requests.Response`.
+Annotate an override's parameters with the protocols, because an override that
+annotates them `API` or `requests.Response` fails type checking, and cast them
+to use anything else, such as `api.session` or `resp.links`. The view reads
+`api.session` from the API. The query methods, `create()`, and the model
+constructor take a `Client` as `api=`, so a hook can pass its `api` on.
 
 For example, an API that returns singleton responses in a "result" field and
 collection responses in a "results" field should define a new base class
@@ -1851,6 +1928,32 @@ dict's keys given for a sequence annotation such as `list[str]` raises
 `TypeError` saying that a set has no order to write, as an assignment does.
 Under `set[str]` it returns the items sorted.
 
+Every keyword argument to `filter()`, `get()`, or the lookup of
+`get_or_create()` must have a value that requests sends intact. It must not be
+`None`, an empty collection, or a mapping, and a collection must not hold
+`None` or another collection. requests omits `None` and empty collections,
+sends only a mapping's keys, and flattens nested collections, so the query
+would ignore or change the constraint, and `get()` could return an object that
+does not match. These methods raise `ValueError` instead of sending such a
+query. Any iterable other than a string, bytes, or a mapping, such as a
+generator, a `deque`, a `range`, or a set, counts as a collection, and is read
+once, whether or not the name is a field's. A field's conversion encodes each
+item. The exception is a value that the field's conversion takes as a whole,
+such as a model for a relation field or an instance of a class that
+`conversions` registers, which is one value even if it is iterable. Such a
+value is refused if the conversion writes it as a list, as for a `NamedTuple`
+or fixed-length tuple field, because requests would send the list as separate
+values, which a server cannot tell from a filter on several values. Under the
+field's own name, only a value that the conversion does not encode can be sent,
+such as text for a type that `conversions` registers. To filter on such a
+field, use a server filter under another name, as in
+`Todo.filter(point_text="1,2")`. A set, which is any `collections.abc.Set`, as
+a dict's key view is, is sent in sorted order, so the same query gives the same
+URL in every process. A collection must be finite, because eazyrest reads all
+of it before it sends the request, so an endless generator never returns. Use
+the API's own null filter, such as `parent__isnull=True` in django-filter, to
+match objects whose field is null.
+
 ### Limits
 
 A server can send more than a client should accept, by mistake or on purpose.
@@ -1937,9 +2040,9 @@ constructor, `create()`, or `get_or_create()`, prefetching it, and
 `save(full=True)` all raise, but a full save does not check a read-only
 relation, which it does not send. `get_or_create()` sends its lookup first, so
 it raises only when it would create the object. A query that names the field as
-a parameter is not checked. Read the key and call the other model's `get()`
-instead. A model with no registered API agrees with any, so `api=` serves a
-graph whose models are not registered.
+a parameter is not checked, since it sends the related object's key. Read the
+key and call the other model's `get()` instead. A model with no registered API
+agrees with any, so `api=` serves a graph whose models are not registered.
 
 A graph that mixes APIs in any other way is unsupported, and its outcome is
 unspecified. That covers objects built with an `api=` that is not the graph's,
@@ -1997,6 +2100,11 @@ too:
   JSON in a hook such as `object_json()`, so test it before use.
 - `LimitExceeded`, for a response or traversal that exceeds one of the API's
   [limits](#limits).
+
+A misuse of an argument, such as a query parameter that is not allowed, an
+assignment to a read-only field, or an unsupported request option, raises a
+`TypeError`, `ValueError`, or `AttributeError` instead, as the section on that
+operation says.
 
 An HTTP error status raises whatever `API.raise_for_response()` raises,
 `APIError` or `NotFound` by default. Invalid JSON gives these errors

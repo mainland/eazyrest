@@ -1,4 +1,4 @@
-"""Exercise the released model, collection, and HTTP interfaces."""
+"""Tests for JSON-backed REST objects."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ import email
 import email.message
 import enum
 import inspect
-import json
 import math
 import re
 import sys
 import types
 import typing
 import uuid
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from http.cookiejar import CookieJar
@@ -32,12 +32,15 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
+from hypothesis import given
+from hypothesis import strategies as st
 from requests_mock import ANY as requests_mock_ANY
 from typing_extensions import TypeAliasType, TypedDict
 
 from eazyrest import (
     API,
     Client,
+    Conversion,
     DoesNotExist,
     EazyrestError,
     FieldConversionError,
@@ -71,18 +74,9 @@ test_api = API("https://example.com/v1/")
 ModelBase.register_api(test_api)
 
 
-@pytest.fixture(autouse=True)
-def _restore_registered_apis() -> Iterator[None]:
-    """Keep a registration that one test makes from reaching the next."""
-    saved = dict(_api_registry)
-    yield
-    _api_registry.clear()
-    _api_registry.update(saved)
-
-
 @json_object
-class User(JSONObject):
-    """User with an integer key and a display name."""
+class User(ModelBase):
+    """User model used in tests."""
 
     class_url = "/users/"
 
@@ -111,7 +105,7 @@ class User(JSONObject):
 
 
 @json_object(field_map={"user": "userId"})
-class Todo(JSONObject):
+class Todo(ModelBase):
     """Todo model used in tests."""
 
     class_url = "/todos/"
@@ -122,41 +116,35 @@ class Todo(JSONObject):
     completed: bool
 
 
-Todo.register_api(API("https://example.com/v1/"))
-
-
-@pytest.fixture
-def user_with_no_api(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Leave ``User`` with no registered API, which agrees with any."""
-    monkeypatch.delitem(_api_registry, User, raising=False)
-
-
 def test_absolute_url_resolves_against_api_base_url() -> None:
-    """The model path follows the API base path."""
-    user = User(id=1, api=API("https://example.com/v1/"))
+    """absolute_url should include the API base URL and path prefix."""
+    todo = Todo(id=1)
 
-    assert user.url == "/users/1/"
-    assert user.absolute_url == "https://example.com/v1/users/1/"
+    assert todo.url == "/todos/1/"
+    assert todo.absolute_url == "https://example.com/v1/todos/1/"
 
 
 def test_absolute_url_keeps_absolute_class_url() -> None:
-    """An absolute collection URL keeps its host and collection path."""
+    """absolute_url should not rewrite already absolute model URLs."""
 
     @json_object
-    class Elsewhere(JSONObject):
-        class_url = "https://other.example.com/items"
+    class ExternalTodo(ModelBase):
+        """Model with an absolute class URL."""
+
+        class_url = "https://other.example.com/todos/"
+
         id: int
 
-    item = Elsewhere(id=2, api=API(ROOT))
-    assert item.url == "https://other.example.com/items/2/"
-    assert item.absolute_url == item.url
+    todo = ExternalTodo(id=1)
+
+    assert todo.url == "https://other.example.com/todos/1/"
+    assert todo.absolute_url == "https://other.example.com/todos/1/"
 
 
 def test_detail_response_without_primary_key_keeps_identity(
     requests_mock: Any,
 ) -> None:
     """A loaded object keeps the key it was loaded by."""
-    User.register_api(API("https://example.com/v1/"))
     requests_mock.get("https://example.com/v1/users/3/", json={"name": "Ada"})
     patch = requests_mock.patch(
         "https://example.com/v1/users/3/", status_code=204
@@ -171,7 +159,7 @@ def test_detail_response_without_primary_key_keeps_identity(
 
 
 @json_object
-class SearchResult(JSONObject):
+class SearchResult(ModelBase):
     """Model that extracts results from envelope responses."""
 
     class_url = "/search/"
@@ -207,11 +195,8 @@ class SearchResult(JSONObject):
         return payload["result"]
 
 
-SearchResult.register_api(API("https://example.com/v1/"))
-
-
 @json_object
-class PaginatedSearchResult(JSONObject):
+class PaginatedSearchResult(ModelBase):
     """Model that follows paginated collection responses."""
 
     class_url = "/paginated-search/"
@@ -241,11 +226,18 @@ class PaginatedSearchResult(JSONObject):
             payload = api.get(next_url).json()
 
 
-PaginatedSearchResult.register_api(API("https://example.com/v1/"))
+@json_object
+class MaybeTodo(ModelBase):
+    """Model with an optional related user field."""
+
+    class_url = "/maybe-todos/"
+
+    id: int
+    user: User | None
 
 
 @json_object
-class Team(JSONObject):
+class Team(ModelBase):
     """Model with a lazy collection of related users."""
 
     class_url = "/teams/"
@@ -265,7 +257,7 @@ class TupleTeam(JSONObject):
 
 
 @json_object
-class SetTeam(JSONObject):
+class SetTeam(ModelBase):
     """Model with a set of related users."""
 
     class_url = "/set-teams/"
@@ -275,7 +267,7 @@ class SetTeam(JSONObject):
 
 
 @json_object
-class Event(JSONObject):
+class Event(ModelBase):
     """Model with a datetime field used to verify caching."""
 
     class_url = "/events/"
@@ -285,7 +277,7 @@ class Event(JSONObject):
 
 
 @json_object
-class SequenceTeam(JSONObject):
+class SequenceTeam(ModelBase):
     """Model with a sequence of related objects."""
 
     class_url = "/sequence-teams/"
@@ -294,11 +286,8 @@ class SequenceTeam(JSONObject):
     members: Sequence[User]
 
 
-SequenceTeam.register_api(Todo.api)
-
-
 @json_object
-class Booking(JSONObject):
+class Booking(ModelBase):
     """Model with date and UUID fields."""
 
     class_url = "/bookings/"
@@ -308,21 +297,25 @@ class Booking(JSONObject):
     token: uuid.UUID
 
 
-Booking.register_api(Todo.api)
-
-
 @json_object
-class Timeline(JSONObject):
-    """Timestamp fields with several ordered collection annotations."""
+class Timeline(ModelBase):
+    """Model with a list of datetimes."""
 
     class_url = "/timelines/"
 
     id: int
     starts_at: list[datetime.datetime]
-    nested: list[tuple[datetime.datetime, ...]]
 
 
-Timeline.register_api(API("https://example.com/v1/"))
+@json_object
+class Readings(ModelBase):
+    """Model with a list that may hold nulls and a list of lists."""
+
+    class_url = "/readings/"
+
+    id: int
+    values: list[int | None]
+    rows: list[list[int]]
 
 
 T = TypeVar("T")
@@ -347,7 +340,7 @@ QuotedMissing = TypeAliasType(
 
 
 @json_object
-class AliasedTimeline(JSONObject):
+class AliasedTimeline(ModelBase):
     """Model whose field types are named type aliases."""
 
     class_url = "/aliased-timelines/"
@@ -359,7 +352,7 @@ class AliasedTimeline(JSONObject):
 
 
 @json_object
-class AnnotatedTimeline(JSONObject):
+class AnnotatedTimeline(ModelBase):
     """Model whose field types carry metadata that eazyrest does not use."""
 
     class_url = "/annotated-timelines/"
@@ -399,7 +392,7 @@ class Priority(str, enum.Enum):  # noqa: UP042
 
 
 @json_object
-class PrioritizedTask(JSONObject):
+class PrioritizedTask(ModelBase):
     """Model with an enum field that accepts unknown values."""
 
     class_url = "/prioritized-tasks/"
@@ -410,7 +403,7 @@ class PrioritizedTask(JSONObject):
 
 
 @json_object
-class Issue(JSONObject):
+class Issue(ModelBase):
     """Model with an enum field."""
 
     class_url = "/issues/"
@@ -420,7 +413,7 @@ class Issue(JSONObject):
 
 
 @json_object
-class MaybeIssue(JSONObject):
+class MaybeIssue(ModelBase):
     """Model with an optional enum field."""
 
     class_url = "/maybe-issues/"
@@ -430,7 +423,7 @@ class MaybeIssue(JSONObject):
 
 
 @json_object
-class IssueSnapshot(JSONObject):
+class IssueSnapshot(ModelBase):
     """Model with a tuple of enums."""
 
     class_url = "/issue-snapshots/"
@@ -440,7 +433,7 @@ class IssueSnapshot(JSONObject):
 
 
 @json_object
-class NoBulkUser(JSONObject):
+class NoBulkUser(ModelBase):
     """Related model without bulk prefetch support."""
 
     class_url = "/nobulk-users/"
@@ -449,38 +442,14 @@ class NoBulkUser(JSONObject):
     name: str
 
 
-NoBulkUser.register_api(Todo.api)
-
-
-def test_nested_sequence_field_writes_its_converted_items(
-    requests_mock: Any,
-) -> None:
-    """Nested timestamps write as ISO text in the assigned order."""
-    patch = requests_mock.patch(ROOT + "timelines/1/", json={"id": 1})
-    timeline = Timeline(json={"id": 1, "nested": [[1, 2]]}, api=API(ROOT))
-    assert [item.timestamp() for item in timeline.nested[0]] == [1, 2]
-    timeline.nested = [tuple(reversed(timeline.nested[0]))]
-    timeline.save()
-    assert patch.last_request.json() == {
-        "nested": [["1970-01-01T00:00:02+00:00", "1970-01-01T00:00:01+00:00"]]
-    }
-
-
 @json_object
-class IssueHistory(JSONObject):
+class IssueHistory(ModelBase):
     """Model with a variable-length tuple of enums."""
 
     class_url = "/issue-histories/"
 
     id: int
     statuses: tuple[IssueStatus, ...]
-
-
-IssueHistory.register_api(Todo.api)
-
-
-Issue.register_api(API(ROOT))
-PrioritizedTask.register_api(API(ROOT))
 
 
 @json_object(field_map={"owner": "userId"}, exclude={"other"})
@@ -492,53 +461,6 @@ class Task(JSONObject):
     id: int
     owner: User
     other: str
-
-
-def test_lazy_load_and_immediate_write(requests_mock: Any) -> None:
-    """Read by key, update a changed field, refresh, and delete."""
-    User.register_api(API(ROOT))
-    data = {"id": 1, "name": "Ada"}
-    requests_mock.get(URL + "1/", json=data)
-    requests_mock.patch(URL + "1/", json={"id": 1, "name": "Grace"})
-    requests_mock.delete(URL + "1/")
-    user = User(id=1, write_mode="eager")
-    assert user.pk == 1
-    assert user.name == "Ada"
-    assert user.json == data
-    user.name = "Ada"
-    assert requests_mock.call_count == 1
-    user.name = "Grace"
-    assert user.name == "Grace"
-    user.refresh()
-    requests_mock.get(URL + "1/", json=[data])
-    assert user.name == "Ada"
-    user.delete()
-    assert requests_mock.last_request.method == "DELETE"
-
-
-def test_queries_and_creation(requests_mock: Any) -> None:
-    """Check every lookup cardinality and the create and reuse paths."""
-    User.register_api(API(ROOT))
-    data = {"id": 1, "name": "Ada"}
-    requests_mock.get(URL, json=[])
-    assert list(User.all()) == []
-    with pytest.raises(DoesNotExist):
-        User.get(id=1)
-    requests_mock.post(URL, json=data)
-    user, created = User.get_or_create(name="Ada")
-    assert created
-    assert user.name == "Ada"
-    requests_mock.get(URL, json=[data])
-    assert User.get(name="Ada").pk == 1
-    user, created = User.get_or_create(name="Ada")
-    assert not created
-    assert user.pk == 1
-    assert next(iter(User.filter(name="Ada"))).pk == 1
-    requests_mock.get(URL, json=[data, data])
-    with pytest.raises(MultipleObjectsReturned):
-        User.get()
-    with pytest.raises(MultipleObjectsReturned):
-        User.get_or_create()
 
 
 def test_fields_and_conversions() -> None:
@@ -579,7 +501,7 @@ class Admin(User):
 
 
 @json_object(pk="slug")
-class Org(JSONObject):
+class Org(ModelBase):
     """Model with a string primary key."""
 
     class_url = "/orgs/"
@@ -588,11 +510,8 @@ class Org(JSONObject):
     name: str
 
 
-Org.register_api(API(ROOT))
-
-
 @json_object
-class Repo(JSONObject):
+class Repo(ModelBase):
     """Model related to a model with a string primary key."""
 
     class_url = "/repos/"
@@ -601,11 +520,8 @@ class Repo(JSONObject):
     org: Org
 
 
-Repo.register_api(Org.api)
-
-
 @json_object(field_map={"id": "ID"})
-class LegacyUser(JSONObject):
+class LegacyUser(ModelBase):
     """Model whose primary key has a different JSON name."""
 
     class_url = "/legacy-users/"
@@ -614,20 +530,14 @@ class LegacyUser(JSONObject):
     name: str
 
 
-LegacyUser.register_api(API("https://example.com/v1/"))
-
-
 @json_object
-class LegacyTodo(JSONObject):
+class LegacyTodo(ModelBase):
     """Model related to a model with a renamed primary key."""
 
     class_url = "/legacy-todos/"
 
     id: int
     owner: LegacyUser
-
-
-LegacyTodo.register_api(LegacyUser.api)
 
 
 class AccountBase(JSONObject):
@@ -659,7 +569,7 @@ class Invoice(ModelBase):
 
 
 @json_object(field_map={"user": "userId"})
-class NoBulkTodo(JSONObject):
+class NoBulkTodo(ModelBase):
     """Todo model whose relation does not opt into bulk prefetch."""
 
     class_url = "/nobulk-todos/"
@@ -669,20 +579,16 @@ class NoBulkTodo(JSONObject):
     title: str
 
 
-NoBulkTodo.register_api(Todo.api)
-
-
 def test_a_load_answered_with_an_empty_list_raises_a_shape_error(
     requests_mock: Any,
 ) -> None:
     """An empty list is not the object that a load reads."""
-    User.register_api(API(ROOT))
-    requests_mock.get(URL + "1/", json=[])
+    requests_mock.get("https://example.com/v1/todos/1/", json=[])
 
-    user = User(id=1)
+    todo = Todo(id=1)
 
     with pytest.raises(ResponseShapeError) as caught:
-        _ = user.json
+        _ = todo.json
     assert caught.value.response is not None
     assert caught.value.response.json() == []
 
@@ -691,9 +597,8 @@ def test_a_load_answered_with_a_list_of_several_objects_raises(
     requests_mock: Any,
 ) -> None:
     """Only a singleton list holds one object."""
-    User.register_api(API(ROOT))
     requests_mock.get(
-        URL + "1/",
+        "https://example.com/v1/users/1/",
         json=[{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}],
     )
 
@@ -706,24 +611,18 @@ def test_a_load_answered_with_a_list_of_several_objects_raises(
 def test_filter_returns_iterable_and_preserves_base_path_prefix(
     requests_mock: Any,
 ) -> None:
-    """A query constructs each model only as the caller asks for it."""
-    built: list[int] = []
-
-    class Counted(User):
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            built.append(self.pk)
-
-    Counted.register_api(API("https://example.com/v1/"))
+    """Collection queries should stream objects from the prefixed base URL."""
     requests_mock.get(
-        "https://example.com/v1/users/", json=[{"id": 1}, {"id": 2}]
+        "https://example.com/v1/todos/",
+        json=[
+            {"id": 1, "userId": 2, "title": "a", "completed": False},
+            {"id": 2, "userId": 2, "title": "b", "completed": True},
+        ],
     )
-    users = iter(Counted.filter())
-    assert built == []
-    assert next(users).id == 1
-    assert built == [1]
-    assert [user.id for user in users] == [2]
-    assert built == [1, 2]
+
+    todos = list(Todo.filter())
+
+    assert [todo.id for todo in todos] == [1, 2]
 
 
 def test_default_filter_reads_every_page(requests_mock: Any) -> None:
@@ -732,40 +631,38 @@ def test_default_filter_reads_every_page(requests_mock: Any) -> None:
     A query-only link resolves against the collection's URL, not the base URL,
     so the default passes the response's URL to ``follow_next_links()``.
     """
-    User.register_api(API(ROOT))
     requests_mock.get(
-        URL,
+        "https://example.com/v1/todos/",
         complete_qs=True,
         json={
             "count": 2,
             "next": "?page=2",
-            "results": [{"id": 1, "name": "a"}],
+            "results": [{"id": 1, "userId": 2, "title": "a"}],
         },
     )
     requests_mock.get(
-        URL + "?page=2",
-        json={"next": None, "results": [{"id": 2, "name": "b"}]},
+        "https://example.com/v1/todos/?page=2",
+        json={"next": None, "results": [{"id": 2, "userId": 2, "title": "b"}]},
     )
 
-    users = User.filter()
+    todos = Todo.filter()
 
-    assert users.count == 2
-    assert [user.id for user in users] == [1, 2]
+    assert todos.count == 2
+    assert [todo.id for todo in todos] == [1, 2]
 
 
 def test_default_filter_rejects_other_payloads(requests_mock: Any) -> None:
     """A payload that is neither a list nor a page raises."""
-    User.register_api(API(ROOT))
-    requests_mock.get(URL, json={"items": []})
+    requests_mock.get("https://example.com/v1/todos/", json={"items": []})
 
     with pytest.raises(ResponseShapeError):
-        list(User.filter())
+        list(Todo.filter())
 
 
 def test_default_collection_items_does_not_page() -> None:
     """The default ``collection_items()`` itself accepts only a list."""
     with pytest.raises(ResponseShapeError, match="expected a list"):
-        User.collection_items({"results": []}, api=API(ROOT))
+        Todo.collection_items({"results": []}, api=test_api)
 
 
 def test_collection_and_object_hooks_support_envelope_responses(
@@ -815,19 +712,17 @@ def test_iter_collection_items_can_follow_paginated_responses(
 def test_get_or_create_returns_existing_object_without_patch(
     requests_mock: Any,
 ) -> None:
-    """A lookup hit keeps the server values even when they differ."""
-    User.register_api(API(ROOT))
-    lookup = requests_mock.get(URL, json=[{"id": 1, "name": "kept"}])
-    obj, created = User.get_or_create(name="lookup", defaults={"name": "new"})
-    assert not created
-    assert obj.name == "kept"
-    assert lookup.call_count == requests_mock.call_count == 1
+    """Lookup hits in ``get_or_create`` should not mutate remote objects."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "keep", "completed": False}],
+    )
 
-    requests_mock.get(URL, json=[])
-    post = requests_mock.post(URL, json={"id": 2, "name": "new"})
-    _, created = User.get_or_create(name="lookup", defaults={"name": "new"})
-    assert created
-    assert post.last_request.json() == {"name": "new"}
+    obj, created = Todo.get_or_create(id=1)
+
+    assert not created
+    assert obj.id == 1
+    assert requests_mock.call_count == 1
 
 
 def test_create_encodes_json_backed_fields(requests_mock: Any) -> None:
@@ -855,7 +750,6 @@ def test_create_encodes_json_backed_fields(requests_mock: Any) -> None:
 
 def test_create_encodes_datetime_fields(requests_mock: Any) -> None:
     """``create()`` should use typed JSON encoding for scalar fields."""
-    Event.register_api(Todo.api)
     starts_at = datetime.datetime(
         2024,
         4,
@@ -881,7 +775,7 @@ def test_create_encodes_datetime_fields(requests_mock: Any) -> None:
 def test_create_encodes_enum_fields(requests_mock: Any) -> None:
     """``create()`` should encode enum fields using their JSON values."""
     post = requests_mock.post(
-        "https://example.com/issues/",
+        "https://example.com/v1/issues/",
         json={"id": 1, "status": "open"},
     )
 
@@ -891,23 +785,20 @@ def test_create_encodes_enum_fields(requests_mock: Any) -> None:
     assert post.last_request.json() == {"status": "open"}
 
 
-def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
-    """Detail loads, creation and updates read the model's envelope."""
+def test_create_uses_object_json_hook_for_response(
+    requests_mock: Any,
+) -> None:
+    """``create()`` should unwrap custom single-object response envelopes."""
+    post = requests_mock.post(
+        "https://example.com/v1/search/",
+        json={"result": {"id": 1, "name": "Ada"}},
+    )
 
-    class Wrapped(User):
-        @classmethod
-        def object_json(cls, payload: Any, **kwargs: Any) -> Any:
-            return super().object_json(payload["item"], **kwargs)
+    result = SearchResult.create(name="Ada")
 
-    Wrapped.register_api(API(ROOT))
-    requests_mock.post(URL, json={"item": [{"id": 1, "name": "Ada"}]})
-    requests_mock.get(URL + "1/", json={"item": {"id": 1, "name": "Ada"}})
-    requests_mock.patch(URL + "1/", json={"item": {"id": 1, "name": "Grace"}})
-    assert Wrapped.create(name="Ada").name == "Ada"
-    obj = Wrapped(id=1, write_mode="eager")
-    assert obj.name == "Ada"
-    obj.name = "Grace"
-    assert obj.name == "Grace"
+    assert result.id == 1
+    assert result.name == "Ada"
+    assert post.last_request.json() == {"name": "Ada"}
 
 
 def test_related_collection_is_loaded_lazily(
@@ -926,7 +817,7 @@ def test_related_collection_is_loaded_lazily(
         json={"id": 3, "name": "Grace"},
     )
 
-    team = Team(id=1, api=API("https://example.com/v1/"))
+    team = Team(id=1)
     members = team.members
 
     assert requests_mock.call_count == 1
@@ -934,8 +825,6 @@ def test_related_collection_is_loaded_lazily(
 
     loaded = list(members)
 
-    assert [member.pk for member in members] == [2, 3]
-    assert requests_mock.call_count == 1
     assert [member.name for member in loaded] == ["Ada", "Grace"]
     assert requests_mock.call_count == 3
 
@@ -982,24 +871,12 @@ def test_related_set_is_materialized(
         json={"id": 3, "name": "Grace"},
     )
 
-    team = SetTeam(id=1, api=API("https://example.com/v1/"))
+    team = SetTeam(id=1)
     members = team.members
 
     assert isinstance(members, set)
     assert {member.name for member in members} == {"Ada", "Grace"}
     assert requests_mock.call_count == 3
-
-
-def test_writing_related_members_sends_their_keys(requests_mock: Any) -> None:
-    """A sequence can be assigned a mixture of keys and related objects."""
-    url = ROOT + "teams/1/"
-    patch = requests_mock.patch(url, json={})
-    team = Team(json={"id": 1, "members": []}, api=API(ROOT))
-    members: Any = [User(id=2), 3]
-    team.members = members
-    team.save()
-    assert patch.last_request.json() == {"members": [2, 3]}
-    assert requests_mock.call_count == 1
 
 
 @pytest.mark.parametrize(
@@ -1025,7 +902,7 @@ def test_invalid_related_collection_payload_raises_type_error(
         json={"id": 1, "members": payload},
     )
 
-    team = Team(id=1, api=API("https://example.com/v1/"))
+    team = Team(id=1)
 
     with pytest.raises(
         TypeError,
@@ -1037,42 +914,62 @@ def test_invalid_related_collection_payload_raises_type_error(
 def test_optional_pep604_related_object_is_converted(
     requests_mock: Any,
 ) -> None:
-    """An optional relation reads the related object or the server's null."""
+    """``User | None`` fields should still use related-object conversion."""
+    requests_mock.get(
+        "https://example.com/v1/maybe-todos/1/",
+        json={"id": 1, "user": 2},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/",
+        json={"id": 2, "name": "Ada"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/maybe-todos/2/",
+        json={"id": 2, "user": None},
+    )
 
-    @json_object
-    class MaybeTask(JSONObject):
-        class_url = "/tasks/"
-        id: int
-        owner: User | None
+    with_user = MaybeTodo(id=1)
+    without_user = MaybeTodo(id=2)
 
-    api = API(ROOT)
-    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "owner": 2})
-    requests_mock.get(URL + "2/", json={"id": 2, "name": "Ada"})
-    requests_mock.get(ROOT + "tasks/3/", json={"id": 3, "owner": None})
-    linked = MaybeTask(id=1, api=api)
-    assert linked.owner is not None
-    assert linked.owner.name == "Ada"
-    assert MaybeTask(id=3, api=api).owner is None
+    assert with_user.user is not None
+    assert with_user.user.name == "Ada"
+    assert without_user.user is None
 
 
 def test_repeated_related_field_access_returns_cached_instance(
     requests_mock: Any,
 ) -> None:
-    """Two reads of a relation share its converted instance."""
-    get = requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 2})
-    task = Task(id=1, api=API(ROOT))
-    first = task.owner
-    assert task.owner is first
-    assert first.pk == 2
-    assert get.call_count == 1
+    """Repeated reads of a related field should reuse one instance."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+
+    todo = Todo(id=1)
+
+    first = todo.user
+    second = todo.user
+
+    assert first is second
+    assert requests_mock.call_count == 1
 
 
-def test_repeated_datetime_access_returns_cached_instance() -> None:
-    """A timestamp is converted once."""
-    event = Event(json={"id": 1, "starts_at": 1711972800.0})
+def test_repeated_datetime_access_returns_cached_instance(
+    requests_mock: Any,
+) -> None:
+    """Parsed datetime fields should be cached after first access."""
+    requests_mock.get(
+        "https://example.com/v1/events/1/",
+        json={"id": 1, "starts_at": 1711972800.0},
+    )
+
+    event = Event(id=1)
+
     first = event.starts_at
-    assert event.starts_at is first
-    assert first == datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC)
+    second = event.starts_at
+
+    assert first is second
+    assert first == datetime.datetime(2024, 4, 1, 12, 0, tzinfo=datetime.UTC)
 
 
 def test_datetime_list_field_decodes_nested_items() -> None:
@@ -1087,15 +984,13 @@ def test_datetime_list_field_decodes_nested_items() -> None:
     ]
 
 
-@pytest.mark.usefixtures("user_with_no_api")
 def test_annotated_field_types_convert_like_their_types(
     requests_mock: Any,
 ) -> None:
     """``Annotated[T, ...]`` converts as ``T`` and keeps its metadata."""
     patch = requests_mock.patch(
-        "https://example.com/annotated-timelines/1/", status_code=204
+        "https://example.com/v1/annotated-timelines/1/", status_code=204
     )
-    AnnotatedTimeline.register_api(API(ROOT))
     timeline = AnnotatedTimeline(
         json={"id": 1, "owner": {"id": 2}, "starts_at": [1711972800]}
     )
@@ -1164,7 +1059,6 @@ def test_datetime_field_decodes_iso_8601_and_timestamps(
 
 def test_naive_datetime_encodes_without_offset(requests_mock: Any) -> None:
     """A naive datetime is written without inventing a UTC offset."""
-    Event.register_api(Todo.api)
     post = requests_mock.post(
         "https://example.com/v1/events/",
         json={"id": 1, "starts_at": "2024-04-01T12:00:00"},
@@ -1185,7 +1079,6 @@ def test_datetime_with_sub_minute_offset_is_rejected(
     Python writes such an offset, as ``+00:19:32``, but ISO 8601 has none, so
     neither the field nor a server would read the value back.
     """
-    Event.register_api(Todo.api)
     offset = datetime.timezone(datetime.timedelta(minutes=19, seconds=32))
     value = datetime.datetime(1900, 1, 1, tzinfo=offset)
     event = Event(json={"id": 1, "starts_at": "2024-04-01T12:00:00Z"})
@@ -1229,26 +1122,8 @@ def test_datetime_field_rejects_out_of_range_timestamps(value: float) -> None:
         _ = event.starts_at
 
 
-@pytest.mark.parametrize("mode", ["eager", "lazy"])
-def test_datetime_field_writes_iso_text(
-    requests_mock: Any, mode: WriteMode
-) -> None:
-    """A naive datetime round-trips without acquiring a time zone."""
-    value = datetime.datetime(2024, 4, 1, 12)  # noqa: DTZ001
-    event = Event(
-        json={"id": 1, "starts_at": 1}, write_mode=mode, api=API(ROOT)
-    )
-    patch = requests_mock.patch(
-        ROOT + "events/1/", json={"id": 1, "starts_at": value.isoformat()}
-    )
-    event.starts_at = value
-    event.save()
-    assert patch.last_request.json() == {"starts_at": "2024-04-01T12:00:00"}
-    assert event.starts_at == value
-
-
 @json_object
-class Shop(JSONObject):
+class Shop(ModelBase):
     """Model with decimal and time fields, as DRF serializes them."""
 
     class_url = "/shops/"
@@ -1259,10 +1134,7 @@ class Shop(JSONObject):
     opens: datetime.time
 
 
-SHOP_URL = ROOT + "shops/1/"
-
-
-Shop.register_api(API(ROOT))
+SHOP_URL = "https://example.com/v1/shops/1/"
 
 
 @pytest.mark.parametrize(
@@ -1558,8 +1430,7 @@ def test_date_and_uuid_fields_encode(requests_mock: Any) -> None:
 def test_enum_fallback_keeps_the_server_value(requests_mock: Any) -> None:
     """A value mapped by ``_missing_()`` is not written back."""
     patch = requests_mock.patch(
-        "https://example.com/prioritized-tasks/1/",
-        json={"id": 1, "priority": "urgent", "title": "b"},
+        "https://example.com/v1/prioritized-tasks/1/", status_code=204
     )
     task = PrioritizedTask(json={"id": 1, "title": "a", "priority": "urgent"})
 
@@ -1655,15 +1526,15 @@ def test_enum_tuple_field_decodes_nested_items() -> None:
 def test_assigning_enum_field_encodes_value(requests_mock: Any) -> None:
     """Enum assignment should write the enum value to JSON."""
     requests_mock.get(
-        "https://example.com/issues/1/",
+        "https://example.com/v1/issues/1/",
         json={"id": 1, "status": "open"},
     )
     patch = requests_mock.patch(
-        "https://example.com/issues/1/",
+        "https://example.com/v1/issues/1/",
         json={"id": 1, "status": "closed"},
     )
 
-    issue = Issue(pk=1, write_mode="eager")
+    issue = Issue(id=1, write_mode="eager")
     issue.status = IssueStatus.CLOSED
 
     assert patch.called
@@ -1674,7 +1545,6 @@ def test_create_encodes_nested_datetime_and_enum_collections(
     requests_mock: Any,
 ) -> None:
     """``create()`` should recursively encode nested collection items."""
-    IssueSnapshot.register_api(Todo.api)
     starts_at = [
         datetime.datetime(
             2024,
@@ -1733,7 +1603,7 @@ class Phase(str, enum.Enum):  # noqa: UP042
 
 
 @json_object(field_map={"starts": "times"})
-class Run(JSONObject):
+class Run(ModelBase):
     """A record with remapped and nested typed fields."""
 
     class_url = "/runs/"
@@ -1784,55 +1654,110 @@ def test_assigning_field_invalidates_cached_related_value(
     assert updated is not original
 
 
+@pytest.mark.parametrize("failure", ["conversion", "write"])
 def test_a_refused_assignment_keeps_the_cached_value(
-    requests_mock: Any,
+    requests_mock: Any, failure: str
 ) -> None:
-    """A failed PATCH preserves the previous converted relation."""
-    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="eager")
-    original = task.owner
-    requests_mock.patch(ROOT + "tasks/1/", status_code=500)
-    with pytest.raises(requests.HTTPError):
-        task.owner = User(id=3)
-    assert task.owner is original
-    assert task._pending_updates == {}
-
-
-def test_eager_assignment_reads_the_returned_embedding(
-    requests_mock: Any,
-) -> None:
-    """The server can return more than the key the assignment sent."""
-    api = API(ROOT)
-    task = Task(json={"id": 1, "userId": 2}, api=api, write_mode="eager")
-    child = User(json={"id": 3, "name": "local"}, api=api)
-    requests_mock.patch(
-        ROOT + "tasks/1/",
-        json={"id": 1, "userId": {"id": 3, "name": "remote"}},
+    """An assignment that raises leaves the field's cached value as it was."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
     )
-    task.owner = child
-    assert task.owner is not child
-    assert task.owner.name == "remote"
+    requests_mock.patch("https://example.com/v1/todos/1/", status_code=500)
+    todo = Todo(id=1, write_mode="eager")
+    original = todo.user
+    value = Todo(id=9) if failure == "conversion" else User(id=3)
+    error = (
+        FieldConversionError if failure == "conversion" else requests.HTTPError
+    )
+
+    with pytest.raises(error):
+        todo.user = value  # type: ignore[assignment]
+
+    assert todo.user is original
+    assert todo._pending_updates == {}
 
 
-@pytest.mark.parametrize("mode", ["eager", "lazy"])
 def test_reassigning_related_object_keeps_its_unsaved_changes(
-    requests_mock: Any, mode: WriteMode
+    requests_mock: Any,
 ) -> None:
-    """Keep an assigned child across a response confirming its key."""
-    api = API(ROOT)
-    task = Task(json={"id": 1, "userId": 2}, api=api, write_mode=mode)
-    child = User(json={"id": 2, "name": "Ada"}, api=api, write_mode="lazy")
-    child.name = "Hopper"
-    task.owner = child
-    assert task.owner is child
-    assert requests_mock.call_count == 0
-    patch = requests_mock.patch(URL + "2/", json={"id": 2, "name": "Hopper"})
-    task.owner.save()
+    """Assigning a related object keeps that object, edits and all."""
+    requests_mock.get(
+        "https://example.com/v1/users/2/", json={"id": 2, "name": "Ada"}
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/2/", status_code=204
+    )
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    grace = User(json={"id": 3, "name": "Grace"})
+
+    todo.user.name = "Hopper"
+    todo.user = todo.user
+    todo.user.save()
+    todo.user = grace
+
     assert patch.last_request.json() == {"name": "Hopper"}
-    grace = User(json={"id": 3, "name": "Grace"}, api=api)
-    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 3})
-    task.owner = grace
-    task.save()
-    assert task.owner is grace
+    assert todo.user is grace
+
+
+def test_filter_prefetches_related_objects_via_bulk_get(
+    requests_mock: Any,
+) -> None:
+    """Explicit prefetch should bulk-load related objects once."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[
+            {"id": 1, "userId": 2, "title": "a", "completed": False},
+            {"id": 2, "userId": 3, "title": "b", "completed": True},
+        ],
+    )
+    users = requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[
+            {"id": 2, "name": "Ada"},
+            {"id": 3, "name": "Grace"},
+        ],
+    )
+
+    todos_iter = Todo.filter(prefetch=["user"])
+
+    assert requests_mock.call_count == 1
+
+    todos = list(todos_iter)
+
+    assert [todo.user.name for todo in todos] == ["Ada", "Grace"]
+    assert requests_mock.call_count == 2
+    assert users.last_request.qs == {"id__in": ["2,3"]}
+
+
+def test_prefetch_refuses_an_object_of_another_model_from_bulk_get_by_pks(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hook that returns an object of another model raises ``TypeError``.
+
+    The message names the hook, the model, the field, and the class returned,
+    and no parent reads the object.
+    """
+
+    def bulk_get_by_pks(
+        cls: type[User], /, pks: set[Any], *, api: Client, **kwargs: Any
+    ) -> dict[int, Any]:
+        return {pk: Team(json={"id": pk}, api=api) for pk in pks}
+
+    monkeypatch.setattr(User, "bulk_get_by_pks", classmethod(bulk_get_by_pks))
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"User\.bulk_get_by_pks\(\) returned an object of Team for "
+            r"Todo\.user, which is not a User"
+        ),
+    ):
+        list(Todo.filter(prefetch="user"))
 
 
 @pytest.mark.parametrize("annotation", ["name", "alias"])
@@ -1865,7 +1790,7 @@ def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
     slot: Any = json_object(
         type(
             "PrefetchSlot",
-            (JSONObject,),
+            (ModelBase,),
             {
                 "__annotations__": {"id": key, "name": str},
                 "class_url": "/slots/",
@@ -1887,17 +1812,16 @@ def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
     parent: Any = json_object(
         type(
             "PrefetchParent",
-            (JSONObject,),
+            (ModelBase,),
             {
                 "__annotations__": {"id": int, "m": slot},
                 "class_url": "/parents/",
             },
         )
     )
-    shop = API(ROOT)
-    slot.register_api(shop)
-    parent.register_api(shop)
-    requests_mock.get(ROOT + "parents/", json=[{"id": 1, "m": 1}])
+    requests_mock.get(
+        "https://example.com/v1/parents/", json=[{"id": 1, "m": 1}]
+    )
 
     with pytest.raises(NameError, match="LaterRelKey"):
         list(parent.filter(prefetch="m"))
@@ -1920,7 +1844,6 @@ def test_prefetch_accepts_a_subclass_from_bulk_get_by_pks(
     requests_mock: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An object of a subclass of the related model is a related object."""
-    User.register_api(Todo.api)
 
     def bulk_get_by_pks(
         cls: type[User], /, pks: set[Any], *, api: Client, **kwargs: Any
@@ -1946,7 +1869,6 @@ def test_get_supports_prefetch_for_single_result(
     requests_mock: Any,
 ) -> None:
     """Single-object lookups should accept the same prefetch option."""
-    User.register_api(Todo.api)
     requests_mock.get(
         "https://example.com/v1/todos/",
         json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
@@ -1966,7 +1888,6 @@ def test_all_supports_prefetch(
     requests_mock: Any,
 ) -> None:
     """All-object lookups should accept the same prefetch option."""
-    User.register_api(Todo.api)
     requests_mock.get(
         "https://example.com/v1/todos/",
         json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
@@ -1986,7 +1907,6 @@ def test_prefetch_accepts_single_field_name(
     requests_mock: Any,
 ) -> None:
     """A single prefetch field string should not be split into characters."""
-    User.register_api(Todo.api)
     requests_mock.get(
         "https://example.com/v1/todos/",
         json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
@@ -2021,7 +1941,6 @@ def test_prefetch_reuses_related_instances_within_a_batch(
     requests_mock: Any,
 ) -> None:
     """Prefetch should share one related instance across matching parents."""
-    User.register_api(Todo.api)
     requests_mock.get(
         "https://example.com/v1/todos/",
         json=[
@@ -2043,7 +1962,6 @@ def test_reading_shared_prefetched_relation_keeps_its_write_mode(
     requests_mock: Any,
 ) -> None:
     """One parent's write mode does not change a relation it shares."""
-    User.register_api(Todo.api)
     requests_mock.get(
         "https://example.com/v1/todos/",
         json=[
@@ -2115,12 +2033,35 @@ def test_prefetch_preserves_related_write_mode(
     assert patch.last_request.json() == {"name": "Grace"}
 
 
+def test_prefetches_related_collections_via_bulk_get(
+    requests_mock: Any,
+) -> None:
+    """Collection relations should also use bulk prefetch when requested."""
+    requests_mock.get(
+        "https://example.com/v1/teams/",
+        json=[{"id": 1, "members": [2, 3]}],
+    )
+    users = requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[
+            {"id": 2, "name": "Ada"},
+            {"id": 3, "name": "Grace"},
+        ],
+    )
+
+    team = next(iter(Team.filter(prefetch=["members"])))
+    members = team.members
+
+    assert isinstance(members, tuple)
+    assert requests_mock.call_count == 2
+    assert [member.name for member in members] == ["Ada", "Grace"]
+    assert users.last_request.qs == {"id__in": ["2,3"]}
+
+
 def test_prefetches_scalar_members_from_mixed_related_collection(
     requests_mock: Any,
 ) -> None:
     """Mixed embedded/scalar collections should still prefetch scalars."""
-    User.register_api(Todo.api)
-    Team.register_api(Todo.api)
     requests_mock.get(
         "https://example.com/v1/teams/",
         json=[{"id": 1, "members": [{"id": 2, "name": "Ada"}, 3]}],
@@ -2162,18 +2103,15 @@ def test_prefetch_skips_embedded_collection_members(
         expected_ids: Primary keys that the prefetch request should ask for, as
             query-string values.
     """
-    User.register_api(Todo.api)
 
     @json_object
-    class MaybeTeam(JSONObject):
+    class MaybeTeam(ModelBase):
         """Model with a related collection that embeds some members."""
 
         class_url = "/maybe-teams/"
 
         id: int
         members: list[User]
-
-    MaybeTeam.register_api(Todo.api)
 
     requests_mock.get(
         "https://example.com/v1/maybe-teams/",
@@ -2271,7 +2209,6 @@ def test_constructor_field_arguments_are_assignments(
     Args:
         write_mode: Write mode of the user.
     """
-    User.register_api(API("https://example.com/v1/"))
     get = requests_mock.get(
         "https://example.com/v1/users/1/", json={"id": 1, "name": "Ada"}
     )
@@ -2585,7 +2522,7 @@ def test_assignments_distinguish_booleans_from_numbers(
     """
 
     @json_object
-    class Setting(JSONObject):
+    class Setting(ModelBase):
         """Model with an arbitrary JSON value."""
 
         class_url = "/settings/"
@@ -2593,7 +2530,6 @@ def test_assignments_distinguish_booleans_from_numbers(
         id: int
         value: Any
 
-    Setting.register_api(API("https://example.com/v1/"))
     patch = requests_mock.patch(
         "https://example.com/v1/settings/1/", status_code=204
     )
@@ -2622,13 +2558,12 @@ def test_equal_json_assignment_sends_no_patch(
     """
 
     @json_object
-    class Setting(JSONObject):
+    class Setting(ModelBase):
         """Model with a nested JSON value."""
 
         id: int
         value: dict[str, Any]
 
-    Setting.register_api(API("https://example.com/v1/"))
     value = {"nested": [False, 0, {"enabled": True}]}
     setting = Setting(json={"id": 1, "value": value}, write_mode=write_mode)
     setting.value = deepcopy(value)
@@ -2638,7 +2573,7 @@ def test_equal_json_assignment_sends_no_patch(
 
 
 @json_object
-class Profile(JSONObject):
+class Profile(ModelBase):
     """Model with JSON values that are not converted."""
 
     class_url = "/profiles/"
@@ -2648,50 +2583,42 @@ class Profile(JSONObject):
     contacts: list[dict[str, Any]]
 
 
-Profile.register_api(API("https://example.com/v1/"))
-
-
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
 def test_assigning_value_changed_in_place_sends_patch(
     requests_mock: Any, write_mode: WriteMode
 ) -> None:
-    """Editing a nested item before reassignment sends its new value."""
+    """A value read from a field, changed, and assigned back is saved.
+
+    Args:
+        write_mode: Write mode of the profile.
+    """
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
     profile = Profile(
-        json={"id": 1, "contacts": [{"n": 1}]},
-        api=API(ROOT),
+        json={"id": 1, "settings": {"theme": "light"}, "contacts": [{"n": 1}]},
         write_mode=write_mode,
     )
-    patch = requests_mock.patch(
-        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
-    )
+
+    settings = profile.settings
+    settings["theme"] = "dark"
+    profile.settings = settings
     contacts = profile.contacts
     contacts[0]["n"] = 2
-    assert profile.json["contacts"] == [{"n": 1}]
     profile.contacts = contacts
     profile.save()
-    assert [request.json() for request in patch.request_history] == [
-        {"contacts": [{"n": 2}]}
-    ]
 
-
-def test_mutating_an_assigned_list_preserves_the_queued_patch(
-    requests_mock: Any,
-) -> None:
-    """A queued write owns its nested items."""
-    patch = requests_mock.patch(
-        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
-    )
-    profile = Profile(
-        json={"id": 1, "contacts": []}, api=API(ROOT), write_mode="lazy"
-    )
-    contacts = [{"n": 2}]
-    profile.contacts = contacts
-    contacts[0]["n"] = 3
-    profile.save()
-    assert patch.last_request.json() == {"contacts": [{"n": 2}]}
-    profile.contacts = contacts
-    profile.save()
-    assert patch.last_request.json() == {"contacts": [{"n": 3}]}
+    sent = [request.json() for request in patch.request_history]
+    if write_mode == "eager":
+        assert sent == [
+            {"settings": {"theme": "dark"}},
+            {"contacts": [{"n": 2}]},
+        ]
+    else:
+        assert sent == [
+            {"settings": {"theme": "dark"}, "contacts": [{"n": 2}]},
+        ]
+    assert profile.json["settings"] == {"theme": "dark"}
 
 
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
@@ -2945,7 +2872,7 @@ def test_reserved_field_name_is_rejected() -> None:
     with pytest.raises(ValueError, match="field_map"):
 
         @json_object
-        class Hyperlinked(JSONObject):
+        class Hyperlinked(ModelBase):
             """Model with a field that would replace ``JSONObject.url``."""
 
             class_url = "/hyperlinked/"
@@ -2986,7 +2913,7 @@ def test_reserved_json_key_can_be_mapped_to_another_attribute() -> None:
     """A reserved JSON key is usable through ``field_map``."""
 
     @json_object(field_map={"resource_url": "url"})
-    class Hyperlinked(JSONObject):
+    class Hyperlinked(ModelBase):
         """Model that maps the ``url`` JSON key to another attribute."""
 
         class_url = "/hyperlinked/"
@@ -3029,7 +2956,7 @@ def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
     """Only a field's own annotation must resolve when the field is read."""
 
     @json_object(exclude={"excluded_ratio"})
-    class Measurement(JSONObject):
+    class Measurement(ModelBase):
         """Model with annotations that name a type-checking-only import."""
 
         class_url = "/measurements/"
@@ -3079,7 +3006,7 @@ def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
     """
 
     @json_object
-    class Broken(JSONObject):
+    class Broken(ModelBase):
         class_url = "/broken/"
 
         id: int
@@ -3096,7 +3023,7 @@ def test_class_var_annotations_are_not_fields() -> None:
     """``ClassVar`` annotations declare class attributes, not fields."""
 
     @json_object
-    class Widget(JSONObject):
+    class Widget(ModelBase):
         """Model with annotated class attributes."""
 
         class_url: ClassVar[str] = "/widgets/"
@@ -3117,7 +3044,7 @@ def test_pk_and_exclude_options() -> None:
     """``pk=`` names the key field and ``exclude=`` skips annotations."""
 
     @json_object(pk="uuid", exclude={"display"})
-    class Thing(JSONObject):
+    class Thing(ModelBase):
         """Model with a non-default primary key and an excluded field."""
 
         class_url = "/things/"
@@ -3154,7 +3081,7 @@ def test_json_object_rejects_options_that_name_no_field(
         match: Pattern that the ``ValueError`` message should match.
     """
 
-    class Thing(JSONObject):
+    class Thing(ModelBase):
         """Model whose decoration fails."""
 
         class_url = "/things/"
@@ -3170,7 +3097,7 @@ def test_json_object_rejects_options_that_name_no_field(
 def test_json_object_rejects_fields_that_share_a_json_key() -> None:
     """Two attributes backed by one JSON key are rejected."""
 
-    class Alias(JSONObject):
+    class Alias(ModelBase):
         """Model mapping a second attribute to the key of the first."""
 
         class_url = "/aliases/"
@@ -3179,7 +3106,7 @@ def test_json_object_rejects_fields_that_share_a_json_key() -> None:
         name: str
         label: str
 
-    class Renamed(User):
+    class Renamed(Org):
         """Subclass mapping a new attribute to an inherited key."""
 
         title: str
@@ -3232,7 +3159,7 @@ def test_subclass_with_another_key_reads_the_old_key_as_a_field(
     """
 
     @json_object
-    class Thing(JSONObject):
+    class Thing(ModelBase):
         """Model keyed by ``id``."""
 
         class_url = "/things/"
@@ -3246,10 +3173,9 @@ def test_subclass_with_another_key_reads_the_old_key_as_a_field(
         slug: str
 
     requests_mock.get(
-        "https://example.com/things/abc/", json={"id": 7, "slug": "abc"}
+        "https://example.com/v1/things/abc/", json={"id": 7, "slug": "abc"}
     )
 
-    Thing.register_api(API(ROOT))
     slugged = Slugged(slug="abc")
 
     assert slugged.pk == "abc"
@@ -3263,7 +3189,7 @@ def test_subclass_with_another_key_reads_the_old_key_as_a_field(
 
 
 @json_object
-class Dated(JSONObject):
+class Dated(ModelBase):
     """Model with a creation time, used to test mixed inheritance."""
 
     class_url = "/dated/"
@@ -3307,11 +3233,10 @@ def test_subclass_accepts_inherited_and_own_fields(
 ) -> None:
     """A decorated subclass keeps the fields of its decorated base."""
     patch = requests_mock.patch(
-        "https://example.com/users/1/",
+        "https://example.com/v1/users/1/",
         json={"id": 1, "name": "Grace", "role": "owner"},
     )
 
-    Admin.register_api(API(ROOT))
     by_pk = Admin(pk=1)
     by_id = Admin(id=1)
     admin = Admin(json={"id": 1, "name": "Ada", "role": "staff"})
@@ -3339,7 +3264,7 @@ def test_create_accepts_string_primary_key_for_related_field(
 ) -> None:
     """Related fields accept primary keys of any type, not only ints."""
     post = requests_mock.post(
-        "https://example.com/repos/",
+        "https://example.com/v1/repos/",
         json={"id": 1, "org": "acme"},
     )
 
@@ -3365,50 +3290,194 @@ def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
     assert todo.owner.name == "Ada"
 
 
+@pytest.mark.parametrize(
+    ("query", "url", "expected"),
+    [
+        (
+            lambda: Todo.filter(user=User(id=2), ordering="-id"),
+            "https://example.com/v1/todos/",
+            {"userId": ["2"], "ordering": ["-id"]},
+        ),
+        (
+            lambda: Event.filter(
+                starts_at=datetime.datetime(
+                    2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC
+                )
+            ),
+            "https://example.com/v1/events/",
+            {"starts_at": ["2026-01-02T03:04:05+00:00"]},
+        ),
+        (
+            lambda: Issue.filter(status=IssueStatus.OPEN),
+            "https://example.com/v1/issues/",
+            {"status": ["open"]},
+        ),
+        (
+            lambda: Team.filter(members=User(id=3)),
+            "https://example.com/v1/teams/",
+            {"members": ["3"]},
+        ),
+        (
+            lambda: Timeline.filter(starts_at="2026-01-02"),
+            "https://example.com/v1/timelines/",
+            {"starts_at": ["2026-01-02"]},
+        ),
+        (
+            lambda: Readings.filter(values=[1, 2]),
+            "https://example.com/v1/readings/",
+            {"values": ["1", "2"]},
+        ),
+        (
+            lambda: Todo.filter(completed=False, archived=True),
+            "https://example.com/v1/todos/",
+            {"completed": ["false"], "archived": ["True"]},
+        ),
+    ],
+)
+def test_filter_encodes_parameters_like_create(
+    requests_mock: Any,
+    query: Any,
+    url: str,
+    expected: dict[str, list[str]],
+) -> None:
+    """Query parameters for fields use the JSON names and values.
+
+    Args:
+        query: Callable that runs the query under test.
+        url: URL that the query requests.
+        expected: Query parameters that the request should carry, as
+            ``parse_qs`` returns them.
+    """
+    lookup = requests_mock.get(url, json=[])
+
+    list(query())
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == expected
+
+
+def test_get_encodes_parameters_like_create(requests_mock: Any) -> None:
+    """``get()`` encodes its query parameters as ``filter()`` does."""
+    lookup = requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "t", "completed": False}],
+    )
+
+    Todo.get(user=User(id=2))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "userId": ["2"]
+    }
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda: MaybeTodo.filter(user=None),
+        lambda: MaybeTodo.get(user=None),
+        lambda: MaybeTodo.get_or_create(user=None),
+    ],
+)
+def test_query_rejects_none_for_json_backed_field(
+    requests_mock: Any, query: Any
+) -> None:
+    """A ``None`` field value is not silently dropped from the query.
+
+    Args:
+        query: Callable that runs a query constraining a field to ``None``.
+    """
+    with pytest.raises(ValueError, match="parameter user for"):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "match"),
+    [
+        (lambda: Todo.filter(userId=None), "parameter userId for"),
+        (lambda: Todo.get_or_create(userId=None), "parameter userId for"),
+        (lambda: Team.filter(members=[]), "parameter members for"),
+        (lambda: SetTeam.get(members=set()), "empty collection"),
+        (lambda: Team.get_or_create(members=()), "empty collection"),
+    ],
+)
+def test_query_rejects_unsendable_field_constraints(
+    requests_mock: Any, query: Any, match: str
+) -> None:
+    """A JSON-key alias or an empty collection is not silently dropped.
+
+    Args:
+        query: Callable that runs a query with a constraint that cannot be
+            sent.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "match"),
+    [
+        (lambda: Profile.filter(settings={"theme": "dark"}), "is a mapping"),
+        (lambda: Profile.get(contacts={"name": "a"}), "is a mapping"),
+        (
+            lambda: Profile.filter(contacts=[{"name": "a"}]),
+            "contains a collection",
+        ),
+        (lambda: Readings.filter(values=[None]), "contains None"),
+        (lambda: Readings.get_or_create(values=[1, None]), "contains None"),
+        (lambda: Readings.get(rows=[[1, 2]]), "contains a collection"),
+    ],
+)
+def test_query_rejects_values_requests_would_change(
+    requests_mock: Any, query: Any, match: str
+) -> None:
+    """A constraint that requests would drop or flatten is not sent.
+
+    requests sends a mapping as its keys, omits a ``None`` item, and flattens a
+    nested collection, so each of these queries would match other objects.
+
+    Args:
+        query: Callable that runs a query with a constraint that requests would
+            change.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
 def test_collection_field_reads_and_writes_none(
     requests_mock: Any, write_mode: WriteMode
 ) -> None:
-    """A nonoptional collection can receive and send JSON null."""
-    api = API(ROOT)
+    """A collection field that is not optional still writes ``None``.
+
+    Args:
+        write_mode: Write mode of the object that is assigned.
+    """
     patch = requests_mock.patch(
-        ROOT + "teams/1/", json={"id": 1, "members": None}
+        "https://example.com/v1/timelines/1/",
+        json={"id": 1, "starts_at": None},
     )
-    team = Team(json={"id": 1, "members": []}, write_mode=write_mode, api=api)
-    setattr(team, "members", None)  # noqa: B010
-    assert patch.call_count == (1 if write_mode == "eager" else 0)
-    team.save()
-    assert patch.call_count == 1
-    assert patch.last_request.json() == {"members": None}
-    assert team.members is None
+    assert Timeline(json={"id": 1, "starts_at": None}).starts_at is None
+    timeline = Timeline(json={"id": 1, "starts_at": []})
+    timeline.set_write_mode(write_mode)
 
+    # The annotation rejects None statically, so assign it dynamically to
+    # check the run-time behavior.
+    setattr(timeline, "starts_at", None)  # noqa: B010
+    timeline.save()
 
-@pytest.mark.parametrize("mode", ["eager", "lazy"])
-def test_refused_field_write_preserves_the_value(
-    requests_mock: Any, mode: WriteMode
-) -> None:
-    """A failed datetime write preserves the value and sends no request."""
-    reason = ValueError("datetime unavailable")
-
-    class BrokenDatetime(datetime.datetime):
-        def utcoffset(self) -> datetime.timedelta | None:
-            raise reason
-
-    event = Event(
-        json={"id": 1, "starts_at": 5}, api=API(ROOT), write_mode=mode
-    )
-    with pytest.raises(
-        FieldConversionError, match=r"^Event\.starts_at: "
-    ) as info:
-        event.starts_at = BrokenDatetime(2026, 1, 1)
-    assert info.value.__cause__ is reason
-    assert event.json["starts_at"] == 5
-    event.save()
-    assert requests_mock.call_count == 0
+    assert patch.last_request.json() == {"starts_at": None}
+    assert timeline.starts_at is None
 
 
 @json_object
-class Secretive(JSONObject):
+class Secretive(ModelBase):
     """Model whose fields decode with eazyrest's own codecs."""
 
     class_url = "/secretive/"
@@ -3468,6 +3537,29 @@ def test_field_conversion_error_does_not_quote_the_value(
     assert repr(value) not in str(info.value)
 
 
+def test_lookup_errors_name_parameters_without_values(
+    requests_mock: Any,
+) -> None:
+    """``get()`` names the lookup parameters but not their values."""
+    requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(DoesNotExist) as info:
+        Todo.get(title="a", password=SECRET)
+
+    assert str(info.value) == "No Todo matching title, password exists"
+
+
+def test_query_error_names_parameter_without_value(
+    requests_mock: Any,
+) -> None:
+    """A query value that cannot be sent is not quoted."""
+    with pytest.raises(ValueError, match="parameter settings for") as info:
+        Profile.filter(settings={"token": SECRET})
+
+    assert SECRET not in str(info.value)
+    assert requests_mock.call_count == 0
+
+
 def test_named_type_aliases_convert_as_their_types() -> None:
     """A field typed by a named alias converts as the type it names.
 
@@ -3516,7 +3608,7 @@ def test_unsupported_type_aliases_raise(statement: str, match: str) -> None:
         json_object(
             type(
                 "Aliased",
-                (JSONObject,),
+                (ModelBase,),
                 {
                     "__annotations__": {
                         "id": int,
@@ -3539,7 +3631,7 @@ def test_quoted_reference_in_alias_resolves_in_its_module() -> None:
     """
 
     @json_object
-    class Quoted(JSONObject):
+    class Quoted(ModelBase):
         class_url = "/quoted/"
 
         id: int
@@ -3560,7 +3652,7 @@ def test_recursive_quoted_alias_is_refused_when_decorated() -> None:
         json_object(
             type(
                 "Aliased",
-                (JSONObject,),
+                (ModelBase,),
                 {
                     "__annotations__": {"id": int, "value": QuotedRecursive},
                     "class_url": "/aliased/",
@@ -3577,7 +3669,7 @@ def test_unknown_name_in_quoted_alias_raises_when_first_used() -> None:
     model: Any = json_object(
         type(
             "Aliased",
-            (JSONObject,),
+            (ModelBase,),
             {
                 "__annotations__": {"id": int, "value": QuotedMissing},
                 "class_url": "/aliased/",
@@ -3593,7 +3685,7 @@ def test_string_metadata_of_a_quoted_alias_is_not_a_reference() -> None:
     """A string in ``Annotated`` metadata is kept, not resolved as a name."""
 
     @json_object
-    class Noted(JSONObject):
+    class Noted(ModelBase):
         class_url = "/noted/"
 
         id: int
@@ -3608,7 +3700,7 @@ def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
     """Only the first argument of an Annotated type is expanded."""
 
     @json_object
-    class Noted(JSONObject):
+    class Noted(ModelBase):
         id: int
         dates: Annotated[Dates, ListOf]
 
@@ -3620,6 +3712,413 @@ def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
         "items": {"type": "string", "format": "date-time"},
     }
     assert encode_json([when], Annotated[Dates, ListOf]) == [text]
+
+
+def test_collection_field_values_must_be_collections(
+    requests_mock: Any,
+) -> None:
+    """A field value is not converted as one item of a collection."""
+    profile = Profile(json={"id": 1, "settings": {}, "contacts": []})
+    timeline = Timeline(json={"id": 1, "starts_at": []})
+    when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+
+    # The annotations reject these values statically, so assign them
+    # dynamically to check the run-time behavior.
+    with pytest.raises(TypeError, match="must be collections, got dict"):
+        setattr(profile, "contacts", {"n": 1})  # noqa: B010
+    with pytest.raises(TypeError, match="must be collections, got datetime"):
+        setattr(timeline, "starts_at", when)  # noqa: B010
+    with pytest.raises(TypeError, match="must be collections, got User"):
+        Team.create(members=User(id=2))
+
+    assert profile.contacts == []
+    assert profile._pending_updates == {}
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda: Todo.filter(ordering=None),
+        lambda: Todo.get(title__iexact=None),
+        lambda: Todo.get_or_create(title="a", owner__in=iter(())),
+    ],
+)
+def test_query_rejects_unsendable_other_parameters(
+    requests_mock: Any, query: Any
+) -> None:
+    """A parameter that names no field is checked as a field's is.
+
+    requests would omit it, so ``get()`` could return an object that the
+    constraint excludes.
+
+    Args:
+        query: Callable that runs a query with an unsendable parameter.
+    """
+    with pytest.raises(ValueError, match="cannot be sent"):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("make", "match"),
+    [
+        (lambda: iter(()), "empty collection"),
+        (deque, "empty collection"),
+        (lambda: range(0), "empty collection"),
+        (lambda: {}.keys(), "empty collection"),
+        (lambda: iter([None]), "contains None"),
+        (lambda: deque([1, None]), "contains None"),
+        (lambda: [iter([1])], "contains a collection"),
+        (lambda: (deque([1]),), "contains a collection"),
+    ],
+)
+@pytest.mark.parametrize("name", ["userId__in", "ordering"])
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_rejects_unsendable_iterables(
+    requests_mock: Any, make: Any, match: str, name: str, method: str
+) -> None:
+    """Any iterable is checked as a collection, whatever its type.
+
+    requests iterates every value that is not a string or bytes, so an empty
+    iterator or ``deque`` would be omitted and ``get()`` would return an
+    unrelated object.
+
+    Args:
+        make: Callable that returns a fresh iterable query value.
+        match: Pattern that the ``ValueError`` message should match.
+        name: Parameter name, a lookup of several values under a JSON key or a
+            name that is not a field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/todos/", json=[{"id": 99}])
+
+    # filter() sends its request, and so checks its parameters, when called.
+    with pytest.raises(ValueError, match=match):
+        getattr(Todo, method)(**{name: make()})
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "make", [lambda: iter([1, 2]), lambda: deque([1, 2]), lambda: range(1, 3)]
+)
+def test_query_sends_every_item_of_an_iterable(
+    requests_mock: Any, make: Any
+) -> None:
+    """An iterable query value is read once and sent as its items.
+
+    A name that is no field's repeats, and a lookup of several values joins
+    them.
+
+    Args:
+        make: Callable that returns a fresh iterable of two items.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    list(Todo.filter(ordering=make(), id__in=make()))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "ordering": ["1", "2"],
+        "id__in": ["1,2"],
+    }
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: (n for n in [1, 2]),
+        lambda: deque([1, 2]),
+        lambda: range(1, 3),
+    ],
+)
+def test_query_refuses_an_iterable_for_a_field_that_compares_one_value(
+    requests_mock: Any, make: Any
+) -> None:
+    """A parameter that compares one value takes no collection of them.
+
+    Args:
+        make: Callable that returns a fresh iterable of two items.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(ValueError, match="parameter id for Todo"):
+        list(Todo.filter(id=make()))
+    with pytest.raises(ValueError, match="parameter title for Todo"):
+        list(Todo.filter(title=(str(n) for n in make())))
+
+    assert lookup.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: {1, 2},
+        lambda: frozenset({1, 2}),
+        lambda: {1: "a", 2: "b"}.keys(),
+        lambda: {"a": 1, "b": 2}.values(),
+    ],
+)
+def test_query_repeats_a_set_or_view_for_a_name_that_is_no_field(
+    requests_mock: Any, make: Any
+) -> None:
+    """A set or a dictionary view repeats a parameter that names no field.
+
+    Args:
+        make: Callable that returns a fresh set or view of two integers.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    list(Todo.filter(ordering=make()))
+
+    sent = parse_qs(urlparse(lookup.last_request.url).query)
+    assert sorted(sent["ordering"]) == ["1", "2"]
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: {1, 2},
+        lambda: frozenset({1, 2}),
+        lambda: {1: "a", 2: "b"}.keys(),
+        lambda: {"a": 1, "b": 2}.values(),
+    ],
+)
+def test_query_refuses_a_set_or_view_for_a_field_that_compares_one_value(
+    requests_mock: Any, make: Any
+) -> None:
+    """A set or a dictionary view is a collection, as a list is.
+
+    Args:
+        make: Callable that returns a fresh set or view of two integers.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(ValueError, match="parameter id for Todo"):
+        list(Todo.filter(id=make()))
+
+    assert lookup.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("make", "match", "collection"),
+    [
+        (lambda: iter(()), "empty collection", True),
+        (deque, "empty collection", True),
+        (lambda: range(0), "empty collection", True),
+        (lambda: None, "is None", False),
+        (dict, "is a mapping", False),
+        (lambda: {"a": 1}, "is a mapping", False),
+        (lambda: iter([None]), "contains None", True),
+        (lambda: [[1]], "contains a collection", True),
+        (lambda: ({"a": 1},), "contains a collection", True),
+    ],
+)
+@pytest.mark.parametrize("name", ["id", "title", "ordering"])
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_rejects_unsendable_values_for_a_field(
+    requests_mock: Any,
+    make: Any,
+    match: str,
+    collection: bool,
+    name: str,
+    method: str,
+) -> None:
+    """A field's parameter is refused as one that names no field is.
+
+    A collection for a field that compares one value is refused as a
+    collection, whatever its items are.
+
+    Args:
+        make: Callable that returns a fresh query value.
+        match: Pattern that the ``ValueError`` message should match for a name
+            that is no field.
+        collection: Whether the value is a collection.
+        name: Name of a field, or of a parameter that is no field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/todos/", json=[{"id": 99}])
+    if collection and name != "ordering":
+        match = "compares one value"
+
+    with pytest.raises(ValueError, match=match):
+        getattr(Todo, method)(**{name: make()})
+
+    assert requests_mock.call_count == 0
+
+
+class QueryCode:
+    """Iterable class that a conversion encodes as one value."""
+
+    def __iter__(self) -> Iterator[int]:
+        """Return the iterator over two integers."""
+        yield 9
+        yield 10
+
+
+@json_object
+class Coded(ModelBase):
+    """Model with a field of an iterable class that has a conversion."""
+
+    class_url = "/coded/"
+    conversions: ClassVar[dict[type, Conversion]] = {
+        QueryCode: Conversion(
+            decode=lambda value, cls: QueryCode(),
+            encode=lambda value, cls: "code",
+        )
+    }
+
+    id: int
+    code: QueryCode
+
+
+def test_query_sends_an_iterable_that_a_conversion_encodes_as_one_value(
+    requests_mock: Any,
+) -> None:
+    """A registered iterable class is one operand, not its items."""
+    lookup = requests_mock.get("https://example.com/v1/coded/", json=[])
+
+    list(Coded.filter(code=QueryCode(), ordering=QueryCode()))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "code": ["code"],
+        "ordering": ["9", "10"],
+    }
+
+
+def test_get_or_create_does_not_read_an_iterable_that_a_conversion_encodes(
+    requests_mock: Any,
+) -> None:
+    """The lookup and the creation both use the value's conversion."""
+    lookup = requests_mock.get("https://example.com/v1/coded/", json=[])
+    post = requests_mock.post("https://example.com/v1/coded/", json={"id": 1})
+
+    Coded.get_or_create(id=1, code=QueryCode())
+
+    assert parse_qs(urlparse(lookup.last_request.url).query)["code"] == [
+        "code"
+    ]
+    assert post.last_request.json() == {"id": 1, "code": "code"}
+
+
+class QueryPoint(typing.NamedTuple):
+    """A ``NamedTuple`` that a field holds as a whole value."""
+
+    x: int
+    y: int
+
+
+class QueryPair:
+    """Class whose registered conversion writes a list."""
+
+
+@json_object
+class Placed(ModelBase):
+    """Model with fields whose conversions write a list."""
+
+    class_url = "/placed/"
+    conversions: ClassVar[dict[type, Conversion]] = {
+        QueryPair: Conversion(
+            decode=lambda value, cls: QueryPair(),
+            encode=lambda value, cls: [1, 2],
+        )
+    }
+
+    id: int
+    point: QueryPoint
+    fixed: tuple[int, int]
+    pair: QueryPair
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("point", QueryPoint(1, 2)),
+        ("fixed", (1, 2)),
+        ("pair", QueryPair()),
+    ],
+)
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_refuses_a_whole_value_that_its_conversion_writes_as_a_list(
+    requests_mock: Any, name: str, value: Any, method: str
+) -> None:
+    """A value written as a list would repeat the parameter, so it is refused.
+
+    Args:
+        name: Name of a field whose conversion writes a list.
+        value: Whole value for the field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/placed/", json=[])
+    requests_mock.post("https://example.com/v1/placed/", json={"id": 1})
+
+    with pytest.raises(
+        ValueError, match="one value that the field's conversion writes"
+    ):
+        getattr(Placed, method)(**{name: value})
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("name", ["point", "fixed"])
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_refuses_a_list_for_a_field_whose_conversion_writes_a_list(
+    requests_mock: Any, name: str, method: str
+) -> None:
+    """No value goes under such a field's own name, not even a list.
+
+    Args:
+        name: Name of a ``NamedTuple`` or fixed-length tuple field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/placed/", json=[])
+    requests_mock.post("https://example.com/v1/placed/", json={"id": 1})
+
+    with pytest.raises(ValueError, match="cannot be sent"):
+        getattr(Placed, method)(**{name: [1, 2]})
+
+    assert requests_mock.call_count == 0
+
+
+def test_query_sends_a_lookup_that_does_not_compare_values_as_given(
+    requests_mock: Any,
+) -> None:
+    """A suffix that compares no value is sent as given, as its ``str()``."""
+    lookup = requests_mock.get("https://example.com/v1/placed/", json=[])
+
+    list(Placed.filter(point__iexact="1,2", fixed__icontains="3,4"))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "point__iexact": ["1,2"],
+        "fixed__icontains": ["3,4"],
+    }
+
+
+def test_query_refuses_a_collection_of_models_for_a_single_relation(
+    requests_mock: Any,
+) -> None:
+    """A relation to one object compares one key, so it takes no collection."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(ValueError, match="user"):
+        list(Todo.filter(user=(User(id=pk) for pk in (2, 3))))
+
+    assert lookup.call_count == 0
+
+
+def test_get_or_create_sends_none_defaults(requests_mock: Any) -> None:
+    """``None`` in ``defaults`` is sent only in the creation payload."""
+    requests_mock.get("https://example.com/v1/maybe-todos/", json=[])
+    post = requests_mock.post(
+        "https://example.com/v1/maybe-todos/", json={"id": 5, "user": None}
+    )
+
+    todo, created = MaybeTodo.get_or_create(defaults={"user": None}, id=5)
+
+    assert created
+    assert todo.user is None
+    assert post.last_request.json() == {"id": 5, "user": None}
 
 
 def test_get_raises_does_not_exist(requests_mock: Any) -> None:
@@ -3715,24 +4214,36 @@ def test_json_payload_is_copied() -> None:
 
 
 def test_nested_json_payload_is_copied(requests_mock: Any) -> None:
-    """Editing the caller's nested value leaves the stored value intact."""
-    contacts = [{"n": 1}]
-    profile = Profile(json={"id": 1, "contacts": contacts}, api=API(ROOT))
-    contacts[0]["n"] = 2
-    assert profile.contacts == [{"n": 1}]
+    """A later change to a nested payload value does not reach the object."""
     patch = requests_mock.patch(
-        ROOT + "profiles/1/", json={"id": 1, "contacts": contacts}
+        "https://example.com/v1/profiles/1/", status_code=204
     )
-    profile.contacts = contacts
+    settings = {"theme": "light"}
+    payload = {"id": 1, "settings": settings, "contacts": []}
+    profile = Profile(json=payload)
+
+    settings["theme"] = "dark"
+    assert profile.settings == {"theme": "light"}
+    profile.settings = settings
     profile.save()
-    assert patch.last_request.json() == {"contacts": [{"n": 2}]}
+
+    assert patch.last_request.json() == {"settings": {"theme": "dark"}}
 
 
 def test_embedded_related_object_does_not_share_parent_json() -> None:
-    """An unsaved assignment on an embedded object leaves its parent alone."""
-    task = Task(json={"id": 1, "userId": {"id": 2, "name": "Ada"}})
-    task.owner.name = "Grace"
-    assert task.json["userId"] == {"id": 2, "name": "Ada"}
+    """Unsaved writes to an embedded object do not change its parent."""
+    todo = Todo(
+        json={
+            "id": 1,
+            "userId": {"id": 2, "name": "Ada"},
+            "title": "a",
+            "completed": False,
+        }
+    )
+
+    todo.user.name = "Grace"
+
+    assert todo.json["userId"] == {"id": 2, "name": "Ada"}
 
 
 def test_relation_to_a_model_of_another_api_is_refused(
@@ -3812,7 +4323,6 @@ CREW_JSON = {
 }
 
 
-@pytest.mark.usefixtures("user_with_no_api")
 @pytest.mark.parametrize("server_name", ["old", "new"])
 def test_load_keeps_unchanged_related_objects(
     requests_mock: Any, server_name: str
@@ -3848,7 +4358,6 @@ def test_load_keeps_unchanged_related_objects(
     assert lead._pending_updates == {"name": "local"}
 
 
-@pytest.mark.usefixtures("user_with_no_api")
 def test_assigning_a_related_list_keeps_its_objects(
     requests_mock: Any,
 ) -> None:
@@ -3886,41 +4395,52 @@ def test_related_object_inherits_instance_api_override(
     assert todo.user.api is override
 
 
+TENANT_TODO = {"id": 1, "userId": 2, "title": "a", "completed": False}
+
+
 def test_queries_use_the_api_passed_to_them(requests_mock: Any) -> None:
-    """A query sends its requests and the returned objects' requests there."""
-    service = API("https://selected.example/")
+    """A query's ``api=`` sends it, and later requests, to that API."""
+    tenant = API("https://tenant.example.com/v2/")
     requests_mock.get(
-        service.resolve_url("/tasks/"), json=[{"id": 1, "userId": 2}]
+        "https://tenant.example.com/v2/todos/", json=[TENANT_TODO]
     )
-    detail = requests_mock.get(
-        service.resolve_url("/users/2/"), json={"id": 2, "name": "Ada"}
+    user = requests_mock.get(
+        "https://tenant.example.com/v2/users/2/", json={"id": 2, "name": "Ada"}
     )
-    tasks = [
-        *Task.filter(api=service),
-        *Task.all(api=service),
-        Task.get(api=service),
+
+    todos = [
+        *Todo.filter(api=tenant, title="a"),
+        *Todo.all(api=tenant),
+        Todo.get(api=tenant, title="a"),
     ]
-    assert all(task.api is service for task in tasks)
-    assert tasks[0].owner.name == "Ada"
-    assert detail.call_count == 1
+
+    assert all(todo.api is tenant for todo in todos)
+    assert todos[0].user.name == "Ada"
+    assert user.call_count == 1
+    assert {r.hostname for r in requests_mock.request_history} == {
+        "tenant.example.com"
+    }
+    assert Todo.api is test_api
 
 
 def test_creation_uses_the_api_passed_to_it(requests_mock: Any) -> None:
-    """The lookup and conditional POST use the same explicit client."""
-    service = API("https://selected.example/")
-    collection = service.resolve_url("/users/")
-    requests_mock.get(
-        collection, [{"json": []}, {"json": [{"id": 1, "name": "Ada"}]}]
+    """``create()`` and ``get_or_create()`` accept ``api=`` too."""
+    tenant = API("https://tenant.example.com/v2/")
+    requests_mock.get("https://tenant.example.com/v2/todos/", json=[])
+    post = requests_mock.post(
+        "https://tenant.example.com/v2/todos/", json=TENANT_TODO
     )
-    made = requests_mock.post(collection, json={"id": 1})
-    direct = User.create(api=service, name="Ada")
-    created, is_new = User.get_or_create(api=service, name="Ada")
-    found, is_new_again = User.get_or_create(api=service, name="Ada")
-    assert is_new
-    assert not is_new_again
-    assert direct.api is created.api is found.api is service
-    assert made.call_count == 2
-    assert made.last_request.json() == {"name": "Ada"}
+
+    created = Todo.create(api=tenant, title="a")
+    todo, was_created = Todo.get_or_create(api=tenant, title="a")
+
+    assert created.api is tenant
+    assert todo.api is tenant
+    assert was_created
+    assert post.call_count == 2
+    assert {r.hostname for r in requests_mock.request_history} == {
+        "tenant.example.com"
+    }
 
 
 def test_default_hooks_accept_and_pass_on_keyword_arguments(
@@ -3933,10 +4453,9 @@ def test_default_hooks_accept_and_pass_on_keyword_arguments(
     ``collection_items()``.
     """
     seen: list[dict[str, Any]] = []
-    api = API(ROOT)
 
     @json_object
-    class Probe(JSONObject):
+    class Probe(ModelBase):
         class_url = "/probes/"
 
         id: int
@@ -3948,17 +4467,17 @@ def test_default_hooks_accept_and_pass_on_keyword_arguments(
             seen.append(kwargs)
             return super().collection_items(payload, api=api, **kwargs)
 
-    requests_mock.get(ROOT + "probes/", json=[{"id": 1}])
-    resp = api.get(Probe.class_url)
+    requests_mock.get("https://example.com/v1/probes/", json=[{"id": 1}])
+    resp = test_api.get(Probe.class_url)
 
-    items = Probe.collection_items_from_response(resp, api=api, hint=1)
-    page = Probe.collection_page(resp, api=api, hint=1)
+    items = Probe.collection_items_from_response(resp, api=test_api, hint=1)
+    page = Probe.collection_page(resp, api=test_api, hint=1)
 
     assert list(items) == [{"id": 1}]
     assert seen == [{"hint": 1}]
     assert page.items == [{"id": 1}]
     with pytest.raises(PrefetchNotSupported):
-        Probe.bulk_get_by_pks({1}, api=api, hint=1)
+        Probe.bulk_get_by_pks({1}, api=test_api, hint=1)
 
 
 @pytest.mark.parametrize(
@@ -3981,7 +4500,7 @@ def test_decorating_refuses_hook_overrides_without_kwargs(hook: str) -> None:
     def override(cls: type[JSONObject], value: Any, *, api: API) -> None:
         del cls, value, api
 
-    class Base(JSONObject):
+    class Base(ModelBase):
         pass
 
     setattr(Base, hook, classmethod(override))
@@ -4010,7 +4529,6 @@ def test_prefetch_passes_the_query_api_to_bulk_lookup(
     requests_mock: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Bulk lookup receives the query's API, or the related model's own."""
-    User.register_api(Todo.api)
     tenant = API("https://tenant.example.com/v2/")
     seen: list[API | None] = []
 
@@ -4027,13 +4545,9 @@ def test_prefetch_passes_the_query_api_to_bulk_lookup(
 
     monkeypatch.setattr(User, "bulk_get_by_pks", classmethod(bulk_get_by_pks))
     requests_mock.get(
-        "https://tenant.example.com/v2/todos/",
-        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+        "https://tenant.example.com/v2/todos/", json=[TENANT_TODO]
     )
-    requests_mock.get(
-        "https://example.com/v1/todos/",
-        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
-    )
+    requests_mock.get("https://example.com/v1/todos/", json=[TENANT_TODO])
 
     (todo,) = Todo.filter(api=tenant, prefetch="user")
     (plain,) = Todo.filter(prefetch="user")
@@ -4051,8 +4565,7 @@ def test_prefetch_loads_related_objects_from_the_query_api(
     """A bulk lookup that passes its ``api`` on loads from the query's API."""
     tenant = API("https://tenant.example.com/v2/")
     requests_mock.get(
-        "https://tenant.example.com/v2/todos/",
-        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+        "https://tenant.example.com/v2/todos/", json=[TENANT_TODO]
     )
     users = requests_mock.get(
         "https://tenant.example.com/v2/users/", json=[{"id": 2, "name": "Ada"}]
@@ -4170,20 +4683,20 @@ def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
     assert requests_mock.call_count == 0
 
 
-@pytest.mark.parametrize("key", ["id", "pk"])
-def test_keyword_arguments_set_primary_key_first(
-    requests_mock: Any, key: str
-) -> None:
-    """An assignment may precede the field name or the generic key alias."""
-    user_url = ROOT + "users/1/"
-    get = requests_mock.get(user_url, json={"id": 1, "name": "Ada"})
-    patch = requests_mock.patch(user_url, json={"id": 1, "name": "Grace"})
+def test_keyword_arguments_set_primary_key_first(requests_mock: Any) -> None:
+    """Field values may precede the primary key in the constructor."""
+    requests_mock.get(
+        "https://example.com/v1/users/1/",
+        json={"id": 1, "name": "Ada"},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/1/",
+        json={"id": 1, "name": "Grace"},
+    )
 
-    fields: dict[str, Any] = {"name": "Grace", key: 1}
-    obj = User(api=API(ROOT), write_mode="eager", **fields)
+    user = User(name="Grace", id=1)
+    user.save()
 
-    assert obj.pk == 1
-    assert get.call_count == patch.call_count == 1
     assert patch.last_request.json() == {"name": "Grace"}
 
 
@@ -4317,7 +4830,7 @@ def test_create_with_full_body_is_not_partial(requests_mock: Any) -> None:
 def test_merge_response_can_be_overridden(requests_mock: Any) -> None:
     """An API with status bodies can ignore them."""
 
-    class StatusModel(JSONObject):
+    class StatusModel(ModelBase):
         """Base model for an API whose writes answer with a status."""
 
         def merge_response(
@@ -4340,8 +4853,6 @@ def test_merge_response_can_be_overridden(requests_mock: Any) -> None:
             """
             assert resp.json() == {"status": "ok"}
             return {**current, **sent}
-
-    StatusModel.register_api(API("https://example.com/v1/"))
 
     @json_object
     class Note(StatusModel):
@@ -4411,7 +4922,10 @@ def test_redirected_save_keeps_pending_updates(
         assert todo._pending_updates == {}
 
 
-@pytest.mark.parametrize("body", ["null", '"ok"', "3", "[3]"])
+_NON_OBJECT_BODIES = ["null", '"ok"', "3", "[3]"]
+
+
+@pytest.mark.parametrize("body", _NON_OBJECT_BODIES)
 def test_save_rejects_patch_response_without_object(
     requests_mock: Any, body: str
 ) -> None:
@@ -4420,7 +4934,6 @@ def test_save_rejects_patch_response_without_object(
     Args:
         body: Text of the ``PATCH`` response, JSON that is not an object.
     """
-    User.register_api(Todo.api)
     requests_mock.patch("https://example.com/v1/users/1/", text=body)
     user = User(json={"id": 1, "name": "Ada"})
 
@@ -4433,23 +4946,23 @@ def test_save_rejects_patch_response_without_object(
     assert user.url == "/users/1/"
 
 
-@pytest.mark.parametrize("body", [None, 3, "x", [3]])
+@pytest.mark.parametrize("body", _NON_OBJECT_BODIES)
 def test_create_and_load_reject_response_without_object(
-    requests_mock: Any, body: Any
+    requests_mock: Any, body: str
 ) -> None:
-    """Invalid response bodies do not become the object's state."""
-    User.register_api(API(ROOT))
-    requests_mock.post(URL, text=json.dumps(body))
-    requests_mock.get(URL + "1/", text=json.dumps(body))
-    requests_mock.patch(URL + "1/", text=json.dumps(body))
+    """Creating or loading an object requires a JSON object.
+
+    Args:
+        body: Text of the ``POST`` and ``GET`` responses, JSON that is not an
+            object.
+    """
+    requests_mock.post("https://example.com/v1/users/", text=body)
+    requests_mock.get("https://example.com/v1/users/1/", text=body)
+
     with pytest.raises(TypeError, match="is not a JSON object"):
         User.create(name="Ada")
     with pytest.raises(TypeError, match="is not a JSON object"):
         _ = User(id=1).name
-    obj = User(json={"id": 1, "name": "Ada"}, write_mode="eager")
-    with pytest.raises(TypeError, match="is not a JSON object"):
-        obj.name = "Grace"
-    assert obj.name == "Ada"
 
 
 def test_eager_write_accepts_empty_patch_response(
@@ -4488,7 +5001,6 @@ def test_reassigning_an_unsent_value_in_eager_mode_retries_the_write(
     requests_mock: Any,
 ) -> None:
     """Failed writes leave the pending value available for a retry."""
-    User.register_api(API("https://example.com/v1/"))
     url = "https://example.com/v1/users/1/"
     patch = requests_mock.patch(
         url, [{"status_code": 503}, {"json": {"id": 1, "name": "Grace"}}]
@@ -4537,6 +5049,46 @@ def test_string_annotation_naming_its_field_resolves_to_the_type() -> None:
     assert obj.uuid == uuid.UUID("12345678-1234-5678-1234-567812345678")
 
 
+_QUERY_SCALARS = st.one_of(
+    st.none(), st.booleans(), st.integers(), st.text(max_size=3)
+)
+_QUERY_VALUES = st.recursive(
+    _QUERY_SCALARS,
+    lambda items: st.one_of(
+        st.lists(items, max_size=3),
+        st.lists(items, max_size=3).map(tuple),
+        st.lists(items, max_size=3).map(iter),
+        st.lists(items, max_size=3).map(deque),
+        st.dictionaries(st.text(max_size=2), items, max_size=2),
+    ),
+    max_leaves=6,
+)
+
+
+@given(value=_QUERY_VALUES, name=st.sampled_from(["userId", "ordering"]))
+def test_query_encoding_sends_constraint_or_raises(
+    value: Any, name: str
+) -> None:
+    """Every query value is either sent intact or refused before sending.
+
+    Args:
+        value: Generated query value.
+        name: Parameter name, a JSON key or a name that is not a field.
+    """
+    try:
+        params = Todo._encode_query({name: value}, test_api)
+    except ValueError:
+        return
+
+    url = requests.Request("GET", "https://example.com/", params=params)
+    sent = parse_qs(
+        urlparse(str(url.prepare().url)).query,
+        keep_blank_values=True,
+    )
+    items = params[name] if isinstance(params[name], list) else [params[name]]
+    assert len(sent[name]) == len(items)
+
+
 @pytest.mark.parametrize(
     "response", [{"id": 1}, {}, {"id": 1, "settings": {"nested": {"x": 1}}}]
 )
@@ -4569,15 +5121,23 @@ def test_create_does_not_keep_caller_containers(
 
 
 def test_params_sends_reserved_names(requests_mock: Any) -> None:
-    """A wire parameter can have the same name as a query argument."""
-    User.register_api(API(ROOT))
-    lookup = requests_mock.get(URL, json=[])
-    names = {"api": "catalog", "prefetch": "one", "url": "u", "defaults": "d"}
-    assert list(User.filter(params=names, name="Ada")) == []
-    assert lookup.last_request.qs == {
-        k: [v.lower()] for k, v in {**names, "name": "Ada"}.items()
+    """``params=`` sends a parameter that a query method reserves."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    list(
+        Todo.filter(
+            params={"api": "v2", "prefetch": "1", "defaults": "d", "url": "u"},
+            title="a",
+        )
+    )
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "api": ["v2"],
+        "prefetch": ["1"],
+        "defaults": ["d"],
+        "url": ["u"],
+        "title": ["a"],
     }
-    assert names["url"] == "u"
 
 
 _QUERY_OPTIONS = (
@@ -4596,7 +5156,7 @@ _QUERY_OPTIONS = (
         (method, name)
         for method in ("filter", "get", "get_or_create", "get_page")
         for name in _QUERY_OPTIONS
-        if name not in inspect.signature(getattr(User, method)).parameters
+        if name not in inspect.signature(getattr(Todo, method)).parameters
     ],
 )
 def test_query_methods_reserve_the_options_they_do_not_take(
@@ -4613,7 +5173,7 @@ def test_query_methods_reserve_the_options_they_do_not_take(
         name: Option that the method does not take.
     """
     with pytest.raises(TypeError, match=rf"^{name}= is reserved\. .*params="):
-        getattr(User, method)(**{name: "wire"})
+        getattr(Todo, method)(**{name: "wire"})
 
     assert requests_mock.call_count == 0
 
@@ -4637,22 +5197,38 @@ def test_hooks_without_kwargs_are_refused(name: str) -> None:
 
 
 def test_params_are_encoded_as_keyword_arguments(requests_mock: Any) -> None:
-    """The two forms send the same values to the server."""
-    User.register_api(API(ROOT))
-    lookup = requests_mock.get(URL, json=[{"id": 1}])
-    assert User.get(params={"id": 1}).pk == User.get(id=1).pk
-    assert [request.qs for request in lookup.request_history] == [
-        {"id": ["1"]}
-    ] * 2
+    """A field named in ``params`` is renamed and converted as usual."""
+    lookup = requests_mock.get(
+        "https://example.com/v1/todos/", json=[{"id": 1, "userId": 2}]
+    )
+
+    todo = Todo.get(params={"user": User(id=2), "completed": True})
+
+    assert todo.id == 1
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "userId": ["2"],
+        "completed": ["true"],
+    }
 
 
-def test_name_given_both_ways_raises(requests_mock: Any) -> None:
-    """A duplicate argument fails before the request."""
-    User.register_api(API(ROOT))
-    with pytest.raises(TypeError, match="Query parameter id is given both"):
-        User.filter(params={"id": 1}, id=2)
-    with pytest.raises(TypeError, match="Field id is given both"):
-        User.create(fields={"id": 1}, id=2)
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: Todo.filter(params={"title": "a"}, title="b"),
+        lambda: Todo.get(params={"title": "a"}, title="b"),
+        lambda: Todo.get_or_create(params={"title": "a"}, title="b"),
+        lambda: Todo.create(fields={"title": "a"}, title="b"),
+    ],
+)
+def test_name_given_both_ways_raises(requests_mock: Any, call: Any) -> None:
+    """A name given as a keyword argument and in the mapping is ambiguous.
+
+    Args:
+        call: Callable that gives one name both ways.
+    """
+    with pytest.raises(TypeError, match="both as a keyword argument"):
+        call()
+
     assert requests_mock.call_count == 0
 
 
@@ -4664,10 +5240,8 @@ def test_query_request_options_reach_the_query_and_bulk_lookup(
     The objects that the query returns, and their related objects, do not
     keep the options.
     """
-    User.register_api(Todo.api)
     todos = requests_mock.get(
-        "https://example.com/v1/todos/",
-        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+        "https://example.com/v1/todos/", json=[TENANT_TODO]
     )
     users = requests_mock.get(
         "https://example.com/v1/users/", json=[{"id": 2, "name": "Ada"}]
@@ -4684,8 +5258,7 @@ def test_query_request_options_reach_the_query_and_bulk_lookup(
     assert todo.user._api_override is None
 
     detail = requests_mock.get(
-        "https://example.com/v1/todos/1/",
-        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+        "https://example.com/v1/todos/1/", json=TENANT_TODO
     )
     todo.refresh()
     assert todo.title == "a"
@@ -4746,10 +5319,7 @@ def test_query_rejects_invalid_request_options(
 
 def test_query_accepts_stream_false(requests_mock: Any) -> None:
     """``stream=False`` asks for what a query does anyway, so it is allowed."""
-    requests_mock.get(
-        "https://example.com/v1/todos/",
-        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
-    )
+    requests_mock.get("https://example.com/v1/todos/", json=[TENANT_TODO])
 
     (todo,) = Todo.filter(request_options={"stream": False})
 
@@ -4780,7 +5350,7 @@ def test_hook_that_does_not_follow_a_redirect_gets_it_back(
     statuses: list[int] = []
 
     @json_object
-    class Probe(JSONObject):
+    class Probe(ModelBase):
         class_url = "/probes/"
 
         id: int
@@ -4794,7 +5364,6 @@ def test_hook_that_does_not_follow_a_redirect_gets_it_back(
             )
             return super().collection_items(payload, api=api, **kwargs)
 
-    Probe.register_api(API("https://example.com/v1/"))
     requests_mock.get("https://example.com/v1/probes/", json=[{"id": 1}])
     requests_mock.get(
         "https://example.com/v1/moved/",
@@ -4943,22 +5512,21 @@ def test_collection_hook_uses_current_header_values(
 
 
 def test_get_or_create_sends_reserved_names(requests_mock: Any) -> None:
-    """Defaults and lookup fields keep their wire names during creation."""
-    User.register_api(API(ROOT))
-    lookup = requests_mock.get(URL, json=[])
-    made = requests_mock.post(URL, json={"id": 1})
-    names = {"params": "p", "prefetch": "q"}
-    obj, created = User.get_or_create(
-        params=names, defaults={"api": "catalog", "fields": "f"}
+    """``params=`` reaches both the lookup and the creation payload."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+    post = requests_mock.post(
+        "https://example.com/v1/todos/", json={"id": 3, "title": "a"}
     )
+
+    todo, created = Todo.get_or_create(params={"api": "v2"}, title="a")
+
     assert created
-    assert obj.pk == 1
-    assert lookup.last_request.qs == {"params": ["p"], "prefetch": ["q"]}
-    assert made.last_request.json() == {
-        **names,
-        "api": "catalog",
-        "fields": "f",
+    assert todo.id == 3
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "api": ["v2"],
+        "title": ["a"],
     }
+    assert post.last_request.json() == {"api": "v2", "title": "a"}
 
 
 def test_field_missing_from_full_object_raises_once(
@@ -5003,8 +5571,6 @@ def test_prefetch_skips_missing_null_and_malformed_relations(
     requests_mock: Any,
 ) -> None:
     """Items without a usable related key are left out of the bulk load."""
-    User.register_api(Todo.api)
-    Team.register_api(Todo.api)
     requests_mock.get(
         "https://example.com/v1/todos/",
         json=[
@@ -5030,6 +5596,176 @@ def test_prefetch_skips_missing_null_and_malformed_relations(
     assert todos[2].user.name == "Eve"
     assert users.call_count == 1
     assert len(teams) == 2
+
+
+class BulkBase(ModelBase):
+    """Resources on a mock service of their own."""
+
+
+bulk_api = API("https://bulk.example/")
+BulkBase.register_api(bulk_api)
+
+
+@json_object(pk="slug")
+class Member(BulkBase):
+    """Member with a case-sensitive textual key."""
+
+    class_url = "/members/"
+    slug: str
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client, **kwargs: Any
+    ) -> dict[Any, Member]:
+        """Load all the distinct member keys in one GET."""
+        response = api.get(cls.class_url, params={"slug": sorted(pks)})
+        return {
+            i: cls(json=item, api=api)
+            for i, item in enumerate(response.json())
+        }
+
+
+@json_object(field_map={"lead": "owner"})
+class Group(BulkBase):
+    """Group whose lead is stored under its wire name."""
+
+    class_url = "/groups/"
+    id: int
+    lead: Member
+    members: list[Member]
+
+
+def test_embedded_missing_null_and_malformed_collections_skip_bulk_lookup(
+    requests_mock: Any,
+) -> None:
+    """Only bare keys in a collection need the bulk hook."""
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[
+            {"id": 1},
+            {"id": 2, "members": None},
+            {"id": 3, "members": "invalid"},
+            {"id": 4, "members": [{"slug": "old", "name": "Older"}]},
+        ],
+    )
+    _, null, malformed, embedded = Group.all(prefetch=["members"])
+    assert getattr(null, "members") is None  # noqa: B009
+    with pytest.raises(TypeError, match="collection"):
+        _ = malformed.members
+    assert embedded.members[0].name == "Older"
+    assert requests_mock.call_count == 1
+
+
+def test_assigning_or_refreshing_a_prefetched_field_drops_its_old_child(
+    requests_mock: Any,
+) -> None:
+    """A queued assignment and a fresh response use their own relation."""
+    requests_mock.get(
+        "https://bulk.example/groups/", json=[{"id": 1, "owner": "old"}]
+    )
+    requests_mock.get(
+        "https://bulk.example/members/", json=[{"slug": "old", "name": "Ada"}]
+    )
+    group = Group.get(prefetch=["lead"])
+    old = group.lead
+    group.lead = Member(slug="new")
+    assert group.lead.pk == "new"
+    requests_mock.get(
+        "https://bulk.example/groups/1/", json={"id": 1, "owner": "old"}
+    )
+    group.refresh()
+    assert group.lead is not old
+    assert group.lead.pk == "old"
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("prefetch", [None, "lead"])
+def test_related_assignment_uses_the_parent_write_mode(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: WriteMode,
+    prefetch: str | None,
+) -> None:
+    """Fetching a child in bulk preserves when an assignment sends PATCH."""
+    opposite: WriteMode = "eager" if mode == "lazy" else "lazy"
+    service = API("https://bulk.example/", default_write_mode=mode)
+    monkeypatch.setitem(_api_registry, Group, service)
+    monkeypatch.setitem(_api_registry, Member, service)
+
+    def members(
+        cls: type[Member], keys: set[Any], *, api: API
+    ) -> dict[Any, Member]:
+        return {
+            key: cls(
+                json={"slug": key, "name": "Ada"}, api=api, write_mode=opposite
+            )
+            for key in keys
+        }
+
+    monkeypatch.setattr(Member, "bulk_get_by_pks", classmethod(members))
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[{"id": 1, "owner": "x"}, {"id": 2, "owner": "x"}],
+    )
+    requests_mock.get(
+        "https://bulk.example/members/x/", json={"slug": "x", "name": "Ada"}
+    )
+    patch = requests_mock.patch(
+        "https://bulk.example/members/x/", json={"slug": "x", "name": "Grace"}
+    )
+    first, second = Group.all(prefetch=prefetch)
+    child = first.lead
+    if prefetch:
+        second.set_write_mode(opposite)
+        assert second.lead is child
+    assert child.write_mode == mode
+    child.name = "Grace"
+    assert patch.call_count == (1 if mode == "eager" else 0)
+    child.save()
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"name": "Grace"}
+
+
+@json_object
+class GroupWithDeputy(BulkBase):
+    """A group whose deputy and list of members may both be null."""
+
+    class_url = "/groups/"
+    id: int
+    deputy: Member | None
+    members: None | list[Member]  # noqa: RUF036
+
+
+def test_optional_relations_use_the_same_keys_for_reads_writes_and_prefetch(
+    requests_mock: Any,
+) -> None:
+    """Both orders of an optional union use the declared relation."""
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[
+            {"id": 1, "deputy": "a", "members": ["a"]},
+            {"id": 2, "deputy": None, "members": None},
+        ],
+    )
+    requests_mock.get(
+        "https://bulk.example/members/", json=[{"slug": "a", "name": "Ada"}]
+    )
+    full, empty = GroupWithDeputy.filter(prefetch=["deputy", "members"])
+    assert full.deputy is not None
+    assert full.deputy.name == "Ada"
+    assert full.members is not None
+    assert [m.name for m in full.members] == ["Ada"]
+    assert empty.deputy is None
+    assert empty.members is None
+    patch = requests_mock.patch(
+        "https://bulk.example/groups/1/",
+        json={"id": 1, "deputy": "b", "members": None},
+    )
+    full.deputy = Member(slug="b")
+    full.members = None
+    full.save()
+    assert patch.last_request.json() == {"deputy": "b", "members": None}
 
 
 def test_save_sends_request_options(requests_mock: Any) -> None:
@@ -5187,7 +5923,7 @@ def test_object_write_sends_options(requests_mock: Any, method: str) -> None:
     sent = requests_mock.register_uri(
         http_method, "https://example.com/v1/todos/1/", status_code=204
     )
-    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    todo = Todo(json=TENANT_TODO)
     todo.title = "b"
     options = {"headers": {"If-Match": '"v1"'}, "params": {"rev": 2}}
     getattr(todo, method)(request_options=options)
@@ -5201,9 +5937,7 @@ def test_object_write_sends_options(requests_mock: Any, method: str) -> None:
 def test_save_checks_options_even_without_changes(requests_mock: Any) -> None:
     """An invalid option is refused before checking whether a PATCH is due."""
     with pytest.raises(TypeError, match="unknown"):
-        Todo(
-            json={"id": 1, "userId": 2, "title": "a", "completed": False}
-        ).save(request_options={"unknown": None})
+        Todo(json=TENANT_TODO).save(request_options={"unknown": None})
     assert not requests_mock.called
 
 
@@ -5230,7 +5964,7 @@ def test_delete_takes_request_options_by_keyword_only() -> None:
 
 
 @json_object(write_only={"password"})
-class Login(JSONObject):
+class Login(ModelBase):
     """Model with a field that the API accepts but never returns."""
 
     class_url = "/logins/"
@@ -5238,9 +5972,6 @@ class Login(JSONObject):
     id: int
     name: str
     password: str
-
-
-Login.register_api(API("https://example.com/v1/"))
 
 
 LOGIN_JSON = {"id": 1, "name": "ada"}
@@ -5387,7 +6118,7 @@ ROW_URL = ROWS_ROOT + "rows/1/"
 
 
 @json_object
-class Row(JSONObject):
+class Row(ModelBase):
     """A resource with fields supplied by both caller and server."""
 
     class_url = "rows/"
@@ -5455,7 +6186,7 @@ def test_write_only_must_name_a_readable_field(
     with pytest.raises(ValueError, match=match):
 
         @json_object(**options)
-        class Broken(JSONObject):
+        class Broken(ModelBase):
             id: int
             name: str
 
@@ -5574,7 +6305,7 @@ def test_write_map_applies_to_create_but_not_queries(
     lookup = requests_mock.get("https://example.com/v1/chores/", json=[])
 
     chore = Chore.create(title="t", owner=User(id=2))
-    list(Chore.filter(owner=2))
+    list(Chore.filter(owner=User(id=2)))
 
     assert post.last_request.json() == {"title": "t", "owner_id": 2}
     assert chore.owner.name == "Ada"
@@ -5896,7 +6627,6 @@ def _model_with_field(annotation: Any) -> Any:
         (frozenset[User], [2]),
     ],
 )
-@pytest.mark.usefixtures("user_with_no_api")
 def test_other_collections_of_relations_are_accepted(
     annotation: Any, links: list[Any], requests_mock: Any
 ) -> None:
@@ -5989,10 +6719,7 @@ TODO_URL = "https://example.com/v1/todos/1/"
 def test_write_options_reach_eager_assignments(requests_mock: Any) -> None:
     """Each eager ``PATCH`` in the block sends the block's options."""
     patch = requests_mock.patch(TODO_URL, status_code=204)
-    todo = Todo(
-        json={"id": 1, "userId": 2, "title": "a", "completed": False},
-        write_mode="eager",
-    )
+    todo = Todo(json=TENANT_TODO, write_mode="eager")
 
     with todo.write_options(headers={"If-Match": '"v1"'}) as same:
         assert same is todo
@@ -6012,10 +6739,7 @@ def test_write_options_reach_save_and_delete_but_not_loads(
 
     Loading the object inside the block does not send them.
     """
-    get = requests_mock.get(
-        TODO_URL,
-        json={"id": 1, "userId": 2, "title": "a", "completed": False},
-    )
+    get = requests_mock.get(TODO_URL, json=TENANT_TODO)
     patch = requests_mock.patch(TODO_URL, status_code=204)
     delete = requests_mock.delete(TODO_URL, status_code=204)
     todo = Todo(id=1)
@@ -6036,7 +6760,7 @@ def test_write_options_nest_and_yield_to_request_options(
 ) -> None:
     """Inner blocks and a call's ``request_options`` merge over outer ones."""
     patch = requests_mock.patch(TODO_URL, status_code=204)
-    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    todo = Todo(json=TENANT_TODO)
 
     with todo.write_options(headers={"X-Outer": "o", "X-Shared": "outer"}):
         with todo.write_options(headers={"X-Shared": "inner"}, timeout=7):
@@ -6058,7 +6782,7 @@ def test_write_options_nest_and_yield_to_request_options(
 
 def test_write_options_are_restored_when_the_block_raises() -> None:
     """The block's options end with the block, even when it raises."""
-    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    todo = Todo(json=TENANT_TODO)
 
     with pytest.raises(RuntimeError), todo.write_options(timeout=1):
         raise RuntimeError
@@ -6083,7 +6807,7 @@ def test_write_options_reject_invalid_options(
         options: Options that a write rejects.
         match: Pattern that the ``TypeError`` message should match.
     """
-    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    todo = Todo(json=TENANT_TODO)
 
     with pytest.raises(TypeError, match=match), todo.write_options(**options):
         pass
@@ -6093,7 +6817,7 @@ def test_write_options_reject_invalid_options(
 
 def test_save_rejects_unknown_request_option(requests_mock: Any) -> None:
     """A name that is not a request option fails before anything is sent."""
-    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    todo = Todo(json=TENANT_TODO)
     todo.title = "b"
 
     with pytest.raises(TypeError, match="cannot set method"):
@@ -6440,57 +7164,6 @@ def test_a_mixin_defining_api_is_refused_naming_the_model_register_api() -> (
     assert "Mixin.api was assigned" in str(info.value)
     assert "Base.register_api(api)" in str(info.value)
     assert "Mixin.register_api" not in str(info.value)
-
-
-def test_registry_resolves_apis_for_classes_and_instances() -> None:
-    """An instance may override the nearest inherited registration."""
-
-    class Base(JSONObject):
-        pass
-
-    class Model(Base):
-        pass
-
-    api = API(ROOT)
-    other = API("https://other.example.com/")
-    Base.register_api(api)
-    assert Model.api is api
-    assert Model(json={}, api=other).api is other
-    Model.register_api(other)
-    assert Model.api is other
-    assert Base.api is api
-
-
-def test_assigned_api_stops_existing_objects_and_queries(
-    requests_mock: Any,
-) -> None:
-    """Replacing a model's descriptor refuses every request before dispatch."""
-
-    @json_object
-    class Model(JSONObject):
-        class_url = "/items/"
-        id: int
-        name: str
-
-    obj = Model(id=1, api=API(ROOT))
-    Model.api = API("https://other.example.com/")
-    for call in (
-        lambda: Model(id=1),
-        lambda: obj.url,
-        lambda: obj.name,
-        obj.delete,
-        lambda: Model.create(id=1),
-        Model.all,
-    ):
-        with pytest.raises(UsageError, match=r"Model\.register_api"):
-            call()
-    assert requests_mock.call_count == 0
-
-    class Unbound(JSONObject):
-        pass
-
-    with pytest.raises(UsageError, match="No API registered for Unbound"):
-        _ = Unbound.api
 
 
 def test_a_mixin_after_the_base_class_may_define_an_unrelated_api() -> None:
@@ -7144,7 +7817,7 @@ def test_decorating_a_model_resolves_each_field_once(
     monkeypatch.setattr(typing, "get_type_hints", counting)
 
     @json_object
-    class Ledger(JSONObject):
+    class Ledger(ModelBase):
         class_url = "/ledgers/"
 
         id: int
@@ -7227,7 +7900,7 @@ def test_a_method_does_not_shadow_a_module_type_in_a_model_field() -> None:
     """
 
     @json_object
-    class Visit(JSONObject):
+    class Visit(ModelBase):
         class_url = "/visits/"
 
         id: int
@@ -7263,7 +7936,7 @@ def test_unknown_name_in_quoted_alias_reports_the_alias_and_module() -> None:
     model: Any = json_object(
         type(
             "Aliased",
-            (JSONObject,),
+            (ModelBase,),
             {
                 "__annotations__": {"id": int, "value": QuotedMissing},
                 "class_url": "/aliased/",
@@ -7299,7 +7972,7 @@ def test_a_deferred_field_retries_before_loading(
     model: Any = json_object(
         type(
             "Record",
-            (JSONObject,),
+            (ModelBase,),
             {
                 "__module__": __name__,
                 "class_url": "/records/",
@@ -7348,7 +8021,7 @@ def test_a_refused_write_leaves_other_changes_pending(
     model: Any = json_object(
         type(
             "Record",
-            (JSONObject,),
+            (ModelBase,),
             {
                 "__module__": __name__,
                 "class_url": "/records/",

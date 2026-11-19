@@ -1012,6 +1012,27 @@ def test_an_entry_converts_a_class_that_eazyrest_would_refuse() -> None:
     assert item.json["owned"] == 8
 
 
+def test_class_entries_give_schemas_queries_and_encode_json() -> None:
+    """``json_schema()``, query values, and ``encode_json()`` use the entry."""
+    schema = Item.json_schema()["properties"]
+
+    assert schema["price"] == {
+        "type": "string",
+        "pattern": "^[0-9]+ [A-Z]{3}$",
+    }
+    assert schema["point"] == {}
+    assert schema["long_pair"]["type"] == "object"
+    assert encode_json(Money(1, "USD"), Money, model=Item) == "1 USD"
+    assert encode_json(Money(1, "USD"), Money) == {
+        "amount": 1,
+        "currency": "USD",
+    }
+    with requests_mock.Mocker() as mock:
+        mock.get("https://classes.example.com/items/", json=[])
+        assert list(Item.filter(price=Money(2, "USD"))) == []
+        assert mock.last_request.qs == {"price": ["2 usd"]}
+
+
 def test_writes_that_are_not_json_raise_when_assigned() -> None:
     """A value that is not JSON raises, naming the field, and is not kept.
 
@@ -1229,6 +1250,23 @@ def test_an_equal_set_is_not_a_change() -> None:
     assert patch.call_count == 1
 
 
+def test_set_query_parameters_are_sent_in_order() -> None:
+    """A set passed as a query parameter sends its items in order."""
+
+    @json_object
+    class Tagged(TableBase):
+        class_url = "/tagged/"
+
+        id: int
+        tags: set[str]
+
+    with requests_mock.Mocker() as mock:
+        mock.get("https://table.example.com/tagged/", json=[])
+        list(Tagged.filter(tags={"c", "a", "b"}))
+
+        assert mock.last_request.query == "tags=a&tags=b&tags=c"
+
+
 Ends = NewType("Ends", tuple)  # type: ignore[type-arg]
 Ids = NewType("Ids", list[int])
 
@@ -1338,7 +1376,10 @@ def test_a_new_type_may_hold_strings_that_name_nothing() -> None:
 def test_a_new_type_of_a_collection_without_an_entry_is_its_supertype() -> (
     None
 ):
-    """Without an entry, a ``NewType`` of a list converts as the list."""
+    """Without an entry, a ``NewType`` of a list converts and queries as one.
+
+    A single query value is one item of the list, as for a list field.
+    """
     segment = Segment(json={"id": 1, "ends": "1,2", "more": [], "ids": [5]})
 
     assert segment.ids == [5]
@@ -1346,6 +1387,12 @@ def test_a_new_type_of_a_collection_without_an_entry_is_its_supertype() -> (
         "type": "array",
         "items": {"type": "integer"},
     }
+    with requests_mock.Mocker() as mock:
+        mock.get("https://ends.example.com/segments/", json=[])
+        list(Segment.filter(ids=5))
+        assert mock.last_request.qs == {"ids": ["5"]}
+        list(Segment.filter(ids=Ids([5, 6])))
+        assert mock.last_request.qs == {"ids": ["5", "6"]}
 
 
 class _Count(TypedDict):

@@ -21,6 +21,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any, NewType, Optional
+from urllib.parse import unquote, urlsplit
 
 import pytest
 import requests_mock
@@ -107,6 +108,7 @@ class Member(Base):
 class Level(int, enum.Enum):
     """An enum that mixes in a plain type."""
 
+    LOW = 1
     HIGH = 3
 
 
@@ -128,6 +130,8 @@ class Entry(Base):
 
 @json_object
 class Labeled(Base):
+    """Sequences of plain values, a fixed-length tuple, and a set."""
+
     class_url = "/labeled/"
     id: int
     labels: list[str]
@@ -135,6 +139,7 @@ class Labeled(Base):
     queue: deque[str]
     pair: tuple[int, int]
     grid: list[list[str]]
+    labelset: set[str]
 
 
 LABELED: dict[str, Any] = {
@@ -153,24 +158,24 @@ def labeled(**over: Any) -> Labeled:
     return Labeled(json={**LABELED, **over})
 
 
+BODY: dict[str, Any] = {
+    "postId": 1,
+    "title": "t",
+    "owner": 7,
+    "tags": ["a"],
+    "tagt": ["a"],
+    "readers": [7],
+    "tagq": ["a"],
+    "tagset": ["b", "a"],
+    "tagfs": ["b", "a"],
+    "watchers": [7],
+    "point": [1, 2],
+}
+
+
 def post(**over: Any) -> Post:
-    """Return a post with the given field values."""
-    return Post(
-        json={
-            "postId": 1,
-            "title": "t",
-            "owner": 7,
-            "tag": "old",
-            "tags": ["a"],
-            "tagt": ["a"],
-            "tagq": ["a"],
-            "tagset": ["b", "a"],
-            "tagfs": ["b", "a"],
-            "readers": [7],
-            "watchers": [7],
-            **over,
-        }
-    )
+    """Return a post read from ``BODY`` with the given keys replaced."""
+    return Post(json={**BODY, **over})
 
 
 class World:
@@ -178,6 +183,7 @@ class World:
 
     def __init__(self, mocker: Any) -> None:
         self.mocker = mocker
+        mocker.get(requests_mock.ANY, json=[{"postId": 1, "id": 1}])
         mocker.post(requests_mock.ANY, json={"postId": 9, "id": 9})
         mocker.patch(requests_mock.ANY, json={})
         mocker.put(requests_mock.ANY, json={})
@@ -190,6 +196,15 @@ class World:
     def count(self) -> int:
         return int(self.mocker.call_count)
 
+    def query(self, call: Callable[[], Any]) -> str:
+        """Run a call that sends one GET and return its decoded query."""
+        before = self.count
+        call()
+        assert self.count == before + 1, "the call sent no single request"
+        request = self.requests[-1]
+        assert request.method == "GET"
+        return unquote(urlsplit(request.url).query)
+
     def body(self, call: Callable[[], Any], method: str) -> Any:
         """Run a call that sends one write and return its JSON body."""
         before = self.count
@@ -197,6 +212,15 @@ class World:
         sent = self.requests[before:]
         assert [r.method for r in sent] == [method], [r.method for r in sent]
         return json.loads(sent[0].text) if sent[0].text else None
+
+    def bodies(self, call: Callable[[], Any]) -> list[tuple[str, Any]]:
+        """Run a call and return every write that it sent."""
+        before = self.count
+        call()
+        return [
+            (r.method, json.loads(r.text) if r.text else None)
+            for r in self.requests[before:]
+        ]
 
 
 def names(message: str, *named: str) -> None:
@@ -276,6 +300,68 @@ def refuses_assignment(
     obj.save()
     assert world.count == sent, "a refused assignment left a pending write"
     return error
+
+
+def queries(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that only look an object up: filter and get."""
+    return [
+        lambda: list(model.filter(**kw)),
+        lambda: model.get(**kw),
+        lambda: list(model.filter(params=kw)),
+        lambda: model.get(params=kw),
+    ]
+
+
+def creations(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that look an object up and may create it."""
+    return [
+        lambda: model.get_or_create(**kw),
+        lambda: model.get_or_create(params=kw),
+    ]
+
+
+def lookups(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that take one lookup: filter, get, and the others."""
+    return [*queries(model, **kw), *creations(model, **kw)]
+
+
+def sends_query(
+    world: World, model: type[JSONObject], expected: str, **kw: Any
+) -> None:
+    """Assert that every form of a lookup sends exactly one query string."""
+    for call in lookups(model, **kw):
+        assert world.query(call) == expected
+
+
+def sends_query_but_refuses_creation(
+    world: World,
+    model: type[JSONObject],
+    expected: str,
+    exc: type[Exception],
+    *named: str,
+    **kw: Any,
+) -> None:
+    """Assert that a lookup is sent, unless get_or_create() takes it.
+
+    A lookup sends a value that the creation could not send, so
+    ``get_or_create()`` raises ``exc`` before any request.
+    """
+    for call in queries(model, **kw):
+        assert world.query(call) == expected
+    for call in creations(model, **kw):
+        raises(world, exc, call, *named)
+
+
+def refuses_query(
+    world: World,
+    model: type[JSONObject],
+    exc: type[Exception],
+    *named: str,
+    **kw: Any,
+) -> None:
+    """Assert that every form of a lookup raises ``exc`` before a request."""
+    for call in lookups(model, **kw):
+        raises(world, exc, call, *named)
 
 
 def declare(namespace_annotations: dict[str, Any], **extra: Any) -> Any:
@@ -550,7 +636,7 @@ def an_object_rebuilt_from_the_json_keeps_the_api_given(
     world: World,
 ) -> None:
     api = API("https://given.example/")
-    original = Post(json=post().json, api=api)
+    original = Post(json=BODY, api=api)
     rebuilt = Post(json=original.json, api=api)
     assert rebuilt.api is api
     assert rebuilt.owner is not None
@@ -631,6 +717,15 @@ def a_set_given_to_a_fixed_length_tuple_is_refused(world: World) -> None:
     refuses_assignment(
         world, labeled(), "pair", {1, 2}, "Labeled.pair", "Fixed-length"
     )
+
+
+@row(SETSEQ)
+def a_set_field_and_a_query_send_sets_sorted(world: World) -> None:
+    obj = labeled()
+    obj.labelset = {"b", "a"}
+    assert world.body(obj.save, "PATCH") == {"labelset": ["a", "b"]}
+    query = world.query(lambda: list(Labeled.filter(labels={"b", "a"})))
+    assert query == "labels=a&labels=b"
 
 
 @row(OWNER)
@@ -1213,6 +1308,164 @@ def a_full_save_sends_sets_sorted(world: World) -> None:
     assert body["tagfs"] == ["a", "b"]
 
 
+OWN = "queries-on-the-models-own-key"
+
+
+@row(OWN)
+def a_model_is_refused_by_a_lookup_of_several_values(world: World) -> None:
+    refuses_query(world, Tag, ValueError, "pk__in", pk__in=Crew(slug="a"))
+    refuses_query(world, Post, ValueError, "id__range", id__range=Crowd(id=5))
+    refuses_query(world, Post, ValueError, "title__in", title__in=Crowd(id=5))
+
+
+REL = "queries-on-a-relation"
+
+
+@row(REL)
+def a_key_or_object_is_sent_as_the_key(world: World) -> None:
+    for value in (7, User(id=7), Admin(id=7)):
+        sends_query(world, Post, "owner=7", owner=value)
+
+
+@row(REL)
+def an_object_of_another_model_is_refused_for_the_relation(
+    world: World,
+) -> None:
+    refuses_query(
+        world, Post, FieldConversionError, "Post.owner", owner=Other(id=7)
+    )
+
+
+@row(REL)
+def a_collection_for_a_single_relation_is_refused(world: World) -> None:
+    for name in ("owner", "owner__exact", "owner__gt"):
+        refuses_query(world, Post, ValueError, name, **{name: [7, 8]})
+
+
+@row(REL)
+def several_keys_are_joined(world: World) -> None:
+    sends_query(world, Post, "owner__in=7,8", owner__in=[7, User(id=8)])
+
+
+@row(REL)
+def a_set_field_is_queried_by_its_distinct_keys_sorted(world: World) -> None:
+    sends_query(
+        world,
+        Post,
+        "watchers=7",
+        watchers={User(id=7), Admin(id=7)},
+    )
+    sends_query(
+        world,
+        Post,
+        "tagset=a&tagset=b",
+        tagset=[Tag(slug="b"), Tag(slug="a"), Tag(slug="b")],
+    )
+
+
+@row(REL)
+def any_set_is_sent_sorted(world: World) -> None:
+    keys = {"b": 1, "a": 2}.keys()
+    assert world.query(lambda: list(Post.filter(tags=keys))) == (
+        "tags=a&tags=b"
+    )
+    assert world.query(lambda: list(Post.filter(tags__in=keys))) == (
+        "tags__in=a,b"
+    )
+    assert world.query(lambda: list(Post.filter(x=keys))) == "x=a&x=b"
+
+
+THROUGH = "queries-through-a-relation"
+
+
+@row(THROUGH)
+def several_values_through_a_relation_are_sent_as_given(
+    world: World,
+) -> None:
+    sends_query(world, Post, "owner__id__in=7,8", owner__id__in=["7", 8])
+
+
+@row(THROUGH)
+def an_object_through_a_relation_is_sent_as_its_key(world: World) -> None:
+    sends_query(world, Post, "owner__pk=8", owner__pk=User(id=8))
+
+
+@row(THROUGH)
+def an_object_of_another_model_through_a_relation_is_sent(
+    world: World,
+) -> None:
+    sends_query(world, Post, "owner__id=8", owner__id=Other(id=8))
+
+
+@row(THROUGH)
+def an_empty_or_null_collection_through_a_relation_is_refused(
+    world: World,
+) -> None:
+    for value in ([], "7,8", [None]):
+        refuses_query(
+            world, Post, ValueError, "owner__id__in", owner__id__in=value
+        )
+
+
+@row(THROUGH)
+def a_collection_for_a_lookup_of_one_value_through_a_relation_is_refused(
+    world: World,
+) -> None:
+    for name in ("owner__id", "owner__id__gt", "owner__id__exact"):
+        for value in ([7, 8], (7, 8), {7, 8}):
+            refuses_query(world, Post, ValueError, name, **{name: value})
+
+
+STRUCT = "value-suffix-lookups-on-a-structured-field"
+
+
+@row(STRUCT)
+def a_structured_value_is_refused_as_the_fields_own_parameter(
+    world: World,
+) -> None:
+    refuses_query(world, Post, ValueError, "point", point=(1, 2))
+
+
+@row(STRUCT)
+def a_structured_value_is_refused_by_a_comparing_suffix(
+    world: World,
+) -> None:
+    for name in ("point__exact", "point__gt"):
+        refuses_query(world, Post, ValueError, name, **{name: (1, 2)})
+
+
+@row(STRUCT)
+def a_collection_of_structured_values_is_refused(world: World) -> None:
+    refuses_query(
+        world,
+        Post,
+        ValueError,
+        "point__gt",
+        point__gt=[(1, 2), (3, 4)],
+    )
+
+
+@row(STRUCT)
+def a_string_operand_is_refused_as_the_field_encodes_it(
+    world: World,
+) -> None:
+    refuses_query(
+        world, Post, FieldConversionError, "Post.point", point__exact="1,2"
+    )
+
+
+@json_object
+class Crowd(Base):
+    """A model that can be iterated."""
+
+    class_url = "/crowds/"
+    id: int
+
+    def __iter__(self) -> Iterator[int]:
+        """Return members that are not the model's key."""
+        return iter([1, 2, 3])
+
+
 CREATE = "creating"
 
 
@@ -1599,6 +1852,23 @@ def the_write_schema_requires_nothing(world: World) -> None:
 
 
 SUBCLASS = "a-plain-field-given-a-subclasss-value"
+
+
+@row(SUBCLASS)
+def a_subclass_is_sent_as_its_plain_value_in_a_query(world: World) -> None:
+    for call in queries(Colored, level=Level.HIGH):
+        assert world.query(call) == "Level=3"
+    for call in queries(Colored, level__in=[Level.HIGH, Level.LOW]):
+        assert world.query(call) == "Level__in=3,1"
+
+
+@row(SUBCLASS)
+def a_lookup_and_a_creation_send_the_plain_value(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"id": 9, "Level": 3})
+    sent = world.bodies(lambda: Colored.get_or_create(level=Level.HIGH))
+    assert sent == [("GET", None), ("POST", {"Level": 3})]
+    assert unquote(urlsplit(world.requests[-2].url).query) == "Level=3"
 
 
 @row(SUBCLASS)

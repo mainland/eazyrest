@@ -1,6 +1,10 @@
 """A set is refused wherever it would be written as a sequence of any items.
 
-An assignment in either write mode preserves sequence order.
+A set has no order. The order in which it iterates strings depends on the
+process and on how the set was built, so a sequence written from a set would
+differ from one run to the next, and a save could send a change for an equal
+set. A set field writes its items sorted, a query sends a set sorted, and a
+list or a tuple keeps its order.
 """
 
 from __future__ import annotations
@@ -184,6 +188,26 @@ def test_a_set_field_writes_its_items_sorted() -> None:
     obj = loaded()
     obj.labelset = {"b", "d", "a", "c"}
     assert obj.json["labelset"] == ["a", "b", "c", "d"]
+
+
+def test_a_query_sends_a_set_for_a_sequence_field_sorted() -> None:
+    """The refusal is for a write. A lookup compares sets by their items."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(requests_mock.ANY, json=[])
+        list(Labeled.filter(labels={"b", "a", "c"}))
+        list(Labeled.filter(labels__in={"b", "a", "c"}))
+    queries = [r.url.partition("?")[2] for r in mocker.request_history]
+    assert queries == ["labels=a&labels=b&labels=c", "labels__in=a%2Cb%2Cc"]
+
+
+def test_a_query_of_a_set_in_a_nested_sequence_keeps_its_own_error() -> None:
+    """A query is no write, so it refuses the nested collection as before."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(requests_mock.ANY, json=[])
+        with pytest.raises(ValueError, match="contains a collection") as info:
+            list(Labeled.filter(grid=[{"b", "a"}]))
+        assert type(info.value) is ValueError
+        assert mocker.call_count == 0
 
 
 @pytest.mark.parametrize("make", SETS.values(), ids=SETS)
