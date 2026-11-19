@@ -637,7 +637,10 @@ class _Parameter:
     collection: CollectionType | None
     """A collection field's own type, for its own parameter."""
 
-    several: bool = False
+    structured: bool
+    """Whether the field writes every value as a list or an object."""
+
+    several: bool
     """Whether it is a lookup that takes several values."""
 
     ranged: bool = False
@@ -7964,6 +7967,145 @@ class JSONObject:
         return analyzed if isinstance(analyzed, CollectionType) else None
 
     @classmethod
+    def _structure_of(cls, name: str) -> AnalyzedType | None:
+        """Return the structure that a field writes every value as.
+
+        Such a field's own parameter takes no value, since requests would send
+        the list as separate values and an object as its keys. The caller must
+        encode the value as the API expects.
+
+        Args:
+            name: Name of a JSON-backed field.
+
+        Returns:
+            The field's analyzed type, inside any optional or ``NewType``, if
+            it is a fixed-length tuple, a named tuple, a dataclass, a
+            ``TypedDict``, or a mapping, and not a collection of items, and no
+            conversion of the model converts it instead. ``None`` for any other
+            field.
+        """
+        descriptor = getattr(cls, name)
+        if cls._query_collection(descriptor) is not None:
+            return None
+        table = _table_of(cls)
+        analyzed = descriptor.analyzed_type
+        while True:
+            analyzed = _unwrap_optional_type(analyzed)
+            if _class_entry(analyzed, table) is not None:
+                # The conversion decides what the field writes.
+                return None
+            if not isinstance(analyzed, NewTypeType):
+                break
+            analyzed = analyzed.inner
+        if isinstance(
+            analyzed,
+            (
+                FixedTupleType,
+                NamedTupleType,
+                DataclassType,
+                TypedDictType,
+                MappingType,
+            ),
+        ):
+            return analyzed
+        return None
+
+    @classmethod
+    def _writes_structure(cls, name: str) -> bool:
+        """Return whether a field writes every value as a list or an object.
+
+        Args:
+            name: Name of a JSON-backed field.
+
+        Returns:
+            Whether ``_structure_of()`` finds a structure for the field.
+        """
+        return cls._structure_of(name) is not None
+
+    @classmethod
+    def _takes_whole(
+        cls, conversion: AnalyzedType, value: Any, *, structured: bool
+    ) -> bool:
+        """Return whether a conversion takes a value as one operand.
+
+        Args:
+            conversion: The conversion of each operand.
+            value: Query value.
+            structured: Whether the field writes every value as a list or an
+                object, so that any value is one.
+
+        Returns:
+            Whether ``value`` is one operand even if it is iterable: a model
+            object, or a value that a registered conversion encodes.
+        """
+        if isinstance(value, JSONObject):
+            # A model object is one value for any parameter, and never its
+            # members, whatever it iterates as.
+            return True
+        relation = _relation_of(conversion)
+        if relation is not None and relation.collection is None:
+            return False
+        conversion = _unwrap_optional_type(conversion)
+        if structured:
+            return True
+        found = _class_entry(conversion, _table_of(cls))
+        if found is None and isinstance(conversion, BaseType):
+            found = _conversion_of(conversion.base_type, _table_of(cls))
+        return found is not None and _encodes(value, found)
+
+    @classmethod
+    def _converts_whole(
+        cls,
+        conversion: AnalyzedType | None,
+        value: Any,
+        structured: bool,
+    ) -> bool:
+        """Return whether a conversion that takes a value whole converts it.
+
+        A field that writes every value as a list or an object takes any value
+        whole, but only a value that it can encode is one operand of it.
+
+        Args:
+            conversion: The conversion of each operand.
+            value: Query value that the conversion takes whole.
+            structured: Whether the field writes every value as a list or an
+                object.
+
+        Returns:
+            Whether the conversion encodes ``value``.
+        """
+        if not structured or conversion is None:
+            return True
+        try:
+            cls._to_json(value, conversion)
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    @classmethod
+    def _takes_whole_value(cls, name: str, value: Any) -> bool:
+        """Return whether a parameter's conversion takes a value whole.
+
+        Args:
+            name: Name of the parameter.
+            value: Query value.
+
+        Returns:
+            Whether the query would send ``value`` as one operand, or refuse it
+            for a lookup of several values, rather than read its items.
+        """
+        parameter = cls._parameter(name)
+        if parameter.conversion is None:
+            # A name that is no field sends a model as its key, so a model that
+            # can be iterated is still one operand.
+            return isinstance(value, JSONObject)
+        return cls._takes_whole(
+            parameter.conversion,
+            value,
+            structured=parameter.structured and not parameter.several,
+        )
+
+    @classmethod
     def _field_parameter(
         cls,
         field: str,
@@ -7994,7 +8136,10 @@ class JSONObject:
                 else collection.item_type
             )
             descriptor._admit(cls)
-        return _Parameter(wire, field, analyzed, collection, several, ranged)
+            structured = cls._writes_structure(field)
+        return _Parameter(
+            wire, field, analyzed, collection, structured, several, ranged
+        )
 
     @classmethod
     def _parameter(cls, name: str) -> _Parameter:
@@ -8038,6 +8183,7 @@ class JSONObject:
                 None,
                 None,
                 None,
+                False,
                 name.endswith(("__in", "__range")),
                 name.endswith("__range"),
             )
@@ -8054,7 +8200,13 @@ class JSONObject:
         # ``owner__id__in``.
         last = suffix.rpartition("__")[2]
         return _Parameter(
-            wire, None, None, None, last in ("in", "range"), last == "range"
+            wire,
+            None,
+            None,
+            None,
+            False,
+            last in ("in", "range"),
+            last == "range",
         )
 
     @classmethod
@@ -8080,14 +8232,17 @@ class JSONObject:
         Raises:
             ValueError: If the value is a collection and the parameter compares
                 one value of a field, as the bare name, ``exact``, ``gt``,
-                ``gte``, ``lt``, and ``lte`` do, unless it is a collection
-                field's own parameter. Also if the value is a mapping or
-                ``None``, an empty collection, or holds ``None`` or another
-                collection, which requests would omit, flatten, or send as its
-                keys, so the query would ignore or change its constraint. Also
-                if a lookup that takes several values is given anything but a
-                collection, a ``__range`` is given other than two operands, or
-                an operand's text is empty, or holds a comma under ``"comma"``.
+                ``gte``, ``lt``, and ``lte`` do, unless the field's conversion
+                takes it whole or it is a collection field's own parameter.
+                Also if the value is a mapping or ``None``, an empty
+                collection, or holds ``None`` or another collection, which
+                requests would omit, flatten, or send as its keys, or is one
+                value that its field's conversion writes as a list, which
+                requests would send as separate values, so the query would
+                ignore or change its constraint. Also if a lookup that takes
+                several values is given anything but a collection, a
+                ``__range`` is given other than two operands, or an operand's
+                text is empty, or holds a comma under ``"comma"``.
             FieldConversionError: If the parameter's conversion refuses an
                 operand.
         """
@@ -8106,18 +8261,27 @@ class JSONObject:
                 return item
             return cls._to_json(item, RelatedType(type(item)))
 
+        whole = cls._takes_whole_value(name, value)
         if (
             not parameter.several
             and parameter.field is not None
             and parameter.collection is None
             and _is_collection_value(value)
+            and not (
+                whole
+                and cls._converts_whole(
+                    parameter.conversion, value, parameter.structured
+                )
+            )
         ):
             # A server applies one value of a repeated parameter and ignores
             # the others, so a query for several would change its meaning.
             raise _one_value_refusal(cls, name, parameter.field)
         several = parameter.several
         if several and (
-            isinstance(value, JSONObject) or not _is_collection_value(value)
+            isinstance(value, JSONObject)
+            or not _is_collection_value(value)
+            or whole
         ):
             raise _unsendable_parameter(
                 cls,
@@ -8126,7 +8290,7 @@ class JSONObject:
                 "of them. Pass a list",
             )
         with guard:
-            if value is None or not _is_collection_value(value):
+            if whole or value is None or not _is_collection_value(value):
                 operands, repeated = [convert(value)], False
             else:
                 operands, repeated = _ordered_items(value, convert), True
@@ -8145,6 +8309,12 @@ class JSONObject:
             problem = "is None, and requests omits it"
         elif not repeated and isinstance(operands[0], Mapping):
             problem = "is a mapping, and requests sends only its keys"
+        elif not repeated and isinstance(operands[0], list):
+            problem = (
+                "is one value that the field's conversion writes as a list, "
+                "which requests would send as separate values, and a server "
+                "cannot tell those from a filter on several values"
+            )
         elif not operands:
             problem = "is an empty collection, and requests omits it"
         elif any(operand is None for operand in operands):

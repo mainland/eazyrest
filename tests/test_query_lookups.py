@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import enum
-from typing import Any
+from collections.abc import Iterator, Mapping
+from typing import (
+    Any,
+    ClassVar,
+    NamedTuple,
+    NewType,
+    Optional,
+    TypedDict,
+)
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
-from eazyrest import API, FieldConversionError, JSONObject, json_object
+from eazyrest import (
+    API,
+    Conversion,
+    FieldConversionError,
+    JSONObject,
+    json_object,
+)
 
 _API = API("https://lookups.example/")
 
@@ -393,3 +408,347 @@ def test_get_sends_a_lookup_of_several_values_joined(
 
     query = urlparse(requests_mock.last_request.url).query
     assert parse_qs(query) == {"id__in": ["1,2"]}
+
+
+class Point(NamedTuple):
+    """A named tuple, which a field writes as a list."""
+
+    x: int
+    y: int
+
+
+class Corner(TypedDict):
+    """A typed dictionary, which a field writes as an object."""
+
+    x: int
+
+
+@dataclasses.dataclass
+class Size:
+    """A dataclass, which a field writes as an object."""
+
+    width: int
+
+
+@json_object
+class Placed(LookupBase):
+    """Model whose fields write every value as a list or an object."""
+
+    class_url = "/placed/"
+
+    id: int
+    point: Point
+    maybe: Optional[Point]  # noqa: UP045
+    fixed: tuple[int, int]
+    corner: Corner
+    size: Size
+    extra: dict[str, int]
+    name: str
+
+
+@pytest.mark.parametrize(
+    "field", ["point", "maybe", "fixed", "corner", "size", "extra"]
+)
+@pytest.mark.parametrize("suffix", ["exact", "gt", "lte"])
+def test_a_value_lookup_on_a_structured_field_refuses_text(
+    field: str, suffix: str, requests_mock: Any
+) -> None:
+    """The field encodes the value, so text that it cannot read is refused."""
+    requests_mock.get("https://lookups.example/placed/", json=[])
+
+    with pytest.raises(FieldConversionError, match=rf"Placed\.{field}"):
+        list(Placed.filter(params={f"{field}__{suffix}": "1,2"}))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("name", ["point__in", "point__range"])
+def test_a_lookup_of_several_values_on_a_structured_field_refuses_text(
+    name: str, requests_mock: Any
+) -> None:
+    """Each item is encoded by the field, as the field's own value is."""
+    requests_mock.get("https://lookups.example/placed/", json=[])
+
+    with pytest.raises(FieldConversionError, match=r"Placed\.point"):
+        list(Placed.filter(params={name: ["1-2", "3-4"]}))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("point__exact", Point(1, 2)),
+        ("maybe__exact", Point(1, 2)),
+        ("size__exact", Size(3)),
+        ("size__in", Size(3)),
+        ("point__in", [Point(1, 2), Point(3, 4)]),
+        ("size__in", [Size(3), Size(4)]),
+        ("point__exact", [1, 2]),
+        ("fixed__exact", (1, 2)),
+        ("point", Point(1, 2)),
+        ("fixed__gt", [(1, 2), (3, 4)]),
+        ("point__gte", [Point(1, 2), Point(3, 4)]),
+    ],
+)
+def test_a_lookup_refuses_a_value_that_the_field_does_not_write_as_a_scalar(
+    name: str, value: Any, requests_mock: Any
+) -> None:
+    """An operand that is not a JSON scalar when encoded raises ``ValueError``.
+
+    The query string could not hold it, so the error names the parameter.
+    """
+    requests_mock.get("https://lookups.example/placed/", json=[])
+
+    with pytest.raises(ValueError, match=rf"{name}"):
+        list(Placed.filter(params={name: value}))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("name", ["point__in", "point__range"])
+def test_a_lookup_of_several_values_refuses_one_value_of_a_structured_field(
+    name: str, requests_mock: Any
+) -> None:
+    """A single value of a structured field is no collection of operands."""
+    requests_mock.get("https://lookups.example/placed/", json=[])
+
+    with pytest.raises(FieldConversionError, match=r"Placed\.point"):
+        list(Placed.filter(params={name: Point(1, 2)}))
+
+    assert requests_mock.call_count == 0
+
+
+def test_a_value_lookup_on_a_scalar_field_still_refuses_what_it_refuses(
+    requests_mock: Any,
+) -> None:
+    """A scalar field refuses an operand that it cannot encode."""
+    requests_mock.get("https://lookups.example/placed/", json=[])
+
+    with pytest.raises(FieldConversionError, match=r"Placed\.name"):
+        list(Placed.filter(name__exact=object()))
+
+    assert requests_mock.call_count == 0
+
+
+Pair = NewType("Pair", tuple[int, int])
+
+
+@json_object
+class Paired(LookupBase):
+    """Model with a field that is a ``NewType`` of a structure."""
+
+    class_url = "/paired/"
+
+    id: int
+    pair: Pair
+    maybe: Optional[Pair]  # noqa: UP045
+
+
+@pytest.mark.parametrize("field", ["pair", "maybe"])
+def test_a_value_lookup_on_a_new_type_of_a_structure_refuses_text(
+    field: str, requests_mock: Any
+) -> None:
+    """A ``NewType`` encodes as the structure that it names."""
+    requests_mock.get("https://lookups.example/paired/", json=[])
+
+    with pytest.raises(FieldConversionError, match=rf"Paired\.{field}"):
+        list(Paired.filter(params={f"{field}__exact": "1,2"}))
+
+    assert requests_mock.call_count == 0
+
+
+@json_object
+class Boxed(LookupBase):
+    """Model whose conversions write a dataclass and a named tuple as text."""
+
+    class_url = "/boxed/"
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Size: Conversion(
+            decode=lambda value, _: Size(int(value)),
+            encode=lambda value, _: str(value.width),
+        ),
+        Point: Conversion(
+            decode=lambda value, _: Point(*map(int, value.split("-"))),
+            encode=lambda value, _: f"{value.x}-{value.y}",
+        ),
+    }
+
+    id: int
+    size: Size
+    point: Point
+
+
+@pytest.mark.parametrize("suffix", ["exact", "gte"])
+def test_a_value_lookup_on_a_converted_dataclass_is_encoded_by_it(
+    suffix: str, requests_mock: Any
+) -> None:
+    """A conversion decides what the field writes, as for its own parameter."""
+    requests_mock.get("https://lookups.example/boxed/", json=[])
+
+    list(Boxed.filter(params={f"size__{suffix}": Size(3)}))
+
+    assert parse_qs(urlparse(requests_mock.last_request.url).query) == {
+        f"size__{suffix}": ["3"]
+    }
+
+
+def test_a_value_lookup_on_a_converted_named_tuple_is_encoded_by_it(
+    requests_mock: Any,
+) -> None:
+    """The named tuple is one value, not the parameter repeated."""
+    requests_mock.get("https://lookups.example/boxed/", json=[])
+
+    list(Boxed.filter(params={"point__exact": Point(1, 2)}))
+
+    assert parse_qs(urlparse(requests_mock.last_request.url).query) == {
+        "point__exact": ["1-2"]
+    }
+
+
+def test_an_in_lookup_on_a_converted_named_tuple_encodes_each_item(
+    requests_mock: Any,
+) -> None:
+    """Each item is one value of the field."""
+    requests_mock.get("https://lookups.example/boxed/", json=[])
+
+    list(Boxed.filter(params={"point__in": [Point(1, 2), Point(3, 4)]}))
+
+    assert parse_qs(urlparse(requests_mock.last_request.url).query) == {
+        "point__in": ["1-2,3-4"]
+    }
+
+
+def test_a_value_lookup_on_a_converted_field_refuses_another_class(
+    requests_mock: Any,
+) -> None:
+    """The field's conversion refuses a value that it does not encode."""
+    requests_mock.get("https://lookups.example/boxed/", json=[])
+
+    with pytest.raises(FieldConversionError, match=r"Boxed\.size"):
+        list(Boxed.filter(params={"size__exact": object()}))
+
+    assert requests_mock.call_count == 0
+
+
+class Span:
+    """An iterable value that a conversion takes whole."""
+
+    def __init__(self, start: int, end: int) -> None:
+        """Hold the bounds."""
+        self.start = start
+        self.end = end
+
+    def __iter__(self) -> Iterator[int]:
+        """Iterate the bounds, which are not values of a field."""
+        return iter((self.start, self.end))
+
+
+@json_object
+class Window(LookupBase):
+    """Model with a field whose conversion takes an iterable whole."""
+
+    class_url = "/windows/"
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Span: Conversion(
+            decode=lambda value, _: Span(*map(int, value.split("-"))),
+            encode=lambda value, _: f"{value.start}-{value.end}",
+        )
+    }
+
+    id: int
+    span: Span
+    name: str
+
+
+@pytest.mark.parametrize("suffix", ["in", "range"])
+def test_a_list_lookup_refuses_a_value_that_its_field_takes_whole(
+    suffix: str, requests_mock: Any
+) -> None:
+    """One value of the field is no collection of values, though iterable."""
+    requests_mock.get("https://lookups.example/windows/", json=[])
+
+    with pytest.raises(ValueError, match=rf"span__{suffix}.*Pass a list"):
+        list(Window.filter(params={f"span__{suffix}": Span(1, 2)}))
+
+    assert requests_mock.call_count == 0
+
+
+def test_a_lookup_that_compares_no_value_of_its_field_takes_an_iterable(
+    requests_mock: Any,
+) -> None:
+    """``span__year__in`` compares years, so its operands are the caller's."""
+    requests_mock.get("https://lookups.example/windows/", json=[])
+
+    list(Window.filter(span__year__in=Span(1, 2)))
+
+    assert parse_qs(urlparse(requests_mock.last_request.url).query) == {
+        "span__year__in": ["1,2"]
+    }
+
+
+@pytest.mark.parametrize("suffix", ["in", "range"])
+def test_get_or_create_refuses_a_value_that_a_list_lookup_cannot_take(
+    suffix: str, requests_mock: Any
+) -> None:
+    """The value is not read into a list, so the lookup refuses it as such."""
+    requests_mock.get("https://lookups.example/windows/", json=[])
+    created = requests_mock.post("https://lookups.example/windows/", json={})
+
+    with pytest.raises(ValueError, match=rf"span__{suffix}.*Pass a list"):
+        Window.get_or_create(params={"id": 1, f"span__{suffix}": Span(1, 2)})
+
+    assert requests_mock.call_count == 0
+    assert created.call_count == 0
+
+
+def test_get_or_create_sends_one_value_that_its_field_takes_whole(
+    requests_mock: Any,
+) -> None:
+    """An iterable value of a field's own conversion is one operand."""
+    requests_mock.get(
+        "https://lookups.example/windows/", json=[{"id": 1, "name": "x"}]
+    )
+
+    Window.get_or_create(id=1, span__exact=Span(1, 2))
+
+    assert parse_qs(urlparse(requests_mock.last_request.url).query) == {
+        "id": ["1"],
+        "span__exact": ["1-2"],
+    }
+
+
+def test_a_list_lookup_takes_a_list_of_values_that_its_field_takes_whole(
+    requests_mock: Any,
+) -> None:
+    """Each item of the list is one such value."""
+    requests_mock.get("https://lookups.example/windows/", json=[])
+
+    list(Window.filter(span__in=[Span(1, 2), Span(3, 4)]))
+
+    assert parse_qs(urlparse(requests_mock.last_request.url).query) == {
+        "span__in": ["1-2,3-4"]
+    }
+
+
+@pytest.mark.parametrize("style", ["comma", "repeat"])
+@pytest.mark.parametrize(
+    ("name", "items"),
+    [
+        ("name__in", [""]),
+        ("name__in", ["", ""]),
+        ("other__in", ["1", ""]),
+        ("name__range", ["", "5"]),
+    ],
+)
+def test_a_list_lookup_refuses_an_item_whose_text_is_empty(
+    name: str, items: list[str], style: str, requests_mock: Any
+) -> None:
+    """The server would read the empty text as no filter, or as nothing."""
+    requests_mock.get("https://lookups.example/windows/", json=[])
+    api = RepeatAPI("https://lookups.example/") if style == "repeat" else None
+
+    with pytest.raises(ValueError, match=rf"{name}.*text is empty"):
+        list(Window.filter(api=api, params={name: items}))
+
+    assert requests_mock.call_count == 0

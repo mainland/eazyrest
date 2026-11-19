@@ -55,7 +55,13 @@ the hook. `cls.api` continues to return the registered API.
   `FieldConversionError`. The suffixes that compare values of the field are
   `exact`, `in`, `range`, `gt`, `gte`, `lt`, and `lte`. A lookup is also sent
   under its field's JSON key, so `type___in` on a field `type_` with the key
-  `type` is sent as `type__in`, where it was sent under the Python name.
+  `type` is sent as `type__in`, where it was sent under the Python name. A
+  field whose conversion writes every value as a list or an object, such as a
+  `NamedTuple`, has no query string for its value, so a lookup on it, such as
+  `point__exact=Point(1, 2)`, raises `ValueError` naming the parameter, and
+  text such as `point__exact="1,2"` raises `FieldConversionError`, where
+  `v1.0.0a5` sent the text as given. Filter such a field through a server
+  filter under another name, as in `Todo.filter(point_text="1,2")`.
 - A parameter that compares one value of a field, the field's name or a lookup
   with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, raises `ValueError`
   naming the parameter before any request when it is given a collection, as in
@@ -63,7 +69,8 @@ the hook. `cls.api` continues to return the registered API.
   `v1.0.0a5` sent such a collection repeated, which django-filter reads as its
   last value, so the query matched fewer objects than it named. Use a lookup
   that takes several values, as in `filter(id__in=[7, 8])`. The name of a field
-  that is a collection still sends each item.
+  that is a collection still sends each item, and so does a value that the
+  field's conversion takes whole.
 - A lookup whose name ends in `__in` or `__range` sends its values as one
   comma-separated parameter, `?id__in=1,2`, where `v1.0.0a5` sent the parameter
   repeated, `?id__in=1&id__in=2`. django-filter reads the joined form, and read

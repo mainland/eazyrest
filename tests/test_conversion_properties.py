@@ -25,6 +25,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, NamedTuple, Optional
+from urllib.parse import parse_qs, urlparse
 
 import jsonschema
 import pytest
@@ -606,6 +607,51 @@ def test_changes_made_in_place_are_saved(data: st.DataObject) -> None:
         assert not patch.called
     else:
         assert patch.last_request.json() == {"value": changed}
+
+
+def _query_text(item: Any) -> str:
+    """Return the text that a query sends for one encoded scalar.
+
+    Args:
+        item: A JSON scalar.
+
+    Returns:
+        ``true`` or ``false`` for a boolean, as JSON writes it, and the
+        scalar's text otherwise.
+    """
+    if isinstance(item, bool):
+        return "true" if item else "false"
+    return str(item)
+
+
+_QUERY_NODES = st.one_of(
+    st.sampled_from(LEAVES),
+    st.sampled_from(LEAVES).map(lambda node: _container("list", node)),
+)
+
+
+@_SETTINGS
+@given(st.data())
+def test_queries_send_what_writes_send(data: st.DataObject) -> None:
+    """A query on a field sends the value's JSON, one parameter per item."""
+    node = data.draw(_QUERY_NODES)
+    value = data.draw(
+        node.values.filter(lambda value: value != [])
+        if node.kind == "list"
+        else node.values
+    )
+    model = _model(node.annotation)
+    encoded = _encode(value, node.annotation)
+    items = encoded if isinstance(encoded, list) else [encoded]
+
+    with requests_mock.Mocker() as mock:
+        get = mock.get(BASE + "values/", json=[])
+        list(model.filter(value=value))
+
+    sent = parse_qs(
+        urlparse(get.last_request.url).query, keep_blank_values=True
+    )
+    assert sent == {"value": [_query_text(item) for item in items]}
 
 
 @_SETTINGS

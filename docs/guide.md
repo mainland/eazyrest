@@ -414,21 +414,30 @@ does not match. These methods raise `ValueError` instead of sending such a
 query. Any iterable other than a string, bytes, or a mapping, such as a
 generator, a `deque`, a `range`, or a set, counts as a collection, and is read
 once, whether or not the name is a field's. A field's conversion encodes each
-item. A set, which is any `collections.abc.Set`, as a dict's key view is, is
-sent in sorted order, so the same query gives the same URL in every process. A
-collection must be finite, because eazyrest reads all of it before it sends the
-request, so an endless generator never returns. Use the API's own null filter,
-such as `parent__isnull=True` in django-filter, to match objects whose field is
-null.
+item. The exception is a value that the field's conversion takes as a whole,
+such as a model for a relation field or an instance of a class that
+`conversions` registers, which is one value even if it is iterable. Such a
+value is refused if the conversion writes it as a list, as for a `NamedTuple`
+or fixed-length tuple field, because requests would send the list as separate
+values, which a server cannot tell from a filter on several values. No value
+can be sent under the field's own name. To filter on such a field, use a server
+filter under another name, as in `Todo.filter(point_text="1,2")`. A set, which
+is any `collections.abc.Set`, as a dict's key view is, is sent in sorted order,
+so the same query gives the same URL in every process. A collection must be
+finite, because eazyrest reads all of it before it sends the request, so an
+endless generator never returns. Use the API's own null filter, such as
+`parent__isnull=True` in django-filter, to match objects whose field is null.
 
 A parameter that compares one value of a field, which is the field's name or a
 lookup with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, takes no
 collection, as in `Todo.filter(id=[1, 2])` or `Todo.filter(due__gt=[a, b])`.
 The query would send the parameter repeated, and django-filter applies only the
 last value, so the call raises `ValueError` naming the parameter before any
-request. Use a lookup that takes several values, such as `id__in`. The name of
-a field that is a collection takes a collection, and sends each item, and a set
-field sends its distinct items in sorted order.
+request. Use a lookup that takes several values, such as `id__in`. A value that
+the field's conversion takes whole, such as an iterable class that
+`conversions` registers, is one value and is sent. The name of a field that is
+a collection takes a collection, and sends each item, and a set field sends its
+distinct items in sorted order.
 
 A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
 field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
@@ -437,12 +446,18 @@ value is encoded as the field's own parameter encodes it: `status__in` sends an
 enum member's `value`, `due__gte` sends an ISO 8601 string, and
 `flag__exact=True` sends `true`. A value that the field refuses raises
 `FieldConversionError` naming the field, and one that the field accepts as it
-is, such as `"done"` for an enum, is sent as given. A lookup is sent under the
-field's JSON key, with any suffix, so `field_map={"type_": "type"}` sends
-`type___in` as `type__in`. If two fields' names fit, the longer one is the
-field. Any other keyword argument, and a lookup whose suffix does not compare
-values of its field, such as `ordering`, `title__iexact`, or `due__isnull`, is
-sent unchanged, as its `str()`.
+is, such as `"done"` for an enum, is sent as given. A field whose conversion
+writes every value as a list or an object has no query string for its value, so
+a lookup on it, such as `point__exact=Point(1, 2)`, raises `ValueError` naming
+the parameter, and text such as `point__exact="1,2"` raises
+`FieldConversionError`, since the field cannot read it. Filter such a field
+through a server filter under another name, as in
+`Todo.filter(point_text="1,2")`. A lookup is sent under the field's JSON key,
+with any suffix, so `field_map={"type_": "type"}` sends `type___in` as
+`type__in`. If two fields' names fit, the longer one is the field. Any other
+keyword argument, and a lookup whose suffix does not compare values of its
+field, such as `ordering`, `title__iexact`, or `due__isnull`, is sent
+unchanged, as its `str()`.
 
 A lookup whose name ends in `__in` or `__range`, such as `status__in` or
 `due__range`, takes an iterable of values that is not a string, bytes, or a
