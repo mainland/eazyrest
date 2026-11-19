@@ -227,6 +227,13 @@ when their count is zero.
 Assigning a `datetime.timedelta` writes an ISO 8601 duration. For example,
 assigning one day and two hours sends `"P1DT2H"`.
 
+A `decimal.Decimal` field reads a decimal string or a finite JSON number. A
+float converts from its shortest decimal text. Writing a decimal preserves its
+digits in positional notation, so `Decimal("2.50")` writes `"2.50"`. For a
+nonzero value, the exponent of the most significant digit must be between -4300
+and 4300. A zero may have a larger positive exponent because it still writes
+one digit. NaN, infinity, spaces, and underscores are refused.
+
 A `datetime.time` field reads ISO 8601 times such as `09:30` or
 `09:30:00.5+02:00` and writes times such as `09:30:00`. A time without an
 offset reads as a naive time. Writing an offset with seconds raises

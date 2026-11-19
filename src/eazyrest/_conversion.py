@@ -2,13 +2,14 @@
 
 A conversion describes one Python type's JSON form: how to read the type
 from JSON, and how to write it. The default table holds eazyrest's
-conversions for dates, datetimes, times, timedeltas, and enums. JSON scalars
-need none.
+conversions for dates, datetimes, times, timedeltas, decimals, and enums.
+JSON scalars need none.
 """
 
 from __future__ import annotations
 
 import datetime
+import decimal
 import enum
 import math
 import re
@@ -61,6 +62,118 @@ def _check_whole_minute_offset(
         raise ValueError(
             f"{kind} field values must have a UTC offset of whole minutes"
         )
+
+
+_DECIMAL = re.compile(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+"""A decimal number as JSON and Django REST Framework write it."""
+
+
+_MAX_DECIMAL_EXPONENT = 4300
+"""The largest exponent, in either direction, of a decimal that converts.
+
+A decimal is written in positional notation, so ``"1E+20000000"``, 11
+bytes, would write 20 MB. The bound is the number of digits that Python
+converts between ``int`` and ``str`` by default."""
+
+
+_DECIMAL_EXPONENT_ERROR = (
+    f"Decimal has an exponent beyond +/-{_MAX_DECIMAL_EXPONENT}, whose "
+    "positional form is too long"
+)
+"""The message that refuses a decimal for the size of its exponent."""
+
+
+def _check_decimal_exponent(value: decimal.Decimal) -> decimal.Decimal:
+    """Check that a decimal's positional form has a bounded length.
+
+    Args:
+        value: Decimal that a parse produced.
+
+    Returns:
+        ``value``.
+
+    Raises:
+        ValueError: If ``value`` is not finite, or its exponent is out of
+            range. The message does not quote ``value``.
+    """
+    if not value.is_finite():
+        raise ValueError("Decimal is not a finite number")
+    # A zero with a positive exponent writes one digit, but a zero with a
+    # negative one writes each zero after the point, as "0e-5" writes
+    # "0.00000".
+    adjusted = value.adjusted()
+    if adjusted < -_MAX_DECIMAL_EXPONENT or (
+        value and adjusted > _MAX_DECIMAL_EXPONENT
+    ):
+        raise ValueError(_DECIMAL_EXPONENT_ERROR)
+    return value
+
+
+def _decode_decimal(value: Any) -> decimal.Decimal:
+    """Decode a JSON decimal, written as a string or a number.
+
+    Django REST Framework writes a ``DecimalField`` as a string, such as
+    ``"1.10"``, which keeps its digits, or as a number when its
+    ``COERCE_DECIMAL_TO_STRING`` setting is false.
+
+    Args:
+        value: Decimal number as a string, or a JSON number.
+
+    Returns:
+        Decoded ``Decimal``. A float converts from its shortest decimal form,
+        so ``0.1`` reads as ``Decimal("0.1")``.
+
+    Raises:
+        TypeError: If ``value`` is neither a string nor a number. A boolean is
+            not a number.
+        ValueError: If a string is not a decimal number, a float is not finite,
+            or the exponent is beyond 4300 in either direction. The message
+            does not quote ``value``.
+    """
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise TypeError(
+            "Decimal values must be strings or numbers, got "
+            f"{type(value).__name__}"
+        )
+    if isinstance(value, str):
+        # Decimal() also reads spaces, underscores, "NaN", and "Infinity".
+        if _DECIMAL.fullmatch(value) is None:
+            raise ValueError("Decimal is not a decimal number")
+        try:
+            parsed = decimal.Decimal(value)
+        except decimal.InvalidOperation:
+            parsed = None
+        if parsed is None or not parsed.is_finite():
+            # The text names a finite number, so Decimal() refuses it only for
+            # an exponent beyond its own limits, and returns a NaN instead
+            # under a context that does not trap InvalidOperation.
+            raise ValueError(_DECIMAL_EXPONENT_ERROR) from None
+        return _check_decimal_exponent(parsed)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            # A response cannot hold one, but JSON that a caller passes can.
+            raise ValueError("Decimal is not a finite number")
+        return _check_decimal_exponent(decimal.Decimal(repr(value)))
+    return _check_decimal_exponent(decimal.Decimal(value))
+
+
+def _encode_decimal(value: decimal.Decimal) -> str:
+    """Encode a decimal as a JSON string, as Django REST Framework does.
+
+    Args:
+        value: Decimal to encode.
+
+    Returns:
+        ``value`` in positional notation, with its digits, such as ``"1.10"``
+        or ``"100"`` for ``Decimal("1E+2")``.
+
+    Raises:
+        ValueError: If ``value`` is not finite, or its exponent is beyond 4300
+            in either direction.
+    """
+    if not value.is_finite():
+        raise ValueError("Decimal field values must be finite")
+    return format(_check_decimal_exponent(value), "f")
 
 
 _TIME = re.compile(
@@ -362,6 +475,10 @@ def _check_member_values(name: str, values: Iterable[Any]) -> None:
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
     {
         enum.Enum: Conversion(decode=_decode_enum_value, encode=_encode_enum),
+        decimal.Decimal: Conversion(
+            decode=lambda value, _: _decode_decimal(value),
+            encode=lambda value, _: _encode_decimal(value),
+        ),
         datetime.time: Conversion(
             decode=lambda value, _: _decode_time(value),
             encode=lambda value, _: _encode_time(value),

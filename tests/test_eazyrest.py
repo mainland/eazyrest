@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import datetime
+import decimal
 import enum
 import json
+import math
 import typing
 from collections import deque
 from collections.abc import Collection, Iterable, MutableSequence, Sequence
@@ -1314,11 +1316,13 @@ def test_datetime_field_refuses_subminute_offsets(requests_mock: Any) -> None:
 
 @json_object
 class Shop(JSONObject):
-    """A shop with an opening time."""
+    """A shop with prices and an opening time."""
 
     class_url = "/shops/"
     id: int
     opens: datetime.time
+    price: decimal.Decimal
+    prices: list[decimal.Decimal]
 
 
 SHOP_URL = ROOT + "shops/1/"
@@ -1435,3 +1439,153 @@ def test_a_time_with_an_offset_out_of_range_has_eazyrests_message(
     with pytest.raises(FieldConversionError) as caught:
         _ = Holder(json={"id": 1, "value": text}).value
     assert str(caught.value).endswith("Time has a UTC offset out of range")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1.10", decimal.Decimal("1.10")),
+        ("-12", decimal.Decimal(-12)),
+        ("1.5e3", decimal.Decimal("1.5e3")),
+        ("1e4300", decimal.Decimal("1e4300")),
+        ("-1e-4300", decimal.Decimal("-1e-4300")),
+        ("0e999999", decimal.Decimal("0e999999")),
+        (0.1, decimal.Decimal("0.1")),
+        (2, decimal.Decimal(2)),
+    ],
+)
+def test_decimal_field_reads_strings_and_numbers(
+    value: Any, expected: decimal.Decimal
+) -> None:
+    """A decimal reads from a decimal string or a JSON number.
+
+    Args:
+        value: JSON value of the decimal field.
+        expected: Decimal that the field reads, with the same digits.
+    """
+    shop = Shop(json={"id": 1, "price": value})
+
+    assert shop.price == expected
+    assert str(shop.price) == str(expected)
+
+
+@pytest.mark.parametrize("value", ["1 000", "1_000", " 1.5", "NaN", "Inf", ""])
+def test_decimal_field_rejects_other_strings(value: str) -> None:
+    """Only a decimal number reads, not the other strings ``Decimal`` reads.
+
+    Args:
+        value: String that is not a decimal number.
+    """
+    shop = Shop(json={"id": 1, "price": value})
+
+    with pytest.raises(FieldConversionError, match=r"^Shop\.price: Decimal"):
+        _ = shop.price
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_decimal_field_rejects_a_float_that_is_not_finite(
+    value: float,
+) -> None:
+    """A NaN or an infinity in JSON that the caller passes does not read.
+
+    A response cannot carry one, but ``json=`` and a hook's return value can.
+
+    Args:
+        value: Float that is not a number.
+    """
+    shop = Shop(json={"id": 1, "price": value})
+
+    with pytest.raises(FieldConversionError, match=r"^Shop\.price: Decimal"):
+        _ = shop.price
+
+
+@pytest.mark.parametrize(
+    "value", ["1E+20000000", "1e-4302", "12.5e4300", "0e-20000", "-0E-4302"]
+)
+def test_decimal_field_rejects_exponents_too_long_to_write(
+    requests_mock: Any, value: str
+) -> None:
+    """A decimal whose positional form would be very long does not read.
+
+    So, 11 bytes of JSON cannot become megabytes when the value is written
+    back. Assigning such a decimal raises too, and sends nothing.
+
+    Args:
+        requests_mock: Mocked HTTP transport.
+        value: Decimal string with a large exponent.
+    """
+    shop = Shop(json={"id": 1, "price": value, "prices": [value]})
+
+    with pytest.raises(FieldConversionError, match="exponent beyond"):
+        _ = shop.price
+    with pytest.raises(FieldConversionError, match=r"^Shop\.prices: \[0\]"):
+        _ = shop.prices
+    with pytest.raises(FieldConversionError, match="exponent beyond"):
+        shop.price = decimal.Decimal(value)
+    assert requests_mock.call_count == 0
+
+
+def test_decimal_field_rejects_exponents_beyond_decimals_own() -> None:
+    """An exponent that Decimal itself refuses raises a conversion error."""
+    shop = Shop(json={"id": 1, "price": "1e9999999999999999999"})
+
+    with pytest.raises(FieldConversionError, match="exponent beyond"):
+        _ = shop.price
+
+
+def test_zero_decimal_with_a_large_exponent_writes_one_digit() -> None:
+    """A zero with a positive exponent writes ``"0"``, so it reads."""
+    shop = Shop(json={"id": 1, "price": "0E+20000"})
+
+    assert shop.price == 0
+    assert shop.to_json(shop.price, decimal.Decimal) == "0"
+
+
+@pytest.mark.parametrize("value", [True, [1], {"amount": 1}])
+def test_decimal_field_rejects_other_json_types(value: Any) -> None:
+    """Only strings and numbers read as decimals. A boolean is not a number.
+
+    Args:
+        value: JSON value that is neither a string nor a number.
+    """
+    shop = Shop(json={"id": 1, "price": value})
+
+    with pytest.raises(FieldConversionError, match="strings or numbers"):
+        _ = shop.price
+
+
+def test_decimal_field_writes_strings_with_their_digits(
+    requests_mock: Any,
+) -> None:
+    """A decimal is written as DRF writes one: a string in positional form."""
+    patch = requests_mock.patch(
+        SHOP_URL, json={"id": 1, "price": "2.50", "prices": ["100", "-0.001"]}
+    )
+    shop = Shop(json={"id": 1, "price": "1.10", "prices": ["1"]})
+
+    shop.price = decimal.Decimal("2.50")
+    shop.prices = [decimal.Decimal("1E+2"), decimal.Decimal("-0.001")]
+    shop.save()
+
+    assert patch.last_request.json() == {
+        "price": "2.50",
+        "prices": ["100", "-0.001"],
+    }
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+def test_decimal_field_refuses_to_write_non_finite_values(
+    requests_mock: Any, value: str
+) -> None:
+    """A decimal that JSON and DRF cannot read is refused and not sent.
+
+    Args:
+        value: Text of a decimal that is not finite.
+    """
+    shop = Shop(json={"id": 1, "price": "1.10"})
+
+    with pytest.raises(FieldConversionError, match="finite"):
+        shop.price = decimal.Decimal(value)
+
+    assert shop.price == decimal.Decimal("1.10")
+    assert requests_mock.call_count == 0
