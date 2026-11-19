@@ -8715,7 +8715,9 @@ class JSONObject:
         )
 
     @classmethod
-    def _query_operands(cls, name: str, value: Any) -> list[Any]:
+    def _query_operands(
+        cls, name: str, value: Any, style: str = "comma"
+    ) -> list[Any]:
         """Return the operands that a query sends for a parameter.
 
         An iterable that is not a string, bytes, or a mapping is read once and
@@ -8726,11 +8728,13 @@ class JSONObject:
         Args:
             name: Name of the parameter.
             value: Query value.
+            style: How a lookup that takes several values sends them,
+                ``"comma"`` or ``"repeat"``.
 
         Returns:
             A nonempty list of scalars, which requests sends as one parameter
             repeated. A lookup that takes several values gives one string of
-            its operands joined with commas.
+            its operands joined with commas, under ``"comma"``.
 
         Raises:
             ValueError: If the value is a collection and the parameter compares
@@ -8742,7 +8746,7 @@ class JSONObject:
                 keys, so the query would ignore or change its constraint. Also
                 if a lookup that takes several values is given anything but a
                 collection, a ``__range`` is given other than two operands, or
-                an operand's text is empty.
+                an operand's text is empty, or holds a comma under ``"comma"``.
             FieldConversionError: If the parameter's conversion refuses an
                 operand.
         """
@@ -8835,11 +8839,22 @@ class JSONObject:
                     "an item's text is empty, which django-filter would read "
                     "as no filter",
                 )
-            return [",".join(texts)]
+            if style == "comma":
+                if any("," in text for text in texts):
+                    raise _unsendable_parameter(
+                        cls,
+                        name,
+                        "an item's text holds a comma, which the server would "
+                        "read as two items. Set the API's list_lookup_style "
+                        'to "repeat" if it reads repeated parameters',
+                    )
+                return [",".join(texts)]
         return [sent(operand) for operand in operands]
 
     @classmethod
-    def _encode_query(cls, params: Mapping[str, Any]) -> dict[str, Any]:
+    def _encode_query(
+        cls, params: Mapping[str, Any], client: Client
+    ) -> dict[str, Any]:
         """Encode query parameters as ``create()`` encodes fields.
 
         Each parameter becomes a list of operands, which requests sends as the
@@ -8848,17 +8863,31 @@ class JSONObject:
         item, which matches the objects whose collection holds it. A boolean
         field value is sent as ``true`` or ``false``, as in JSON.
 
+        A parameter whose name ends in ``__in`` or ``__range`` takes a
+        collection of values, which the client's ``list_lookup_style`` sends as
+        one comma-separated value or as the parameter repeated.
+
         Args:
             params: Query parameter values keyed by field name or by wire name.
+            client: The client that sends the query, whose
+                ``list_lookup_style`` decides how a lookup of several values is
+                sent.
 
         Returns:
             Operands by JSON key.
 
         Raises:
-            ValueError: If two parameters are sent under one name, or a
+            ValueError: If two parameters are sent under one name. Also if a
                 parameter has a value that requests would not send intact, so
-                the query would ignore or change its constraint.
+                the query would ignore or change its constraint, or the
+                client's ``list_lookup_style`` is not ``"comma"`` or
+                ``"repeat"``.
         """
+        style = client.list_lookup_style
+        if style not in ("comma", "repeat"):
+            raise ValueError(
+                f"list_lookup_style must be 'comma' or 'repeat', not {style!r}"
+            )
         payload: dict[str, Any] = {}
         senders: dict[str, str] = {}
         for name, value in params.items():
@@ -8870,7 +8899,7 @@ class JSONObject:
                     f"both send {parameter.wire}",
                 )
             senders[parameter.wire] = name
-            payload[parameter.wire] = cls._query_operands(name, value)
+            payload[parameter.wire] = cls._query_operands(name, value, style)
 
         return payload
 
@@ -9430,7 +9459,7 @@ class JSONObject:
         # given, so that a class that cannot name its collection sends nothing.
         collection = _class_url_of(cls)
         if url is None:
-            request_params = cls._encode_query(query)
+            request_params = cls._encode_query(query, client)
         else:
             url = _resolve_page_url(client, url)
         # A refused lookup leaves a single-pass hook unread so a corrected

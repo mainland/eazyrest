@@ -99,12 +99,12 @@ def encode_moment(seconds: int) -> Any:
 
 def query_time(seconds: int) -> Any:
     """Encode a time as a query on a field sends it."""
-    return Event._encode_query({"at_time": time_of_day(seconds)})
+    return Event._encode_query({"at_time": time_of_day(seconds)}, api)
 
 
 def query_moment(seconds: int) -> Any:
     """Encode a datetime as a query on a field sends it."""
-    return Event._encode_query({"at_moment": moment(seconds)})
+    return Event._encode_query({"at_moment": moment(seconds)}, api)
 
 
 ENTRY_POINTS = [

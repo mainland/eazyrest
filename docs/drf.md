@@ -553,6 +553,8 @@ That works well when the DRF endpoint accepts requests like:
 repeated `id`, so it raises `ValueError`. If your API reads repeated
 parameters, such as `id=2&id=3`, or uses a custom bulk action, request that
 shape directly in `bulk_get_by_pks()`, as the example below does.
+`id__in=2&id__in=3` needs `list_lookup_style = "repeat"` on the `API`, and
+django-filter reads only the last of those.
 
 On the DRF server side, the simplest pattern is to expose a normal list
 endpoint that accepts a comma-separated `id__in` parameter and filters by

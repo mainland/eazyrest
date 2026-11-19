@@ -1075,17 +1075,24 @@ value is encoded as the field's own parameter encodes it: `status__in` sends an
 enum member's `value`, `due__gte` sends an ISO 8601 string, and
 `flag__exact=True` sends `true`. A value that the field refuses raises
 `FieldConversionError` naming the field, and one that the field accepts as it
-is, such as `"done"` for an enum, is sent as given. A lookup of several values,
-`in` or `range`, sends its operands as one comma-separated parameter, which
-django-filter reads: `Todo.filter(id__in=[3, 5])` sends `id__in=3,5`. A lookup
-is sent under the field's JSON key, with any suffix, so
-`field_map={"type_": "type"}` sends `type___in` as `type__in`. If two fields'
-names fit, the longer one is the field. Any other keyword argument, and a
-lookup whose suffix does not compare values of its field, such as `ordering`,
-`title__iexact`, or `due__isnull`, is sent unchanged, a `str` or `bytes` as its
-text and any other value as its `str()`, except that a model instance that is
-not iterable, and any model instance as an item of a collection, is sent as its
-primary key.
+is, such as `"done"` for an enum, is sent as given. A lookup is sent under the
+field's JSON key, with any suffix, so `field_map={"type_": "type"}` sends
+`type___in` as `type__in`. If two fields' names fit, the longer one is the
+field. Any other keyword argument, and a lookup whose suffix does not compare
+values of its field, such as `ordering`, `title__iexact`, or `due__isnull`, is
+sent unchanged, a `str` or `bytes` as its text and any other value as its
+`str()`, except that a model instance that is not iterable, and any model
+instance as an item of a collection, is sent as its primary key.
+
+A lookup whose name ends in `__in` or `__range` sends its values as one
+comma-separated parameter, as [Request bodies](#request-bodies) describes. A
+server that reads repeated values instead, as `getlist()` does, needs the other
+form. Set `list_lookup_style = "repeat"` on the `API`, on an instance or in a
+subclass, and `Todo.filter(id__in=[3, 5])` sends `id__in=3&id__in=5`. The
+setting is read from the API that sends the query, and applies to every lookup
+whose name ends in `__in` or `__range`, not to a field's own parameter. Another
+parameter that the server reads as a joined value, such as DRF's `ordering`, is
+yours to join, as in `Todo.filter(ordering="due,-priority")`.
 
 Creation encodes declared fields with the same conversion used by assignment.
 Pass them by their Python names. The POST uses their write keys. For example,
@@ -1261,14 +1268,15 @@ calls the hook.
 The hooks are typed by two protocols rather than by requests' classes, so that
 a later 1.x release can send requests with another HTTP library without
 changing them. `api` is a `Client`, which has the request methods, `base_url`,
-`resolve_url()`, `json()`, and the limits, and a response is a `Response`. At
-run time `api` is an `API`, or a view of one if the query has
-`request_options=`, and a response is a `requests.Response`. Annotate an
-override's parameters with the protocols, because an override that annotates
-them `API` or `requests.Response` fails type checking. Cast them to use
-anything else. The view reads `api.session` from the API. The query methods,
-`create()`, and the model constructor take a `Client` as `api=`, so a hook can
-pass its `api` on.
+`resolve_url()`, `json()`, the limits, and `list_lookup_style`, and a response
+is a `Response`, which has the status, reason, headers, body, URL, request
+method, and redirect history. At run time `api` is an `API`, or a view of one
+if the query has `request_options=`, and a response is a `requests.Response`.
+Annotate an override's parameters with the protocols, because an override that
+annotates them `API` or `requests.Response` fails type checking, and cast them
+to use anything else, such as `api.session` or `resp.links`. The view reads
+`api.session` from the API. The query methods, `create()`, and the model
+constructor take a `Client` as `api=`, so a hook can pass its `api` on.
 
 For example, an API that returns singleton responses in a "result" field and
 collection responses in a "results" field should define a new base class
@@ -1909,6 +1917,20 @@ collection must be finite, because eazyrest reads all of it before it sends the
 request, so an endless generator never returns. Use the API's own null filter,
 such as `parent__isnull=True` in django-filter, to match objects whose field is
 null.
+
+A lookup whose name ends in `__in` or `__range`, such as `status__in` or
+`due__range`, takes an iterable of values that is not a string, bytes, or a
+mapping, read once, and sends them as one comma-separated parameter, which
+django-filter reads: `Todo.filter(id__in=[3, 5])` sends `id__in=3,5`, and
+`due__range=(start, end)` sends the two bounds. Each value is encoded as the
+field's own parameter encodes it. A set, of any class, is sent in sorted order,
+so the same query gives the same URL in every process. A value that is no such
+iterable, such as `"1,2"` or `7`, an empty iterable, which django-filter would
+read as no filter, an item that is `None` or a collection, an item whose text
+is empty, which reads as no filter too, a `__range` of other than two items,
+and an item whose text holds a comma, which the server would split, raise
+`ValueError` naming the parameter. django-filter sees only the last of repeated
+`__in` values, and refuses repeated `__range` values.
 
 ### Limits
 

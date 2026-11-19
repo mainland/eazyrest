@@ -81,7 +81,7 @@ def query(name: str) -> Callable[[Any], Any]:
     """Return a function that encodes a value as a query operand."""
 
     def run(value: Any) -> Any:
-        return Thing._encode_query({name: value})
+        return Thing._encode_query({name: value}, api)
 
     run.__name__ = f"query_{name}"
     return run

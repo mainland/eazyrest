@@ -168,6 +168,12 @@ def test_a_lookup_takes_the_longest_field_name(requests_mock: Any) -> None:
     assert sent == {"type__isnull": ["true"]}
 
 
+class RepeatAPI(API):
+    """API whose server reads a repeated lookup parameter."""
+
+    list_lookup_style = "repeat"
+
+
 def _filter(requests_mock: Any, *, api: Any = None, **params: Any) -> Any:
     """Send ``Task.filter()`` and return the query string it sent.
 
@@ -218,6 +224,87 @@ def test_a_range_lookup_encodes_its_bounds_as_its_field_does(
     }
 
 
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"id__in": [1, 2]},
+        {"other__in": ["a", "b"]},
+    ],
+)
+def test_the_repeat_style_sends_the_parameter_repeated(
+    params: dict[str, Any], requests_mock: Any
+) -> None:
+    """With ``"repeat"``, each value is a parameter of its own."""
+    name = next(iter(params))
+    values = [str(v) for v in params[name]]
+
+    sent = _filter(
+        requests_mock, api=RepeatAPI("https://lookups.example/"), **params
+    )
+
+    assert sent == {name: values}
+    assert _filter(requests_mock, **params) != sent
+
+
+def test_the_style_is_read_from_the_scoped_view_of_an_api(
+    requests_mock: Any,
+) -> None:
+    """A query with request options reads the API's setting."""
+    requests_mock.get("https://lookups.example/tasks/", json=[])
+    api = RepeatAPI("https://lookups.example/")
+
+    list(Task.filter(api=api, request_options={"timeout": 5}, id__in=[1, 2]))
+
+    query = urlparse(requests_mock.last_request.url).query
+    assert parse_qs(query) == {"id__in": ["1", "2"]}
+    scoped = api._scoped({"timeout": 5})
+    assert scoped.list_lookup_style == "repeat"
+    list(Task.filter(request_options={"timeout": 5}, id__in=[1, 2]))
+    query = urlparse(requests_mock.last_request.url).query
+    assert parse_qs(query) == {"id__in": ["1,2"]}
+
+
+def test_a_model_api_with_the_repeat_style_applies_to_its_queries(
+    requests_mock: Any,
+) -> None:
+    """Without ``api=``, the model's API decides."""
+    requests_mock.get("https://repeat.example/things/", json=[])
+
+    class Other(JSONObject):
+        """Model of the repeating server."""
+
+        class_url = "/things/"
+
+    Other.register_api(RepeatAPI("https://repeat.example/"))
+
+    @json_object
+    class Thing(Other):
+        """Model with a key."""
+
+        id: int
+
+    list(Thing.filter(id__in=[1, 2]))
+
+    query = urlparse(requests_mock.last_request.url).query
+    assert parse_qs(query) == {"id__in": ["1", "2"]}
+    assert _filter(requests_mock, id__in=[1, 2]) == {"id__in": ["1,2"]}
+
+
+@pytest.mark.parametrize("style", ["Comma", "", None, 1])
+def test_an_invalid_style_is_refused_when_a_query_is_encoded(
+    style: Any, requests_mock: Any
+) -> None:
+    """The error names the setting, and nothing is sent."""
+    api = API("https://lookups.example/")
+    api.list_lookup_style = style
+    requests_mock.get("https://lookups.example/tasks/", json=[])
+
+    with pytest.raises(ValueError, match="list_lookup_style"):
+        list(Task.filter(api=api, id=1))
+
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize("name", ["id__in", "owner__in", "other__in"])
 @pytest.mark.parametrize("value", [7, "1,2", b"1", Owner(id=1), {"a": 1}])
 def test_a_lookup_of_several_values_refuses_a_value_that_is_no_collection(
@@ -243,6 +330,34 @@ def test_a_range_lookup_takes_exactly_two_values(
         list(Task.filter(id__range=items))
 
     assert requests_mock.call_count == 0
+
+
+def test_a_comma_in_a_value_is_refused_under_the_comma_style(
+    requests_mock: Any,
+) -> None:
+    """The server would split the value in two."""
+    requests_mock.get("https://lookups.example/tasks/", json=[])
+
+    with pytest.raises(ValueError, match=r"other__in.*comma"):
+        list(Task.filter(other__in=["a,b", "c"]))
+    sent = _filter(
+        requests_mock,
+        api=RepeatAPI("https://lookups.example/"),
+        other__in=["a,b", "c"],
+    )
+
+    assert sent == {"other__in": ["a,b", "c"]}
+
+
+def test_a_field_parameter_repeats_whatever_the_style(
+    requests_mock: Any,
+) -> None:
+    """Only a lookup of several values is joined."""
+    sent = _filter(requests_mock, labels=[Status.OPEN, Status.DONE])
+    other = _filter(requests_mock, labels__in=[Status.OPEN, Status.DONE])
+
+    assert sent == {"labels": ["open", "done"]}
+    assert other == {"labels__in": ["open,done"]}
 
 
 @pytest.mark.parametrize("make", [set, frozenset])
