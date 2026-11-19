@@ -110,6 +110,22 @@ class TicketStatus(str, enum.Enum):
         return cls.UNKNOWN
 ```
 
+Reading the field does not change the object's JSON, so saving other fields
+leaves the server's value alone. Assigning `TicketStatus.UNKNOWN` to the field
+sends `"unknown"`. A field declared as a `Literal` of the enum's members, such
+as `Literal[TicketStatus.OPEN, TicketStatus.CLOSED]`, reads a value as the enum
+field does, so it returns the member that `_missing_()` maps a value to when
+that member is one of the `Literal`'s, and the value as it is when it is not.
+
+A `Literal` that holds enum members and plain values reads a value in three
+steps, and the first that finds a member decides. It looks for the JSON value
+of any enum member, then for any plain member, and then asks each enum that is
+not a `Flag`, in the order of the resolved `Literal`, to read the value. In
+`Literal[TicketStatus.OPEN, TicketStatus.UNKNOWN, "archived"]`, the value
+`"archived"` is read as the plain member, not as `UNKNOWN`, which `_missing_()`
+would map it to. When two enums both map an unknown value, the first enum in
+the resolved `Literal` reads it.
+
 An ordered collection converts each item according to its annotation, including
 items of a nested collection. An `Iterable` or a `Collection` of related
 objects is not converted, so declare a `Sequence` or a `list` of them. A list,
@@ -138,6 +154,13 @@ to the field.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
+
+Python can reuse one annotation for two optional fields that list the same
+members in opposite orders, so both fields then use the order of that one
+annotation, and which it is can depend on which field was declared first. A
+field that needs a particular fallback should not rely on the order of enums.
+Declare one enum whose `_missing_()` implements the fallback, and list only
+that enum.
 
 ## Collections
 

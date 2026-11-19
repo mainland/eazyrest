@@ -41,7 +41,12 @@ from urllib.parse import quote
 
 import requests
 
-from ._conversion import _check_member_values, _conversion_of
+from ._conversion import (
+    _check_member_values,
+    _conversion_of,
+    _decode_enum,
+    _names_member_value,
+)
 from ._errors import (
     DoesNotExist,
     EazyrestError,
@@ -543,6 +548,30 @@ def _unhashable_item(ty: Any) -> str | None:
     if isinstance(item, type) and cast(object, item.__hash__) is None:
         return item.__name__
     return None
+
+
+def _literal_member(ty: Any, value: Any) -> Any:
+    """Match an enum value, then a plain member, then each enum's reading."""
+    options = typing.get_args(ty)
+    members = [option for option in options if isinstance(option, enum.Enum)]
+    for member in members:
+        if _names_member_value(member.value, value):
+            return member
+    for option in options:
+        if not isinstance(option, enum.Enum) and _names_member_value(
+            option, value
+        ):
+            return _copy_json(value)
+    for cls in dict.fromkeys(type(member) for member in members):
+        if issubclass(cls, enum.Flag):
+            continue
+        try:
+            decoded = _decode_enum(cls, value)
+        except (TypeError, ValueError):
+            continue
+        if any(decoded is member for member in members):
+            return decoded
+    return _copy_json(value)
 
 
 def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
@@ -1125,6 +1154,8 @@ class JSONObject:
         entry = _conversion_of(ty)
         if entry is not None:
             return entry.decode(value, ty)
+        if typing.get_origin(ty) is typing.Literal:
+            return _literal_member(ty, value)
 
         # Changing the returned value in place must not change the
         # object's JSON without recording an update.
@@ -1168,6 +1199,10 @@ class JSONObject:
         entry = _conversion_of(ty)
         if entry is not None and isinstance(value, ty):
             return entry.encode(value, ty)
+        if typing.get_origin(ty) is typing.Literal and isinstance(
+            value, enum.Enum
+        ):
+            return value.value
         return value
 
     def delete(self, *args: Any, **kwargs: Any) -> None:
