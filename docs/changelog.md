@@ -68,3 +68,5 @@ newer.
   shows how a model can continue writing numeric timestamps.
 - Time fields read and write ISO 8601 times. A UTC offset must be a whole
   number of minutes.
+- Decimal fields read finite decimal strings and JSON numbers, and write
+  decimal strings in positional notation.

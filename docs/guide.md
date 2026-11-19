@@ -95,6 +95,16 @@ Python types are converted automatically:
   `09:30:00`. As for `datetime.datetime`, a time without an offset decodes to a
   naive `time`, and an offset that is not a whole number of minutes raises
   `FieldConversionError`.
+- `decimal.Decimal` values decode from decimal strings such as `"1.10"` or from
+  JSON numbers, and encode to strings in positional notation that keep their
+  digits, such as `"1.10"`, as Django REST Framework writes a `DecimalField`. A
+  number decodes from its shortest decimal form, so `0.1` reads as
+  `Decimal("0.1")`, but a JSON number that has more digits than a float holds
+  has already lost them, so prefer an API that writes decimals as strings.
+  `NaN`, infinities, and strings with spaces or underscores are rejected, as is
+  a decimal whose exponent is below -4300 or, unless it is zero, above 4300,
+  such as `"1E+20000000"`, whose positional form would be megabytes long, or
+  `"0E-20000"`, which writes each zero after the point.
 - `JSONObject` subclasses decode from embedded objects or primary keys.
 
 Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
