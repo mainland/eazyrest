@@ -15,6 +15,7 @@ import requests_mock
 
 from eazyrest import (
     API,
+    FieldConversionError,
     JSONObject,
     PrefetchNotSupported,
     json_object,
@@ -213,3 +214,19 @@ def test_a_wrapped_relation_is_an_item_that_is_never_null_when_written() -> (
     """A null item is refused, as for a relation."""
     with pytest.raises(ValueError, match="no item is null"):
         Thing._encode_value([None], _WRAPPED_ITEMS)
+
+
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_a_query_takes_a_model_object_for_a_relation_only(field: str) -> None:
+    """The object is its key for a relation, and refused for any other."""
+    params: dict[str, Any] = {field: Owner(id=1)}
+    with requests_mock.Mocker() as mock:
+        mock.get(BASE + "things/", json=[])
+        if RELATIONS[field][0]:
+            list(Thing.filter(**params))
+            assert mock.last_request is not None
+            assert mock.last_request.qs == {field: ["1"]}
+        else:
+            with pytest.raises((FieldConversionError, ValueError)):
+                list(Thing.filter(**params))
+            assert mock.call_count == 0

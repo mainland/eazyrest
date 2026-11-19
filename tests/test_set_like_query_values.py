@@ -71,6 +71,12 @@ def sent(**params: Any) -> str:
 
 
 @pytest.mark.parametrize("value", SETS.values(), ids=SETS.keys())
+def test_a_set_for_a_sequence_relation_is_sent_sorted(value: Any) -> None:
+    """The relation's own parameter repeats its items in order."""
+    assert sent(tags=value) == "tags=a&tags=b&tags=c"
+
+
+@pytest.mark.parametrize("value", SETS.values(), ids=SETS.keys())
 def test_a_set_for_a_name_that_is_no_field_is_sent_sorted(value: Any) -> None:
     """A name that no field has repeats its items in order."""
     assert sent(extra=value) == "extra=a&extra=b&extra=c"

@@ -620,6 +620,9 @@ def _checked_request_options(
 # those names compare them.
 _VALUE_LOOKUPS = frozenset(("exact", "in", "range", "gt", "gte", "lt", "lte"))
 
+# The value suffixes that compare one value.
+_ONE_VALUE_LOOKUPS = frozenset(("exact", "gt", "gte", "lt", "lte"))
+
 
 @dataclass(frozen=True)
 class _Parameter:
@@ -645,6 +648,15 @@ class _Parameter:
 
     ranged: bool = False
     """Whether it is a ``__range``, which takes two values."""
+
+    key: RelatedType | None = None
+    """The relation by which an operand is built, for the model's own key
+    field, so that the key constructor builds an operand that is no model and
+    gives an object of the model its own key."""
+
+    one_value: bool = False
+    """Whether it is a path through a relation that compares one value, so
+    that a collection is refused as for a field's own one-value lookups."""
 
 
 def _lookup_operand_order(value: Any) -> tuple[int, Any]:
@@ -2851,6 +2863,35 @@ def _check_related_class(value: JSONObject, model_type: type[Any]) -> None:
         raise TypeError(
             f"A relation to {model_type.__name__} cannot take an object of "
             f"{type(value).__name__}, which is another model"
+        )
+
+
+def _check_own_key_object(value: JSONObject, model_type: type[Any]) -> None:
+    """Refuse an object that is given for a model's own key.
+
+    A model's key is not a relation, so the refusal calls it the key. An object
+    of the model, or of a subclass that keeps its key, is the key it names.
+
+    Args:
+        value: Object given for the key of ``model_type``.
+        model_type: The model whose key is compared.
+
+    Raises:
+        TypeError: If ``value``'s class is not ``model_type`` or a subclass of
+            it that keeps its key. The field's name is added where the
+            conversion runs.
+    """
+    if not isinstance(value, model_type):
+        raise TypeError(
+            f"The key of {model_type.__name__} cannot be an object of "
+            f"{type(value).__name__}, which is another model. Pass its key, "
+            f"or an object of {model_type.__name__}"
+        )
+    if not _has_key_of(type(value), model_type):
+        raise TypeError(
+            f"The key of {model_type.__name__} cannot be an object of "
+            f"{type(value).__name__}, which chose another primary key than "
+            f"{model_type.__name__}'s"
         )
 
 
@@ -8137,9 +8178,55 @@ class JSONObject:
             )
             descriptor._admit(cls)
             structured = cls._writes_structure(field)
+            key = None
+            if descriptor is _pk_property_of(cls):
+                key = RelatedType(cls)
         return _Parameter(
-            wire, field, analyzed, collection, structured, several, ranged
+            wire,
+            field,
+            analyzed,
+            collection,
+            structured,
+            several,
+            ranged,
+            key=key,
         )
+
+    @classmethod
+    def _compares_one_value_through(cls, field: str, rest: str) -> bool:
+        """Return whether a path through a relation compares one value.
+
+        Args:
+            field: Python name of the field that the path starts with.
+            rest: The rest of the path, after the field's name and ``__``.
+
+        Returns:
+            Whether the field is a relation, or a collection of them, and the
+            path ends with a suffix that compares one value, or is the related
+            model's key, so that a collection given for it names no one value.
+        """
+        segments = rest.split("__")
+        if segments[-1] in _ONE_VALUE_LOOKUPS:
+            one = True
+        elif len(segments) == 1:
+            one = segments[0] == "pk"
+        else:
+            return False
+        try:
+            relation = _relation_of(getattr(cls, field).analyzed_type)
+        except (FieldConversionError, NameError):
+            # A lookup that compares no value of the field needs no type of it,
+            # so a field that cannot be resolved yet does not stop it.
+            return False
+        if relation is None:
+            return False
+        if not one:
+            prop = _pk_property_of(relation.related.model_type)
+            one = prop is not None and segments[0] in (
+                prop.field,
+                prop.json_field,
+            )
+        return one
 
     @classmethod
     def _parameter(cls, name: str) -> _Parameter:
@@ -8207,6 +8294,7 @@ class JSONObject:
             False,
             last in ("in", "range"),
             last == "range",
+            one_value=cls._compares_one_value_through(field, suffix),
         )
 
     @classmethod
@@ -8256,6 +8344,20 @@ class JSONObject:
         def convert(item: Any) -> Any:
             conversion = parameter.conversion
             if conversion is not None:
+                if parameter.key is not None:
+                    if isinstance(item, JSONObject):
+                        # An object gives the key that its class builds, or is
+                        # refused as another model.
+                        _check_own_key_object(item, cls)
+                        conversion = parameter.key
+                    elif (
+                        item is not None
+                        and not isinstance(item, Mapping)
+                        and not _is_collection_value(item)
+                    ):
+                        # A value that no key could be is left to the checks of
+                        # what a query can send.
+                        conversion = parameter.key
                 return cls._to_json(item, conversion)
             if not isinstance(item, JSONObject):
                 return item
@@ -8277,6 +8379,16 @@ class JSONObject:
             # A server applies one value of a repeated parameter and ignores
             # the others, so a query for several would change its meaning.
             raise _one_value_refusal(cls, name, parameter.field)
+        if parameter.one_value and _is_collection_value(value) and not whole:
+            last = name.rpartition("__")[2]
+            # A lookup of one value gives way to ``in``, and any other name
+            # takes ``__in`` after it.
+            several_name = (
+                name.removesuffix(f"__{last}")
+                if last in _ONE_VALUE_LOOKUPS
+                else name
+            )
+            raise _one_value_refusal(cls, name, several_name)
         several = parameter.several
         if several and (
             isinstance(value, JSONObject)

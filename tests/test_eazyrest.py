@@ -3223,6 +3223,18 @@ def test_query_sends_a_lookup_that_does_not_compare_values_as_given(
     }
 
 
+def test_query_refuses_a_collection_of_models_for_a_single_relation(
+    requests_mock: Any,
+) -> None:
+    """A relation to one object compares one key, so it takes no collection."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(ValueError, match="user"):
+        list(Todo.filter(user=(User(id=pk) for pk in (2, 3))))
+
+    assert lookup.call_count == 0
+
+
 def test_get_or_create_sends_none_defaults(requests_mock: Any) -> None:
     """``None`` in ``defaults`` is sent only in the creation payload."""
     requests_mock.get("https://example.com/v1/maybe-todos/", json=[])

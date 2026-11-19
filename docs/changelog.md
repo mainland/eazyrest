@@ -83,6 +83,11 @@ the hook. `cls.api` continues to return the registered API.
   items, an item whose text is empty, and an item whose text holds a comma. A
   set is sent in sorted order. Join no values yourself: the guide advised that
   for django-filter's lookups, and it is no longer needed.
+- A query on a set field sends the field's distinct keys, sorted, so
+  `watchers={User(id=7), Admin(id=7)}` sends `watchers=7`, where `v1.0.0a5`
+  sent a repeated key as many times as it was given. A set field that the
+  server lists with a repeated key, as `["a", "a"]`, is the set `{"a"}`, so
+  assigning the field its own value sends nothing.
 - A set given to a query, whether a `set`, a `frozenset`, or any other
   `collections.abc.Set` such as a dict's key view, is sent sorted, so the same
   query gives the same URL in every process, where `v1.0.0a5` sent it in its
