@@ -60,7 +60,8 @@ the hook. `cls.api` continues to return the registered API.
   `v1.0.0a5` sent such a collection repeated, which django-filter reads as its
   last value, so the query matched fewer objects than it named. Use a lookup
   that takes several values, as in `filter(id__in=[7, 8])`. The name of a field
-  that is a collection still sends each item.
+  that is a collection still sends each item, and so does a value that the
+  field's conversion takes whole.
 - A lookup whose name ends in `__in` or `__range` sends its values as one
   comma-separated parameter, `?id__in=1,2`, where `v1.0.0a5` sent the parameter
   repeated, `?id__in=1&id__in=2`. django-filter reads the joined form, and read

@@ -593,6 +593,19 @@ def test_a_value_lookup_on_a_converted_dataclass_is_encoded_by_it(
     }
 
 
+def test_a_value_lookup_on_a_converted_named_tuple_is_encoded_by_it(
+    requests_mock: Any,
+) -> None:
+    """The named tuple is one value, not the parameter repeated."""
+    requests_mock.get("https://lookups.example/boxed/", json=[])
+
+    list(Boxed.filter(params={"point__exact": Point(1, 2)}))
+
+    assert parse_qs(urlparse(requests_mock.last_request.url).query) == {
+        "point__exact": ["1-2"]
+    }
+
+
 def test_an_in_lookup_on_a_converted_named_tuple_encodes_each_item(
     requests_mock: Any,
 ) -> None:
@@ -648,6 +661,19 @@ class Window(LookupBase):
     name: str
 
 
+@pytest.mark.parametrize("suffix", ["in", "range"])
+def test_a_list_lookup_refuses_a_value_that_its_field_takes_whole(
+    suffix: str, requests_mock: Any
+) -> None:
+    """One value of the field is no collection of values, though iterable."""
+    requests_mock.get("https://lookups.example/windows/", json=[])
+
+    with pytest.raises(ValueError, match=rf"span__{suffix}.*Pass a list"):
+        list(Window.filter(params={f"span__{suffix}": Span(1, 2)}))
+
+    assert requests_mock.call_count == 0
+
+
 def test_a_lookup_that_compares_no_value_of_its_field_takes_an_iterable(
     requests_mock: Any,
 ) -> None:
@@ -658,6 +684,37 @@ def test_a_lookup_that_compares_no_value_of_its_field_takes_an_iterable(
 
     assert parse_qs(urlparse(requests_mock.last_request.url).query) == {
         "span__year__in": ["1,2"]
+    }
+
+
+@pytest.mark.parametrize("suffix", ["in", "range"])
+def test_get_or_create_refuses_a_value_that_a_list_lookup_cannot_take(
+    suffix: str, requests_mock: Any
+) -> None:
+    """The value is not read into a list, so the lookup refuses it as such."""
+    requests_mock.get("https://lookups.example/windows/", json=[])
+    created = requests_mock.post("https://lookups.example/windows/", json={})
+
+    with pytest.raises(ValueError, match=rf"span__{suffix}.*Pass a list"):
+        Window.get_or_create(params={"id": 1, f"span__{suffix}": Span(1, 2)})
+
+    assert requests_mock.call_count == 0
+    assert created.call_count == 0
+
+
+def test_get_or_create_sends_one_value_that_its_field_takes_whole(
+    requests_mock: Any,
+) -> None:
+    """An iterable value of a field's own conversion is one operand."""
+    requests_mock.get(
+        "https://lookups.example/windows/", json=[{"id": 1, "name": "x"}]
+    )
+
+    Window.get_or_create(id=1, span__exact=Span(1, 2))
+
+    assert parse_qs(urlparse(requests_mock.last_request.url).query) == {
+        "id": ["1"],
+        "span__exact": ["1-2"],
     }
 
 

@@ -604,8 +604,8 @@ to collection fields or passed to `create()`, which raise `TypeError` unless
 they are collections. A single model object is refused for a collection of
 related objects even if it defines `__iter__`, so pass `[user]` and not `user`.
 In `filter()` and `get()`, a single value for a collection field, such as
-`Team.filter(members=user)`, is sent as one item, unless it is an iterable
-other than a string, and matches the objects whose collection holds it.
+`Team.filter(members=user)`, is sent as one item and matches the objects whose
+collection holds it.
 
 A `TypedDict` field reads a JSON object whose declared keys convert by their
 annotations, as fields do, and writes each declared key in its JSON form. A key
@@ -1063,10 +1063,11 @@ lookup with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, takes no
 collection, as in `Todo.filter(id=[1, 2])` or `Todo.filter(due__gt=[a, b])`.
 The query would send the parameter repeated, and django-filter applies only the
 last value, so the call raises `ValueError` naming the parameter before any
-request. Use a lookup that takes several values, such as `id__in`. The name of
-a field that is a collection, or a lookup on it with one of these suffixes,
-takes a collection, and sends each item, and a set field sends its distinct
-items in sorted order.
+request. Use a lookup that takes several values, such as `id__in`. A value that
+the field's conversion takes whole, such as an iterable class that
+`conversions` registers, is one value and is sent. The name of a field that is
+a collection, or a lookup on it with one of these suffixes, takes a collection,
+and sends each item, and a set field sends its distinct items in sorted order.
 
 A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
 field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
@@ -1081,8 +1082,8 @@ field's JSON key, with any suffix, so `field_map={"type_": "type"}` sends
 field. Any other keyword argument, and a lookup whose suffix does not compare
 values of its field, such as `ordering`, `title__iexact`, or `due__isnull`, is
 sent unchanged, a `str` or `bytes` as its text and any other value as its
-`str()`, except that a model instance that is not iterable, and any model
-instance as an item of a collection, is sent as its primary key.
+`str()`, except that a model instance, also as an item of a collection, is sent
+as its primary key.
 
 A lookup whose name ends in `__in` or `__range` sends its values as one
 comma-separated parameter, as [Request bodies](#request-bodies) describes. A
@@ -1911,12 +1912,14 @@ does not match. These methods raise `ValueError` instead of sending such a
 query. Any iterable other than a string, bytes, or a mapping, such as a
 generator, a `deque`, a `range`, or a set, counts as a collection, and is read
 once, whether or not the name is a field's. A field's conversion encodes each
-item. A set, which is any `collections.abc.Set`, as a dict's key view is, is
-sent in sorted order, so the same query gives the same URL in every process. A
-collection must be finite, because eazyrest reads all of it before it sends the
-request, so an endless generator never returns. Use the API's own null filter,
-such as `parent__isnull=True` in django-filter, to match objects whose field is
-null.
+item. The exception is a value that the field's conversion takes as a whole,
+such as a model for a relation field or an instance of a class that
+`conversions` registers, which is one value even if it is iterable. A set,
+which is any `collections.abc.Set`, as a dict's key view is, is sent in sorted
+order, so the same query gives the same URL in every process. A collection must
+be finite, because eazyrest reads all of it before it sends the request, so an
+endless generator never returns. Use the API's own null filter, such as
+`parent__isnull=True` in django-filter, to match objects whose field is null.
 
 A lookup whose name ends in `__in` or `__range`, such as `status__in` or
 `due__range`, takes an iterable of values that is not a string, bytes, or a
