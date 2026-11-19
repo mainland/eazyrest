@@ -16,6 +16,7 @@ import enum
 import json
 from collections.abc import Callable, Mapping
 from typing import Any, ClassVar, Literal
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 import requests_mock
@@ -103,6 +104,8 @@ class Base(JSONObject):
 
 
 comma = Recording(BASE)
+repeat = Recording(BASE)
+repeat.list_lookup_style = "repeat"
 
 
 class Marker:
@@ -354,6 +357,77 @@ def test_a_deep_value_of_subclasses_reduces_without_recursion() -> None:
     for _ in range(126):
         value = [value]
     assert is_plain(encode_json(value, Any))
+
+
+def query(call: Callable[[], Any]) -> list[tuple[str, str]]:
+    """Return the query that a call sends."""
+    with requests_mock.Mocker() as mocker:
+        answering(mocker)
+        call()
+        return parse_qsl(urlsplit(mocker.last_request.url).query)
+
+
+@pytest.mark.parametrize("lookups", ["comma", "repeat"])
+@pytest.mark.parametrize(("member", "field", "plain"), MEMBERS, ids=IDS)
+def test_a_query_sends_the_plain_value(
+    lookups: str, member: Any, field: str, plain: Any
+) -> None:
+    """A field's Python name sends the plain value alone and in a lookup."""
+    client = comma if lookups == "comma" else repeat
+    text = json.dumps(plain).strip('"')
+    assert query(lambda: Ticket.filter(api=client, **{field: member})) == [
+        (field, text)
+    ]
+    assert query(
+        lambda: Ticket.filter(api=client, **{f"{field}__gt": member})
+    ) == [(f"{field}__gt", text)]
+    other = {"text": "z", "count": 9, "weight": 9.5}[field]
+    sent = query(
+        lambda: Ticket.filter(
+            api=client, params={f"{field}__in": [member, other]}
+        )
+    )
+    if lookups == "comma":
+        assert sent == [
+            (f"{field}__in", f"{text},{json.dumps(other)}".replace('"', ""))
+        ]
+    else:
+        assert sent == [
+            (f"{field}__in", text),
+            (f"{field}__in", json.dumps(other).strip('"')),
+        ]
+    assert (
+        query(
+            lambda: Ticket.filter(
+                api=client, params={f"{field}__range": [member, other]}
+            )
+        )[0][0]
+        == f"{field}__range"
+    )
+
+
+@pytest.mark.parametrize("lookups", ["comma", "repeat"])
+def test_a_collection_field_sends_plain_items(lookups: str) -> None:
+    """The items of a collection field's value are plain in a query."""
+    client = comma if lookups == "comma" else repeat
+    sent = query(lambda: Ticket.filter(api=client, texts=[Status.OPEN, "b"]))
+    assert sent == [("texts", "open"), ("texts", "b")]
+    sent = query(lambda: Ticket.filter(api=client, texts__in=[Status.OPEN]))
+    assert sent == [("texts__in", "open")]
+
+
+@pytest.mark.parametrize(("member", "field", "plain"), MEMBERS, ids=IDS)
+def test_a_lookup_and_the_creation_send_one_value(
+    member: Any, field: str, plain: Any
+) -> None:
+    """``get_or_create()`` looks up the value that it then creates."""
+    with requests_mock.Mocker() as mocker:
+        answering(mocker)
+        Ticket.get_or_create(**{field: member})
+        looked_up = parse_qsl(urlsplit(mocker.request_history[0].url).query)
+        created = mocker.request_history[1].json()
+    assert looked_up == [(field, json.dumps(plain).strip('"'))]
+    assert created[field] == plain
 
 
 @pytest.mark.parametrize(("member", "field", "plain"), MEMBERS, ids=IDS)
