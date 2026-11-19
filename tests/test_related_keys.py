@@ -323,6 +323,23 @@ def test_a_lookup_that_compares_no_value_needs_no_type_of_its_field(
         list(Waiting.filter(owner__in=[7]))
 
 
+def test_a_model_operand_of_its_own_key_is_sent_as_its_key(
+    requests_mock: Any,
+) -> None:
+    """An object compares as its key, as a related object does."""
+    requests_mock.get("https://related.example/users/", json=[{"id": 7}])
+
+    list(User.filter(pk__in=[User(id=7), User(id=8)]))
+    User.get(pk=User(id=7))
+    list(User.filter(id=User(id=7)))
+
+    assert [r.qs for r in requests_mock.request_history] == [
+        {"pk__in": ["7,8"]},
+        {"pk": ["7"]},
+        {"id": ["7"]},
+    ]
+
+
 @json_object
 class Roster(RelatedBase):
     """Model with a list of relations, a set, and a plain field."""

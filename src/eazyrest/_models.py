@@ -2232,6 +2232,35 @@ def _check_related_class(value: JSONObject, model_type: type[Any]) -> None:
         )
 
 
+def _check_own_key_object(value: JSONObject, model_type: type[Any]) -> None:
+    """Refuse an object that is given for a model's own key.
+
+    A model's key is not a relation, so the refusal calls it the key. An object
+    of the model, or of a subclass that keeps its key, is the key it names.
+
+    Args:
+        value: Object given for the key of ``model_type``.
+        model_type: The model whose key is compared.
+
+    Raises:
+        TypeError: If ``value``'s class is not ``model_type`` or a subclass of
+            it that keeps its key. The field's name is added where the
+            conversion runs.
+    """
+    if not isinstance(value, model_type):
+        raise TypeError(
+            f"The key of {model_type.__name__} cannot be an object of "
+            f"{type(value).__name__}, which is another model. Pass its key, "
+            f"or an object of {model_type.__name__}"
+        )
+    if not _has_key_of(type(value), model_type):
+        raise TypeError(
+            f"The key of {model_type.__name__} cannot be an object of "
+            f"{type(value).__name__}, which chose another primary key than "
+            f"{model_type.__name__}'s"
+        )
+
+
 def _has_key_of(cls: type[Any], model_type: type[Any]) -> bool:
     """Return whether a class is keyed by the field of a related model.
 
@@ -2813,6 +2842,11 @@ class _Parameter:
 
     ranged: bool = False
     """Whether it is a ``__range``, which takes two values."""
+
+    key: RelatedType | None = None
+    """The relation by which an operand is built, for the model's own key
+    field, so that the key constructor builds an operand that is no model and
+    gives an object of the model its own key."""
 
 
 def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
@@ -8794,8 +8828,18 @@ class JSONObject:
             )
             descriptor._admit(cls)
             structured = cls._writes_structure(field)
+            key = None
+            if descriptor is _pk_property_of(cls):
+                key = RelatedType(cls)
         return _Parameter(
-            wire, field, analyzed, collection, structured, several, ranged
+            wire,
+            field,
+            analyzed,
+            collection,
+            structured,
+            several,
+            ranged,
+            key=key,
         )
 
     @classmethod
@@ -8915,6 +8959,20 @@ class JSONObject:
         def convert(item: Any) -> Any:
             conversion = parameter.conversion
             if conversion is not None:
+                if parameter.key is not None:
+                    if isinstance(item, JSONObject):
+                        # An object gives the key that its class builds, or is
+                        # refused as another model.
+                        _check_own_key_object(item, cls)
+                        conversion = parameter.key
+                    elif (
+                        item is not None
+                        and not isinstance(item, Mapping)
+                        and not _is_collection_value(item)
+                    ):
+                        # A value that no key could be is left to the checks of
+                        # what a query can send.
+                        conversion = parameter.key
                 return cls._to_json(item, conversion)
             if not isinstance(item, JSONObject):
                 return item
