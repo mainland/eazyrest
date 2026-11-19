@@ -1308,6 +1308,16 @@ def a_full_save_sends_sets_sorted(world: World) -> None:
     assert body["tagfs"] == ["a", "b"]
 
 
+OWN = "queries-on-the-models-own-key"
+
+
+@row(OWN)
+def a_model_is_refused_by_a_lookup_of_several_values(world: World) -> None:
+    refuses_query(world, Tag, ValueError, "pk__in", pk__in=Crew(slug="a"))
+    refuses_query(world, Post, ValueError, "id__range", id__range=Crowd(id=5))
+    refuses_query(world, Post, ValueError, "title__in", title__in=Crowd(id=5))
+
+
 REL = "queries-on-a-relation"
 
 
@@ -1369,6 +1379,13 @@ THROUGH = "queries-through-a-relation"
 
 
 @row(THROUGH)
+def several_values_through_a_relation_are_sent_as_given(
+    world: World,
+) -> None:
+    sends_query(world, Post, "owner__id__in=7,8", owner__id__in=["7", 8])
+
+
+@row(THROUGH)
 def an_object_through_a_relation_is_sent_as_its_key(world: World) -> None:
     sends_query(world, Post, "owner__pk=8", owner__pk=User(id=8))
 
@@ -1378,6 +1395,16 @@ def an_object_of_another_model_through_a_relation_is_sent(
     world: World,
 ) -> None:
     sends_query(world, Post, "owner__id=8", owner__id=Other(id=8))
+
+
+@row(THROUGH)
+def an_empty_or_null_collection_through_a_relation_is_refused(
+    world: World,
+) -> None:
+    for value in ([], "7,8", [None]):
+        refuses_query(
+            world, Post, ValueError, "owner__id__in", owner__id__in=value
+        )
 
 
 STRUCT = "value-suffix-lookups-on-a-structured-field"
@@ -1416,6 +1443,18 @@ def a_string_operand_is_refused_as_the_field_encodes_it(
     refuses_query(
         world, Post, FieldConversionError, "Post.point", point__exact="1,2"
     )
+
+
+@json_object
+class Crowd(Base):
+    """A model that can be iterated."""
+
+    class_url = "/crowds/"
+    id: int
+
+    def __iter__(self) -> Iterator[int]:
+        """Return members that are not the model's key."""
+        return iter([1, 2, 3])
 
 
 CREATE = "creating"

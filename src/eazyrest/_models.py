@@ -2808,6 +2808,9 @@ class _Parameter:
     several: bool = False
     """Whether it is a lookup that takes several values."""
 
+    ranged: bool = False
+    """Whether it is a ``__range``, which takes two values."""
+
 
 def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
     """Return JSON values in the order of ``_json_order()`` without repeats.
@@ -8619,7 +8622,11 @@ class JSONObject:
 
     @classmethod
     def _field_parameter(
-        cls, field: str, wire: str, several: bool = False
+        cls,
+        field: str,
+        wire: str,
+        several: bool = False,
+        ranged: bool = False,
     ) -> _Parameter:
         """Resolve a parameter that compares the values of a field.
 
@@ -8627,6 +8634,7 @@ class JSONObject:
             field: Python name of the field.
             wire: The name that the parameter is sent under.
             several: Whether it is a lookup that takes several values.
+            ranged: Whether it is a ``__range``, which takes two values.
 
         Returns:
             The parameter.
@@ -8643,7 +8651,7 @@ class JSONObject:
                 else collection.item_type
             )
             descriptor._admit(cls)
-        return _Parameter(wire, field, analyzed, collection, several)
+        return _Parameter(wire, field, analyzed, collection, several, ranged)
 
     @classmethod
     def _parameter(cls, name: str) -> _Parameter:
@@ -8681,15 +8689,30 @@ class JSONObject:
             if named is None or len(field) > len(named[0]):
                 named = (field, suffix)
         if named is None:
-            return _Parameter(name, None, None, None)
+            # Only a name of no field is read as text.
+            return _Parameter(
+                name,
+                None,
+                None,
+                None,
+                name.endswith(("__in", "__range")),
+                name.endswith("__range"),
+            )
         field, suffix = named
         key = getattr(cls, field).json_field
         if suffix is None:
             return cls._field_parameter(field, key)
         wire = f"{key}__{suffix}"
-        if suffix not in _VALUE_LOOKUPS:
-            return _Parameter(wire, None, None, None)
-        return cls._field_parameter(field, wire, suffix in ("in", "range"))
+        if suffix in _VALUE_LOOKUPS:
+            return cls._field_parameter(
+                field, wire, suffix in ("in", "range"), suffix == "range"
+            )
+        # A path through a relation ends with its own lookup, as in
+        # ``owner__id__in``.
+        last = suffix.rpartition("__")[2]
+        return _Parameter(
+            wire, None, None, None, last in ("in", "range"), last == "range"
+        )
 
     @classmethod
     def _query_operands(cls, name: str, value: Any) -> list[Any]:
@@ -8716,7 +8739,10 @@ class JSONObject:
                 field's own parameter. Also if the value is a mapping or
                 ``None``, an empty collection, or holds ``None`` or another
                 collection, which requests would omit, flatten, or send as its
-                keys, so the query would ignore or change its constraint.
+                keys, so the query would ignore or change its constraint. Also
+                if a lookup that takes several values is given anything but a
+                collection, a ``__range`` is given other than two operands, or
+                an operand's text is empty.
             FieldConversionError: If the parameter's conversion refuses an
                 operand.
         """
@@ -8735,8 +8761,9 @@ class JSONObject:
                 return item
             return cls._to_json(item, RelatedType(type(item)))
 
+        several = parameter.several
         if (
-            not parameter.several
+            not several
             and parameter.field is not None
             and parameter.collection is None
             and _is_collection_value(value)
@@ -8744,6 +8771,15 @@ class JSONObject:
             # A server applies one value of a repeated parameter and ignores
             # the others, so a query for several would change its meaning.
             raise _one_value_refusal(cls, name, parameter.field)
+        if several and (
+            isinstance(value, JSONObject) or not _is_collection_value(value)
+        ):
+            raise _unsendable_parameter(
+                cls,
+                name,
+                "it takes several values and its value is not a collection "
+                "of them. Pass a list",
+            )
         with guard:
             if value is None or not _is_collection_value(value):
                 operands, repeated = [convert(value)], False
@@ -8753,7 +8789,7 @@ class JSONObject:
                     parameter.collection.collection_type
                 ] in (set, frozenset):
                     operands = _distinct_sorted(operands)
-                elif isinstance(value, AbstractSet):
+                elif isinstance(value, AbstractSet) and not several:
                     # A set has no order, so the same query would otherwise
                     # give another URL in another process. Any set is one, a
                     # dict's key view and a class of the program's own among
@@ -8773,6 +8809,11 @@ class JSONObject:
             for operand in operands
         ):
             problem = "contains a collection, and requests flattens it"
+        elif parameter.ranged and len(operands) != 2:
+            problem = (
+                f"holds {len(operands)} items, and a range takes two, "
+                "its start and its end"
+            )
         if problem is not None:
             raise _unsendable_parameter(cls, name, f"its value {problem}")
 
@@ -8783,10 +8824,18 @@ class JSONObject:
                 return operand
             return _query_operand_text(operand)
 
-        if parameter.several:
-            # django-filter reads a lookup of several values from one
-            # comma-separated parameter.
-            return [",".join(str(sent(operand)) for operand in operands)]
+        if several:
+            if isinstance(value, AbstractSet):
+                operands.sort(key=_lookup_operand_order)
+            texts = [str(sent(operand)) for operand in operands]
+            if "" in texts:
+                raise _unsendable_parameter(
+                    cls,
+                    name,
+                    "an item's text is empty, which django-filter would read "
+                    "as no filter",
+                )
+            return [",".join(texts)]
         return [sent(operand) for operand in operands]
 
     @classmethod

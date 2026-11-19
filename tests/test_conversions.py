@@ -1229,6 +1229,23 @@ def test_an_equal_set_is_not_a_change() -> None:
     assert patch.call_count == 1
 
 
+def test_set_query_parameters_are_sent_in_order() -> None:
+    """A set passed as a query parameter sends its items in order."""
+
+    @json_object
+    class Tagged(TableBase):
+        class_url = "/tagged/"
+
+        id: int
+        tags: set[str]
+
+    with requests_mock.Mocker() as mock:
+        mock.get("https://table.example.com/tagged/", json=[])
+        list(Tagged.filter(tags={"c", "a", "b"}))
+
+        assert mock.last_request.query == "tags=a&tags=b&tags=c"
+
+
 Ends = NewType("Ends", tuple)  # type: ignore[type-arg]
 Ids = NewType("Ids", list[int])
 

@@ -166,3 +166,115 @@ def test_a_lookup_takes_the_longest_field_name(requests_mock: Any) -> None:
     sent = _sent(requests_mock, type___isnull="true")
 
     assert sent == {"type__isnull": ["true"]}
+
+
+def _filter(requests_mock: Any, *, api: Any = None, **params: Any) -> Any:
+    """Send ``Task.filter()`` and return the query string it sent.
+
+    Args:
+        requests_mock: The mocked transport.
+        api: API to send the query with, or ``None``.
+        **params: Query parameters.
+
+    Returns:
+        The parsed query string.
+    """
+    requests_mock.get("https://lookups.example/tasks/", json=[])
+    list(Task.filter(api=api, params=params))
+    return parse_qs(urlparse(requests_mock.last_request.url).query)
+
+
+@pytest.mark.parametrize(
+    ("params", "sent"),
+    [
+        ({"id__in": [1, 2]}, {"id__in": ["1,2"]}),
+        (
+            {"status__in": [Status.OPEN, Status.DONE]},
+            {"status__in": ["open,done"]},
+        ),
+        ({"other__in": ("a", "b")}, {"other__in": ["a,b"]}),
+        ({"id__range": (1, 9)}, {"id__range": ["1,9"]}),
+        ({"flag__in": [True, False]}, {"flag__in": ["true,false"]}),
+    ],
+)
+def test_a_lookup_of_several_values_joins_them_with_commas(
+    params: dict[str, Any], sent: dict[str, list[str]], requests_mock: Any
+) -> None:
+    """The default style sends one comma-separated value, as DRF reads."""
+    assert _filter(requests_mock, **params) == sent
+
+
+def test_a_range_lookup_encodes_its_bounds_as_its_field_does(
+    requests_mock: Any,
+) -> None:
+    """The bounds of a range on a ``datetime`` field are ISO 8601 text."""
+    start = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+    end = datetime.datetime(2026, 2, 1, tzinfo=datetime.UTC)
+
+    sent = _filter(requests_mock, due__range=(start, end))
+
+    assert sent == {
+        "due__range": ["2026-01-01T00:00:00+00:00,2026-02-01T00:00:00+00:00"]
+    }
+
+
+@pytest.mark.parametrize("name", ["id__in", "owner__in", "other__in"])
+@pytest.mark.parametrize("value", [7, "1,2", b"1", Owner(id=1), {"a": 1}])
+def test_a_lookup_of_several_values_refuses_a_value_that_is_no_collection(
+    name: str, value: Any, requests_mock: Any
+) -> None:
+    """A string, a number, a mapping, and a model are not a list of values."""
+    requests_mock.get("https://lookups.example/tasks/", json=[])
+
+    with pytest.raises(ValueError, match=rf"{name}.*Pass a list"):
+        list(Task.filter(params={name: value}))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("items", [[1], [1, 2, 3], iter([1, 2, 3])])
+def test_a_range_lookup_takes_exactly_two_values(
+    items: Any, requests_mock: Any
+) -> None:
+    """A range needs a start and an end."""
+    requests_mock.get("https://lookups.example/tasks/", json=[])
+
+    with pytest.raises(ValueError, match=r"id__range.*takes two"):
+        list(Task.filter(id__range=items))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("make", [set, frozenset])
+def test_a_set_given_to_a_lookup_is_sent_in_sorted_order(
+    make: Any, requests_mock: Any
+) -> None:
+    """The same query gives the same URL in every process."""
+    names = make(["b", "c", "a"])
+    numbers = make([10, 9, 8])
+
+    sent = _filter(requests_mock, other__in=names, id__in=numbers)
+
+    assert sent == {"other__in": ["a,b,c"], "id__in": ["8,9,10"]}
+
+
+def test_a_lookup_reads_a_generator_once(requests_mock: Any) -> None:
+    """Any iterable is a collection of values."""
+    sent = _filter(requests_mock, id__in=(n for n in (1, 2)))
+
+    assert sent == {"id__in": ["1,2"]}
+
+
+def test_get_sends_a_lookup_of_several_values_joined(
+    requests_mock: Any,
+) -> None:
+    """``get()`` encodes as ``filter()`` does."""
+    requests_mock.get(
+        "https://lookups.example/tasks/",
+        json=[{"id": 1, "status": "open"}],
+    )
+
+    Task.get(id__in=[1, 2])
+
+    query = urlparse(requests_mock.last_request.url).query
+    assert parse_qs(query) == {"id__in": ["1,2"]}
