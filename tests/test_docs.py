@@ -153,6 +153,31 @@ def test_reservation_example_converts_typed_dict_keys(
     }
 
 
+def test_drf_bulk_example_uses_the_query_api(requests_mock: Any) -> None:
+    """The DRF bulk lookup loads users through the API it is given."""
+
+    class DRFObject(JSONObject):
+        """Base model registered with an API other than the override."""
+
+    DRFObject.register_api(API("https://registered.example.com/"))
+    example = run_guide_example(
+        "cls.filter(id__in=sorted(pks)",
+        doc=DRF,
+        json_object=json_object,
+        DRFObject=DRFObject,
+    )
+    override = API("https://override.example.com/")
+    lookup = requests_mock.get(
+        "https://override.example.com/users/", json=[{"id": 2, "name": "Ada"}]
+    )
+
+    users = example["User"].bulk_get_by_pks({2}, api=override)
+
+    assert lookup.last_request.qs == {"id__in": ["2"]}
+    assert users[2].name == "Ada"
+    assert users[2].api is override
+
+
 def test_request_body_example_encodes_its_body(requests_mock: Any) -> None:
     """The guide's request body example sends the encoded body."""
     requests_mock.post("https://api.example.com/reservations/1/extend/")

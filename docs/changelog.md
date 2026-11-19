@@ -35,11 +35,71 @@ the hook. `cls.api` continues to return the registered API.
   when automatic redirects were disabled.
 - `filter(url=...)` is removed, and raises `TypeError`. Override `class_url`,
   or call the API directly.
+- Query parameters named after JSON-backed fields are encoded as `create()`
+  encodes them: renamed by `field_map`, converted to JSON, and with booleans
+  sent as `true` and `false`.
+- A query parameter whose value requests would drop or change raises
+  `ValueError` before the request: `None`, an empty collection or iterator, a
+  mapping, or a collection holding `None` or another collection. In 0.9.0, such
+  a constraint was silently omitted, so `get()` could return an object that
+  does not match it.
 - Each query method refuses the options of the query methods that it does not
   take, `api`, `prefetch`, `defaults`, `request_options`, `params`, and `url`,
   as keyword arguments. Pass a query parameter with one of these names in
   `params=`. `create()` reserves `api`, `fields`, `files`, and
   `request_options` and takes field values with those names in `fields=`.
+- A lookup on a field, such as `status__in`, `due__gte`, or `flag__exact`,
+  encodes each value as the field's own parameter does, where `v1.0.0a5` sent
+  its `str()`: an enum member is sent as its value, a `datetime` as ISO 8601
+  text, and `True` as `true`, and a value that the field refuses raises
+  `FieldConversionError`. The suffixes that compare values of the field are
+  `exact`, `in`, `range`, `gt`, `gte`, `lt`, and `lte`. A lookup is also sent
+  under its field's JSON key, so `type___in` on a field `type_` with the key
+  `type` is sent as `type__in`, where it was sent under the Python name. A
+  field whose conversion writes every value as a list or an object, such as a
+  `NamedTuple`, has no query string for its value, so a lookup on it, such as
+  `point__exact=Point(1, 2)`, raises `ValueError` naming the parameter, and
+  text such as `point__exact="1,2"` raises `FieldConversionError`, where
+  `v1.0.0a5` sent the text as given. Filter such a field through a server
+  filter under another name, as in `Todo.filter(point_text="1,2")`.
+- A parameter that compares one value of a field, the field's name or a lookup
+  with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, raises `ValueError`
+  naming the parameter before any request when it is given a collection, as in
+  `filter(id=[7, 8])`, `filter(owner=[7, 8])`, or `filter(due__gt=[a, b])`.
+  `v1.0.0a5` sent such a collection repeated, which django-filter reads as its
+  last value, so the query matched fewer objects than it named. Use a lookup
+  that takes several values, as in `filter(id__in=[7, 8])`. The name of a field
+  that is a collection still sends each item, and so does a value that the
+  field's conversion takes whole.
+- A lookup whose name ends in `__in` or `__range` sends its values as one
+  comma-separated parameter, `?id__in=1,2`, where `v1.0.0a5` sent the parameter
+  repeated, `?id__in=1&id__in=2`. django-filter reads the joined form, and read
+  only the last of the repeated one, so `id__in=[1, 2]` matched the object with
+  key 2, and refused a repeated `__range`. The new attribute
+  `API.list_lookup_style`, `"comma"` by default, and `"repeat"` for a server
+  that reads repeated values with `getlist()`, chooses the form, and `Client`
+  has it as a property. The value must be an iterable, so `"1,2"` and `7` raise
+  `ValueError`, as does an empty iterable, a `__range` that does not have two
+  items, an item whose text is empty, and an item whose text holds a comma. A
+  set is sent in sorted order. Join no values yourself: the guide advised that
+  for django-filter's lookups, and it is no longer needed.
+- A query on a set field sends the field's distinct keys, sorted, so
+  `watchers={User(id=7), Admin(id=7)}` sends `watchers=7`, where `v1.0.0a5`
+  sent a repeated key as many times as it was given. A set field that the
+  server lists with a repeated key, as `["a", "a"]`, is the set `{"a"}`, so
+  assigning the field its own value sends nothing.
+- A set given to a query, whether a `set`, a `frozenset`, or any other
+  `collections.abc.Set` such as a dict's key view, is sent sorted, so the same
+  query gives the same URL in every process, where `v1.0.0a5` sent it in its
+  own order.
+- A query argument is read the same way whether or not its name is a field's.
+  An iterable other than a string, bytes, or a mapping repeats the parameter,
+  and its items are encoded by the field's conversion. A generator, `deque`,
+  `range`, set, or dictionary view for the name of a collection field now
+  repeats the parameter where it raised `FieldConversionError`, and a
+  collection of models for a collection of related objects sends each primary
+  key. A query argument must be finite, because the whole of it is read before
+  the request is sent.
 - A raw GET with `allow_redirects=False` returns a redirect unless requests
   fails to prepare its next request with a value error. Then it raises
   `RedirectError` with the response.

@@ -222,6 +222,12 @@ The default `collection_items_from_response()`, which reads pages through
 `collection_page()`, returns one with the first page's `count` member, and a
 hook of your own can return any iterable with an integer `count` attribute.
 
+`filter()` and `get()` encode a keyword argument named after a JSON-backed
+field with the same JSON field name and conversion as `create()`. For example,
+`Todo.filter(user=user)` sends the user's primary key under the field's JSON
+key, a `datetime.datetime` value is sent as an ISO 8601 string, and a boolean
+is sent as `true` or `false`, as JSON writes it.
+
 `Model.get_or_create(defaults=..., **lookup)` returns a matching object
 unchanged. On a miss, the creation payload combines the lookup fields with the
 values in `defaults`, which take precedence.
@@ -397,6 +403,87 @@ as `api`, `fields`, or `request_options`, which `create()` reserves for itself:
 todos = Todo.filter(params={"api": "v2"}, completed=False)
 todo = Todo.create(fields={"api": "v2"}, title="Write docs")
 ```
+
+Every keyword argument to `filter()`, `get()`, or the lookup of
+`get_or_create()` must have a value that requests sends intact. It must not be
+`None`, an empty collection, or a mapping, and a collection must not hold
+`None` or another collection. requests omits `None` and empty collections,
+sends only a mapping's keys, and flattens nested collections, so the query
+would ignore or change the constraint, and `get()` could return an object that
+does not match. These methods raise `ValueError` instead of sending such a
+query. Any iterable other than a string, bytes, or a mapping, such as a
+generator, a `deque`, a `range`, or a set, counts as a collection, and is read
+once, whether or not the name is a field's. A field's conversion encodes each
+item. The exception is a value that the field's conversion takes as a whole,
+such as a model for a relation field or an instance of a class that
+`conversions` registers, which is one value even if it is iterable. Such a
+value is refused if the conversion writes it as a list, as for a `NamedTuple`
+or fixed-length tuple field, because requests would send the list as separate
+values, which a server cannot tell from a filter on several values. No value
+can be sent under the field's own name. To filter on such a field, use a server
+filter under another name, as in `Todo.filter(point_text="1,2")`. A set, which
+is any `collections.abc.Set`, as a dict's key view is, is sent in sorted order,
+so the same query gives the same URL in every process. A collection must be
+finite, because eazyrest reads all of it before it sends the request, so an
+endless generator never returns. Use the API's own null filter, such as
+`parent__isnull=True` in django-filter, to match objects whose field is null.
+
+A parameter that compares one value of a field, which is the field's name or a
+lookup with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, takes no
+collection, as in `Todo.filter(id=[1, 2])` or `Todo.filter(due__gt=[a, b])`.
+The query would send the parameter repeated, and django-filter applies only the
+last value, so the call raises `ValueError` naming the parameter before any
+request. Use a lookup that takes several values, such as `id__in`. A value that
+the field's conversion takes whole, such as an iterable class that
+`conversions` registers, is one value and is sent. The name of a field that is
+a collection takes a collection, and sends each item, and a set field sends its
+distinct items in sorted order. A path through a relation that compares one
+value takes no collection either: one that ends with `exact`, `gt`, `gte`,
+`lt`, or `lte`, or names the related model's key, as `owner__id` and
+`owner__id__gt` do, raises `ValueError` naming the parameter.
+
+A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
+field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
+`range`, `gt`, `gte`, `lt`, and `lte` compare values of the field, so each
+value is encoded as the field's own parameter encodes it: `status__in` sends an
+enum member's `value`, `due__gte` sends an ISO 8601 string, and
+`flag__exact=True` sends `true`. A value that the field refuses raises
+`FieldConversionError` naming the field, and one that the field accepts as it
+is, such as `"done"` for an enum, is sent as given. A field whose conversion
+writes every value as a list or an object has no query string for its value, so
+a lookup on it, such as `point__exact=Point(1, 2)`, raises `ValueError` naming
+the parameter, and text such as `point__exact="1,2"` raises
+`FieldConversionError`, since the field cannot read it. Filter such a field
+through a server filter under another name, as in
+`Todo.filter(point_text="1,2")`. A lookup is sent under the field's JSON key,
+with any suffix, so `field_map={"type_": "type"}` sends `type___in` as
+`type__in`. If two fields' names fit, the longer one is the field. Any other
+keyword argument, and a lookup whose suffix does not compare values of its
+field, such as `ordering`, `title__iexact`, or `due__isnull`, is sent
+unchanged, as its `str()`.
+
+A lookup whose name ends in `__in` or `__range`, such as `status__in` or
+`due__range`, takes an iterable of values that is not a string, bytes, or a
+mapping, read once, and sends them as one comma-separated parameter, which
+django-filter reads: `Todo.filter(id__in=[3, 5])` sends `id__in=3,5`, and
+`due__range=(start, end)` sends the two bounds. Each value is encoded as the
+field's own parameter encodes it. A set, of any class, is sent in sorted order,
+so the same query gives the same URL in every process. A value that is no such
+iterable, such as `"1,2"` or `7`, an empty iterable, which django-filter would
+read as no filter, an item that is `None` or a collection, an item whose text
+is empty, which reads as no filter too, a `__range` of other than two items,
+and an item whose text holds a comma, which the server would split, raise
+`ValueError` naming the parameter. django-filter sees only the last of repeated
+`__in` values, and refuses repeated `__range` values.
+
+A server that reads repeated values of such a lookup, as `getlist()` does,
+needs the other form. Set `list_lookup_style = "repeat"` on the `API`, on an
+instance or in a subclass, and `Todo.filter(id__in=[3, 5])` sends
+`id__in=3&id__in=5`. The setting is read from the API that sends the query, and
+applies to every lookup whose name ends in `__in` or `__range`, not to a
+field's own parameter. Another parameter that the server reads as a joined
+value, such as DRF's `ordering`, is yours to join, as in
+`Todo.filter(ordering="due,-priority")`.
 
 Other keywords can accompany either mapping. Giving one name both ways raises
 `TypeError`.
@@ -917,9 +1004,9 @@ the hook. The collection and bulk lookup hooks also receive the query client as
 The hooks are typed by two protocols rather than by requests' classes, so that
 a later 1.x release can send requests with another HTTP library without
 changing them. `api` is a `Client`, which has the request methods, `base_url`,
-`resolve_url()`, `json()`, and the limits, and a response is a `Response`. At
-run time `api` is an `API`, or a view of one if the query has
-`request_options=`, and a response is a `requests.Response`. Annotate an
+`resolve_url()`, `json()`, the limits, and `list_lookup_style`, and a response
+is a `Response`. At run time `api` is an `API`, or a view of one if the query
+has `request_options=`, and a response is a `requests.Response`. Annotate an
 override's parameters with the protocols, because an override that annotates
 them `API` or `requests.Response` fails type checking. Cast them to use
 anything else. The view reads `api.session` from the API. The query methods,

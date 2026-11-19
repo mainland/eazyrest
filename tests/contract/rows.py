@@ -20,6 +20,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NewType, Optional
+from urllib.parse import unquote, urlsplit
 
 import pytest
 import requests_mock
@@ -118,6 +119,7 @@ class World:
 
     def __init__(self, mocker: Any) -> None:
         self.mocker = mocker
+        mocker.get(requests_mock.ANY, json=[{"postId": 1, "id": 1}])
         mocker.patch(requests_mock.ANY, json={})
         mocker.put(requests_mock.ANY, json={})
         mocker.post(requests_mock.ANY, json={"id": 1})
@@ -130,6 +132,15 @@ class World:
     def count(self) -> int:
         return int(self.mocker.call_count)
 
+    def query(self, call: Callable[[], Any]) -> str:
+        """Run a call that sends one GET and return its decoded query."""
+        before = self.count
+        call()
+        assert self.count == before + 1, "the call sent no single request"
+        request = self.requests[-1]
+        assert request.method == "GET"
+        return unquote(urlsplit(request.url).query)
+
     def body(self, call: Callable[[], Any], method: str) -> Any:
         """Run one write and return its JSON body."""
         before = self.count
@@ -137,6 +148,15 @@ class World:
         sent = self.mocker.request_history[before:]
         assert [r.method for r in sent] == [method]
         return json.loads(sent[0].text)
+
+    def bodies(self, call: Callable[[], Any]) -> list[tuple[str, Any]]:
+        """Run a call and return every write that it sent."""
+        before = self.count
+        call()
+        return [
+            (r.method, json.loads(r.text) if r.text else None)
+            for r in self.requests[before:]
+        ]
 
 
 def names(message: str, *named: str) -> None:
@@ -216,6 +236,68 @@ def refuses_assignment(
     obj.save()
     assert world.count == sent, "a refused assignment left a pending write"
     return error
+
+
+def queries(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that only look an object up: filter and get."""
+    return [
+        lambda: list(model.filter(**kw)),
+        lambda: model.get(**kw),
+        lambda: list(model.filter(params=kw)),
+        lambda: model.get(params=kw),
+    ]
+
+
+def creations(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that look an object up and may create it."""
+    return [
+        lambda: model.get_or_create(**kw),
+        lambda: model.get_or_create(params=kw),
+    ]
+
+
+def lookups(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that take one lookup: filter, get, and the others."""
+    return [*queries(model, **kw), *creations(model, **kw)]
+
+
+def sends_query(
+    world: World, model: type[JSONObject], expected: str, **kw: Any
+) -> None:
+    """Assert that every form of a lookup sends exactly one query string."""
+    for call in lookups(model, **kw):
+        assert world.query(call) == expected
+
+
+def sends_query_but_refuses_creation(
+    world: World,
+    model: type[JSONObject],
+    expected: str,
+    exc: type[Exception],
+    *named: str,
+    **kw: Any,
+) -> None:
+    """Assert that a lookup is sent, unless get_or_create() takes it.
+
+    A lookup sends a value that the creation could not send, so
+    ``get_or_create()`` raises ``exc`` before any request.
+    """
+    for call in queries(model, **kw):
+        assert world.query(call) == expected
+    for call in creations(model, **kw):
+        raises(world, exc, call, *named)
+
+
+def refuses_query(
+    world: World,
+    model: type[JSONObject],
+    exc: type[Exception],
+    *named: str,
+    **kw: Any,
+) -> None:
+    """Assert that every form of a lookup raises ``exc`` before a request."""
+    for call in lookups(model, **kw):
+        raises(world, exc, call, *named)
 
 
 def declare(namespace_annotations: dict[str, Any], **extra: Any) -> Any:
@@ -600,6 +682,7 @@ def an_embedded_owner_assigned_its_own_object_sends_nothing(
 class Level(int, enum.Enum):
     """A number whose display name differs from its value."""
 
+    LOW = 1
     HIGH = 3
 
 
@@ -613,6 +696,23 @@ class Colored(Base):
 
 
 SUBCLASS = "a-plain-field-given-a-subclasss-value"
+
+
+@row(SUBCLASS)
+def a_subclass_is_sent_as_its_plain_value_in_a_query(world: World) -> None:
+    for call in queries(Colored, level=Level.HIGH):
+        assert world.query(call) == "Level=3"
+    for call in queries(Colored, level__in=[Level.HIGH, Level.LOW]):
+        assert world.query(call) == "Level__in=3,1"
+
+
+@row(SUBCLASS)
+def a_lookup_and_a_creation_send_the_plain_value(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"id": 9, "Level": 3})
+    sent = world.bodies(lambda: Colored.get_or_create(level=Level.HIGH))
+    assert sent == [("GET", None), ("POST", {"Level": 3})]
+    assert unquote(urlsplit(world.requests[-2].url).query) == "Level=3"
 
 
 @row(SUBCLASS)

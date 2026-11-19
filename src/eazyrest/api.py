@@ -15,7 +15,7 @@ from collections.abc import (
 )
 from http.cookiejar import CookieJar
 from types import MappingProxyType
-from typing import Any, Self, TypeAlias
+from typing import Any, Literal, Self, TypeAlias
 
 import requests
 from requests.structures import CaseInsensitiveDict
@@ -1139,6 +1139,17 @@ class API:
     hook gave the items. ``None`` removes the limit.
     """
 
+    list_lookup_style: Literal["comma", "repeat"] = "comma"
+    """How a lookup that takes several values sends them.
+
+    A lookup whose name ends in ``__in`` or ``__range`` sends its values as one
+    comma-separated parameter, ``?id__in=1,2``, which django-filter reads, or,
+    with ``"repeat"``, as the parameter repeated, ``?id__in=1&id__in=2``, which
+    ``QueryDict.getlist()`` reads. Set it on an instance or in a subclass. A
+    field's own parameter, such as ``tag=[a, b]``, is always repeated. Any
+    other value raises ``ValueError`` when a query is encoded.
+    """
+
     timeout: float | tuple[float, float] | None = 10.0
     """Default request timeout in seconds, as requests accepts it.
 
@@ -2084,6 +2095,11 @@ class _ScopedAPI:
     def max_items(self) -> int | None:
         """The API's ``max_items``."""
         return self._api.max_items
+
+    @property
+    def list_lookup_style(self) -> Literal["comma", "repeat"]:
+        """The API's ``list_lookup_style``."""
+        return self._api.list_lookup_style
 
     def resolve_url(self, uri: str) -> str:
         """Resolve a request URI against the API's ``base_url``.

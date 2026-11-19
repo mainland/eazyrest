@@ -8,11 +8,12 @@ agree on which items that is.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, JSONObject, encode_json, json_object
 
 BASE = "https://set-items.example/"
 api = API(BASE)
@@ -30,6 +31,18 @@ class Bag(JSONObject):
 Bag.register_api(api)
 
 
+@json_object
+class Mixed(JSONObject):
+    """A model with a set that mixes booleans and numbers."""
+
+    class_url = "/mixed/"
+    id: int
+    vals: set[int | bool]
+
+
+Mixed.register_api(api)
+
+
 # Items given, and the JSON that a set field writes for them.
 WRITTEN: list[tuple[list[Any], list[Any]]] = [
     ([], []),
@@ -43,6 +56,14 @@ WRITTEN: list[tuple[list[Any], list[Any]]] = [
     ([[1], [1.5], [1.0]], [[1.5], [1]]),
     ([{"v": 1}, {"v": 1.5}, {"v": 1.0}], [{"v": 1.5}, {"v": 1}]),
     ([[True], [1], [1.0]], [[1], [True]]),
+]
+
+
+# Items given, and the text that a query sends for each.
+QUERIED: list[tuple[list[Any], list[str]]] = [
+    ([3, 1, 2, 1], ["1", "2", "3"]),
+    (["b", "a", "b", "A"], ["A", "a", "b"]),
+    ([2, 1.5, 1, 1], ["1", "1.5", "2"]),
 ]
 
 
@@ -87,6 +108,40 @@ def test_a_write_is_a_change_if_an_item_differs(
         obj.items = items  # type: ignore[assignment]
         obj.save()
         assert mocker.request_history[-1].json() == {"items": expected}
+
+
+@pytest.mark.parametrize(("items", "texts"), QUERIED, ids=repr)
+def test_a_query_sends_the_items_sorted_and_distinct(
+    items: list[Any], texts: list[str]
+) -> None:
+    """A query on a set field repeats the parameter in written order."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(BASE + "bags/", json=[])
+        list(Bag.filter(items=items))
+        query = parse_qsl(urlsplit(mocker.request_history[-1].url).query)
+        assert query == [("items", text) for text in texts]
+
+
+def json_text(item: Any) -> str:
+    """Return the text that a query sends for a boolean or an integer."""
+    return {True: "true", False: "false"}.get(item, str(item))
+
+
+@pytest.mark.parametrize("items", [{5, True}, {5, True, 2}, {5, False, 2}])
+def test_a_query_sends_a_set_that_mixes_booleans_and_numbers_as_json_does(
+    items: set[Any],
+) -> None:
+    """A query sends the items in the order that the set's JSON writes them."""
+    written = encode_json(items, set[int | bool])
+    texts = [json_text(item) for item in written]
+    with requests_mock.Mocker() as mocker:
+        mocker.get(BASE + "mixed/", json=[])
+        list(Mixed.filter(vals=items))
+        by_field = parse_qsl(urlsplit(mocker.request_history[-1].url).query)
+        list(Mixed.filter(vals__in=items))
+        by_lookup = parse_qsl(urlsplit(mocker.request_history[-1].url).query)
+    assert by_field == [("vals", text) for text in texts]
+    assert by_lookup == [("vals__in", ",".join(texts))]
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])

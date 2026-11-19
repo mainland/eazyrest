@@ -15,7 +15,13 @@ import types
 import typing
 import uuid
 from collections import deque
-from collections.abc import Collection, Iterable, MutableSequence, Sequence
+from collections.abc import (
+    Collection,
+    Iterable,
+    Iterator,
+    MutableSequence,
+    Sequence,
+)
 from copy import deepcopy
 from http.cookiejar import CookieJar
 from typing import (
@@ -27,14 +33,18 @@ from typing import (
     Optional,
     TypeVar,
 )
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
+from hypothesis import given
+from hypothesis import strategies as st
 from typing_extensions import TypeAliasType
 
 from eazyrest import (
     API,
     Client,
+    Conversion,
     DoesNotExist,
     EazyrestError,
     FieldConversionError,
@@ -66,6 +76,15 @@ class ModelBase(JSONObject):
 
 test_api = API("https://example.com/v1/")
 ModelBase.register_api(test_api)
+
+
+@pytest.fixture(autouse=True)
+def _restore_registered_apis() -> Iterator[None]:
+    """Keep a registration that one test makes from reaching the next."""
+    saved = dict(_api_registry)
+    yield
+    _api_registry.clear()
+    _api_registry.update(saved)
 
 
 @json_object
@@ -806,7 +825,7 @@ def test_collection_hook_requires_items(
 
 
 @json_object
-class Team(JSONObject):
+class Team(ModelBase):
     """Team with its members declared as Sequence[User]."""
 
     class_url = "/teams/"
@@ -824,7 +843,7 @@ class TupleTeam(JSONObject):
 
 
 @json_object
-class SetTeam(JSONObject):
+class SetTeam(ModelBase):
     """Team with its members declared as set[User]."""
 
     class_url = "/set-teams/"
@@ -957,7 +976,7 @@ def test_invalid_related_collection_payload_raises_type_error(
 
 
 @json_object
-class Event(JSONObject):
+class Event(ModelBase):
     """An event with a timestamp decoded on access."""
 
     class_url = "/events/"
@@ -1063,7 +1082,7 @@ def test_failed_read_leaves_no_cached_value() -> None:
 
 
 @json_object
-class Profile(JSONObject):
+class Profile(ModelBase):
     """A profile containing an ordinary JSON list."""
 
     class_url = "/profiles/"
@@ -1271,7 +1290,7 @@ def test_refused_field_write_preserves_the_value(
 
 
 @json_object
-class Timeline(JSONObject):
+class Timeline(ModelBase):
     """Timestamp fields with several ordered collection annotations."""
 
     class_url = "/timelines/"
@@ -1284,6 +1303,39 @@ class Timeline(JSONObject):
     mutable: MutableSequence[datetime.datetime]
     queue: deque[datetime.datetime]
     nested: list[tuple[datetime.datetime, ...]]
+
+
+@json_object(field_map={"user": "userId"})
+class Todo(ModelBase):
+    """Todo model used in tests."""
+
+    class_url = "/todos/"
+
+    id: int
+    user: User
+    title: str
+    completed: bool
+
+
+@json_object
+class MaybeTodo(ModelBase):
+    """Model with an optional related user field."""
+
+    class_url = "/maybe-todos/"
+
+    id: int
+    user: User | None
+
+
+@json_object
+class Readings(ModelBase):
+    """Model with a list that may hold nulls and a list of lists."""
+
+    class_url = "/readings/"
+
+    id: int
+    values: list[int | None]
+    rows: list[list[int]]
 
 
 @pytest.mark.parametrize(
@@ -1372,7 +1424,7 @@ class PrioritizedTask(JSONObject):
 
 
 @json_object
-class Issue(JSONObject):
+class Issue(ModelBase):
     """Model with an enum field."""
 
     class_url = "/issues/"
@@ -1401,7 +1453,6 @@ class IssueSnapshot(JSONObject):
     statuses: tuple[IssueStatus, ...]
 
 
-Issue.register_api(API(ROOT))
 PrioritizedTask.register_api(API(ROOT))
 
 
@@ -1437,15 +1488,15 @@ def test_enum_tuple_field_decodes_nested_items() -> None:
 def test_assigning_enum_field_encodes_value(requests_mock: Any) -> None:
     """Enum assignment should write the enum value to JSON."""
     requests_mock.get(
-        "https://example.com/issues/1/",
+        "https://example.com/v1/issues/1/",
         json={"id": 1, "status": "open"},
     )
     patch = requests_mock.patch(
-        "https://example.com/issues/1/",
+        "https://example.com/v1/issues/1/",
         json={"id": 1, "status": "closed"},
     )
 
-    issue = Issue(pk=1, write_mode="eager")
+    issue = Issue(id=1, write_mode="eager")
     issue.status = IssueStatus.CLOSED
 
     assert patch.called
@@ -2248,6 +2299,166 @@ def test_update_from_json_invalidates_inherited_fields() -> None:
     assert admin.name == "new"
 
 
+@pytest.mark.parametrize(
+    ("query", "url", "expected"),
+    [
+        (
+            lambda: Todo.filter(user=User(id=2), ordering="-id"),
+            "https://example.com/v1/todos/",
+            {"userId": ["2"], "ordering": ["-id"]},
+        ),
+        (
+            lambda: Event.filter(
+                starts_at=datetime.datetime(
+                    2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC
+                )
+            ),
+            "https://example.com/v1/events/",
+            {"starts_at": ["2026-01-02T03:04:05+00:00"]},
+        ),
+        (
+            lambda: Issue.filter(status=IssueStatus.OPEN),
+            "https://example.com/v1/issues/",
+            {"status": ["open"]},
+        ),
+        (
+            lambda: Team.filter(members=User(id=3)),
+            "https://example.com/v1/teams/",
+            {"members": ["3"]},
+        ),
+        (
+            lambda: Timeline.filter(starts_at="2026-01-02"),
+            "https://example.com/v1/timelines/",
+            {"starts_at": ["2026-01-02"]},
+        ),
+        (
+            lambda: Readings.filter(values=[1, 2]),
+            "https://example.com/v1/readings/",
+            {"values": ["1", "2"]},
+        ),
+        (
+            lambda: Todo.filter(completed=False, archived=True),
+            "https://example.com/v1/todos/",
+            {"completed": ["false"], "archived": ["True"]},
+        ),
+    ],
+)
+def test_filter_encodes_parameters_like_create(
+    requests_mock: Any,
+    query: Any,
+    url: str,
+    expected: dict[str, list[str]],
+) -> None:
+    """Query parameters for fields use the JSON names and values.
+
+    Args:
+        query: Callable that runs the query under test.
+        url: URL that the query requests.
+        expected: Query parameters that the request should carry, as
+            ``parse_qs`` returns them.
+    """
+    lookup = requests_mock.get(url, json=[])
+
+    list(query())
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == expected
+
+
+def test_get_encodes_parameters_like_create(requests_mock: Any) -> None:
+    """``get()`` encodes its query parameters as ``filter()`` does."""
+    lookup = requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "t", "completed": False}],
+    )
+
+    Todo.get(user=User(id=2))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "userId": ["2"]
+    }
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda: MaybeTodo.filter(user=None),
+        lambda: MaybeTodo.get(user=None),
+        lambda: MaybeTodo.get_or_create(user=None),
+    ],
+)
+def test_query_rejects_none_for_json_backed_field(
+    requests_mock: Any, query: Any
+) -> None:
+    """A ``None`` field value is not silently dropped from the query.
+
+    Args:
+        query: Callable that runs a query constraining a field to ``None``.
+    """
+    with pytest.raises(ValueError, match="parameter user for"):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "match"),
+    [
+        (lambda: Todo.filter(userId=None), "parameter userId for"),
+        (lambda: Todo.get_or_create(userId=None), "parameter userId for"),
+        (lambda: Team.filter(members=[]), "parameter members for"),
+        (lambda: SetTeam.get(members=set()), "empty collection"),
+        (lambda: Team.get_or_create(members=()), "empty collection"),
+    ],
+)
+def test_query_rejects_unsendable_field_constraints(
+    requests_mock: Any, query: Any, match: str
+) -> None:
+    """A JSON-key alias or an empty collection is not silently dropped.
+
+    Args:
+        query: Callable that runs a query with a constraint that cannot be
+            sent.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "match"),
+    [
+        (lambda: Profile.filter(settings={"theme": "dark"}), "is a mapping"),
+        (lambda: Profile.get(contacts={"name": "a"}), "is a mapping"),
+        (
+            lambda: Profile.filter(contacts=[{"name": "a"}]),
+            "contains a collection",
+        ),
+        (lambda: Readings.filter(values=[None]), "contains None"),
+        (lambda: Readings.get_or_create(values=[1, None]), "contains None"),
+        (lambda: Readings.get(rows=[[1, 2]]), "contains a collection"),
+    ],
+)
+def test_query_rejects_values_requests_would_change(
+    requests_mock: Any, query: Any, match: str
+) -> None:
+    """A constraint that requests would drop or flatten is not sent.
+
+    requests sends a mapping as its keys, omits a ``None`` item, and flattens a
+    nested collection, so each of these queries would match other objects.
+
+    Args:
+        query: Callable that runs a query with a constraint that requests would
+            change.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
 def test_a_mixin_after_the_base_class_may_define_an_unrelated_api() -> None:
     """An ``api`` that a model never reads does not shadow the model's.
 
@@ -2631,6 +2842,413 @@ def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
     assert encode_json([when], Annotated[Dates, ListOf]) == [text]
 
 
+def test_collection_field_values_must_be_collections(
+    requests_mock: Any,
+) -> None:
+    """A field value is not converted as one item of a collection."""
+    profile = Profile(json={"id": 1, "settings": {}, "contacts": []})
+    timeline = Timeline(json={"id": 1, "starts_at": []})
+    when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+
+    # The annotations reject these values statically, so assign them
+    # dynamically to check the run-time behavior.
+    with pytest.raises(TypeError, match="must be collections, got dict"):
+        setattr(profile, "contacts", {"n": 1})  # noqa: B010
+    with pytest.raises(TypeError, match="must be collections, got datetime"):
+        setattr(timeline, "starts_at", when)  # noqa: B010
+    with pytest.raises(TypeError, match="must be collections, got User"):
+        Team.create(members=User(id=2))
+
+    assert profile.contacts == []
+    assert profile._pending_updates == {}
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        lambda: Todo.filter(ordering=None),
+        lambda: Todo.get(title__iexact=None),
+        lambda: Todo.get_or_create(title="a", owner__in=iter(())),
+    ],
+)
+def test_query_rejects_unsendable_other_parameters(
+    requests_mock: Any, query: Any
+) -> None:
+    """A parameter that names no field is checked as a field's is.
+
+    requests would omit it, so ``get()`` could return an object that the
+    constraint excludes.
+
+    Args:
+        query: Callable that runs a query with an unsendable parameter.
+    """
+    with pytest.raises(ValueError, match="cannot be sent"):
+        query()
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("make", "match"),
+    [
+        (lambda: iter(()), "empty collection"),
+        (deque, "empty collection"),
+        (lambda: range(0), "empty collection"),
+        (lambda: {}.keys(), "empty collection"),
+        (lambda: iter([None]), "contains None"),
+        (lambda: deque([1, None]), "contains None"),
+        (lambda: [iter([1])], "contains a collection"),
+        (lambda: (deque([1]),), "contains a collection"),
+    ],
+)
+@pytest.mark.parametrize("name", ["userId__in", "ordering"])
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_rejects_unsendable_iterables(
+    requests_mock: Any, make: Any, match: str, name: str, method: str
+) -> None:
+    """Any iterable is checked as a collection, whatever its type.
+
+    requests iterates every value that is not a string or bytes, so an empty
+    iterator or ``deque`` would be omitted and ``get()`` would return an
+    unrelated object.
+
+    Args:
+        make: Callable that returns a fresh iterable query value.
+        match: Pattern that the ``ValueError`` message should match.
+        name: Parameter name, a lookup of several values under a JSON key or a
+            name that is not a field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/todos/", json=[{"id": 99}])
+
+    # filter() sends its request, and so checks its parameters, when called.
+    with pytest.raises(ValueError, match=match):
+        getattr(Todo, method)(**{name: make()})
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "make", [lambda: iter([1, 2]), lambda: deque([1, 2]), lambda: range(1, 3)]
+)
+def test_query_sends_every_item_of_an_iterable(
+    requests_mock: Any, make: Any
+) -> None:
+    """An iterable query value is read once and sent as its items.
+
+    A name that is no field's repeats, and a lookup of several values joins
+    them.
+
+    Args:
+        make: Callable that returns a fresh iterable of two items.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    list(Todo.filter(ordering=make(), id__in=make()))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "ordering": ["1", "2"],
+        "id__in": ["1,2"],
+    }
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: (n for n in [1, 2]),
+        lambda: deque([1, 2]),
+        lambda: range(1, 3),
+    ],
+)
+def test_query_refuses_an_iterable_for_a_field_that_compares_one_value(
+    requests_mock: Any, make: Any
+) -> None:
+    """A parameter that compares one value takes no collection of them.
+
+    Args:
+        make: Callable that returns a fresh iterable of two items.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(ValueError, match="parameter id for Todo"):
+        list(Todo.filter(id=make()))
+    with pytest.raises(ValueError, match="parameter title for Todo"):
+        list(Todo.filter(title=(str(n) for n in make())))
+
+    assert lookup.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: {1, 2},
+        lambda: frozenset({1, 2}),
+        lambda: {1: "a", 2: "b"}.keys(),
+        lambda: {"a": 1, "b": 2}.values(),
+    ],
+)
+def test_query_repeats_a_set_or_view_for_a_name_that_is_no_field(
+    requests_mock: Any, make: Any
+) -> None:
+    """A set or a dictionary view repeats a parameter that names no field.
+
+    Args:
+        make: Callable that returns a fresh set or view of two integers.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    list(Todo.filter(ordering=make()))
+
+    sent = parse_qs(urlparse(lookup.last_request.url).query)
+    assert sorted(sent["ordering"]) == ["1", "2"]
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: {1, 2},
+        lambda: frozenset({1, 2}),
+        lambda: {1: "a", 2: "b"}.keys(),
+        lambda: {"a": 1, "b": 2}.values(),
+    ],
+)
+def test_query_refuses_a_set_or_view_for_a_field_that_compares_one_value(
+    requests_mock: Any, make: Any
+) -> None:
+    """A set or a dictionary view is a collection, as a list is.
+
+    Args:
+        make: Callable that returns a fresh set or view of two integers.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(ValueError, match="parameter id for Todo"):
+        list(Todo.filter(id=make()))
+
+    assert lookup.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("make", "match", "collection"),
+    [
+        (lambda: iter(()), "empty collection", True),
+        (deque, "empty collection", True),
+        (lambda: range(0), "empty collection", True),
+        (lambda: None, "is None", False),
+        (dict, "is a mapping", False),
+        (lambda: {"a": 1}, "is a mapping", False),
+        (lambda: iter([None]), "contains None", True),
+        (lambda: [[1]], "contains a collection", True),
+        (lambda: ({"a": 1},), "contains a collection", True),
+    ],
+)
+@pytest.mark.parametrize("name", ["id", "title", "ordering"])
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_rejects_unsendable_values_for_a_field(
+    requests_mock: Any,
+    make: Any,
+    match: str,
+    collection: bool,
+    name: str,
+    method: str,
+) -> None:
+    """A field's parameter is refused as one that names no field is.
+
+    A collection for a field that compares one value is refused as a
+    collection, whatever its items are.
+
+    Args:
+        make: Callable that returns a fresh query value.
+        match: Pattern that the ``ValueError`` message should match for a name
+            that is no field.
+        collection: Whether the value is a collection.
+        name: Name of a field, or of a parameter that is no field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/todos/", json=[{"id": 99}])
+    if collection and name != "ordering":
+        match = "compares one value"
+
+    with pytest.raises(ValueError, match=match):
+        getattr(Todo, method)(**{name: make()})
+
+    assert requests_mock.call_count == 0
+
+
+class QueryCode:
+    """Iterable class that a conversion encodes as one value."""
+
+    def __iter__(self) -> Iterator[int]:
+        """Return the iterator over two integers."""
+        yield 9
+        yield 10
+
+
+@json_object
+class Coded(ModelBase):
+    """Model with a field of an iterable class that has a conversion."""
+
+    class_url = "/coded/"
+    conversions: ClassVar[dict[type, Conversion]] = {
+        QueryCode: Conversion(
+            decode=lambda value, cls: QueryCode(),
+            encode=lambda value, cls: "code",
+        )
+    }
+
+    id: int
+    code: QueryCode
+
+
+def test_query_sends_an_iterable_that_a_conversion_encodes_as_one_value(
+    requests_mock: Any,
+) -> None:
+    """A registered iterable class is one operand, not its items."""
+    lookup = requests_mock.get("https://example.com/v1/coded/", json=[])
+
+    list(Coded.filter(code=QueryCode(), ordering=QueryCode()))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "code": ["code"],
+        "ordering": ["9", "10"],
+    }
+
+
+def test_get_or_create_does_not_read_an_iterable_that_a_conversion_encodes(
+    requests_mock: Any,
+) -> None:
+    """The lookup and the creation both use the value's conversion."""
+    lookup = requests_mock.get("https://example.com/v1/coded/", json=[])
+    post = requests_mock.post("https://example.com/v1/coded/", json={"id": 1})
+
+    Coded.get_or_create(id=1, code=QueryCode())
+
+    assert parse_qs(urlparse(lookup.last_request.url).query)["code"] == [
+        "code"
+    ]
+    assert post.last_request.json() == {"id": 1, "code": "code"}
+
+
+class QueryPoint(typing.NamedTuple):
+    """A ``NamedTuple`` that a field holds as a whole value."""
+
+    x: int
+    y: int
+
+
+class QueryPair:
+    """Class whose registered conversion writes a list."""
+
+
+@json_object
+class Placed(ModelBase):
+    """Model with fields whose conversions write a list."""
+
+    class_url = "/placed/"
+    conversions: ClassVar[dict[type, Conversion]] = {
+        QueryPair: Conversion(
+            decode=lambda value, cls: QueryPair(),
+            encode=lambda value, cls: [1, 2],
+        )
+    }
+
+    id: int
+    point: QueryPoint
+    fixed: tuple[int, int]
+    pair: QueryPair
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("point", QueryPoint(1, 2)),
+        ("fixed", (1, 2)),
+        ("pair", QueryPair()),
+    ],
+)
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_refuses_a_whole_value_that_its_conversion_writes_as_a_list(
+    requests_mock: Any, name: str, value: Any, method: str
+) -> None:
+    """A value written as a list would repeat the parameter, so it is refused.
+
+    Args:
+        name: Name of a field whose conversion writes a list.
+        value: Whole value for the field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/placed/", json=[])
+    requests_mock.post("https://example.com/v1/placed/", json={"id": 1})
+
+    with pytest.raises(
+        ValueError, match="one value that the field's conversion writes"
+    ):
+        getattr(Placed, method)(**{name: value})
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("name", ["point", "fixed"])
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_refuses_a_list_for_a_field_whose_conversion_writes_a_list(
+    requests_mock: Any, name: str, method: str
+) -> None:
+    """No value goes under such a field's own name, not even a list.
+
+    Args:
+        name: Name of a ``NamedTuple`` or fixed-length tuple field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/placed/", json=[])
+    requests_mock.post("https://example.com/v1/placed/", json={"id": 1})
+
+    with pytest.raises(ValueError, match="cannot be sent"):
+        getattr(Placed, method)(**{name: [1, 2]})
+
+    assert requests_mock.call_count == 0
+
+
+def test_query_sends_a_lookup_that_does_not_compare_values_as_given(
+    requests_mock: Any,
+) -> None:
+    """A suffix that compares no value is sent as given, as its ``str()``."""
+    lookup = requests_mock.get("https://example.com/v1/placed/", json=[])
+
+    list(Placed.filter(point__iexact="1,2", fixed__icontains="3,4"))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "point__iexact": ["1,2"],
+        "fixed__icontains": ["3,4"],
+    }
+
+
+def test_query_refuses_a_collection_of_models_for_a_single_relation(
+    requests_mock: Any,
+) -> None:
+    """A relation to one object compares one key, so it takes no collection."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(ValueError, match="user"):
+        list(Todo.filter(user=(User(id=pk) for pk in (2, 3))))
+
+    assert lookup.call_count == 0
+
+
+def test_get_or_create_sends_none_defaults(requests_mock: Any) -> None:
+    """``None`` in ``defaults`` is sent only in the creation payload."""
+    requests_mock.get("https://example.com/v1/maybe-todos/", json=[])
+    post = requests_mock.post(
+        "https://example.com/v1/maybe-todos/", json={"id": 5, "user": None}
+    )
+
+    todo, created = MaybeTodo.get_or_create(defaults={"user": None}, id=5)
+
+    assert created
+    assert todo.user is None
+    assert post.last_request.json() == {"id": 5, "user": None}
+
+
 def test_unknown_name_in_quoted_alias_reports_the_alias_and_module() -> None:
     """The error names the alias and the module where its string was read."""
     model: Any = json_object(
@@ -2706,6 +3324,46 @@ def test_string_annotation_naming_its_field_resolves_to_the_type() -> None:
         2024, 4, 1, 12, tzinfo=datetime.UTC
     )
     assert obj.uuid == uuid.UUID("12345678-1234-5678-1234-567812345678")
+
+
+_QUERY_SCALARS = st.one_of(
+    st.none(), st.booleans(), st.integers(), st.text(max_size=3)
+)
+_QUERY_VALUES = st.recursive(
+    _QUERY_SCALARS,
+    lambda items: st.one_of(
+        st.lists(items, max_size=3),
+        st.lists(items, max_size=3).map(tuple),
+        st.lists(items, max_size=3).map(iter),
+        st.lists(items, max_size=3).map(deque),
+        st.dictionaries(st.text(max_size=2), items, max_size=2),
+    ),
+    max_leaves=6,
+)
+
+
+@given(value=_QUERY_VALUES, name=st.sampled_from(["userId", "ordering"]))
+def test_query_encoding_sends_constraint_or_raises(
+    value: Any, name: str
+) -> None:
+    """Every query value is either sent intact or refused before sending.
+
+    Args:
+        value: Generated query value.
+        name: Parameter name, a JSON key or a name that is not a field.
+    """
+    try:
+        params = Todo._encode_query({name: value}, test_api)
+    except ValueError:
+        return
+
+    url = requests.Request("GET", "https://example.com/", params=params)
+    sent = parse_qs(
+        urlparse(str(url.prepare().url)).query,
+        keep_blank_values=True,
+    )
+    items = params[name] if isinstance(params[name], list) else [params[name]]
+    assert len(sent[name]) == len(items)
 
 
 _ShadowedDate = datetime.date
@@ -3147,6 +3805,29 @@ def test_field_conversion_error_does_not_quote_the_value(
     assert str(info.value).startswith(f"Secretive.{field}: ")
     assert SECRET not in str(info.value)
     assert repr(value) not in str(info.value)
+
+
+def test_lookup_errors_name_parameters_without_values(
+    requests_mock: Any,
+) -> None:
+    """``get()`` names the lookup parameters but not their values."""
+    requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(DoesNotExist) as info:
+        Todo.get(title="a", password=SECRET)
+
+    assert str(info.value) == "No Todo matching title, password exists"
+
+
+def test_query_error_names_parameter_without_value(
+    requests_mock: Any,
+) -> None:
+    """A query value that cannot be sent is not quoted."""
+    with pytest.raises(ValueError, match="parameter settings for") as info:
+        Profile.filter(settings={"token": SECRET})
+
+    assert SECRET not in str(info.value)
+    assert requests_mock.call_count == 0
 
 
 def test_alpha_conversion_overrides_are_refused() -> None:

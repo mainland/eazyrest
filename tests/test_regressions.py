@@ -49,6 +49,44 @@ class MockedUser(MockedBase):
         return {pk: cls(json={"id": pk, "name": "Ada"}, api=api) for pk in pks}
 
 
+@json_object(write_only={"password"}, write_map={"owner": "owner_id"})
+class MockedDoc(MockedBase):
+    """Resource combining the new write and relation features."""
+
+    class_url = "/docs/"
+
+    id: int
+    title: str
+    body: str
+    tags: list[str]
+    owner: MockedUser
+    password: str
+
+
+def test_query_rejects_colliding_read_names(requests_mock: Any) -> None:
+    """A raw alias must not replace a converted query constraint."""
+
+    @json_object(field_map={"owner": "owner_id"})
+    class Mapped(MockedDoc):
+        owner: MockedUser
+
+    with pytest.raises(
+        ValueError, match=r"owner and owner_id .* send owner_id"
+    ):
+        Mapped.filter(owner=MockedUser(id=2), owner_id=3)
+
+    assert not requests_mock.called
+
+
+def test_non_field_queries_encode_model_keys(requests_mock: Any) -> None:
+    """Lookup syntax must not send a model's display representation."""
+    query = requests_mock.get("https://mocked.example/docs/", json=[])
+
+    list(MockedDoc.filter(owner__in=[MockedUser(id=2), MockedUser(id=3)]))
+
+    assert query.last_request.qs == {"owner__in": ["2,3"]}
+
+
 def test_api_descriptor_resolves_without_an_owner_class() -> None:
     """The descriptor falls back to the instance's class, or refuses."""
 
@@ -62,6 +100,17 @@ def test_api_descriptor_resolves_without_an_owner_class() -> None:
     assert descriptor.__get__(obj, None) is Model.api
     with pytest.raises(UsageError, match="owner class"):
         descriptor.__get__(None, None)
+
+
+def test_non_field_lookup_encodes_a_single_model_key(
+    requests_mock: Any,
+) -> None:
+    """A model instance as a lookup value is sent as its primary key."""
+    query = requests_mock.get("https://mocked.example/docs/", json=[])
+
+    list(MockedDoc.filter(owner__exact=MockedUser(id=2)))
+
+    assert query.last_request.qs == {"owner__exact": ["2"]}
 
 
 class PagedMockedBase(MockedBase):

@@ -122,6 +122,197 @@ def test_an_unread_list_with_a_keyless_item_does_not_stop_a_save(
     assert patch.last_request.json() == {"owner": 5}
 
 
+@pytest.mark.parametrize(("key", "same"), [(1, True), (2, 2.0)])
+def test_save_refuses_a_key_replaced_by_an_equal_value_that_is_no_key(
+    key: Any, same: Any, requests_mock: Any
+) -> None:
+    """A bare key that is replaced in place by one equal to it is checked."""
+    requests_mock.patch("https://related.example/posts/1/", json={})
+    post = Post(
+        json={"id": 1, "owner": 2, "readers": [key]}, write_mode="lazy"
+    )
+    post.readers[0] = User(id=key)
+    post.save()
+    sent = requests_mock.call_count
+    post.readers[0] = same
+
+    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
+        post.save()
+
+    assert requests_mock.call_count == sent
+
+
+def test_a_query_for_the_key_field_sends_the_built_key(
+    requests_mock: Any,
+) -> None:
+    """A key of the field's type is sent as the key constructor writes it."""
+    requests_mock.get("https://related.example/users/", json=[])
+
+    list(User.filter(id=7))
+    list(User.filter(pk=7))
+    list(User.filter(id__in=[7, 8]))
+    list(User.filter(id__range=[1, 9]))
+
+    assert [r.qs for r in requests_mock.request_history] == [
+        {"id": ["7"]},
+        {"pk": ["7"]},
+        {"id__in": ["7,8"]},
+        {"id__range": ["1,9"]},
+    ]
+
+
+def test_a_lookup_sends_a_bare_key_that_builds(requests_mock: Any) -> None:
+    """A key in its field's type is sent, alone or with related objects."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    list(Post.filter(owner__in=[7, User(id=8)]))
+    list(Post.filter(owner__exact=9))
+
+    assert [r.qs for r in requests_mock.request_history] == [
+        {"owner__in": ["7,8"]},
+        {"owner__exact": ["9"]},
+    ]
+
+
+def test_a_lookup_that_does_not_compare_the_key_is_not_converted(
+    requests_mock: Any,
+) -> None:
+    """Another suffix compares something else, which is sent as given."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    list(Post.filter(owner__name="x", owner__isnull=True))
+
+    assert requests_mock.last_request.qs == {
+        "owner__name": ["x"],
+        "owner__isnull": ["true"],
+    }
+
+
+def test_a_bare_key_on_a_path_to_the_key_is_sent_as_the_relation_sends_it(
+    requests_mock: Any,
+) -> None:
+    """A key of the right type is built to its wire value."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    list(Post.filter(owner__id__in=[7, 8], owner__pk=9))
+
+    assert requests_mock.last_request.qs == {
+        "owner__id__in": ["7,8"],
+        "owner__pk": ["9"],
+    }
+
+
+@pytest.mark.parametrize("lookup", ["owner__in", "owner__exact"])
+def test_a_lookup_on_a_relation_refuses_an_object_of_another_model(
+    lookup: str, requests_mock: Any
+) -> None:
+    """A relation takes the key of its model, not of another."""
+    requests_mock.get("https://related.example/posts/", json=[])
+    other = Feed(id=4)
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        list(
+            Post.filter(
+                params={lookup: [other] if lookup.endswith("in") else other}
+            )
+        )
+
+    assert requests_mock.call_count == 0
+
+
+@json_object
+class Team(RelatedBase):
+    """Model that a member names."""
+
+    class_url = "/teams/"
+
+    id: int
+
+
+@json_object
+class Member(RelatedBase):
+    """Model with a relation to a team besides its own key."""
+
+    class_url = "/members/"
+
+    id: int
+    team: Team
+
+
+@json_object
+class Ticket(RelatedBase):
+    """Model with a relation to a keyed model and one to a renamed key."""
+
+    class_url = "/tickets/"
+
+    id: int
+    owner: Member
+    renamed: Renamed
+
+
+@json_object(pk="uid", field_map={"uid": "id"})
+class Renamed(RelatedBase):
+    """Model whose key is read from another JSON key than its name."""
+
+    class_url = "/renamed/"
+
+    uid: int
+
+
+def test_a_lookup_on_a_field_of_a_related_model_takes_that_models_objects(
+    requests_mock: Any,
+) -> None:
+    """A path that is not the related key compares another model's values."""
+    requests_mock.get("https://related.example/tickets/", json=[])
+
+    list(Ticket.filter(owner__team__in=[Team(id=4)]))
+
+    assert requests_mock.last_request.qs == {"owner__team__in": ["4"]}
+
+
+def test_a_lookup_that_compares_no_value_needs_no_type_of_its_field(
+    requests_mock: Any,
+) -> None:
+    """A field that cannot be resolved yet does not stop such a lookup."""
+
+    @json_object
+    class Waiting(RelatedBase):
+        """Model whose relation names a class that is not defined."""
+
+        class_url = "/waiting/"
+
+        id: int
+        owner: Missing  # type: ignore[name-defined]  # noqa: F821
+
+    requests_mock.get("https://related.example/waiting/", json=[])
+
+    list(Waiting.filter(owner__isnull=True, owner__name="bob"))
+
+    assert requests_mock.last_request.qs == {
+        "owner__isnull": ["true"],
+        "owner__name": ["bob"],
+    }
+    with pytest.raises(NameError):
+        list(Waiting.filter(owner__in=[7]))
+
+
+def test_a_model_operand_of_its_own_key_is_sent_as_its_key(
+    requests_mock: Any,
+) -> None:
+    """An object compares as its key, as a related object does."""
+    requests_mock.get("https://related.example/users/", json=[{"id": 7}])
+
+    list(User.filter(pk__in=[User(id=7), User(id=8)]))
+    User.get(pk=User(id=7))
+    list(User.filter(id=User(id=7)))
+
+    assert [r.qs for r in requests_mock.request_history] == [
+        {"pk__in": ["7,8"]},
+        {"pk": ["7"]},
+        {"id": ["7"]},
+    ]
+
+
 def test_an_item_without_a_key_names_its_position(
     requests_mock: Any,
 ) -> None:
@@ -189,3 +380,63 @@ def test_a_refused_save_of_a_list_names_the_item_and_a_later_save_sends_it(
     assert [call.json() for call in patch.request_history] == [
         {"readers": [2, 3, 4]}
     ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "id",
+        "id__exact",
+        "id__gt",
+        "id__gte",
+        "id__lt",
+        "id__lte",
+        "owner",
+        "owner__exact",
+        "owner__gt",
+    ],
+)
+@pytest.mark.parametrize("value", [[7, 8], (7, 8), {7, 8}])
+def test_a_lookup_of_one_value_refuses_a_collection(
+    name: str, value: Any, requests_mock: Any
+) -> None:
+    """A server applies one of a repeated parameter, so none is sent."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    for call in (
+        lambda: list(Post.filter(**{name: value})),
+        lambda: list(Post.filter(params={name: value})),
+        lambda: Post.get(**{name: value}),
+    ):
+        with pytest.raises(ValueError, match=rf"parameter {name} for Post"):
+            call()
+
+    assert requests_mock.call_count == 0
+
+
+def test_a_lookup_of_several_values_and_a_collection_field_take_a_collection(
+    requests_mock: Any,
+) -> None:
+    """The refusal leaves the parameters that are meant to take several."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    list(Post.filter(id__in=[7, 8], readers=[1, 2]))
+
+    assert requests_mock.last_request.qs == {
+        "id__in": ["7,8"],
+        "readers": ["1", "2"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("owner__id__isnull", "true"), ("pk__icontains", "7")]
+)
+def test_a_name_that_is_no_value_lookup_of_a_key_is_sent_as_given(
+    name: str, value: str, requests_mock: Any
+) -> None:
+    """Only a suffix that compares values is built as the key."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    list(Post.filter(params={name: value}))
+
+    assert requests_mock.last_request.qs == {name: [value]}
