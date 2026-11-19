@@ -138,7 +138,10 @@ def test_a_query_sends_a_set_that_mixes_booleans_and_numbers_as_json_does(
         mocker.get(BASE + "mixed/", json=[])
         list(Mixed.filter(vals=items))
         by_field = parse_qsl(urlsplit(mocker.request_history[-1].url).query)
+        list(Mixed.filter(vals__in=items))
+        by_lookup = parse_qsl(urlsplit(mocker.request_history[-1].url).query)
     assert by_field == [("vals", text) for text in texts]
+    assert by_lookup == [("vals__in", ",".join(texts))]
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])

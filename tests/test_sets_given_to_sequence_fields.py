@@ -190,6 +190,16 @@ def test_encode_json_sorts_a_set_for_a_set_annotation() -> None:
     assert encode_json({"d", "b", "a"}, set[str]) == ["a", "b", "d"]
 
 
+def test_a_query_sends_a_set_for_a_sequence_field_sorted() -> None:
+    """The refusal is for a write. A lookup compares sets by their items."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(requests_mock.ANY, json=[])
+        list(Labeled.filter(labels={"b", "a", "c"}))
+        list(Labeled.filter(labels__in={"b", "a", "c"}))
+    queries = [r.url.partition("?")[2] for r in mocker.request_history]
+    assert queries == ["labels=a&labels=b&labels=c", "labels__in=a%2Cb%2Cc"]
+
+
 def test_a_query_of_a_set_in_a_nested_sequence_keeps_its_own_error() -> None:
     """A query is no write, so it refuses the nested collection as before."""
     with requests_mock.Mocker() as mocker:

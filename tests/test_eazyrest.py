@@ -2936,17 +2936,19 @@ def test_query_sends_every_item_of_an_iterable(
 ) -> None:
     """An iterable query value is read once and sent as its items.
 
-    A name that is no field's repeats.
+    A name that is no field's repeats, and a lookup of several values joins
+    them.
 
     Args:
         make: Callable that returns a fresh iterable of two items.
     """
     lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
 
-    list(Todo.filter(ordering=make()))
+    list(Todo.filter(ordering=make(), id__in=make()))
 
     assert parse_qs(urlparse(lookup.last_request.url).query) == {
-        "ordering": ["1", "2"]
+        "ordering": ["1", "2"],
+        "id__in": ["1,2"],
     }
 
 
@@ -3191,7 +3193,7 @@ def test_query_encoding_sends_constraint_or_raises(
         name: Parameter name, a JSON key or a name that is not a field.
     """
     try:
-        params = Todo._encode_query({name: value})
+        params = Todo._encode_query({name: value}, test_api)
     except ValueError:
         return
 

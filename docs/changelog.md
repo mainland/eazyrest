@@ -55,8 +55,7 @@ the hook. `cls.api` continues to return the registered API.
   `FieldConversionError`. The suffixes that compare values of the field are
   `exact`, `in`, `range`, `gt`, `gte`, `lt`, and `lte`. A lookup is also sent
   under its field's JSON key, so `type___in` on a field `type_` with the key
-  `type` is sent as `type__in`, where it was sent under the Python name. A
-  lookup of several values is sent as one comma-separated parameter.
+  `type` is sent as `type__in`, where it was sent under the Python name.
 - A parameter that compares one value of a field, the field's name or a lookup
   with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, raises `ValueError`
   naming the parameter before any request when it is given a collection, as in
@@ -65,6 +64,18 @@ the hook. `cls.api` continues to return the registered API.
   last value, so the query matched fewer objects than it named. Use a lookup
   that takes several values, as in `filter(id__in=[7, 8])`. The name of a field
   that is a collection still sends each item.
+- A lookup whose name ends in `__in` or `__range` sends its values as one
+  comma-separated parameter, `?id__in=1,2`, where `v1.0.0a5` sent the parameter
+  repeated, `?id__in=1&id__in=2`. django-filter reads the joined form, and read
+  only the last of the repeated one, so `id__in=[1, 2]` matched the object with
+  key 2, and refused a repeated `__range`. The new attribute
+  `API.list_lookup_style`, `"comma"` by default, and `"repeat"` for a server
+  that reads repeated values with `getlist()`, chooses the form, and `Client`
+  has it as a property. The value must be an iterable, so `"1,2"` and `7` raise
+  `ValueError`, as does an empty iterable, a `__range` that does not have two
+  items, an item whose text is empty, and an item whose text holds a comma. A
+  set is sent in sorted order. Join no values yourself: the guide advised that
+  for django-filter's lookups, and it is no longer needed.
 - A set given to a query, whether a `set`, a `frozenset`, or any other
   `collections.abc.Set` such as a dict's key view, is sent sorted, so the same
   query gives the same URL in every process, where `v1.0.0a5` sent it in its

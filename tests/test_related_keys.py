@@ -221,3 +221,17 @@ def test_a_lookup_of_one_value_refuses_a_collection(
             call()
 
     assert requests_mock.call_count == 0
+
+
+def test_a_lookup_of_several_values_and_a_collection_field_take_a_collection(
+    requests_mock: Any,
+) -> None:
+    """The refusal leaves the parameters that are meant to take several."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    list(Post.filter(id__in=[7, 8], readers=[1, 2]))
+
+    assert requests_mock.last_request.qs == {
+        "id__in": ["7,8"],
+        "readers": ["1", "2"],
+    }

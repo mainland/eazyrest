@@ -1272,6 +1272,23 @@ def test_a_new_type_of_a_collection_converts_by_its_own_entry() -> None:
         }
 
 
+def test_set_query_parameters_are_sent_in_order() -> None:
+    """A set passed as a query parameter sends its items in order."""
+
+    @json_object
+    class Tagged(TableBase):
+        class_url = "/tagged/"
+
+        id: int
+        tags: set[str]
+
+    with requests_mock.Mocker() as mock:
+        mock.get("https://table.example.com/tagged/", json=[])
+        list(Tagged.filter(tags={"c", "a", "b"}))
+
+        assert mock.last_request.query == "tags=a&tags=b&tags=c"
+
+
 def test_a_new_type_of_a_collection_without_an_entry_is_its_supertype() -> (
     None
 ):

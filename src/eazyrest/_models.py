@@ -640,6 +640,9 @@ class _Parameter:
     several: bool = False
     """Whether it is a lookup that takes several values."""
 
+    ranged: bool = False
+    """Whether it is a ``__range``, which takes two values."""
+
 
 def _lookup_operand_order(value: Any) -> tuple[int, Any]:
     """Return a key that orders the operands of a lookup given a set.
@@ -7962,7 +7965,11 @@ class JSONObject:
 
     @classmethod
     def _field_parameter(
-        cls, field: str, wire: str, several: bool = False
+        cls,
+        field: str,
+        wire: str,
+        several: bool = False,
+        ranged: bool = False,
     ) -> _Parameter:
         """Resolve a parameter that compares the values of a field.
 
@@ -7970,6 +7977,7 @@ class JSONObject:
             field: Python name of the field.
             wire: The name that the parameter is sent under.
             several: Whether it is a lookup that takes several values.
+            ranged: Whether it is a ``__range``, which takes two values.
 
         Returns:
             The parameter.
@@ -7986,7 +7994,7 @@ class JSONObject:
                 else collection.item_type
             )
             descriptor._admit(cls)
-        return _Parameter(wire, field, analyzed, collection, several)
+        return _Parameter(wire, field, analyzed, collection, several, ranged)
 
     @classmethod
     def _parameter(cls, name: str) -> _Parameter:
@@ -8024,18 +8032,33 @@ class JSONObject:
             if named is None or len(field) > len(named[0]):
                 named = (field, suffix)
         if named is None:
-            return _Parameter(name, None, None, None)
+            # Only a name of no field is read as text.
+            return _Parameter(
+                name,
+                None,
+                None,
+                None,
+                name.endswith(("__in", "__range")),
+                name.endswith("__range"),
+            )
         field, suffix = named
         key = getattr(cls, field).json_field
         if suffix is None:
             return cls._field_parameter(field, key)
         wire = f"{key}__{suffix}"
-        if suffix not in _VALUE_LOOKUPS:
-            return _Parameter(wire, None, None, None)
-        return cls._field_parameter(field, wire, suffix in ("in", "range"))
+        if suffix in _VALUE_LOOKUPS:
+            return cls._field_parameter(
+                field, wire, suffix in ("in", "range"), suffix == "range"
+            )
+        # A path through a relation ends with its own lookup, as in
+        # ``owner__id__in``.
+        last = suffix.rpartition("__")[2]
+        return _Parameter(
+            wire, None, None, None, last in ("in", "range"), last == "range"
+        )
 
     @classmethod
-    def _query_operands(cls, name: str, value: Any) -> list[Any]:
+    def _query_operands(cls, name: str, value: Any, style: str) -> list[Any]:
         """Return the operands that a query sends for a parameter.
 
         An iterable that is not a string, bytes, or a mapping is read once and
@@ -8046,11 +8069,13 @@ class JSONObject:
         Args:
             name: Name of the parameter.
             value: Query value.
+            style: How a lookup that takes several values sends them,
+                ``"comma"`` or ``"repeat"``.
 
         Returns:
             A nonempty list of scalars, which requests sends as one parameter
             repeated. A lookup that takes several values gives one string of
-            its operands joined with commas.
+            its operands joined with commas, under ``"comma"``.
 
         Raises:
             ValueError: If the value is a collection and the parameter compares
@@ -8059,7 +8084,10 @@ class JSONObject:
                 field's own parameter. Also if the value is a mapping or
                 ``None``, an empty collection, or holds ``None`` or another
                 collection, which requests would omit, flatten, or send as its
-                keys, so the query would ignore or change its constraint.
+                keys, so the query would ignore or change its constraint. Also
+                if a lookup that takes several values is given anything but a
+                collection, a ``__range`` is given other than two operands, or
+                an operand's text is empty, or holds a comma under ``"comma"``.
             FieldConversionError: If the parameter's conversion refuses an
                 operand.
         """
@@ -8087,6 +8115,16 @@ class JSONObject:
             # A server applies one value of a repeated parameter and ignores
             # the others, so a query for several would change its meaning.
             raise _one_value_refusal(cls, name, parameter.field)
+        several = parameter.several
+        if several and (
+            isinstance(value, JSONObject) or not _is_collection_value(value)
+        ):
+            raise _unsendable_parameter(
+                cls,
+                name,
+                "it takes several values and its value is not a collection "
+                "of them. Pass a list",
+            )
         with guard:
             if value is None or not _is_collection_value(value):
                 operands, repeated = [convert(value)], False
@@ -8096,7 +8134,7 @@ class JSONObject:
                     parameter.collection.collection_type
                 ] in (set, frozenset):
                     operands = _distinct_sorted(operands)
-                elif isinstance(value, AbstractSet):
+                elif isinstance(value, AbstractSet) and not several:
                     # A set has no order, so the same query would otherwise
                     # give another URL in another process. Any set is one, a
                     # dict's key view and a class of the program's own among
@@ -8116,6 +8154,11 @@ class JSONObject:
             for operand in operands
         ):
             problem = "contains a collection, and requests flattens it"
+        elif parameter.ranged and len(operands) != 2:
+            problem = (
+                f"holds {len(operands)} items, and a range takes two, "
+                "its start and its end"
+            )
         if problem is not None:
             raise _unsendable_parameter(cls, name, f"its value {problem}")
 
@@ -8126,14 +8169,33 @@ class JSONObject:
                 return operand
             return _query_operand_text(operand)
 
-        if parameter.several:
-            # django-filter reads a lookup of several values from one
-            # comma-separated parameter.
-            return [",".join(str(sent(operand)) for operand in operands)]
+        if several:
+            if isinstance(value, AbstractSet):
+                operands.sort(key=_lookup_operand_order)
+            texts = [str(sent(operand)) for operand in operands]
+            if "" in texts:
+                raise _unsendable_parameter(
+                    cls,
+                    name,
+                    "an item's text is empty, which django-filter would read "
+                    "as no filter",
+                )
+            if style == "comma":
+                if any("," in text for text in texts):
+                    raise _unsendable_parameter(
+                        cls,
+                        name,
+                        "an item's text holds a comma, which the server would "
+                        "read as two items. Set the API's list_lookup_style "
+                        'to "repeat" if it reads repeated parameters',
+                    )
+                return [",".join(texts)]
         return [sent(operand) for operand in operands]
 
     @classmethod
-    def _encode_query(cls, params: Mapping[str, Any]) -> dict[str, Any]:
+    def _encode_query(
+        cls, params: Mapping[str, Any], client: Client
+    ) -> dict[str, Any]:
         """Encode query parameters as ``create()`` encodes fields.
 
         Each parameter becomes a list of operands, which requests sends as the
@@ -8142,17 +8204,31 @@ class JSONObject:
         item, which matches the objects whose collection holds it. A boolean
         field value is sent as ``true`` or ``false``, as in JSON.
 
+        A parameter whose name ends in ``__in`` or ``__range`` takes a
+        collection of values, which the client's ``list_lookup_style`` sends as
+        one comma-separated value or as the parameter repeated.
+
         Args:
             params: Query parameter values keyed by field name or by wire name.
+            client: The client that sends the query, whose
+                ``list_lookup_style`` decides how a lookup of several values is
+                sent.
 
         Returns:
             Operands by JSON key.
 
         Raises:
-            ValueError: If two parameters are sent under one name, or a
+            ValueError: If two parameters are sent under one name. Also if a
                 parameter has a value that requests would not send intact, so
-                the query would ignore or change its constraint.
+                the query would ignore or change its constraint, or the
+                client's ``list_lookup_style`` is not ``"comma"`` or
+                ``"repeat"``.
         """
+        style = client.list_lookup_style
+        if style not in ("comma", "repeat"):
+            raise ValueError(
+                f"list_lookup_style must be 'comma' or 'repeat', not {style!r}"
+            )
         payload: dict[str, Any] = {}
         senders: dict[str, str] = {}
         for name, value in params.items():
@@ -8164,7 +8240,7 @@ class JSONObject:
                     f"both send {parameter.wire}",
                 )
             senders[parameter.wire] = name
-            payload[parameter.wire] = cls._query_operands(name, value)
+            payload[parameter.wire] = cls._query_operands(name, value, style)
 
         return payload
 
@@ -8512,7 +8588,7 @@ class JSONObject:
         # given, so that a class that cannot name its collection sends nothing.
         collection = _class_url_of(cls)
         if url is None:
-            request_params = cls._encode_query(parameters)
+            request_params = cls._encode_query(parameters, query.client)
         else:
             url = _resolve_page_url(query.client, url)
         query = query.with_options(options)
