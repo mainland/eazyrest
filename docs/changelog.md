@@ -53,3 +53,9 @@ newer.
   hash, and the decorator checks an item type that it can resolve.
 - Enum fields read members from JSON and write their values, including inside
   optional fields and collections.
+- A `Literal` field matches enum values and plain members before it tries each
+  enum's fallback rule, in the order of the resolved annotation. Python can
+  reuse one annotation for two optional fields that list the same members in
+  opposite orders, and both fields then use that annotation's order. A field
+  that needs a particular fallback should use one enum with a `_missing_()`
+  that implements it.

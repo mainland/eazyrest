@@ -203,3 +203,17 @@ value in the object's JSON. Assigning the fallback member writes its own value.
 Enum members must have values that JSON can carry. A member whose value is
 `None` would never be read because every field reads JSON null as `None`.
 Declaring a field of such an enum raises `TypeError`.
+
+A `Literal` reads an enum member's JSON value as that member. It checks the
+enum members' values first, then any plain members, then the fallback rules of
+the enums in the order of the resolved `Literal` annotation. If a fallback
+returns a listed member, the field reads as that member. A value that matches
+none of these rules reads as it came from JSON. Assigning an enum member writes
+its value.
+
+Python can reuse one annotation for two optional fields that list the same
+members in opposite orders, so both fields then use the order of that one
+annotation, and which it is can depend on which field was declared first. A
+field that needs a particular fallback should not rely on the order of enums.
+Declare one enum whose `_missing_()` implements the fallback, and list only
+that enum.

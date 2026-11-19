@@ -40,7 +40,12 @@ from urllib.parse import quote
 
 import requests
 
-from ._conversion import _check_member_values, _conversion_of
+from ._conversion import (
+    _check_member_values,
+    _conversion_of,
+    _decode_enum,
+    _names_member_value,
+)
 from ._errors import (
     DoesNotExist,
     EazyrestError,
@@ -471,12 +476,49 @@ def _unhashable_item(ty: Any) -> str | None:
     return None
 
 
+def _literal_member(ty: Any, value: Any) -> Any:
+    """Match an enum value, then a plain member, then each enum's reading."""
+    options = typing.get_args(ty)
+    members = [option for option in options if isinstance(option, enum.Enum)]
+    for member in members:
+        if _names_member_value(member.value, value):
+            return member
+    for option in options:
+        if not isinstance(option, enum.Enum) and _names_member_value(
+            option, value
+        ):
+            return _copy_json(value)
+    for cls in dict.fromkeys(type(member) for member in members):
+        if issubclass(cls, enum.Flag):
+            continue
+        try:
+            decoded = _decode_enum(cls, value)
+        except (TypeError, ValueError):
+            continue
+        if any(decoded is member for member in members):
+            return decoded
+    return _copy_json(value)
+
+
 def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
     """Check enum members and the hashability of set items."""
     field_type = _classify_type(ty)
     if field_type.container is None:
         scalar = field_type.value_type
-        if isinstance(scalar, type) and issubclass(scalar, enum.Enum):
+        if typing.get_origin(scalar) is typing.Literal:
+            where = f"{model.__name__}.{name}"
+            for option in typing.get_args(scalar):
+                value = option
+                if isinstance(option, enum.Enum):
+                    value = option.value
+                    if value is None:
+                        raise TypeError(
+                            f"{where}: The member {type(option).__name__}."
+                            f"{option.name} in a Literal has the value None, "
+                            "which every field reads as no value"
+                        )
+                _check_member_values(f"{where}: A Literal", (value,))
+        elif isinstance(scalar, type) and issubclass(scalar, enum.Enum):
             where = f"{model.__name__}.{name}"
             _check_member_values(
                 f"{where}: {scalar.__name__}",
@@ -1009,6 +1051,8 @@ class JSONObject:
         entry = _conversion_of(ty)
         if entry is not None:
             return entry.decode(value, ty)
+        if typing.get_origin(ty) is typing.Literal:
+            return _literal_member(ty, value)
         return _copy_json(value)
 
     def to_json(self, value: Any, ty: type[Any]) -> Any:
@@ -1049,6 +1093,10 @@ class JSONObject:
         entry = _conversion_of(ty)
         if entry is not None and isinstance(value, ty):
             return entry.encode(value, ty)
+        if typing.get_origin(ty) is typing.Literal and isinstance(
+            value, enum.Enum
+        ):
+            return value.value
         return value
 
     def delete(self, *args: Any, **kwargs: Any) -> None:
