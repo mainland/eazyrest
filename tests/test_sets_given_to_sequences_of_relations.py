@@ -132,3 +132,16 @@ def test_a_list_or_a_tuple_for_a_sequence_of_relations_keeps_its_order(
     ):
         setattr(post, field, value)
         assert post.json[field] == ["b", "a"]
+
+
+def test_a_query_still_sends_a_set_for_a_sequence_sorted() -> None:
+    """The refusal is for a write. A lookup compares sets by their keys."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(requests_mock.ANY, json=[])
+        list(Post.filter(tags=tags()))
+        list(Post.filter(tags__in=tags()))
+    queries = [r.url.partition("?")[2] for r in mocker.request_history]
+    assert queries == [
+        "tags=a&tags=b&tags=c&tags=d&tags=e",
+        "tags__in=a%2Cb%2Cc%2Cd%2Ce",
+    ]

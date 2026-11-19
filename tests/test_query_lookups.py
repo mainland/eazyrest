@@ -132,6 +132,18 @@ def test_a_lookup_on_a_collection_field_encodes_the_items(
     assert sent == {"labels__exact": ["open"]}
 
 
+def test_a_value_lookup_on_a_relation_builds_the_key(
+    requests_mock: Any,
+) -> None:
+    """A related object, or a key, is sent as the relation's key."""
+    name = "owner__gt"
+    first = _sent(requests_mock, **{name: Owner(id=4)})
+    second = _sent(requests_mock, **{name: 5})
+
+    assert first == {name: ["4"]}
+    assert second == {name: ["5"]}
+
+
 @pytest.mark.parametrize("name", ["status__exact", "due__lt", "flag__in"])
 def test_a_value_lookup_refuses_what_its_field_refuses(
     name: str, requests_mock: Any
@@ -752,3 +764,94 @@ def test_a_list_lookup_refuses_an_item_whose_text_is_empty(
         list(Window.filter(api=api, params={name: items}))
 
     assert requests_mock.call_count == 0
+
+
+@json_object
+class Crowd(LookupBase):
+    """A model that can be iterated, keyed by an ``int``."""
+
+    class_url = "/crowds/"
+
+    id: int
+
+    def __iter__(self) -> Iterator[int]:
+        """Return members that are not the model's key."""
+        return iter([1, 2, 3])
+
+
+@json_object
+class Roster(LookupBase):
+    """A model with one and many relations to an iterable model."""
+
+    class_url = "/rosters/"
+
+    id: int
+    crowd: Crowd
+    crowds: list[Crowd]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"x": Crowd(id=5)},
+        {"x": [Crowd(id=5)]},
+        {"crowd": Crowd(id=5)},
+        {"crowds": Crowd(id=5)},
+        {"crowds": [Crowd(id=5)]},
+    ],
+    ids=["no-field", "no-field-item", "relation", "collection", "items"],
+)
+def test_a_model_that_can_be_iterated_is_sent_as_its_key(
+    params: dict[str, Any], requests_mock: Any
+) -> None:
+    """A model is one operand, whatever name it is given under."""
+    requests_mock.get("https://lookups.example/rosters/", json=[])
+
+    list(Roster.filter(**params))
+
+    (name,) = params
+    assert parse_qs(urlparse(requests_mock.last_request.url).query) == {
+        name: ["5"]
+    }
+
+
+def test_create_refuses_a_model_that_can_be_iterated_as_a_collection(
+    requests_mock: Any,
+) -> None:
+    """The members of an iterable model are not the items it stands for."""
+    requests_mock.post("https://lookups.example/rosters/", json={"id": 1})
+
+    with pytest.raises(
+        FieldConversionError, match="must be collections, got Crowd"
+    ):
+        Roster.create(crowds=Crowd(id=5))
+
+    assert requests_mock.call_count == 0
+
+
+def test_assigning_a_model_that_can_be_iterated_to_a_collection_is_refused(
+    requests_mock: Any,
+) -> None:
+    """A model is refused when assigned, and a later save sends nothing."""
+    roster = Roster(json={"id": 1, "crowd": 5, "crowds": [5]})
+
+    with pytest.raises(
+        FieldConversionError, match="must be collections, got Crowd"
+    ):
+        roster.crowds = Crowd(id=5)  # type: ignore[assignment]
+    roster.save()
+
+    assert requests_mock.call_count == 0
+
+
+def test_a_list_of_a_model_that_can_be_iterated_is_sent_as_its_key(
+    requests_mock: Any,
+) -> None:
+    """A model inside a list is one item, whatever it iterates as."""
+    created = requests_mock.post(
+        "https://lookups.example/rosters/", json={"id": 1}
+    )
+
+    Roster.create(crowd=Crowd(id=5), crowds=[Crowd(id=5)])
+
+    assert created.last_request.json() == {"crowd": 5, "crowds": [5]}

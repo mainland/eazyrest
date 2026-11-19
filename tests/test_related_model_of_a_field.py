@@ -123,6 +123,22 @@ def test_prefetch_reads_a_relation_where_the_type_names_one(
     assert (type(caught.value) is PrefetchNotSupported) is RELATIONS[field][0]
 
 
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_a_query_takes_a_model_object_for_a_relation_only(field: str) -> None:
+    """The object is its key for a relation, and refused for any other."""
+    params: dict[str, Any] = {field: Owner(id=1)}
+    with requests_mock.Mocker() as mock:
+        mock.get(BASE + "things/", json=[])
+        if RELATIONS[field][0]:
+            list(Thing.filter(**params))
+            assert mock.last_request is not None
+            assert mock.last_request.qs == {field: ["1"]}
+        else:
+            with pytest.raises((FieldConversionError, ValueError)):
+                list(Thing.filter(**params))
+            assert mock.call_count == 0
+
+
 @pytest.mark.parametrize(
     "field", [name for name, (named, _) in RELATIONS.items() if named]
 )
