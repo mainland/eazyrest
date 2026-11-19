@@ -225,7 +225,9 @@ def _filter(requests_mock: Any, *, api: Any = None, **params: Any) -> Any:
             {"status__in": [Status.OPEN, Status.DONE]},
             {"status__in": ["open,done"]},
         ),
+        ({"owner__in": [Owner(id=3), 4]}, {"owner__in": ["3,4"]}),
         ({"other__in": ("a", "b")}, {"other__in": ["a,b"]}),
+        ({"owner__id__in": [3, 4]}, {"owner__id__in": ["3,4"]}),
         ({"id__range": (1, 9)}, {"id__range": ["1,9"]}),
         ({"flag__in": [True, False]}, {"flag__in": ["true,false"]}),
     ],
@@ -255,6 +257,7 @@ def test_a_range_lookup_encodes_its_bounds_as_its_field_does(
     "params",
     [
         {"id__in": [1, 2]},
+        {"owner__in": [Owner(id=3), 4]},
         {"other__in": ["a", "b"]},
     ],
 )
@@ -263,7 +266,7 @@ def test_the_repeat_style_sends_the_parameter_repeated(
 ) -> None:
     """With ``"repeat"``, each value is a parameter of its own."""
     name = next(iter(params))
-    values = [str(v) for v in params[name]]
+    values = ["3" if isinstance(v, Owner) else str(v) for v in params[name]]
 
     sent = _filter(
         requests_mock, api=RepeatAPI("https://lookups.example/"), **params

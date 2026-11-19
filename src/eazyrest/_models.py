@@ -2817,6 +2817,9 @@ _MISSING = object()
 # those names compare them.
 _VALUE_LOOKUPS = frozenset(("exact", "in", "range", "gt", "gte", "lt", "lte"))
 
+# The value suffixes that compare one value.
+_ONE_VALUE_LOOKUPS = frozenset(("exact", "gt", "gte", "lt", "lte"))
+
 
 @dataclass(frozen=True)
 class _Parameter:
@@ -2847,6 +2850,10 @@ class _Parameter:
     """The relation by which an operand is built, for the model's own key
     field, so that the key constructor builds an operand that is no model and
     gives an object of the model its own key."""
+
+    one_value: bool = False
+    """Whether it is a path through a relation that compares one value, so
+    that a collection is refused as for a field's own one-value lookups."""
 
 
 def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
@@ -8908,7 +8915,44 @@ class JSONObject:
             False,
             last in ("in", "range"),
             last == "range",
+            one_value=cls._compares_one_value_through(field, suffix),
         )
+
+    @classmethod
+    def _compares_one_value_through(cls, field: str, rest: str) -> bool:
+        """Return whether a path through a relation compares one value.
+
+        Args:
+            field: Python name of the field that the path starts with.
+            rest: The rest of the path, after the field's name and ``__``.
+
+        Returns:
+            Whether the field is a relation, or a collection of them, and the
+            path ends with a suffix that compares one value, or is the related
+            model's key, so that a collection given for it names no one value.
+        """
+        segments = rest.split("__")
+        if segments[-1] in _ONE_VALUE_LOOKUPS:
+            one = True
+        elif len(segments) == 1:
+            one = segments[0] == "pk"
+        else:
+            return False
+        try:
+            relation = _relation_of(getattr(cls, field).analyzed_type)
+        except (FieldConversionError, NameError):
+            # A lookup that compares no value of the field needs no type of it,
+            # so a field that cannot be resolved yet does not stop it.
+            return False
+        if relation is None:
+            return False
+        if not one:
+            prop = _pk_property_of(relation.related.model_type)
+            one = prop is not None and segments[0] in (
+                prop.field,
+                prop.json_field,
+            )
+        return one
 
     @classmethod
     def _query_operands(
@@ -8916,10 +8960,14 @@ class JSONObject:
     ) -> list[Any]:
         """Return the operands that a query sends for a parameter.
 
-        An iterable that is not a string, bytes, or a mapping is read once and
-        gives an operand for each of its items. A parameter named after a field
-        encodes its operands as the field does. Any other parameter is not
-        converted, except that a model is its primary key.
+        A value that the parameter's conversion takes as a whole is one
+        operand, even if the conversion writes it as a list. Otherwise an
+        iterable that is not a string, bytes, or a mapping is read once and
+        gives an operand for each of its items. A parameter that compares the
+        values of a field encodes its operands as the field's own parameter
+        does. One that compares a key builds each operand with the key
+        constructor. Any other parameter is not converted, except that a model
+        is its primary key.
 
         Args:
             name: Name of the parameter.
@@ -8995,6 +9043,16 @@ class JSONObject:
             # A server applies one value of a repeated parameter and ignores
             # the others, so a query for several would change its meaning.
             raise _one_value_refusal(cls, name, parameter.field)
+        if parameter.one_value and _is_collection_value(value) and not whole:
+            last = name.rpartition("__")[2]
+            # A lookup of one value gives way to ``in``, and any other name
+            # takes ``__in`` after it.
+            several_name = (
+                name.removesuffix(f"__{last}")
+                if last in _ONE_VALUE_LOOKUPS
+                else name
+            )
+            raise _one_value_refusal(cls, name, several_name)
         if several and (
             isinstance(value, JSONObject)
             or not _is_collection_value(value)

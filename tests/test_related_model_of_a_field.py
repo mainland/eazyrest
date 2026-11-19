@@ -204,6 +204,21 @@ def test_a_collection_of_collections_names_no_relation() -> None:
     assert _relation_of(CollectionType(list, _MANY)) is None
 
 
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_a_path_through_a_relation_compares_one_value(field: str) -> None:
+    """A collection for the related key is refused for a relation only."""
+    params: dict[str, Any] = {f"{field}__pk": [1, 2]}
+    with requests_mock.Mocker() as mock:
+        mock.get(BASE + "things/", json=[])
+        if RELATIONS[field][0]:
+            with pytest.raises(ValueError, match="compares one value"):
+                list(Thing.filter(**params))
+            assert mock.call_count == 0
+        else:
+            list(Thing.filter(**params))
+            assert mock.call_count == 1
+
+
 @pytest.mark.parametrize(
     "field", [name for name, (_, many) in RELATIONS.items() if many]
 )

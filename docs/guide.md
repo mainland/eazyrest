@@ -1068,6 +1068,10 @@ the field's conversion takes whole, such as an iterable class that
 `conversions` registers, is one value and is sent. The name of a field that is
 a collection, or a lookup on it with one of these suffixes, takes a collection,
 and sends each item, and a set field sends its distinct items in sorted order.
+A path through a relation that compares one value takes no collection either:
+one that ends with `exact`, `gt`, `gte`, `lt`, or `lte`, or names the related
+model's key, as `owner__id` and `owner__id__gt` do, raises `ValueError` naming
+the parameter.
 
 A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
 field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
@@ -1092,15 +1096,30 @@ unchanged, a `str` or `bytes` as its text and any other value as its `str()`,
 except that a model instance, also as an item of a collection, is sent as its
 primary key.
 
-A lookup whose name ends in `__in` or `__range` sends its values as one
-comma-separated parameter, as [Request bodies](#request-bodies) describes. A
-server that reads repeated values instead, as `getlist()` does, needs the other
-form. Set `list_lookup_style = "repeat"` on the `API`, on an instance or in a
-subclass, and `Todo.filter(id__in=[3, 5])` sends `id__in=3&id__in=5`. The
-setting is read from the API that sends the query, and applies to every lookup
-whose name ends in `__in` or `__range`, not to a field's own parameter. Another
-parameter that the server reads as a joined value, such as DRF's `ordering`, is
-yours to join, as in `Todo.filter(ordering="due,-priority")`.
+A lookup whose name ends in `__in` or `__range`, such as `user__in` or
+`due__range`, takes an iterable of values that is not a string, bytes, a
+mapping, or a model, read once, and sends them as one comma-separated
+parameter, which django-filter reads: `Todo.filter(user__in=users)` sends
+`userId__in=3,5`, and `due__range=(start, end)` sends the two bounds. Each
+value is encoded as the field's own parameter encodes it. A set, of any class,
+is sent in sorted order, so the same query gives the same URL in every process.
+A value that is no such iterable, such as `"1,2"` or `7`, one value that the
+field's conversion takes whole, such as an iterable class that `conversions`
+registers, an empty iterable, which django-filter would read as no filter, an
+item that is `None` or a collection, an item whose text is empty, which reads
+as no filter too, a `__range` of other than two items, and an item whose text
+holds a comma, which the server would split, raise `ValueError` naming the
+parameter. django-filter sees only the last of repeated `__in` values, and
+refuses repeated `__range` values.
+
+A server that reads repeated values of such a lookup, as `getlist()` does,
+needs the other form. Set `list_lookup_style = "repeat"` on the `API`, on an
+instance or in a subclass, and `Todo.filter(user__in=users)` sends
+`userId__in=3&userId__in=5`. The setting is read from the API that sends the
+query, and applies to every lookup whose name ends in `__in` or `__range`, not
+to a field's own parameter. Another parameter that the server reads as a joined
+value, such as DRF's `ordering`, is yours to join, as in
+`Todo.filter(ordering="due,-priority")`.
 
 Creation encodes declared fields with the same conversion used by assignment.
 Pass them by their Python names. The POST uses their write keys. For example,
@@ -1934,20 +1953,6 @@ URL in every process. A collection must be finite, because eazyrest reads all
 of it before it sends the request, so an endless generator never returns. Use
 the API's own null filter, such as `parent__isnull=True` in django-filter, to
 match objects whose field is null.
-
-A lookup whose name ends in `__in` or `__range`, such as `status__in` or
-`due__range`, takes an iterable of values that is not a string, bytes, or a
-mapping, read once, and sends them as one comma-separated parameter, which
-django-filter reads: `Todo.filter(id__in=[3, 5])` sends `id__in=3,5`, and
-`due__range=(start, end)` sends the two bounds. Each value is encoded as the
-field's own parameter encodes it. A set, of any class, is sent in sorted order,
-so the same query gives the same URL in every process. A value that is no such
-iterable, such as `"1,2"` or `7`, an empty iterable, which django-filter would
-read as no filter, an item that is `None` or a collection, an item whose text
-is empty, which reads as no filter too, a `__range` of other than two items,
-and an item whose text holds a comma, which the server would split, raise
-`ValueError` naming the parameter. django-filter sees only the last of repeated
-`__in` values, and refuses repeated `__range` values.
 
 ### Limits
 
