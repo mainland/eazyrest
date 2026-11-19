@@ -1076,14 +1076,21 @@ value is encoded as the field's own parameter encodes it: `status__in` sends an
 enum member's `value`, `due__gte` sends an ISO 8601 string, and
 `flag__exact=True` sends `true`. A value that the field refuses raises
 `FieldConversionError` naming the field, and one that the field accepts as it
-is, such as `"done"` for an enum, is sent as given. A lookup is sent under the
-field's JSON key, with any suffix, so `field_map={"type_": "type"}` sends
-`type___in` as `type__in`. If two fields' names fit, the longer one is the
-field. Any other keyword argument, and a lookup whose suffix does not compare
-values of its field, such as `ordering`, `title__iexact`, or `due__isnull`, is
-sent unchanged, a `str` or `bytes` as its text and any other value as its
-`str()`, except that a model instance, also as an item of a collection, is sent
-as its primary key.
+is, such as `"done"` for an enum, is sent as given. A field whose conversion
+writes every value as a list or an object has no query string for its value, so
+a lookup on it, such as `point__exact=Point(1, 2)`, raises `ValueError` naming
+the parameter. Text such as `point__exact="1,2"` raises `FieldConversionError`
+for a type that eazyrest converts itself, such as a `NamedTuple`, since the
+field cannot read it, and is sent as given for a type that `conversions`
+registers. Filter such a field through a server filter under another name, as
+in `Todo.filter(point_text="1,2")`. A lookup is sent under the field's JSON
+key, with any suffix, so `field_map={"type_": "type"}` sends `type___in` as
+`type__in`. If two fields' names fit, the longer one is the field. Any other
+keyword argument, and a lookup whose suffix does not compare values of its
+field, such as `ordering`, `title__iexact`, or `due__isnull`, is sent
+unchanged, a `str` or `bytes` as its text and any other value as its `str()`,
+except that a model instance, also as an item of a collection, is sent as its
+primary key.
 
 A lookup whose name ends in `__in` or `__range` sends its values as one
 comma-separated parameter, as [Request bodies](#request-bodies) describes. A
@@ -1914,12 +1921,19 @@ generator, a `deque`, a `range`, or a set, counts as a collection, and is read
 once, whether or not the name is a field's. A field's conversion encodes each
 item. The exception is a value that the field's conversion takes as a whole,
 such as a model for a relation field or an instance of a class that
-`conversions` registers, which is one value even if it is iterable. A set,
-which is any `collections.abc.Set`, as a dict's key view is, is sent in sorted
-order, so the same query gives the same URL in every process. A collection must
-be finite, because eazyrest reads all of it before it sends the request, so an
-endless generator never returns. Use the API's own null filter, such as
-`parent__isnull=True` in django-filter, to match objects whose field is null.
+`conversions` registers, which is one value even if it is iterable. Such a
+value is refused if the conversion writes it as a list, as for a `NamedTuple`
+or fixed-length tuple field, because requests would send the list as separate
+values, which a server cannot tell from a filter on several values. Under the
+field's own name, only a value that the conversion does not encode can be sent,
+such as text for a type that `conversions` registers. To filter on such a
+field, use a server filter under another name, as in
+`Todo.filter(point_text="1,2")`. A set, which is any `collections.abc.Set`, as
+a dict's key view is, is sent in sorted order, so the same query gives the same
+URL in every process. A collection must be finite, because eazyrest reads all
+of it before it sends the request, so an endless generator never returns. Use
+the API's own null filter, such as `parent__isnull=True` in django-filter, to
+match objects whose field is null.
 
 A lookup whose name ends in `__in` or `__range`, such as `status__in` or
 `due__range`, takes an iterable of values that is not a string, bytes, or a

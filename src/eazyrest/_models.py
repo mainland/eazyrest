@@ -8895,9 +8895,11 @@ class JSONObject:
                 takes it whole or it is a collection field's own parameter.
                 Also if the value is a mapping or ``None``, an empty
                 collection, or holds ``None`` or another collection, which
-                requests would omit, flatten, or send as its keys, so the query
-                would ignore or change its constraint. Also if a lookup that
-                takes several values is given anything but a collection, a
+                requests would omit, flatten, or send as its keys, or is one
+                value that its field's conversion writes as a list, which
+                requests would send as separate values, so the query would
+                ignore or change its constraint. Also if a lookup that takes
+                several values is given anything but a collection, a
                 ``__range`` is given other than two operands, or an operand's
                 text is empty, or holds a comma under ``"comma"``.
             FieldConversionError: If the parameter's conversion refuses an
@@ -8966,6 +8968,12 @@ class JSONObject:
             problem = "is None, and requests omits it"
         elif not repeated and isinstance(operands[0], Mapping):
             problem = "is a mapping, and requests sends only its keys"
+        elif not repeated and isinstance(operands[0], list):
+            problem = (
+                "is one value that the field's conversion writes as a list, "
+                "which requests would send as separate values, and a server "
+                "cannot tell those from a filter on several values"
+            )
         elif not operands:
             problem = "is an empty collection, and requests omits it"
         elif any(operand is None for operand in operands):
@@ -9902,6 +9910,13 @@ class JSONObject:
         collections, so the query would ignore or change that constraint. Any
         iterable other than a string, bytes, or a mapping, such as a generator
         or a ``deque``, is a collection.
+
+        A parameter that compares one value of a field, which is the field's
+        name or a lookup with the suffix ``exact``, ``gt``, ``gte``, ``lt``, or
+        ``lte``, takes no collection, because a server applies only one of a
+        repeated parameter. Use ``id__in`` for several values of ``id``. A
+        collection field's name and a value that the field's conversion takes
+        whole are exempt.
 
         The keyword arguments ``api``, ``prefetch``, ``defaults``,
         ``request_options``, ``params``, and ``url`` of the query methods are

@@ -4031,6 +4031,36 @@ class Placed(ModelBase):
     pair: QueryPair
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("point", QueryPoint(1, 2)),
+        ("fixed", (1, 2)),
+        ("pair", QueryPair()),
+    ],
+)
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_refuses_a_whole_value_that_its_conversion_writes_as_a_list(
+    requests_mock: Any, name: str, value: Any, method: str
+) -> None:
+    """A value written as a list would repeat the parameter, so it is refused.
+
+    Args:
+        name: Name of a field whose conversion writes a list.
+        value: Whole value for the field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/placed/", json=[])
+    requests_mock.post("https://example.com/v1/placed/", json={"id": 1})
+
+    with pytest.raises(
+        ValueError, match="one value that the field's conversion writes"
+    ):
+        getattr(Placed, method)(**{name: value})
+
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize("name", ["point", "fixed"])
 @pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
 def test_query_refuses_a_list_for_a_field_whose_conversion_writes_a_list(

@@ -52,7 +52,13 @@ the hook. `cls.api` continues to return the registered API.
   `FieldConversionError`. The suffixes that compare values of the field are
   `exact`, `in`, `range`, `gt`, `gte`, `lt`, and `lte`. A lookup is also sent
   under its field's JSON key, so `type___in` on a field `type_` with the key
-  `type` is sent as `type__in`, where it was sent under the Python name.
+  `type` is sent as `type__in`, where it was sent under the Python name. A
+  field whose conversion writes every value as a list or an object, such as a
+  `NamedTuple`, has no query string for its value, so a lookup on it, such as
+  `point__exact=Point(1, 2)`, raises `ValueError` naming the parameter, and
+  text such as `point__exact="1,2"` raises `FieldConversionError`, where
+  `v1.0.0a5` sent the text as given. Filter such a field through a server
+  filter under another name, as in `Todo.filter(point_text="1,2")`.
 - A parameter that compares one value of a field, the field's name or a lookup
   with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, raises `ValueError`
   naming the parameter before any request when it is given a collection, as in
