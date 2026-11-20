@@ -9869,6 +9869,7 @@ class JSONObject:
         # the server supplies an identity for the returned object.
         reader = cls._before_creation(query.api)
         payload: dict[str, Any] = {}
+        names: dict[str, str] = {}
         key_property = _pk_property_of(cls)
         for given, value in values.items():
             name = cls._created_field(given, key_property)
@@ -9879,7 +9880,11 @@ class JSONObject:
             else:
                 key = name
             if key in payload:
-                raise TypeError(f"Multiple fields use the JSON key {key}")
+                raise TypeError(
+                    f"Multiple fields use the JSON key {key}: {names[key]} "
+                    f"and {given}"
+                )
+            names[key] = given
             payload[key] = value
         return reader, payload
 

@@ -835,6 +835,29 @@ def test_a_key_given_as_none_through_pk_is_refused() -> None:
             User(**kwargs)
 
 
+@pytest.mark.parametrize(
+    ("model", "params"),
+    [
+        (User, {"pk": 7, "id": 8}),
+        (User, {"id": 8, "pk": 7}),
+        (User, {"pk__in": [7], "id__in": [8]}),
+        (User, {"pk__gte": 7, "id__gte": 8}),
+        (Renamed, {"uid": 7, "pk": 8}),
+        (User, {"pk__exact": 7, "id": 8}),
+        (User, {"id__exact": 7, "pk": 8}),
+    ],
+)
+def test_two_parameters_that_name_one_key_are_refused(
+    model: type[JSONObject], params: dict[str, Any], requests_mock: Any
+) -> None:
+    """A query that gave the key twice would send two filters on one key."""
+    with pytest.raises(ValueError, match="both compare its key") as error:
+        list(model.filter(**params))
+
+    assert all(name in str(error.value) for name in params)
+    assert requests_mock.call_count == 0
+
+
 def test_the_json_name_of_the_key_is_an_ordinary_name(
     requests_mock: Any,
 ) -> None:
@@ -856,6 +879,21 @@ def test_two_parameters_that_send_one_name_are_refused(
         list(Renamed.filter(uid=7, id=8))
 
     assert requests_mock.call_count == 0
+
+
+def test_parameters_that_compare_one_key_differently_are_sent(
+    requests_mock: Any,
+) -> None:
+    """Another lookup on the key is another filter."""
+    requests_mock.get("https://related.example/users/", json=[])
+
+    list(User.filter(pk=7, id__gte=3, pk__lt=9))
+
+    assert requests_mock.last_request.qs == {
+        "pk": ["7"],
+        "id__gte": ["3"],
+        "pk__lt": ["9"],
+    }
 
 
 tag_keys: list[set[Any]] = []
