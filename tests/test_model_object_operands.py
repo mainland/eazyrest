@@ -52,7 +52,7 @@ def sent(mocker: Any) -> list[str]:
 
 
 @pytest.mark.parametrize("call", ["filter", "get", "get_page"])
-@pytest.mark.parametrize("name", ["slug", "slug__exact"])
+@pytest.mark.parametrize("name", ["slug", "pk", "slug__exact", "pk__gt"])
 def test_an_iterable_model_for_a_text_key_is_sent_as_its_key(
     call: str, name: str
 ) -> None:
@@ -94,6 +94,7 @@ def test_an_iterable_model_for_a_key_is_refused_before_a_creation() -> None:
     ("model", "name", "value"),
     [
         (Crowd, "id__in", Crowd(id=5)),
+        (Crowd, "pk__in", Crowd(id=5)),
         (Crowd, "id__range", Crowd(id=5)),
         (Label, "title__in", Crowd(id=5)),
         (Label, "title__range", Crowd(id=5)),

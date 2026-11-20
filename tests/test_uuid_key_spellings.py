@@ -109,6 +109,7 @@ def test_a_uuid_key_refuses_every_other_spelling(text: str) -> None:
     _refused(lambda: Doc(id=text), "Doc.id")
     _refused(lambda: Doc(json={"id": text}), "Doc.id")
     _refused(lambda: list(Doc.filter(id=text)), "Doc.id")
+    _refused(lambda: list(Doc.filter(pk__in=[text])), "Doc.id")
     _refused(lambda: Holder.create(doc=text), "Holder.doc")
     _refused(lambda: list(Holder.filter(doc=text)), "Holder.doc")
     holder = Holder(json={"id": 1, "doc": text, "docs": [text]})

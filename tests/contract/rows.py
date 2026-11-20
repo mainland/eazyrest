@@ -1,4 +1,16 @@
-"""The executable contract for reading and writing related models."""
+"""The 1.0 contract for keys, queries, and relations, one row per cell.
+
+Each row is one input at one entry point and the outcome that it must have: the
+exact query string or body sent, the value read, or the exception raised, by
+class and by the field or parameter that it names. ``test_rows.py`` runs every
+row as one assertion.
+
+A row that raises means that it raises before any request, with nothing changed
+on the object. A row that names an exception class asserts exactly that class,
+so a ``FieldConversionError`` does not meet a row that asks for a
+``ValueError``. A name that a row asks the message to hold is matched as a
+whole name, so ``id`` is not found in ``Post.id`` or ``postId``.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +28,7 @@ from collections.abc import (
     Collection,
     Iterable,
     Iterator,
+    Mapping,
     MutableSequence,
     MutableSet,
     Sequence,
@@ -26,6 +39,7 @@ from decimal import Decimal
 from typing import (
     Annotated,
     Any,
+    ClassVar,
     Literal,
     NewType,
     Optional,
@@ -101,6 +115,14 @@ class Doc(Base):
     id: uuid.UUID
 
 
+@json_object(field_map={"id": "docId"})
+class Note(Base):
+    """A model whose key is a UUID under another JSON name."""
+
+    class_url = "/notes/"
+    id: uuid.UUID
+
+
 @json_object(field_map={"id": "postId"})
 class Post(Base):
     class_url = "/posts/"
@@ -135,12 +157,95 @@ class Member(Base):
     friends: set[Member]
 
 
+@json_object(field_map={"id": "doc__id"})
+class DK(Base):
+    """A key whose JSON name holds two underscores."""
+
+    class_url = "/dk/"
+    id: int
+
+
+@json_object(pk="doc__id")
+class DU(Base):
+    """A key whose field name holds two underscores."""
+
+    class_url = "/du/"
+    doc__id: int
+
+
 @json_object
 class Bare(Base):
     """A keyed model that declares no ``class_url``."""
 
     id: int
     name: str
+
+
+@json_object(field_map={"user": "userId"})
+class Task(Base):
+    """A relation whose JSON name differs from its field's name."""
+
+    class_url = "/tasks/"
+    id: int
+    user: User
+
+
+@json_object(field_map={"title": "Title"})
+class Titled(Base):
+    """A field that is not the key, with a JSON name of its own."""
+
+    class_url = "/titled/"
+    id: int
+    title: str
+
+
+@json_object(write_map={"id": "ident"})
+class WK(Base):
+    """A key with a write key of its own."""
+
+    class_url = "/wk/"
+    id: int
+
+
+@json_object(field_map={"title": "the__title"})
+class DT(Base):
+    """A field that is not the key, whose JSON name holds two underscores."""
+
+    class_url = "/dt/"
+    id: int
+    title: str
+
+
+class Span:
+    """An iterable class that a conversion writes as one text."""
+
+    def __init__(self, lo: int, hi: int) -> None:
+        self.lo, self.hi = lo, hi
+
+    def __iter__(self) -> Iterator[int]:
+        """Return the two ends."""
+        return iter((self.lo, self.hi))
+
+
+@json_object(field_map={"span": "Span", "spans": "Spans"})
+class Spanned(Base):
+    """Fields whose conversion takes an iterable value whole."""
+
+    class_url = "/spanned/"
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Span: Conversion(
+            decode=lambda text, declared: Span(*map(int, text.split("-"))),
+            encode=lambda span, declared: f"{span.lo}-{span.hi}",
+            schema={"type": "string"},
+        )
+    }
+    id: int
+    span: Span
+    spans: list[Span]
+
+
+class Color(enum.Enum):
+    RED = "red"
 
 
 class Level(int, enum.Enum):
@@ -150,12 +255,26 @@ class Level(int, enum.Enum):
     HIGH = 3
 
 
-@json_object(field_map={"level": "Level"})
+W = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
+
+
+@json_object(
+    field_map={
+        "color": "Color",
+        "when": "When",
+        "flag": "Flag",
+        "level": "Level",
+    },
+    write_map={"when": "When_w"},
+)
 class Colored(Base):
-    """A model that takes an integer as a form field."""
+    """Fields whose conversion writes other text than ``str()``."""
 
     class_url = "/colored/"
     id: int
+    color: Color
+    when: datetime.datetime
+    flag: bool
     level: int
 
 
@@ -1726,8 +1845,39 @@ OWN = "queries-on-the-models-own-key"
 
 
 @row(OWN)
+def the_key_by_its_python_name_is_sent_by_its_json_name(
+    world: World,
+) -> None:
+    sends_query(world, Post, "postId=7", id=7)
+
+
+@row(OWN)
+def a_lookup_on_the_key_is_sent_by_its_json_name(world: World) -> None:
+    sends_query(world, Post, "postId__gt=7", id__gt=7)
+
+
+@row(OWN)
+def pk_is_sent_as_pk(world: World) -> None:
+    sends_query(world, Post, "pk=7", pk=7)
+
+
+@row(OWN)
+def pk_lookups_are_sent_as_pk(world: World) -> None:
+    sends_query(world, Post, "pk__in=7,8", pk__in=[7, 8])
+    sends_query(world, Post, "pk__range=1,5", pk__range=(1, 5))
+    api = API("https://rows.example/")
+    api.list_lookup_style = "repeat"
+    for call in (
+        lambda: list(Post.filter(pk__in=[7, 8], api=api)),
+        lambda: Post.get(pk__in=[7, 8], api=api),
+        lambda: Post.get_or_create(pk__in=[7, 8], api=api),
+    ):
+        assert world.query(call) == "pk__in=7&pk__in=8"
+
+
+@row(OWN)
 def a_key_of_the_wrong_type_is_refused_in_a_query(world: World) -> None:
-    for kw in ({"id": "7"}, {"id__gt": "7"}, {"id": True}):
+    for kw in ({"id": "7"}, {"pk": "7"}, {"id__gt": "7"}, {"id": True}):
         refuses_query(world, Post, FieldConversionError, "Post.id", **kw)
 
 
@@ -1737,6 +1887,10 @@ def an_object_of_the_model_is_sent_as_the_key(world: World) -> None:
     sends_query_but_refuses_creation(
         world, Post, "postId=3", FieldConversionError, "Post.id", id=other
     )
+    sends_query_but_refuses_creation(
+        world, Post, "pk=3", FieldConversionError, "Post.id", pk=other
+    )
+    sends_query(world, Post, "pk__in=3", pk__in=[other])
 
 
 @row(OWN)
@@ -1784,12 +1938,117 @@ def an_object_of_another_model_is_refused_in_a_query(world: World) -> None:
 def an_object_of_a_base_class_is_refused_as_the_key_of_a_subclass(
     world: World,
 ) -> None:
-    for call in lookups(Admin, id=User(id=7)):
-        error = raises(
-            world, FieldConversionError, call, "Admin.id", "Admin", "User"
-        )
-        assert "relation" not in str(error)
-        assert "key" in str(error)
+    for name in ("id", "pk"):
+        for call in lookups(Admin, **{name: User(id=7)}):
+            error = raises(
+                world, FieldConversionError, call, "Admin.id", "Admin", "User"
+            )
+            assert "relation" not in str(error)
+            assert "key" in str(error)
+
+
+@row(OWN)
+def two_parameters_naming_the_key_are_refused(world: World) -> None:
+    refuses_query(world, Post, ValueError, "pk", "id", pk=7, id=8)
+    refuses_query(
+        world, Post, ValueError, "pk__exact", "id", pk__exact=7, id=8
+    )
+    refuses_query(
+        world, Post, ValueError, "id__exact", "pk", id__exact=7, pk=8
+    )
+    refuses_query(world, Post, ValueError, "pk", "postId", pk=7, postId=8)
+    refuses_query(
+        world, Post, ValueError, "pk__gt", "postId__gt", pk__gt=7, postId__gt=8
+    )
+    refuses_query(
+        world,
+        Post,
+        ValueError,
+        "id__in",
+        "postId__in",
+        id__in=[1],
+        postId__in=[2],
+    )
+    sends_query(
+        world, Post, "pk=7&postId__icontains=8", pk=7, postId__icontains="8"
+    )
+    refuses_query(world, Post, ValueError, "postId", "pk", postId=7, pk=8)
+    refuses_query(
+        world,
+        Post,
+        ValueError,
+        "pk__exact",
+        "postId",
+        pk__exact=7,
+        postId=8,
+    )
+
+
+@row(OWN)
+def a_collection_for_a_lookup_of_one_value_is_refused(world: World) -> None:
+    for name in (
+        "id",
+        "id__exact",
+        "id__gt",
+        "id__gte",
+        "id__lt",
+        "id__lte",
+        "pk",
+        "pk__exact",
+        "pk__gt",
+    ):
+        for value in ([7, 8], (7, 8), {7, 8}):
+            refuses_query(world, Post, ValueError, name, **{name: value})
+
+
+@row(OWN)
+def a_collection_for_the_json_name_of_the_key_is_refused(
+    world: World,
+) -> None:
+    for name in ("postId", "postId__exact", "postId__gt"):
+        for value in ([7, 8], (7, 8), {7, 8}):
+            refuses_query(world, Post, ValueError, name, **{name: value})
+    sends_query(world, Post, "postId__in=7,8", postId__in=[7, 8])
+
+
+@row(OWN)
+def a_collection_for_a_key_json_name_with_two_underscores_is_refused(
+    world: World,
+) -> None:
+    for name in ("doc__id", "doc__id__exact", "doc__id__gt"):
+        for value in ([7, 8], (7, 8), {7, 8}):
+            refuses_query(world, DK, ValueError, name, **{name: value})
+    world.mocker.get(requests_mock.ANY, json=[{"doc__id": 7}])
+    sends_query(world, DK, "doc__id__in=7,8", doc__id__in=[7, 8])
+
+
+@row(OWN)
+def two_parameters_naming_the_key_by_its_write_key_are_refused(
+    world: World,
+) -> None:
+    refuses_query(world, WK, ValueError, "pk", "ident", pk=7, ident=8)
+    refuses_query(world, WK, ValueError, "id", "ident", id=7, ident=8)
+    refuses_query(
+        world, WK, ValueError, "pk__gt", "ident__gt", pk__gt=7, ident__gt=8
+    )
+    sends_query(world, WK, "ident=8", ident=8)
+
+
+@row(OWN)
+def the_json_name_is_an_ordinary_name(world: World) -> None:
+    sends_query(world, Post, "postId=7", postId=7)
+
+
+@row(OWN)
+def an_ordinary_name_is_sent_as_given(world: World) -> None:
+    sends_query_but_refuses_creation(
+        world, Post, "postId=7", FieldConversionError, "Post.id", postId="7"
+    )
+
+
+@row(OWN)
+def two_parameters_sending_one_name_are_refused(world: World) -> None:
+    refuses_query(world, Post, ValueError, "postId", id=7, postId=8)
 
 
 @row(OWN)
@@ -1847,6 +2106,12 @@ def a_key_of_the_wrong_type_among_several_is_refused(world: World) -> None:
     refuses_query(
         world, Post, FieldConversionError, "Post.owner", owner__in=["7"]
     )
+
+
+@row(REL)
+def a_relation_is_queried_under_its_json_name(world: World) -> None:
+    sends_query(world, Task, "userId=3", user=3)
+    sends_query(world, Task, "userId__in=3,5", user__in=[3, User(id=5)])
 
 
 @row(REL)
@@ -1914,7 +2179,34 @@ def a_collection_relation_takes_a_key_or_an_object(world: World) -> None:
     )
 
 
+@row(REL)
+def a_list_of_keys_repeats_the_parameter(world: World) -> None:
+    sends_query(world, Post, "tags=a&tags=b", tags=["a", "b"])
+
+
+@row(REL)
+def a_list_of_keys_for_an_exact_lookup_is_refused(world: World) -> None:
+    refuses_query(
+        world, Post, ValueError, "tags__exact", tags__exact=["a", "b"]
+    )
+
+
 THROUGH = "queries-through-a-relation"
+
+
+@row(THROUGH)
+def a_path_through_a_relation_is_sent(world: World) -> None:
+    sends_query(world, Post, "owner__id=7", owner__id=7)
+
+
+@row(THROUGH)
+def a_string_through_a_relation_is_sent_as_given(world: World) -> None:
+    sends_query(world, Post, "owner__id=7", owner__id="7")
+
+
+@row(THROUGH)
+def a_bool_through_a_relation_is_sent_as_given(world: World) -> None:
+    sends_query(world, Post, "owner__id=True", owner__id=True)
 
 
 @row(THROUGH)
@@ -1937,6 +2229,11 @@ def an_object_of_another_model_through_a_relation_is_sent(
 
 
 @row(THROUGH)
+def another_field_through_a_relation_is_sent(world: World) -> None:
+    sends_query(world, Post, "owner__name=x", owner__name="x")
+
+
+@row(THROUGH)
 def an_empty_or_null_collection_through_a_relation_is_refused(
     world: World,
 ) -> None:
@@ -1947,12 +2244,177 @@ def an_empty_or_null_collection_through_a_relation_is_refused(
 
 
 @row(THROUGH)
+def the_first_segment_of_a_path_is_sent_under_the_json_name(
+    world: World,
+) -> None:
+    sends_query(world, Task, "userId__id=3", user__id=3)
+    sends_query(world, Task, "userId__name=x", user__name="x")
+
+
+@row(THROUGH)
 def a_collection_for_a_lookup_of_one_value_through_a_relation_is_refused(
     world: World,
 ) -> None:
     for name in ("owner__id", "owner__id__gt", "owner__id__exact"):
         for value in ([7, 8], (7, 8), {7, 8}):
             refuses_query(world, Post, ValueError, name, **{name: value})
+
+
+@row(THROUGH)
+def a_collection_through_the_json_name_of_a_relation_is_refused(
+    world: World,
+) -> None:
+    for name in ("userId__id", "userId__id__gt", "userId__pk"):
+        for value in ([3, 4], (3, 4), {3, 4}):
+            refuses_query(world, Task, ValueError, name, **{name: value})
+    sends_query(world, Task, "userId__id__in=3,4", userId__id__in=[3, 4])
+
+
+JSON_NAME = "queries-by-a-fields-json-name"
+
+
+@row(JSON_NAME)
+def a_collection_for_the_json_name_of_a_field_is_refused(
+    world: World,
+) -> None:
+    for name in ("title", "Title", "Title__exact", "Title__gt"):
+        for value in (["a", "b"], ("a", "b"), {"a", "b"}):
+            refuses_query(world, Titled, ValueError, name, **{name: value})
+
+
+@row(JSON_NAME)
+def a_collection_for_the_json_name_of_a_relation_is_refused(
+    world: World,
+) -> None:
+    for name in ("user", "userId", "userId__exact"):
+        for value in ([3, 4], (3, 4), {3, 4}):
+            refuses_query(world, Task, ValueError, name, **{name: value})
+
+
+@row(JSON_NAME)
+def a_lookup_of_several_values_or_one_value_by_json_name_is_sent(
+    world: World,
+) -> None:
+    sends_query(world, Titled, "Title__in=a,b", Title__in=["a", "b"])
+    sends_query(world, Task, "userId__in=3,4", userId__in=[3, 4])
+    sends_query(world, Titled, "Title=a", Title="a")
+
+
+@row(JSON_NAME)
+def a_collection_for_a_json_name_with_two_underscores_is_refused(
+    world: World,
+) -> None:
+    for name in ("the__title", "the__title__exact", "the__title__gt"):
+        for value in (["a", "b"], ("a", "b"), {"a", "b"}):
+            refuses_query(world, DT, ValueError, name, **{name: value})
+    for call in queries(DT, the__title="a"):
+        assert world.query(call) == "the__title=a"
+    sends_query(world, DT, "the__title__in=a,b", the__title__in=["a", "b"])
+
+
+@row(JSON_NAME)
+def a_field_json_name_with_two_underscores_is_no_lookup_of_get_or_create(
+    world: World,
+) -> None:
+    for call in creations(DT, the__title="a"):
+        raises(world, ValueError, call, "the__title", "title")
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"id": 9})
+    assert world.bodies(lambda: DT.get_or_create(title="a")) == [
+        ("GET", None),
+        ("POST", {"the__title": "a"}),
+    ]
+    lookup = world.requests[-2]
+    assert unquote(urlsplit(lookup.url).query) == "the__title=a"
+
+
+@row(JSON_NAME)
+def a_value_that_a_conversion_takes_whole_is_refused_by_json_name(
+    world: World,
+) -> None:
+    span = Span(1, 2)
+    for name in ("Span__in", "Spans", "span__in"):
+        refuses_query(world, Spanned, ValueError, name, **{name: span})
+    assert world.query(lambda: list(Spanned.filter(spans=span))) == "Spans=1-2"
+
+
+@row(JSON_NAME)
+def a_value_that_is_no_json_scalar_is_refused_by_json_name(
+    world: World,
+) -> None:
+    for name, advice, value in (
+        ("Color", "color", Color.RED),
+        ("Color__exact", "color__exact", Color.RED),
+        ("Color__in", "color__in", [Color.RED]),
+        ("When", "when", W),
+        ("When_w__gt", "when__gt", W),
+        ("When__range", "when__range", [W, W]),
+        ("Color", "color", User(id=3)),
+    ):
+        refuses_query(
+            world, Colored, ValueError, name, advice, **{name: value}
+        )
+
+
+@row(JSON_NAME)
+def a_boolean_is_refused_by_json_name(world: World) -> None:
+    for name, advice, value in (
+        ("Flag", "flag", True),
+        ("Flag__in", "flag__in", [True, False]),
+        ("Color", "color", False),
+    ):
+        refuses_query(
+            world, Colored, ValueError, name, advice, **{name: value}
+        )
+
+
+@row(JSON_NAME)
+def a_json_scalar_is_sent_by_json_name_as_given(world: World) -> None:
+    sends_query(world, Colored, "Color=red", Color="red")
+    sends_query(
+        world, Colored, "Color__in=red,blue", Color__in=["red", "blue"]
+    )
+    sends_query(
+        world,
+        Colored,
+        "When=2024-01-02T03:04:05Z",
+        When="2024-01-02T03:04:05Z",
+    )
+    for call in queries(Task, userId=User(id=3)):
+        assert world.query(call) == "userId=3"
+
+
+@row(JSON_NAME)
+def a_member_of_a_mixed_in_enum_is_refused_by_json_name(
+    world: World,
+) -> None:
+    for name, advice, value in (
+        ("Level", "level", Level.HIGH),
+        ("Level__in", "level__in", [Level.HIGH]),
+        ("Color", "color", Level.HIGH),
+    ):
+        refuses_query(
+            world, Colored, ValueError, name, advice, **{name: value}
+        )
+
+
+@row(JSON_NAME)
+def a_model_of_another_class_is_refused_by_the_json_name_of_a_relation(
+    world: World,
+) -> None:
+    for name, value in (
+        ("userId", Other(id=3)),
+        ("userId__in", [Other(id=3)]),
+    ):
+        refuses_query(
+            world,
+            Task,
+            FieldConversionError,
+            "Task.user",
+            "User",
+            "Other",
+            **{name: value},
+        )
 
 
 STRUCT = "value-suffix-lookups-on-a-structured-field"
@@ -1991,6 +2453,11 @@ def a_string_operand_is_refused_as_the_field_encodes_it(
     refuses_query(
         world, Post, FieldConversionError, "Post.point", point__exact="1,2"
     )
+
+
+@row(STRUCT)
+def other_suffixes_are_sent_as_given(world: World) -> None:
+    sends_query(world, Post, "point__iexact=1,2", point__iexact="1,2")
 
 
 @row(STRUCT)
@@ -2085,6 +2552,31 @@ def a_key_of_the_wrong_type_is_refused_on_create(world: World) -> None:
 
 
 @row(CREATE)
+def a_json_name_is_posted_as_given(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"postId": 7})
+    for body in posted(world, Post, postId=7):
+        assert body == {"postId": 7}
+
+
+@row(CREATE)
+def a_json_name_of_the_wrong_type_is_refused_on_create(world: World) -> None:
+    refuses_creation(world, Post, FieldConversionError, "Post.id", postId="7")
+
+
+@row(CREATE)
+def two_names_of_one_key_are_refused_on_create(world: World) -> None:
+    # get_or_create() takes the two names as a lookup, which refuses them as a
+    # ValueError, the class of the rows on a lookup.
+    raises(
+        world,
+        TypeError,
+        lambda: Post.create(id=7, postId=8),
+        "id",
+        "postId",
+    )
+
+
+@row(CREATE)
 def a_uuid_key_is_posted_in_its_canonical_form(world: World) -> None:
     for body in posted(world, Doc, id=UP):
         assert body == {"id": LOWER}
@@ -2106,10 +2598,32 @@ def related_objects_are_posted_as_keys(world: World) -> None:
 def get_or_create_posts_the_key_when_nothing_is_found(world: World) -> None:
     world.mocker.get(requests_mock.ANY, json=[])
     world.mocker.post(requests_mock.ANY, json={"id": 7})
+    sent = world.bodies(lambda: User.get_or_create(pk=7))
+    assert sent == [("GET", None), ("POST", {"id": 7})]
+    assert [r.path for r in world.requests] == ["/users/", "/users/"]
+    assert unquote(urlsplit(world.requests[-2].url).query) == "pk=7"
+
+
+@row(CREATE)
+def get_or_create_by_id_posts_the_key(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"id": 7})
     sent = world.bodies(lambda: User.get_or_create(id=7))
     assert sent == [("GET", None), ("POST", {"id": 7})]
     assert [r.path for r in world.requests] == ["/users/", "/users/"]
     assert unquote(urlsplit(world.requests[-2].url).query) == "id=7"
+
+
+@row(CREATE)
+def get_or_create_looks_up_a_uuid_key_under_its_json_name_as_built(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"docId": LOWER})
+    sent = world.bodies(lambda: Note.get_or_create(docId=UP))
+    assert sent == [("GET", None), ("POST", {"docId": LOWER})]
+    assert unquote(urlsplit(world.requests[-2].url).query) == f"docId={LOWER}"
+    assert world.query(lambda: list(Note.filter(docId=UP))) == f"docId={UP}"
 
 
 @row(CREATE)
@@ -2196,6 +2710,33 @@ def a_none_key_is_refused_on_create(world: World) -> None:
     ):
         error = raises(world, FieldConversionError, call, name, "out")
         assert "leave the key out" in str(error).lower()
+
+
+@row(CREATE)
+def a_json_name_with_two_underscores_is_no_lookup_of_get_or_create(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[{"doc__id": 7}])
+    for value in (7, "7"):
+        for call in creations(DK, doc__id=value):
+            raises(world, ValueError, call, "doc__id")
+    assert world.query(lambda: list(DK.filter(doc__id=7))) == "doc__id=7"
+    assert world.query(lambda: DK.get_or_create(id=7)) == "doc__id=7"
+
+
+@row(CREATE)
+def a_key_field_name_with_two_underscores_is_looked_up_as_the_field(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"doc__id": 7})
+    assert world.bodies(lambda: DU.get_or_create(doc__id=7)) == [
+        ("GET", None),
+        ("POST", {"doc__id": 7}),
+    ]
+    lookup = world.requests[-2]
+    assert unquote(urlsplit(lookup.url).query) == "doc__id=7"
+    assert world.query(lambda: list(DU.filter(doc__id=7))) == "doc__id=7"
 
 
 @row(CREATE)
@@ -2508,16 +3049,13 @@ def a_write_answered_with_a_list_is_a_shape_error(world: World) -> None:
             mock(requests_mock.ANY, json=body)
             user = User(json={"id": 7, "name": "a"})
             user.name = "b"
-            call: Callable[[], Any] = (
+            call = (
                 user.save
                 if method == "PATCH"
                 else lambda: user.save(full=True)
             )
-            before = world.count
-            with pytest.raises(ResponseShapeError) as caught:
-                call()
-            error = caught.value
-            assert world.count == before + 1
+            error = raises(world, ResponseShapeError, call, requests=1)
+            assert isinstance(error, ResponseShapeError)
             assert error.response is not None
             assert error.response.json() == body
             # The change is still pending, so a save that works sends it.
@@ -2525,11 +3063,13 @@ def a_write_answered_with_a_list_is_a_shape_error(world: World) -> None:
             assert world.body(user.save, "PATCH") == {"name": "b"}
         eager = User(json={"id": 7, "name": "a"}, write_mode="eager")
         world.mocker.patch(requests_mock.ANY, json=body)
-        before = world.count
-        with pytest.raises(ResponseShapeError) as caught:
-            eager.name = "b"
-        error = caught.value
-        assert world.count == before + 1
+        error = raises(
+            world,
+            ResponseShapeError,
+            lambda: setattr(eager, "name", "b"),
+            requests=1,
+        )
+        assert isinstance(error, ResponseShapeError)
         assert error.response is not None
         assert error.response.json() == body
 
@@ -2568,11 +3108,8 @@ def a_load_answered_with_a_list_is_a_shape_error(world: World) -> None:
             lambda: User(id=7).json,
             lambda: refreshed().name,
         ):
-            before = world.count
-            with pytest.raises(ResponseShapeError) as caught:
-                read()
-            error = caught.value
-            assert world.count == before + 1
+            error = raises(world, ResponseShapeError, read, requests=1)
+            assert isinstance(error, ResponseShapeError)
             assert error.response is not None
             assert error.response.json() == body
 

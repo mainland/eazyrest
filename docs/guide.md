@@ -212,8 +212,8 @@ The canonical key is built from the key that the program or the server gives,
 as it is, before any conversion of the field: the text of a `str` key, the
 integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
 subclass of `str`, `int`, or `UUID` gives the plain value. The canonical key is
-what `create()`, a relation, a query by the key field's name, and a full save
-send for the key, so it is the key as the server names the resource.
+what `create()`, a relation, a query, and a full save send for the key, so it
+is the key as the server names the resource.
 
 ### What a key may be
 
@@ -225,18 +225,16 @@ way:
 - A `str` key is the text as given, with its case and its leading zeros, so
   `"A"` and `"a"` are two keys.
 - An `int` key is an integer that is not a `bool`. A key given as `"7"`, `7.0`,
-  or `True` raises `FieldConversionError`, except that a query sends its `pk`
-  parameter, with or without a suffix, as it is given.
+  or `True` raises `FieldConversionError`.
 - A `UUID` key is the 128-bit value, given as a `uuid.UUID` or as a string in
   one of four forms, in ASCII hex of either case: the hyphenated form, the
   compact form without hyphens, the hyphenated form in braces, and the
   hyphenated form after `urn:uuid:`. It is written in its lowercase hyphenated
-  form, except that a query sends its `pk` parameter, with or without a suffix,
-  as it was given. Any other string raises `FieldConversionError`, though
-  `uuid.UUID` reads it, as a `0x` prefix, a sign, an underscore, hyphens in
-  other places, surrounding whitespace, and digits that are not ASCII are, so
-  that two texts never name one key by accident. Declare a `str` key for a
-  service that tells two spellings of one UUID apart.
+  form. Any other string raises `FieldConversionError`, though `uuid.UUID`
+  reads it, as a `0x` prefix, a sign, an underscore, hyphens in other places,
+  surrounding whitespace, and digits that are not ASCII are, so that two texts
+  never name one key by accident. Declare a `str` key for a service that tells
+  two spellings of one UUID apart.
 
 Any other key raises `TypeError` when the class is decorated, naming the field
 and the types that a key may be. That includes an enum, a `Literal`, a
@@ -510,12 +508,6 @@ the one that the request sent, as `save()` does. A response that names no key
 takes the key that was sent. The resource may exist in each case, so the
 response is the only record of it.
 
-The name `pk` and the primary key's read and write names also supply the key on
-creation. The POST uses its write name, and the returned object keeps it under
-its read name. Give the key once. A Python field name takes precedence. If a
-wire name identifies the primary key and another field, use their Python names
-instead.
-
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary
@@ -737,10 +729,9 @@ the enum's rule decides what that method maps.
 Related-object writes send the key that the related model builds, as every key
 is built. An object whose class is neither the field's model nor a subclass of
 it raises `FieldConversionError`, naming the field, the expected model, and the
-given class, when it is assigned, given to `create()` or to a query by the
-field's Python name, or is an item of a collection of relations. Prefetch
-lookups and `update_from_json()` compare canonical keys, so equivalent UUID
-spellings identify the same object.
+given class, when it is assigned, given to `create()` or a query, or is an item
+of a collection of relations. Prefetch lookups and `update_from_json()` compare
+canonical keys, so equivalent UUID spellings identify the same object.
 
 Collection annotations are converted recursively, so item annotations are
 honored inside `list`, `tuple`, `set`, `frozenset`, and `deque` fields, and
@@ -1348,12 +1339,39 @@ last value, so the call raises `ValueError` naming the parameter before any
 request. Use a lookup that takes several values, such as `id__in`. A value that
 the field's conversion takes whole, such as an iterable class that
 `conversions` registers, is one value and is sent. The name of a field that is
-a collection, or a lookup on it with one of these suffixes, takes a collection,
-and sends each item, and a set field sends its distinct items in sorted order.
-A path through a relation that compares one value takes no collection either:
-one that ends with `exact`, `gt`, `gte`, `lt`, or `lte`, or names the related
-model's key, as `owner__id` and `owner__id__gt` do, raises `ValueError` naming
-the parameter.
+a collection takes a collection, and sends each item, and a set field sends its
+distinct items in sorted order. A path through a relation that compares one
+value takes no collection either: one that ends with `exact`, `gt`, `gte`,
+`lt`, or `lte`, or names the related model's key, as `owner__id` and
+`owner__id__gt` do, raises `ValueError` naming the parameter. Use
+`owner__id__in`. So does any field by its JSON key or its write key, alone or
+with such a suffix, as `Title` and `Title__gt` for a field `title` with
+`field_map={"title": "Title"}`, `postId` for a key `id`, and `userId` for a
+relation `user`, and a path through a relation by the relation's JSON key, as
+`userId__id`. A name is read as the longest key of a field that it starts with,
+so a key that holds `__`, as `doc__id` for a key `id` or `the__title` for a
+field `title`, refuses a collection too. A field that is a collection takes a
+collection by its JSON key alone, as by its name. A name is resolved once, to
+the field, the kind of key, and the suffix after it, and what the parameter
+takes follows from that. A JSON key that ends in `__in` or `__range`, as
+`opt__in` for a field `opt`, takes one value, and `opt__in__in` takes several.
+A JSON key and a write key send no conversion, so one given a value whose type
+is not exactly `str`, `int`, `float`, or `None`, such as a boolean, an enum
+member, also a member of an enum that mixes in `str`, `int`, or `float`, a
+subclass of those types, a `datetime`, a `Decimal`, or an instance of a class
+that `conversions` registers, raises `ValueError` naming the parameter and
+advising the field's name with the same suffix, as `span=Span(1, 2)`. So does
+each item of a lookup that takes several values, and the message names the
+item's position after the parameter, as `Hue__in[1]`, except for a set, whose
+items have no position. The name `flag` sends `true` for `True`, which its JSON
+key would send as `True`. A model object is the exception for a relation, which
+both names send as its key, but a model of another class raises
+`FieldConversionError` naming the field and both classes, as the field's name
+does, and one given for a field whose type is not defined yet is refused. A
+string, an integer, or a float is sent as given. An empty text in a parameter
+that takes one value is sent, as in `Todo.filter(title="")`, which sends
+`title=`, and django-filter reads it as no filter, so the query matches every
+object.
 
 A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
 field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
@@ -1414,12 +1432,6 @@ to a field's own parameter. Another parameter that the server reads as a joined
 value, such as DRF's `ordering`, is yours to join, as in
 `Todo.filter(ordering="due,-priority")`.
 
-Creation encodes declared fields with the same conversion used by assignment.
-Pass them by their Python names. The POST uses their write keys. For example,
-creating a task with `owner=user` sends the related user's key. An extra key
-and its JSON value pass through to the POST. Two names that map to the same
-JSON key raise `TypeError` before the request.
-
 The keyword arguments `api`, `prefetch`, `defaults`, `request_options`,
 `params`, and `url` of the query methods are their own options, not query
 parameters. Each query method reserves the ones that it does not take, so
@@ -1436,6 +1448,34 @@ todo = Todo.create(fields={"api": "v2"}, title="Write docs")
 
 Other keywords can accompany either mapping. Giving one name both ways raises
 `TypeError`.
+
+`create()` and `get_or_create()` take the primary key under its field's Python
+name, as `pk`, or under the key's JSON key or write key, such as `postId` for a
+field `id` with `field_map={"id": "postId"}`. Each name is the key, so the key
+field's read-only policy applies to it, the key is built as every key is, and
+it is sent under its write key and kept under its JSON key for the response
+merge. A Python name of a field comes first, and a name that is the key's JSON
+or write key and also another field's raises `TypeError`, naming the fields,
+before any request, as do two names of one field, such as
+`create(id=7, postId=8)`. The JSON key of another field sets that field without
+a conversion, so the value is sent under the field's write key and kept as the
+field's JSON is. Any other name that is no field is sent as it is, and `_pk`,
+another name of the key's property, is such a name. The exception is a value
+that is not made of JSON types, which raises `TypeError` before any request: a
+tuple, which would read back as a list, a mapping with a key that is not a
+string, and a generator. A float that is not finite, and a value that holds
+itself or nests more than 127 levels deep, so that the body nests more than
+128, raise `ValueError` before any request, and the message names the value as
+`[key]`. A float that is not finite raises it also when `files=` sends the
+extras as form fields. The lookup of `get_or_create()` builds the key under its
+JSON or write key too, so a `UUID` given in uppercase is sent in the query and
+in the `POST` in one spelling, where `filter()` sends such a name as it was
+given. A JSON key or write key that holds `__`, as `doc__id` for a field `id`
+or `the__title` for a field `title`, is no lookup of `get_or_create()`, which
+would read it as a field and a suffix, so the call raises `ValueError` naming
+the parameter before any request. Look the field up by its name, as `title`,
+and the key as `id` or `pk`. A key whose field name holds `__`, as `doc__id`
+for `pk="doc__id"`, is looked up and created by that name.
 
 A new object's key cannot be `None`. `create(id=None)`, `create(pk=None)`, the
 key under its JSON or write key, in `fields=`, or in the `defaults` of
@@ -1515,6 +1555,22 @@ integer, raises `TypeError` naming `prefetch=`, and a field named twice raises
 `ValueError`, both before any request. Prefetched related objects may be shared
 by identity across parent objects in the same batch, similar to Django's
 `prefetch_related()`.
+
+A query that compares the key of the model itself, whether by `id` or `pk`,
+alone or with a value suffix, as in `User.filter(id=7)`,
+`User.filter(pk__in=[7, 8])`, or `User.get_or_create(id=7)`, builds each value
+as a key is built, so `"7"` for an `int` key raises `FieldConversionError`
+naming the field before any request. The key is named by `pk`, which is sent as
+`pk`, or by its field's Python name, which is sent under the field's JSON key.
+The JSON key, such as `postId` for a field `id`, is an ordinary name, sent as
+given, but it and its value suffixes (`exact`, `in`, `range`, `gt`, `gte`,
+`lt`, `lte`) compare the key. Two parameters that compare the key the same way,
+as in `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`,
+`filter(pk=7, postId=8)`, or `filter(pk__gt=7, postId__gt=8)`, raise
+`ValueError` naming both, and so do two parameters that are sent under one
+name, as in `filter(id=7, postId=8)`. An object of the model itself, as in
+`User.filter(pk=user)`, is sent as its key, and an object of another model
+raises `FieldConversionError`.
 
 ## Prefetching related objects
 
