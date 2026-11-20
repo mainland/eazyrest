@@ -616,6 +616,11 @@ def _checked_request_options(
     return {name: value for name, value in options.items() if name != "stream"}
 
 
+# The lookups whose operands are values of the field, as Django's lookups of
+# those names compare them.
+_VALUE_LOOKUPS = frozenset(("exact", "in", "range", "gt", "gte", "lt", "lte"))
+
+
 @dataclass(frozen=True)
 class _Parameter:
     """What a query parameter's name means, resolved once."""
@@ -631,6 +636,9 @@ class _Parameter:
 
     collection: CollectionType | None
     """A collection field's own type, for its own parameter."""
+
+    several: bool = False
+    """Whether it is a lookup that takes several values."""
 
 
 def _lookup_operand_order(value: Any) -> tuple[int, Any]:
@@ -1055,6 +1063,27 @@ def _unsendable_parameter(
         The error to raise.
     """
     return _parameter_refusal(cls, names, f"cannot be sent, because {because}")
+
+
+def _one_value_refusal(cls: type, name: str, several_name: str) -> ValueError:
+    """Build the refusal of a collection for a parameter of one value.
+
+    Args:
+        cls: Model whose query is refused.
+        name: The parameter's name.
+        several_name: The name of the lookup that takes several values.
+
+    Returns:
+        The error to raise.
+    """
+    return _unsendable_parameter(
+        cls,
+        name,
+        "it compares one value and its value is a collection, which requests "
+        "would send as the parameter repeated, and a server applies only one "
+        "of those. Pass one value, or use a lookup that takes several, such "
+        f"as {several_name}__in",
+    )
 
 
 def _query_params(
@@ -7932,12 +7961,15 @@ class JSONObject:
         return analyzed if isinstance(analyzed, CollectionType) else None
 
     @classmethod
-    def _field_parameter(cls, field: str, wire: str) -> _Parameter:
+    def _field_parameter(
+        cls, field: str, wire: str, several: bool = False
+    ) -> _Parameter:
         """Resolve a parameter that compares the values of a field.
 
         Args:
             field: Python name of the field.
             wire: The name that the parameter is sent under.
+            several: Whether it is a lookup that takes several values.
 
         Returns:
             The parameter.
@@ -7954,14 +7986,22 @@ class JSONObject:
                 else collection.item_type
             )
             descriptor._admit(cls)
-        return _Parameter(wire, field, analyzed, collection)
+        return _Parameter(wire, field, analyzed, collection, several)
 
     @classmethod
     def _parameter(cls, name: str) -> _Parameter:
         """Resolve a query parameter's name, once, to what its operands are.
 
-        A field's own name compares the field's values. Any other name compares
-        something else, and its operands are sent as given, a model as its key.
+        A name starts with the Python name of a field, either whole or followed
+        by ``__`` and a suffix, and of the fields that it starts with the
+        longest wins, so that ``type___in`` is on a field ``type_`` and not on
+        ``type``. The field's own name and a suffix that compares values of the
+        field, which is one of ``_VALUE_LOOKUPS``, compare the field's values,
+        and their operands are encoded as the field encodes them. Any other
+        suffix compares something else, and its operands are sent as given, a
+        model as its key. A parameter that starts with a field's name is sent
+        under the field's JSON key. A name that starts with no field's is sent
+        as given.
 
         Args:
             name: Name of the parameter.
@@ -7973,10 +8013,26 @@ class JSONObject:
             FieldConversionError: If the type of the field that the parameter
                 compares cannot be resolved.
         """
-        descriptor = getattr(cls, name, None)
-        if isinstance(descriptor, JSONProperty):
-            return cls._field_parameter(name, descriptor.json_field)
-        return _Parameter(name, None, None, None)
+        named: tuple[str, str | None] | None = None
+        for field in getattr(cls, "_json_fields", ()):
+            if name == field:
+                suffix = None
+            elif name.startswith(f"{field}__"):
+                suffix = name[len(field) + 2 :]
+            else:
+                continue
+            if named is None or len(field) > len(named[0]):
+                named = (field, suffix)
+        if named is None:
+            return _Parameter(name, None, None, None)
+        field, suffix = named
+        key = getattr(cls, field).json_field
+        if suffix is None:
+            return cls._field_parameter(field, key)
+        wire = f"{key}__{suffix}"
+        if suffix not in _VALUE_LOOKUPS:
+            return _Parameter(wire, None, None, None)
+        return cls._field_parameter(field, wire, suffix in ("in", "range"))
 
     @classmethod
     def _query_operands(cls, name: str, value: Any) -> list[Any]:
@@ -7993,13 +8049,17 @@ class JSONObject:
 
         Returns:
             A nonempty list of scalars, which requests sends as one parameter
-            repeated.
+            repeated. A lookup that takes several values gives one string of
+            its operands joined with commas.
 
         Raises:
-            ValueError: If the value is a mapping or ``None``, an empty
-                collection, or holds ``None`` or another collection, which
-                requests would omit, flatten, or send as its keys, so the query
-                would ignore or change its constraint.
+            ValueError: If the value is a collection and the parameter compares
+                one value of a field, as the bare name, ``exact``, ``gt``,
+                ``gte``, ``lt``, and ``lte`` do, unless it is a collection
+                field's own parameter. Also if the value is a mapping or
+                ``None``, an empty collection, or holds ``None`` or another
+                collection, which requests would omit, flatten, or send as its
+                keys, so the query would ignore or change its constraint.
             FieldConversionError: If the parameter's conversion refuses an
                 operand.
         """
@@ -8018,6 +8078,15 @@ class JSONObject:
                 return item
             return cls._to_json(item, RelatedType(type(item)))
 
+        if (
+            not parameter.several
+            and parameter.field is not None
+            and parameter.collection is None
+            and _is_collection_value(value)
+        ):
+            # A server applies one value of a repeated parameter and ignores
+            # the others, so a query for several would change its meaning.
+            raise _one_value_refusal(cls, name, parameter.field)
         with guard:
             if value is None or not _is_collection_value(value):
                 operands, repeated = [convert(value)], False
@@ -8057,6 +8126,10 @@ class JSONObject:
                 return operand
             return _query_operand_text(operand)
 
+        if parameter.several:
+            # django-filter reads a lookup of several values from one
+            # comma-separated parameter.
+            return [",".join(str(sent(operand)) for operand in operands)]
         return [sent(operand) for operand in operands]
 
     @classmethod

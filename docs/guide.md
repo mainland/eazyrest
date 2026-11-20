@@ -421,6 +421,31 @@ request, so an endless generator never returns. Use the API's own null filter,
 such as `parent__isnull=True` in django-filter, to match objects whose field is
 null.
 
+A parameter that compares one value of a field, which is the field's name or a
+lookup with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, takes no
+collection, as in `Todo.filter(id=[1, 2])` or `Todo.filter(due__gt=[a, b])`.
+The query would send the parameter repeated, and django-filter applies only the
+last value, so the call raises `ValueError` naming the parameter before any
+request. Use a lookup that takes several values, such as `id__in`. The name of
+a field that is a collection takes a collection, and sends each item, and a set
+field sends its distinct items in sorted order.
+
+A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
+field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
+`range`, `gt`, `gte`, `lt`, and `lte` compare values of the field, so each
+value is encoded as the field's own parameter encodes it: `status__in` sends an
+enum member's `value`, `due__gte` sends an ISO 8601 string, and
+`flag__exact=True` sends `true`. A value that the field refuses raises
+`FieldConversionError` naming the field, and one that the field accepts as it
+is, such as `"done"` for an enum, is sent as given. A lookup of several values,
+`in` or `range`, sends its operands as one comma-separated parameter, which
+django-filter reads: `Todo.filter(id__in=[3, 5])` sends `id__in=3,5`. A lookup
+is sent under the field's JSON key, with any suffix, so
+`field_map={"type_": "type"}` sends `type___in` as `type__in`. If two fields'
+names fit, the longer one is the field. Any other keyword argument, and a
+lookup whose suffix does not compare values of its field, such as `ordering`,
+`title__iexact`, or `due__isnull`, is sent unchanged, as its `str()`.
+
 Other keywords can accompany either mapping. Giving one name both ways raises
 `TypeError`.
 

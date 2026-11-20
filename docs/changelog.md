@@ -48,6 +48,23 @@ the hook. `cls.api` continues to return the registered API.
   as keyword arguments. Pass a query parameter with one of these names in
   `params=`. `create()` reserves `api`, `fields`, `files`, and
   `request_options` and takes field values with those names in `fields=`.
+- A lookup on a field, such as `status__in`, `due__gte`, or `flag__exact`,
+  encodes each value as the field's own parameter does, where `v1.0.0a5` sent
+  its `str()`: an enum member is sent as its value, a `datetime` as ISO 8601
+  text, and `True` as `true`, and a value that the field refuses raises
+  `FieldConversionError`. The suffixes that compare values of the field are
+  `exact`, `in`, `range`, `gt`, `gte`, `lt`, and `lte`. A lookup is also sent
+  under its field's JSON key, so `type___in` on a field `type_` with the key
+  `type` is sent as `type__in`, where it was sent under the Python name. A
+  lookup of several values is sent as one comma-separated parameter.
+- A parameter that compares one value of a field, the field's name or a lookup
+  with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, raises `ValueError`
+  naming the parameter before any request when it is given a collection, as in
+  `filter(id=[7, 8])`, `filter(owner=[7, 8])`, or `filter(due__gt=[a, b])`.
+  `v1.0.0a5` sent such a collection repeated, which django-filter reads as its
+  last value, so the query matched fewer objects than it named. Use a lookup
+  that takes several values, as in `filter(id__in=[7, 8])`. The name of a field
+  that is a collection still sends each item.
 - A set given to a query, whether a `set`, a `frozenset`, or any other
   `collections.abc.Set` such as a dict's key view, is sent sorted, so the same
   query gives the same URL in every process, where `v1.0.0a5` sent it in its

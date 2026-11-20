@@ -2841,6 +2841,28 @@ def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
     assert encode_json([when], Annotated[Dates, ListOf]) == [text]
 
 
+def test_collection_field_values_must_be_collections(
+    requests_mock: Any,
+) -> None:
+    """A field value is not converted as one item of a collection."""
+    profile = Profile(json={"id": 1, "settings": {}, "contacts": []})
+    timeline = Timeline(json={"id": 1, "starts_at": []})
+    when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+
+    # The annotations reject these values statically, so assign them
+    # dynamically to check the run-time behavior.
+    with pytest.raises(TypeError, match="must be collections, got dict"):
+        setattr(profile, "contacts", {"n": 1})  # noqa: B010
+    with pytest.raises(TypeError, match="must be collections, got datetime"):
+        setattr(timeline, "starts_at", when)  # noqa: B010
+    with pytest.raises(TypeError, match="must be collections, got User"):
+        Team.create(members=User(id=2))
+
+    assert profile.contacts == []
+    assert profile._pending_updates == {}
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize(
     "query",
     [
@@ -2931,6 +2953,32 @@ def test_query_sends_every_item_of_an_iterable(
 @pytest.mark.parametrize(
     "make",
     [
+        lambda: (n for n in [1, 2]),
+        lambda: deque([1, 2]),
+        lambda: range(1, 3),
+    ],
+)
+def test_query_refuses_an_iterable_for_a_field_that_compares_one_value(
+    requests_mock: Any, make: Any
+) -> None:
+    """A parameter that compares one value takes no collection of them.
+
+    Args:
+        make: Callable that returns a fresh iterable of two items.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(ValueError, match="parameter id for Todo"):
+        list(Todo.filter(id=make()))
+    with pytest.raises(ValueError, match="parameter title for Todo"):
+        list(Todo.filter(title=(str(n) for n in make())))
+
+    assert lookup.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
         lambda: {1, 2},
         lambda: frozenset({1, 2}),
         lambda: {1: "a", 2: "b"}.keys(),
@@ -2951,6 +2999,78 @@ def test_query_repeats_a_set_or_view_for_a_name_that_is_no_field(
 
     sent = parse_qs(urlparse(lookup.last_request.url).query)
     assert sorted(sent["ordering"]) == ["1", "2"]
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: {1, 2},
+        lambda: frozenset({1, 2}),
+        lambda: {1: "a", 2: "b"}.keys(),
+        lambda: {"a": 1, "b": 2}.values(),
+    ],
+)
+def test_query_refuses_a_set_or_view_for_a_field_that_compares_one_value(
+    requests_mock: Any, make: Any
+) -> None:
+    """A set or a dictionary view is a collection, as a list is.
+
+    Args:
+        make: Callable that returns a fresh set or view of two integers.
+    """
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(ValueError, match="parameter id for Todo"):
+        list(Todo.filter(id=make()))
+
+    assert lookup.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("make", "match", "collection"),
+    [
+        (lambda: iter(()), "empty collection", True),
+        (deque, "empty collection", True),
+        (lambda: range(0), "empty collection", True),
+        (lambda: None, "is None", False),
+        (dict, "is a mapping", False),
+        (lambda: {"a": 1}, "is a mapping", False),
+        (lambda: iter([None]), "contains None", True),
+        (lambda: [[1]], "contains a collection", True),
+        (lambda: ({"a": 1},), "contains a collection", True),
+    ],
+)
+@pytest.mark.parametrize("name", ["id", "title", "ordering"])
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+def test_query_rejects_unsendable_values_for_a_field(
+    requests_mock: Any,
+    make: Any,
+    match: str,
+    collection: bool,
+    name: str,
+    method: str,
+) -> None:
+    """A field's parameter is refused as one that names no field is.
+
+    A collection for a field that compares one value is refused as a
+    collection, whatever its items are.
+
+    Args:
+        make: Callable that returns a fresh query value.
+        match: Pattern that the ``ValueError`` message should match for a name
+            that is no field.
+        collection: Whether the value is a collection.
+        name: Name of a field, or of a parameter that is no field.
+        method: Name of the query method.
+    """
+    requests_mock.get("https://example.com/v1/todos/", json=[{"id": 99}])
+    if collection and name != "ordering":
+        match = "compares one value"
+
+    with pytest.raises(ValueError, match=match):
+        getattr(Todo, method)(**{name: make()})
+
+    assert requests_mock.call_count == 0
 
 
 def test_get_or_create_sends_none_defaults(requests_mock: Any) -> None:

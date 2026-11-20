@@ -682,6 +682,7 @@ def an_embedded_owner_assigned_its_own_object_sends_nothing(
 class Level(int, enum.Enum):
     """A number whose display name differs from its value."""
 
+    LOW = 1
     HIGH = 3
 
 
@@ -701,6 +702,8 @@ SUBCLASS = "a-plain-field-given-a-subclasss-value"
 def a_subclass_is_sent_as_its_plain_value_in_a_query(world: World) -> None:
     for call in queries(Colored, level=Level.HIGH):
         assert world.query(call) == "Level=3"
+    for call in queries(Colored, level__in=[Level.HIGH, Level.LOW]):
+        assert world.query(call) == "Level__in=3,1"
 
 
 @row(SUBCLASS)

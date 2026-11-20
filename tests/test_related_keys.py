@@ -189,3 +189,35 @@ def test_a_refused_save_of_a_list_names_the_item_and_a_later_save_sends_it(
     assert [call.json() for call in patch.request_history] == [
         {"readers": [2, 3, 4]}
     ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "id",
+        "id__exact",
+        "id__gt",
+        "id__gte",
+        "id__lt",
+        "id__lte",
+        "owner",
+        "owner__exact",
+        "owner__gt",
+    ],
+)
+@pytest.mark.parametrize("value", [[7, 8], (7, 8), {7, 8}])
+def test_a_lookup_of_one_value_refuses_a_collection(
+    name: str, value: Any, requests_mock: Any
+) -> None:
+    """A server applies one of a repeated parameter, so none is sent."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    for call in (
+        lambda: list(Post.filter(**{name: value})),
+        lambda: list(Post.filter(params={name: value})),
+        lambda: Post.get(**{name: value}),
+    ):
+        with pytest.raises(ValueError, match=rf"parameter {name} for Post"):
+            call()
+
+    assert requests_mock.call_count == 0
