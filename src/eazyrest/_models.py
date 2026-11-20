@@ -2784,6 +2784,11 @@ _MISSING = object()
 """Stands for a key that a JSON object lacks."""
 
 
+# The lookups whose operands are values of the field, as Django's lookups of
+# those names compare them.
+_VALUE_LOOKUPS = frozenset(("exact", "in", "range", "gt", "gte", "lt", "lte"))
+
+
 @dataclass(frozen=True)
 class _Parameter:
     """What a query parameter's name means, resolved once."""
@@ -8617,8 +8622,16 @@ class JSONObject:
     def _parameter(cls, name: str) -> _Parameter:
         """Resolve a query parameter's name, once, to what its operands are.
 
-        A field's own name compares the field's values. Any other name compares
-        something else, and its operands are sent as given, a model as its key.
+        A name starts with the Python name of a field, either whole or followed
+        by ``__`` and a suffix, and of the fields that it starts with the
+        longest wins, so that ``type___in`` is on a field ``type_`` and not on
+        ``type``. The field's own name and a suffix that compares values of the
+        field, which is one of ``_VALUE_LOOKUPS``, compare the field's values,
+        and their operands are encoded as the field encodes them. Any other
+        suffix compares something else, and its operands are sent as given, a
+        model as its key. A parameter that starts with a field's name is sent
+        under the field's JSON key. A name that starts with no field's is sent
+        as given.
 
         Args:
             name: Name of the parameter.
@@ -8630,10 +8643,26 @@ class JSONObject:
             FieldConversionError: If the type of the field that the parameter
                 compares cannot be resolved.
         """
-        descriptor = getattr(cls, name, None)
-        if isinstance(descriptor, JSONProperty):
-            return cls._field_parameter(name, descriptor.json_field)
-        return _Parameter(name, None, None, None)
+        named: tuple[str, str | None] | None = None
+        for field in getattr(cls, "_json_fields", ()):
+            if name == field:
+                suffix = None
+            elif name.startswith(f"{field}__"):
+                suffix = name[len(field) + 2 :]
+            else:
+                continue
+            if named is None or len(field) > len(named[0]):
+                named = (field, suffix)
+        if named is None:
+            return _Parameter(name, None, None, None)
+        field, suffix = named
+        key = getattr(cls, field).json_field
+        if suffix is None:
+            return cls._field_parameter(field, key)
+        wire = f"{key}__{suffix}"
+        if suffix not in _VALUE_LOOKUPS:
+            return _Parameter(wire, None, None, None)
+        return cls._field_parameter(field, wire)
 
     @classmethod
     def _query_operands(cls, name: str, value: Any) -> list[Any]:

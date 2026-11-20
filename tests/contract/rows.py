@@ -1370,6 +1370,15 @@ def a_collection_of_structured_values_is_refused(world: World) -> None:
     )
 
 
+@row(STRUCT)
+def a_string_operand_is_refused_as_the_field_encodes_it(
+    world: World,
+) -> None:
+    refuses_query(
+        world, Post, FieldConversionError, "Post.point", point__exact="1,2"
+    )
+
+
 CREATE = "creating"
 
 
