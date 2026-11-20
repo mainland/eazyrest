@@ -1327,6 +1327,12 @@ def an_object_of_another_model_is_refused_for_the_relation(
 
 
 @row(REL)
+def a_collection_for_a_single_relation_is_refused(world: World) -> None:
+    for name in ("owner", "owner__exact", "owner__gt"):
+        refuses_query(world, Post, ValueError, name, **{name: [7, 8]})
+
+
+@row(REL)
 def several_keys_are_joined(world: World) -> None:
     sends_query(world, Post, "owner__in=7,8", owner__in=[7, User(id=8)])
 
@@ -1375,6 +1381,21 @@ def an_object_of_another_model_through_a_relation_is_sent(
 
 
 STRUCT = "value-suffix-lookups-on-a-structured-field"
+
+
+@row(STRUCT)
+def a_structured_value_is_refused_as_the_fields_own_parameter(
+    world: World,
+) -> None:
+    refuses_query(world, Post, ValueError, "point", point=(1, 2))
+
+
+@row(STRUCT)
+def a_structured_value_is_refused_by_a_comparing_suffix(
+    world: World,
+) -> None:
+    for name in ("point__exact", "point__gt"):
+        refuses_query(world, Post, ValueError, name, **{name: (1, 2)})
 
 
 @row(STRUCT)

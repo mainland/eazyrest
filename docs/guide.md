@@ -279,9 +279,11 @@ A field of a plain type writes a subclass's plain value. A member of an enum
 that mixes in `str`, `int`, or `float`, and any other subclass of those types
 except `bool`, is written as the `str`, `int`, or `float` that it holds,
 whatever its `__str__()` gives. That is so wherever a value is encoded: in a
-JSON body, in a form field of a write with `files=`, in a value inside `Any`,
-`list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
-from `encode_json()`. The caller's value is not changed.
+JSON body, in a form field of a write with `files=`, in a query by the field's
+name, alone or in a lookup of several values, in a value inside `Any`, `list`,
+`dict`, a `TypedDict`, or a dataclass, including a mapping key, and from
+`encode_json()`. The caller's value is not changed. A name that is no field is
+sent as given in a query.
 
 Call `refresh()` to discard cached JSON, converted field values, prefetched
 related objects, and pending lazy updates. The next field read reloads the
@@ -1055,6 +1057,35 @@ its `write_map` key. For example, `Todo.filter(user=user)` sends the user's
 primary key under the field's JSON key, a `datetime.datetime` value is sent as
 an ISO 8601 string, and a boolean is sent as `true` or `false`, as JSON writes
 it.
+
+A parameter that compares one value of a field, which is the field's name or a
+lookup with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, takes no
+collection, as in `Todo.filter(id=[1, 2])` or `Todo.filter(due__gt=[a, b])`.
+The query would send the parameter repeated, and django-filter applies only the
+last value, so the call raises `ValueError` naming the parameter before any
+request. Use a lookup that takes several values, such as `id__in`. The name of
+a field that is a collection, or a lookup on it with one of these suffixes,
+takes a collection, and sends each item, and a set field sends its distinct
+items in sorted order.
+
+A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
+field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
+`range`, `gt`, `gte`, `lt`, and `lte` compare values of the field, so each
+value is encoded as the field's own parameter encodes it: `status__in` sends an
+enum member's `value`, `due__gte` sends an ISO 8601 string, and
+`flag__exact=True` sends `true`. A value that the field refuses raises
+`FieldConversionError` naming the field, and one that the field accepts as it
+is, such as `"done"` for an enum, is sent as given. A lookup of several values,
+`in` or `range`, sends its operands as one comma-separated parameter, which
+django-filter reads: `Todo.filter(id__in=[3, 5])` sends `id__in=3,5`. A lookup
+is sent under the field's JSON key, with any suffix, so
+`field_map={"type_": "type"}` sends `type___in` as `type__in`. If two fields'
+names fit, the longer one is the field. Any other keyword argument, and a
+lookup whose suffix does not compare values of its field, such as `ordering`,
+`title__iexact`, or `due__isnull`, is sent unchanged, a `str` or `bytes` as its
+text and any other value as its `str()`, except that a model instance that is
+not iterable, and any model instance as an item of a collection, is sent as its
+primary key.
 
 Creation encodes declared fields with the same conversion used by assignment.
 Pass them by their Python names. The POST uses their write keys. For example,

@@ -548,8 +548,11 @@ That works well when the DRF endpoint accepts requests like:
 /users/?id__in=2,3
 ```
 
-If your API uses a different shape, such as a custom bulk action, implement
-that shape directly in `bulk_get_by_pks()`.
+`filter()` does not send a collection for `id` itself, as in
+`cls.filter(id=sorted(pks))`, because django-filter applies only the last of a
+repeated `id`, so it raises `ValueError`. If your API reads repeated
+parameters, such as `id=2&id=3`, or uses a custom bulk action, request that
+shape directly in `bulk_get_by_pks()`, as the example below does.
 
 On the DRF server side, the simplest pattern is to expose a normal list
 endpoint that accepts a comma-separated `id__in` parameter and filters by

@@ -2982,6 +2982,27 @@ def _unsendable_parameter(
     return _parameter_refusal(cls, names, f"cannot be sent, because {because}")
 
 
+def _one_value_refusal(cls: type, name: str, several_name: str) -> ValueError:
+    """Build the refusal of a collection for a parameter of one value.
+
+    Args:
+        cls: Model whose query is refused.
+        name: The parameter's name.
+        several_name: The name of the lookup that takes several values.
+
+    Returns:
+        The error to raise.
+    """
+    return _unsendable_parameter(
+        cls,
+        name,
+        "it compares one value and its value is a collection, which requests "
+        "would send as the parameter repeated, and a server applies only one "
+        "of those. Pass one value, or use a lookup that takes several, such "
+        f"as {several_name}__in",
+    )
+
+
 def _query_params(
     params: Mapping[str, Any] | None,
     kwargs: Mapping[str, Any],
@@ -8689,10 +8710,13 @@ class JSONObject:
             its operands joined with commas.
 
         Raises:
-            ValueError: If the value is a mapping or ``None``, an empty
-                collection, or holds ``None`` or another collection, which
-                requests would omit, flatten, or send as its keys, so the query
-                would ignore or change its constraint.
+            ValueError: If the value is a collection and the parameter compares
+                one value of a field, as ``exact``, the bare name, ``gt``,
+                ``gte``, ``lt``, and ``lte`` do, unless it is a collection
+                field's own parameter. Also if the value is a mapping or
+                ``None``, an empty collection, or holds ``None`` or another
+                collection, which requests would omit, flatten, or send as its
+                keys, so the query would ignore or change its constraint.
             FieldConversionError: If the parameter's conversion refuses an
                 operand.
         """
@@ -8711,6 +8735,15 @@ class JSONObject:
                 return item
             return cls._to_json(item, RelatedType(type(item)))
 
+        if (
+            not parameter.several
+            and parameter.field is not None
+            and parameter.collection is None
+            and _is_collection_value(value)
+        ):
+            # A server applies one value of a repeated parameter and ignores
+            # the others, so a query for several would change its meaning.
+            raise _one_value_refusal(cls, name, parameter.field)
         with guard:
             if value is None or not _is_collection_value(value):
                 operands, repeated = [convert(value)], False
