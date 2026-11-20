@@ -145,6 +145,14 @@ class Member(Base):
     friends: set[Member]
 
 
+@json_object(field_map={"id": "doc__id"})
+class DK(Base):
+    """A key whose JSON name holds two underscores."""
+
+    class_url = "/dk/"
+    id: int
+
+
 @json_object(pk="doc__id")
 class DU(Base):
     """A key whose field name holds two underscores."""
@@ -185,6 +193,15 @@ class WK(Base):
 
     class_url = "/wk/"
     id: int
+
+
+@json_object(field_map={"title": "the__title"})
+class DT(Base):
+    """A field that is not the key, whose JSON name holds two underscores."""
+
+    class_url = "/dt/"
+    id: int
+    title: str
 
 
 class Span:
@@ -1983,6 +2000,17 @@ def a_collection_for_the_json_name_of_the_key_is_refused(
 
 
 @row(OWN)
+def a_collection_for_a_key_json_name_with_two_underscores_is_refused(
+    world: World,
+) -> None:
+    for name in ("doc__id", "doc__id__exact", "doc__id__gt"):
+        for value in ([7, 8], (7, 8), {7, 8}):
+            refuses_query(world, DK, ValueError, name, **{name: value})
+    world.mocker.get(requests_mock.ANY, json=[{"doc__id": 7}])
+    sends_query(world, DK, "doc__id__in=7,8", doc__id__in=[7, 8])
+
+
+@row(OWN)
 def two_parameters_naming_the_key_by_its_write_key_are_refused(
     world: World,
 ) -> None:
@@ -2258,6 +2286,34 @@ def a_lookup_of_several_values_or_one_value_by_json_name_is_sent(
     sends_query(world, Titled, "Title__in=a,b", Title__in=["a", "b"])
     sends_query(world, Task, "userId__in=3,4", userId__in=[3, 4])
     sends_query(world, Titled, "Title=a", Title="a")
+
+
+@row(JSON_NAME)
+def a_collection_for_a_json_name_with_two_underscores_is_refused(
+    world: World,
+) -> None:
+    for name in ("the__title", "the__title__exact", "the__title__gt"):
+        for value in (["a", "b"], ("a", "b"), {"a", "b"}):
+            refuses_query(world, DT, ValueError, name, **{name: value})
+    for call in queries(DT, the__title="a"):
+        assert world.query(call) == "the__title=a"
+    sends_query(world, DT, "the__title__in=a,b", the__title__in=["a", "b"])
+
+
+@row(JSON_NAME)
+def a_field_json_name_with_two_underscores_is_no_lookup_of_get_or_create(
+    world: World,
+) -> None:
+    for call in creations(DT, the__title="a"):
+        raises(world, ValueError, call, "the__title", "title")
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"id": 9})
+    assert world.bodies(lambda: DT.get_or_create(title="a")) == [
+        ("GET", None),
+        ("POST", {"the__title": "a"}),
+    ]
+    lookup = world.requests[-2]
+    assert unquote(urlsplit(lookup.url).query) == "the__title=a"
 
 
 @row(JSON_NAME)
@@ -2629,6 +2685,18 @@ def a_none_key_is_refused_on_create(world: World) -> None:
     ):
         error = raises(world, FieldConversionError, call, name, "out")
         assert "leave the key out" in str(error).lower()
+
+
+@row(CREATE)
+def a_json_name_with_two_underscores_is_no_lookup_of_get_or_create(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[{"doc__id": 7}])
+    for value in (7, "7"):
+        for call in creations(DK, doc__id=value):
+            raises(world, ValueError, call, "doc__id")
+    assert world.query(lambda: list(DK.filter(doc__id=7))) == "doc__id=7"
+    assert world.query(lambda: DK.get_or_create(id=7)) == "doc__id=7"
 
 
 @row(CREATE)
