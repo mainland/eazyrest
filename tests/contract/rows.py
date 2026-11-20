@@ -1,4 +1,16 @@
-"""The executable contract for reading and writing related models."""
+"""The 1.0 contract for keys, queries, and relations, one row per cell.
+
+Each row is one input at one entry point and the outcome that it must have: the
+exact query string or body sent, the value read, or the exception raised, by
+class and by the field or parameter that it names. ``test_rows.py`` runs every
+row as one assertion.
+
+A row that raises means that it raises before any request, with nothing changed
+on the object. A row that names an exception class asserts exactly that class,
+so a ``FieldConversionError`` does not meet a row that asks for a
+``ValueError``. A name that a row asks the message to hold is matched as a
+whole name, so ``id`` is not found in ``Post.id`` or ``postId``.
+"""
 
 from __future__ import annotations
 
@@ -3024,16 +3036,13 @@ def a_write_answered_with_a_list_is_a_shape_error(world: World) -> None:
             mock(requests_mock.ANY, json=body)
             user = User(json={"id": 7, "name": "a"})
             user.name = "b"
-            call: Callable[[], Any] = (
+            call = (
                 user.save
                 if method == "PATCH"
                 else lambda: user.save(full=True)
             )
-            before = world.count
-            with pytest.raises(ResponseShapeError) as caught:
-                call()
-            error = caught.value
-            assert world.count == before + 1
+            error = raises(world, ResponseShapeError, call, requests=1)
+            assert isinstance(error, ResponseShapeError)
             assert error.response is not None
             assert error.response.json() == body
             # The change is still pending, so a save that works sends it.
@@ -3041,11 +3050,13 @@ def a_write_answered_with_a_list_is_a_shape_error(world: World) -> None:
             assert world.body(user.save, "PATCH") == {"name": "b"}
         eager = User(json={"id": 7, "name": "a"}, write_mode="eager")
         world.mocker.patch(requests_mock.ANY, json=body)
-        before = world.count
-        with pytest.raises(ResponseShapeError) as caught:
-            eager.name = "b"
-        error = caught.value
-        assert world.count == before + 1
+        error = raises(
+            world,
+            ResponseShapeError,
+            lambda: setattr(eager, "name", "b"),
+            requests=1,
+        )
+        assert isinstance(error, ResponseShapeError)
         assert error.response is not None
         assert error.response.json() == body
 

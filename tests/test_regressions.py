@@ -899,6 +899,24 @@ def test_aliases_expand_inside_annotated_and_unions() -> None:
     assert doc.optional == [[datetime.date(2024, 4, 2)]]
 
 
+def test_single_collection_item_cannot_share_a_raw_key(
+    requests_mock: Any,
+) -> None:
+    """A one-item collection query and a raw key cannot both send ``t``."""
+
+    @json_object(field_map={"tags": "t"})
+    class Tagged(MockedBase):
+        class_url = "/tagged/"
+
+        id: int
+        tags: list[str]
+
+    with pytest.raises(ValueError, match=r"tags and t .* send t"):
+        Tagged.filter(tags="a", t="b")
+
+    assert not requests_mock.called
+
+
 def test_non_field_lookup_encodes_a_single_model_key(
     requests_mock: Any,
 ) -> None:
