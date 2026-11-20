@@ -97,10 +97,10 @@ the hook. `cls.api` continues to return the registered API.
   `filter(pk__gt=7, postId__gt=8)`, or `filter(pk=7, ident=8)` for a key with
   `write_map={"id": "ident"}`, raises `ValueError` naming both parameters
   before any request, and so do two parameters that are sent under one name, as
-  in `filter(id=7, postId=8)`. `create(id=7, postId=8)` raises `TypeError`. The
-  key's JSON key, `postId` for a field `id`, is otherwise an ordinary query
-  name, sent as given, and so is it with a suffix that compares no value, as
-  `postId__icontains`.
+  in `filter(id=7, postId=8)`. `create(id=7, postId=8)` raises `TypeError`
+  naming both. The key's JSON key, `postId` for a field `id`, is otherwise an
+  ordinary query name, sent as given, and so is it with a suffix that compares
+  no value, as `postId__icontains`.
 - A lookup whose name ends in `__in` or `__range` sends its values as one
   comma-separated parameter, `?id__in=1,2`, where `v1.0.0a5` sent the parameter
   repeated, `?id__in=1&id__in=2`. django-filter reads the joined form, and read

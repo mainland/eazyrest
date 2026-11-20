@@ -2564,6 +2564,19 @@ def a_json_name_of_the_wrong_type_is_refused_on_create(world: World) -> None:
 
 
 @row(CREATE)
+def two_names_of_one_key_are_refused_on_create(world: World) -> None:
+    # get_or_create() takes the two names as a lookup, which refuses them as a
+    # ValueError, the class of the rows on a lookup.
+    raises(
+        world,
+        TypeError,
+        lambda: Post.create(id=7, postId=8),
+        "id",
+        "postId",
+    )
+
+
+@row(CREATE)
 def a_uuid_key_is_posted_in_its_canonical_form(world: World) -> None:
     for body in posted(world, Doc, id=UP):
         assert body == {"id": LOWER}
