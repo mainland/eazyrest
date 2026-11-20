@@ -1699,6 +1699,36 @@ def test_reassigning_related_object_keeps_its_unsaved_changes(
     assert todo.user is grace
 
 
+def test_filter_prefetches_related_objects_via_bulk_get(
+    requests_mock: Any,
+) -> None:
+    """Explicit prefetch should bulk-load related objects once."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[
+            {"id": 1, "userId": 2, "title": "a", "completed": False},
+            {"id": 2, "userId": 3, "title": "b", "completed": True},
+        ],
+    )
+    users = requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[
+            {"id": 2, "name": "Ada"},
+            {"id": 3, "name": "Grace"},
+        ],
+    )
+
+    todos_iter = Todo.filter(prefetch=["user"])
+
+    assert requests_mock.call_count == 1
+
+    todos = list(todos_iter)
+
+    assert [todo.user.name for todo in todos] == ["Ada", "Grace"]
+    assert requests_mock.call_count == 2
+    assert users.last_request.qs == {"id__in": ["2,3"]}
+
+
 def test_prefetch_refuses_an_object_of_another_model_from_bulk_get_by_pks(
     requests_mock: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2000,6 +2030,31 @@ def test_prefetch_preserves_related_write_mode(
     todo.user.save()
     assert patch.call_count == 1
     assert patch.last_request.json() == {"name": "Grace"}
+
+
+def test_prefetches_related_collections_via_bulk_get(
+    requests_mock: Any,
+) -> None:
+    """Collection relations should also use bulk prefetch when requested."""
+    requests_mock.get(
+        "https://example.com/v1/teams/",
+        json=[{"id": 1, "members": [2, 3]}],
+    )
+    users = requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[
+            {"id": 2, "name": "Ada"},
+            {"id": 3, "name": "Grace"},
+        ],
+    )
+
+    team = next(iter(Team.filter(prefetch=["members"])))
+    members = team.members
+
+    assert isinstance(members, tuple)
+    assert requests_mock.call_count == 2
+    assert [member.name for member in members] == ["Ada", "Grace"]
+    assert users.last_request.qs == {"id__in": ["2,3"]}
 
 
 def test_prefetches_scalar_members_from_mixed_related_collection(

@@ -2805,6 +2805,9 @@ class _Parameter:
     collection: CollectionType | None
     """A collection field's own type, for its own parameter."""
 
+    several: bool = False
+    """Whether it is a lookup that takes several values."""
+
 
 def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
     """Return JSON values in the order of ``_json_order()`` without repeats.
@@ -8594,12 +8597,15 @@ class JSONObject:
         return analyzed if isinstance(analyzed, CollectionType) else None
 
     @classmethod
-    def _field_parameter(cls, field: str, wire: str) -> _Parameter:
+    def _field_parameter(
+        cls, field: str, wire: str, several: bool = False
+    ) -> _Parameter:
         """Resolve a parameter that compares the values of a field.
 
         Args:
             field: Python name of the field.
             wire: The name that the parameter is sent under.
+            several: Whether it is a lookup that takes several values.
 
         Returns:
             The parameter.
@@ -8616,7 +8622,7 @@ class JSONObject:
                 else collection.item_type
             )
             descriptor._admit(cls)
-        return _Parameter(wire, field, analyzed, collection)
+        return _Parameter(wire, field, analyzed, collection, several)
 
     @classmethod
     def _parameter(cls, name: str) -> _Parameter:
@@ -8662,7 +8668,7 @@ class JSONObject:
         wire = f"{key}__{suffix}"
         if suffix not in _VALUE_LOOKUPS:
             return _Parameter(wire, None, None, None)
-        return cls._field_parameter(field, wire)
+        return cls._field_parameter(field, wire, suffix in ("in", "range"))
 
     @classmethod
     def _query_operands(cls, name: str, value: Any) -> list[Any]:
@@ -8679,7 +8685,8 @@ class JSONObject:
 
         Returns:
             A nonempty list of scalars, which requests sends as one parameter
-            repeated.
+            repeated. A lookup that takes several values gives one string of
+            its operands joined with commas.
 
         Raises:
             ValueError: If the value is a mapping or ``None``, an empty
@@ -8743,6 +8750,10 @@ class JSONObject:
                 return operand
             return _query_operand_text(operand)
 
+        if parameter.several:
+            # django-filter reads a lookup of several values from one
+            # comma-separated parameter.
+            return [",".join(str(sent(operand)) for operand in operands)]
         return [sent(operand) for operand in operands]
 
     @classmethod

@@ -108,6 +108,7 @@ class Member(Base):
 class Level(int, enum.Enum):
     """An enum that mixes in a plain type."""
 
+    LOW = 1
     HIGH = 3
 
 
@@ -1326,6 +1327,11 @@ def an_object_of_another_model_is_refused_for_the_relation(
 
 
 @row(REL)
+def several_keys_are_joined(world: World) -> None:
+    sends_query(world, Post, "owner__in=7,8", owner__in=[7, User(id=8)])
+
+
+@row(REL)
 def a_set_field_is_queried_by_its_distinct_keys_sorted(world: World) -> None:
     sends_query(
         world,
@@ -1339,6 +1345,18 @@ def a_set_field_is_queried_by_its_distinct_keys_sorted(world: World) -> None:
         "tagset=a&tagset=b",
         tagset=[Tag(slug="b"), Tag(slug="a"), Tag(slug="b")],
     )
+
+
+@row(REL)
+def any_set_is_sent_sorted(world: World) -> None:
+    keys = {"b": 1, "a": 2}.keys()
+    assert world.query(lambda: list(Post.filter(tags=keys))) == (
+        "tags=a&tags=b"
+    )
+    assert world.query(lambda: list(Post.filter(tags__in=keys))) == (
+        "tags__in=a,b"
+    )
+    assert world.query(lambda: list(Post.filter(x=keys))) == "x=a&x=b"
 
 
 THROUGH = "queries-through-a-relation"
@@ -1771,6 +1789,8 @@ SUBCLASS = "a-plain-field-given-a-subclasss-value"
 def a_subclass_is_sent_as_its_plain_value_in_a_query(world: World) -> None:
     for call in queries(Colored, level=Level.HIGH):
         assert world.query(call) == "Level=3"
+    for call in queries(Colored, level__in=[Level.HIGH, Level.LOW]):
+        assert world.query(call) == "Level__in=3,1"
 
 
 @row(SUBCLASS)
