@@ -778,7 +778,7 @@ def test_refused_prefetch_leaves_response_hooks_unread(server: Any) -> None:
     """A valid retry can reuse the callbacks supplied to an invalid query."""
     hooks = iter([_ran])
     options = {"hooks": {"response": hooks}}
-    with pytest.raises(ValueError, match="missing is not a JSON field"):
+    with pytest.raises(ValueError, match="missing is not a JSON-backed field"):
         list(Item.filter(prefetch="missing", request_options=options))
     assert not server.called
     list(Item.filter(request_options=options))

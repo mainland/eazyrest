@@ -419,6 +419,31 @@ def test_a_lookup_on_a_relation_refuses_an_object_of_another_model(
     assert requests_mock.call_count == 0
 
 
+@json_object(pk="slug")
+class Badge(User):
+    """Subclass that chooses another key field, which holds an integer."""
+
+    slug: int
+
+
+def test_a_lookup_on_a_relation_refuses_an_object_of_another_key(
+    requests_mock: Any,
+) -> None:
+    """A lookup on a relation refuses what the relation refuses."""
+    lookup = "owner__in"
+    requests_mock.get("https://related.example/posts/", json=[])
+    other = Badge(json={"slug": 4, "id": 9})
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        list(
+            Post.filter(
+                params={lookup: [other] if lookup.endswith("in") else other}
+            )
+        )
+
+    assert requests_mock.call_count == 0
+
+
 @json_object
 class Team(RelatedBase):
     """Model that a member names."""
@@ -808,6 +833,67 @@ def test_a_key_given_as_none_through_pk_is_refused() -> None:
     for kwargs in ({"pk": None}, {"id": None}):
         with pytest.raises(TypeError, match=r"User\.id"):
             User(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("model", "params"),
+    [
+        (User, {"pk": 7, "id": 8}),
+        (User, {"id": 8, "pk": 7}),
+        (User, {"pk__in": [7], "id__in": [8]}),
+        (User, {"pk__gte": 7, "id__gte": 8}),
+        (Renamed, {"uid": 7, "pk": 8}),
+        (User, {"pk__exact": 7, "id": 8}),
+        (User, {"id__exact": 7, "pk": 8}),
+    ],
+)
+def test_two_parameters_that_name_one_key_are_refused(
+    model: type[JSONObject], params: dict[str, Any], requests_mock: Any
+) -> None:
+    """A query that gave the key twice would send two filters on one key."""
+    with pytest.raises(ValueError, match="both compare its key") as error:
+        list(model.filter(**params))
+
+    assert all(name in str(error.value) for name in params)
+    assert requests_mock.call_count == 0
+
+
+def test_the_json_name_of_the_key_is_an_ordinary_name(
+    requests_mock: Any,
+) -> None:
+    """The JSON name is sent as given, but it compares the key as ``pk``."""
+    requests_mock.get("https://related.example/renamed/", json=[])
+
+    list(Renamed.filter(id="7"))
+
+    assert requests_mock.last_request.qs == {"id": ["7"]}
+    with pytest.raises(ValueError, match=r"id and pk .* both compare"):
+        list(Renamed.filter(id="7", pk=8))
+
+
+def test_two_parameters_that_send_one_name_are_refused(
+    requests_mock: Any,
+) -> None:
+    """The JSON name of the key and the field's name both send that name."""
+    with pytest.raises(ValueError, match=r"uid and id .* both send id"):
+        list(Renamed.filter(uid=7, id=8))
+
+    assert requests_mock.call_count == 0
+
+
+def test_parameters_that_compare_one_key_differently_are_sent(
+    requests_mock: Any,
+) -> None:
+    """Another lookup on the key is another filter."""
+    requests_mock.get("https://related.example/users/", json=[])
+
+    list(User.filter(pk=7, id__gte=3, pk__lt=9))
+
+    assert requests_mock.last_request.qs == {
+        "pk": ["7"],
+        "id__gte": ["3"],
+        "pk__lt": ["9"],
+    }
 
 
 tag_keys: list[set[Any]] = []

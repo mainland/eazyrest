@@ -66,7 +66,7 @@ def test_prefetch_checks_every_key_before_collecting_a_set(
 
 def test_prefetch_checks_fields_before_querying(requests_mock: Any) -> None:
     """Invalid field names and missing bulk hooks send no request."""
-    with pytest.raises(ValueError, match="not a JSON field"):
+    with pytest.raises(ValueError, match="not a JSON-backed field"):
         PPost.filter(prefetch=["missing"])
     with pytest.raises(ValueError, match="not a related-object field"):
         PPost.filter(prefetch=["id"])

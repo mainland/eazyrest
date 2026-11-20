@@ -70,7 +70,40 @@ the hook. `cls.api` continues to return the registered API.
   last value, so the query matched fewer objects than it named. Use a lookup
   that takes several values, as in `filter(id__in=[7, 8])`. The name of a field
   that is a collection still sends each item, and so does a value that the
-  field's conversion takes whole.
+  field's conversion takes whole. A path through a relation that compares one
+  value does the same, as in `filter(owner__id=[7, 8])` or
+  `filter(owner__id__gt=[1, 2])`, where `v1.0.0a5` sent the parameter repeated.
+- The same holds when a field is named by its JSON key or its write key, as in
+  `filter(postId=[7, 8])`, `filter(Title__gt=["a", "b"])`, or
+  `filter(userId=[3, 4])`, and when a path through a relation starts with the
+  relation's JSON key, as in `filter(userId__id=[3, 4])`, where `v1.0.0a5` sent
+  the parameter repeated. So is it when the key holds `__`, as `doc__id` for a
+  key `id` or `the__title` for a field `title`, which the query now reads as
+  that key and not as another field's name and a suffix. A field that is a
+  collection still takes a collection by its JSON key.
+- A field's JSON key or write key sends no conversion, so it raises
+  `ValueError` naming the parameter and advising the field's name, as in
+  `filter(Span__in=Span(1, 2))` or `filter(Color=Color.RED)`, for a value that
+  is no string, number, or `None`, such as a boolean, an enum member, a
+  `datetime`, or an instance of a class that `conversions` registers, and for
+  each such item of a lookup that takes several values. `v1.0.0a5` sent the
+  value's `str()`, as `True` for a boolean, or its items. Pass it by the
+  field's name, which converts it. The value's type must be exactly `str`,
+  `int`, `float`, or `None`, so a member of an enum that mixes in one of them
+  is refused too, also for a field that is declared as the enum. A model object
+  given for a relation is still sent as its key, but one of another class
+  raises `FieldConversionError` naming the field and both classes, as the
+  field's name does, and one given for a field whose type is not defined yet is
+  refused.
+- A query that compares the model's own key under two names, as in
+  `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`, `filter(pk=7, postId=8)`,
+  `filter(pk__gt=7, postId__gt=8)`, or `filter(pk=7, ident=8)` for a key with
+  `write_map={"id": "ident"}`, raises `ValueError` naming both parameters
+  before any request, and so do two parameters that are sent under one name, as
+  in `filter(id=7, postId=8)`. `create(id=7, postId=8)` raises `TypeError`
+  naming both. The key's JSON key, `postId` for a field `id`, is otherwise an
+  ordinary query name, sent as given, and so is it with a suffix that compares
+  no value, as `postId__icontains`.
 - A lookup whose name ends in `__in` or `__range` sends its values as one
   comma-separated parameter, `?id__in=1,2`, where `v1.0.0a5` sent the parameter
   repeated, `?id__in=1&id__in=2`. django-filter reads the joined form, and read
@@ -885,11 +918,28 @@ the hook. `cls.api` continues to return the registered API.
   that names another key than the request sent, where `v1.0.0a5` returned the
   object of the key that the response named, and a `save()` already raised for
   it. A response that names no key takes the key that the request sent.
-- A key of another type than the key field's, such as `"7"` for an `int` key,
-  is refused before the `POST` under any of its names. The key is sent as it is
-  built, so a `UUID` key given in compact uppercase is posted in its lowercase
-  hyphenated form, as a full save puts it, where `v1.0.0a5` posted the spelling
-  that it was given.
+- `create()` and `get_or_create()` resolve a name to its field before they
+  apply its policy and conversion. `pk` and the key's JSON and write keys name
+  the key, so `create(pk=7)` posts the key under its write key, where
+  `v1.0.0a5` posted a member named `pk`. A read-only key is refused under any
+  of its names, where `v1.0.0a5` posted it under its JSON key, and a key of
+  another type, such as `"7"` for an `int` key, is refused before the `POST`
+  under its write key too. The key is sent as it is built, so a `UUID` key
+  given in compact uppercase is posted in its lowercase hyphenated form, as a
+  full save puts it, where `v1.0.0a5` posted the spelling that it was given. A
+  name that is the key's JSON or write key and also another field's raises
+  `TypeError`. `get_or_create(pk=post)` for a `Post` object raises
+  `FieldConversionError` naming the key field before the lookup, as
+  `get_or_create(id=post)` does. The lookup of `get_or_create()` builds a key
+  given under its JSON or write key as its creation does, so the query and the
+  `POST` hold one spelling of a `UUID`, where the query sent the spelling that
+  it was given.
+- `get_or_create()` raises `ValueError` naming the parameter, before any
+  request, for a JSON key or write key that holds `__`, as `doc__id` for a key
+  `id` or `the__title` for a field `title`, where `v1.0.0a5` looked up the name
+  and then posted a body without the field. Look the key up as `id` or `pk`,
+  and any other field by its name. A key whose field name holds `__` is looked
+  up and created by that name.
 - A key is built from the value that the program or the server gives, before
   any conversion of the field, so no conversion can change which resource it
   names. `pk` and the key field read the key as it is built: an `int` or a
