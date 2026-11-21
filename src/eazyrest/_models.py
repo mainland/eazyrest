@@ -2115,9 +2115,9 @@ def _holds_model(analyzed: AnalyzedType) -> bool:
         Whether ``analyzed`` is a related model, or an optional or a collection
         of one, at any depth of collections.
     """
-    inside = _inside_wrappers(analyzed)
-    if isinstance(inside, RelatedType):
+    if _relation_of(analyzed) is not None:
         return True
+    inside = _inside_wrappers(analyzed)
     return isinstance(inside, CollectionType) and _holds_model(
         inside.item_type
     )
@@ -2272,6 +2272,45 @@ def _inside_wrappers(analyzed: AnalyzedType) -> AnalyzedType:
     while isinstance(analyzed, NewTypeType):
         analyzed = _unwrap_optional_type(analyzed.inner)
     return analyzed
+
+
+@dataclass(frozen=True)
+class _Relation:
+    """The related model that a field names, and how the field holds it.
+
+    Attributes:
+        related: The relation to the model.
+        collection: The collection that holds the relation, or ``None`` if the
+            field names one related object.
+    """
+
+    related: RelatedType
+    collection: CollectionType | None
+
+
+def _relation_of(analyzed: AnalyzedType) -> _Relation | None:
+    """Return the related model that a field's type names, if it names one.
+
+    This is the one place that decides which related model a type names. A type
+    names one, inside any optional and ``NewType`` wrappers, if it is the model
+    or a collection of it.
+
+    Args:
+        analyzed: Analyzed type metadata of a field.
+
+    Returns:
+        The relation, with the collection that holds it if there is one, or
+        ``None`` if the type names no related model. A collection of
+        collections of relations names none, which declaring a model refuses.
+    """
+    inside = _inside_wrappers(analyzed)
+    if isinstance(inside, RelatedType):
+        return _Relation(inside, None)
+    if isinstance(inside, CollectionType):
+        item = _inside_wrappers(inside.item_type)
+        if isinstance(item, RelatedType):
+            return _Relation(item, inside)
+    return None
 
 
 def _json_identity(owner: type[Any], field: str, value: Any) -> str:
@@ -5386,6 +5425,7 @@ class JSONProperty:
 
         stored = obj._json_with_field(self.json_field, self.field)
         analyzed = _inside_wrappers(self.analyzed_type)
+        relation = _relation_of(analyzed)
         if (
             isinstance(analyzed, CollectionType)
             and _READ_AS[analyzed.collection_type] in (set, frozenset)
@@ -5407,8 +5447,9 @@ class JSONProperty:
         # A related-object override can construct a different child from the
         # same key.
         if (
-            isinstance(analyzed, RelatedType)
-            and isinstance(value, analyzed.model_type)
+            relation is not None
+            and relation.collection is None
+            and isinstance(value, relation.related.model_type)
             and new_value is not None
             and not isinstance(new_value, dict)
             and _same_representation(
@@ -5417,7 +5458,7 @@ class JSONProperty:
         ):
             # Keep a malformed key subject to the normal read error.
             try:
-                _related_key(analyzed.model_type, new_value)
+                _related_key(relation.related.model_type, new_value)
             except TypeError:
                 return
             obj._field_cache[self.field] = value
@@ -5986,10 +6027,11 @@ class JSONObject:
                 return _copy_json(value)
 
             case CollectionType(collection_type, item_type):
+                relation = _relation_of(conversion)
                 if not _is_collection_value(value):
                     expected = (
                         "a collection of related objects"
-                        if isinstance(item_type, RelatedType)
+                        if relation is not None
                         else "a collection"
                     )
                     raise TypeError(
@@ -5997,9 +6039,9 @@ class JSONObject:
                     )
 
                 def read_item(item: Any) -> Any:
-                    if isinstance(item_type, RelatedType):
+                    if relation is not None:
                         return self._create_related(
-                            item, item_type.model_type, field=field
+                            item, relation.related.model_type, field=field
                         )
                     return self._from_json(item, item_type, field=field)
 
@@ -6896,13 +6938,12 @@ class JSONObject:
             name = descriptor.json_field
             if name not in payload:
                 continue
+            relation = _relation_of(descriptor.analyzed_type)
             if (
                 name in backing
                 and name not in self._pending_updates
-                and isinstance(
-                    _inside_wrappers(descriptor.analyzed_type),
-                    RelatedType,
-                )
+                and relation is not None
+                and relation.collection is None
                 and _same_representation(((backing[name], payload[name]),))
             ):
                 continue
@@ -7782,40 +7823,32 @@ class JSONObject:
     def _prefetch_info(
         cls,
         field: str,
-    ) -> tuple[JSONProperty, type[JSONObject], bool]:
+    ) -> tuple[JSONProperty, _Relation]:
         """Return descriptor and type info for a prefetchable relation."""
         descriptor = inspect.getattr_static(cls, field, None)
         if field not in getattr(cls, "_json_fields", ()) or not isinstance(
             descriptor, JSONProperty
         ):
             raise ValueError(f"{cls.__name__}.{field} is not a JSON field")
-        analyzed = _inside_wrappers(descriptor.analyzed_type)
-        collection = isinstance(analyzed, CollectionType)
-        related = (
-            analyzed.item_type
-            if isinstance(analyzed, CollectionType)
-            else analyzed
-        )
-        model = (
-            related.model_type if isinstance(related, RelatedType) else None
-        )
-        if model is None:
+
+        relation = _relation_of(descriptor.analyzed_type)
+        if relation is None:
+            # As above, the field name is the invalid value.
             raise ValueError(
                 f"{cls.__name__}.{field} is not a related-object field"
             )
-        owner = next(
-            base for base in model.__mro__ if "bulk_get_by_pks" in vars(base)
-        )
-        if owner is JSONObject:
+        model_type = relation.related.model_type
+        if not model_type._overrides_hook("bulk_get_by_pks"):
             raise PrefetchNotSupported(
                 f"{cls.__name__}.{field} cannot be prefetched, because "
-                f"{model.__name__} does not implement bulk_get_by_pks()"
+                f"{model_type.__name__} does not implement bulk_get_by_pks()"
             )
-        if model._pk.ty not in (int, str):
+        if model_type._pk.ty not in (int, str):
             raise PrefetchNotSupported(
                 f"{cls.__name__}.{field} needs an integer or text key"
             )
-        return descriptor, model, collection
+
+        return descriptor, relation
 
     @classmethod
     def _overrides_hook(cls, name: str) -> bool:
@@ -7848,7 +7881,7 @@ class JSONObject:
         prefetched_related: PrefetchMap = {}
 
         for field in fields:
-            descriptor, model_type, many = cls._prefetch_info(field)
+            descriptor, relation = cls._prefetch_info(field)
 
             # Each distinct value once, by its JSON type and value, so that
             # true and 1 stay apart.
@@ -7863,7 +7896,7 @@ class JSONObject:
                 if raw_value is None:
                     continue
 
-                if not many:
+                if relation.collection is None:
                     if not isinstance(raw_value, dict):
                         raw_keys.setdefault(
                             _json_identity(cls, field, raw_value), raw_value
@@ -7887,6 +7920,7 @@ class JSONObject:
                 continue
 
             # The related model loads through the query's API.
+            model_type = relation.related.model_type
             keys: set[Any] = set()
             for value in raw_keys.values():
                 keys.add(_related_key(model_type, value))

@@ -19,7 +19,14 @@ from eazyrest import (
     PrefetchNotSupported,
     json_object,
 )
-from eazyrest._models import _holds_model
+from eazyrest._models import (
+    CollectionType,
+    NewTypeType,
+    OptionalType,
+    RelatedType,
+    _holds_model,
+    _relation_of,
+)
 
 BASE = "https://related-model-of-a-field.example/"
 
@@ -113,6 +120,43 @@ def test_prefetch_reads_a_relation_where_the_type_names_one(
             list(Thing.filter(prefetch=field))
         assert mock.call_count == 0
     assert (type(caught.value) is PrefetchNotSupported) is RELATIONS[field][0]
+
+
+_RELATED = RelatedType(Owner)
+_MANY = CollectionType(list, _RELATED)
+
+
+@pytest.mark.parametrize(
+    ("analyzed", "many"),
+    [
+        (_RELATED, False),
+        (OptionalType(_RELATED), False),
+        (NewTypeType(Ref, _RELATED), False),
+        (OptionalType(NewTypeType(Ref, OptionalType(_RELATED))), False),
+        (_MANY, True),
+        (OptionalType(_MANY), True),
+        (NewTypeType(Refs, _MANY), True),
+        (CollectionType(list, NewTypeType(Ref, _RELATED)), True),
+    ],
+    ids=[
+        "one",
+        "optional",
+        "new type",
+        "wrappers",
+        "many",
+        "optional many",
+        "new type of many",
+        "new type item",
+    ],
+)
+def test_the_relation_is_found_inside_every_wrapper(
+    analyzed: Any, many: bool
+) -> None:
+    """The relation and the collection that holds it are both returned."""
+    relation = _relation_of(analyzed)
+    assert relation is not None
+    assert relation.related == _RELATED
+    assert (relation.collection is not None) is many
 
 
 @pytest.mark.parametrize(
