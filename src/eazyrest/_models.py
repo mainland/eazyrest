@@ -2415,6 +2415,45 @@ def _inside_wrappers(analyzed: AnalyzedType) -> AnalyzedType:
     return analyzed
 
 
+@dataclass(frozen=True)
+class _Relation:
+    """The related model that a field names, and how the field holds it.
+
+    Attributes:
+        related: The relation to the model.
+        collection: The collection that holds the relation, or ``None`` if the
+            field names one related object.
+    """
+
+    related: RelatedType
+    collection: CollectionType | None
+
+
+def _relation_of(analyzed: AnalyzedType) -> _Relation | None:
+    """Return the related model that a field's type names, if it names one.
+
+    This is the one place that decides which related model a type names. A type
+    names one, inside any optional and ``NewType`` wrappers, if it is the model
+    or a collection of it.
+
+    Args:
+        analyzed: Analyzed type metadata of a field.
+
+    Returns:
+        The relation, with the collection that holds it if there is one, or
+        ``None`` if the type names no related model. A collection of
+        collections of relations names none, which declaring a model refuses.
+    """
+    inside = _inside_wrappers(analyzed)
+    if isinstance(inside, RelatedType):
+        return _Relation(inside, None)
+    if isinstance(inside, CollectionType):
+        item = _inside_wrappers(inside.item_type)
+        if isinstance(item, RelatedType):
+            return _Relation(item, inside)
+    return None
+
+
 def _holds_model(analyzed: AnalyzedType) -> bool:
     """Return whether an analyzed type reads related objects.
 
@@ -2425,9 +2464,9 @@ def _holds_model(analyzed: AnalyzedType) -> bool:
         Whether ``analyzed`` is a related model, or an optional or a collection
         of one, at any depth of collections.
     """
-    inside = _inside_wrappers(analyzed)
-    if isinstance(inside, RelatedType):
+    if _relation_of(analyzed) is not None:
         return True
+    inside = _inside_wrappers(analyzed)
     return isinstance(inside, CollectionType) and _holds_model(
         inside.item_type
     )
@@ -3000,12 +3039,64 @@ def _is_default_enum_entry(found: _Found | None) -> bool:
     )
 
 
-def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
+def _declaration_error(message: str) -> TypeError:
+    """Return the error for a field's declaration that is refused.
+
+    Args:
+        message: What is refused and what to declare instead.
+
+    Returns:
+        A ``TypeError`` that a conversion reports as a plain ``TypeError``, as
+        decorating the class does, not as the conversion of a value.
+    """
+    error = TypeError(message)
+    setattr(error, _RAISED_AS_IS, True)
+    return error
+
+
+def _check_relation_collection(subject: str, analyzed: AnalyzedType) -> None:
+    """Refuse a collection of relations whose items are optional.
+
+    Every item of a collection of relations has a key, so no item is ``None``.
+    A collection that is itself optional, and a collection of values that are
+    not models, are not refused.
+
+    Args:
+        subject: What is declared, for the message, as ``Post.tags`` for a
+            field.
+        analyzed: Analyzed type of the field or the annotation.
+
+    Raises:
+        TypeError: If the type, inside any optional or ``NewType``, is a
+            collection of relations whose item type is optional.
+    """
+    analyzed = _inside_wrappers(analyzed)
+    if not isinstance(analyzed, CollectionType):
+        return
+    relation = _relation_of(analyzed)
+    if relation is None:
+        return
+    model = relation.related.model_type.__name__
+    if isinstance(analyzed.item_type, OptionalType):
+        raise _declaration_error(
+            f"{subject} is a collection of optional {model}, "
+            f"but every item has a key, so no item is None. Declare "
+            f"{model} as the item type, and the collection optional if the "
+            "server may send none."
+        )
+
+
+def _check_field_type(
+    ty: Any, table: Mapping[Any, Conversion]
+) -> AnalyzedType:
     """Check enum members, the hashability of set items, and the conversion.
 
     Args:
         ty: Type of a field.
         table: Conversion table of the model that owns the field.
+
+    Returns:
+        The field's analyzed type.
 
     Raises:
         TypeError: If an enum or a ``Literal`` has a value that cannot be read,
@@ -3015,6 +3106,7 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
     analyzed = analyze_type(ty)
     _check_field_unions(analyzed, table)
     _check_admitted(analyzed, table)
+    return analyzed
 
 
 # An unevaluated ClassVar annotation, such as "ClassVar[int]" or
@@ -3339,6 +3431,7 @@ def encode_json(
             f"encode_json(model=) must be a JSONObject subclass, got {model!r}"
         )
     analyzed = analyze_type(annotation)
+    _check_relation_collection("The annotation", analyzed)
     _check_admitted(analyzed, _table_of(model), late=True)
     return model._to_written_json(value, analyzed)
 
@@ -4788,9 +4881,12 @@ class JSONProperty:
             return
         try:
             self._checked_type(resolved)
-            _check_field_type(resolved, _table_of(model))
+            analyzed = _check_field_type(resolved, _table_of(model))
         except TypeError as error:
             raise TypeError(_in_field(model, self.field, error)) from error
+        _check_relation_collection(
+            f"{self.cls.__name__}.{self.field}", analyzed
+        )
 
     def _admit(self, model: type[JSONObject]) -> None:
         """Check once that a model can have this field.
@@ -4809,6 +4905,9 @@ class JSONProperty:
                 read.
         """
         if model not in self._admitted:
+            _check_relation_collection(
+                f"{self.cls.__name__}.{self.field}", self.analyzed_type
+            )
             _check_admitted(self.analyzed_type, _table_of(model), late=True)
             self._admitted.add(model)
 
@@ -4965,6 +5064,7 @@ class JSONProperty:
                 f"{type(obj).__name__}.{self.field} has no value in the JSON"
             )
         analyzed = _inside_wrappers(self.analyzed_type)
+        relation = _relation_of(analyzed)
         if (
             isinstance(analyzed, CollectionType)
             and _READ_AS[analyzed.collection_type] in (set, frozenset)
@@ -4986,8 +5086,9 @@ class JSONProperty:
         # A related-object override can construct a different child from the
         # same key.
         if (
-            isinstance(analyzed, RelatedType)
-            and isinstance(value, analyzed.model_type)
+            relation is not None
+            and relation.collection is None
+            and isinstance(value, relation.related.model_type)
             and obj._uses_default_reader()
             and new_value is not None
             and not isinstance(new_value, dict)
@@ -4997,7 +5098,7 @@ class JSONProperty:
         ):
             # Keep a malformed key subject to the normal read error.
             try:
-                _related_key(analyzed.model_type, new_value)
+                _related_key(relation.related.model_type, new_value)
             except TypeError:
                 return
             obj._field_cache[self.field] = value
@@ -5394,10 +5495,11 @@ class JSONObject:
                 return read
 
             case CollectionType(collection_type, item_type):
+                relation = _relation_of(conversion)
                 if not _is_collection_value(value):
                     expected = (
                         "a collection of related objects"
-                        if isinstance(item_type, RelatedType)
+                        if relation is not None
                         else "a collection"
                     )
                     raise TypeError(
@@ -5405,8 +5507,10 @@ class JSONObject:
                     )
 
                 def read_item(item: Any) -> Any:
-                    if isinstance(item_type, RelatedType):
-                        return self.create_related(item, item_type.model_type)
+                    if relation is not None:
+                        return self.create_related(
+                            item, relation.related.model_type
+                        )
                     return self._from_json(item, item_type)
 
                 kind = _READ_AS[collection_type]
@@ -6116,14 +6220,13 @@ class JSONObject:
             name = descriptor.json_field
             if default_reader and name not in payload:
                 continue
+            relation = _relation_of(descriptor.analyzed_type)
             if (
                 default_reader
                 and name in backing
                 and name not in self._pending_updates
-                and isinstance(
-                    _inside_wrappers(descriptor.analyzed_type),
-                    RelatedType,
-                )
+                and relation is not None
+                and relation.collection is None
                 and _same_representation(((backing[name], payload[name]),))
             ):
                 continue
@@ -6938,20 +7041,13 @@ class JSONObject:
             prop, JSONProperty
         ):
             raise ValueError(f"{cls.__name__}.{name} is not a JSON field")
-        analyzed = _inside_wrappers(prop.analyzed_type)
-        collection = isinstance(analyzed, CollectionType)
-        related = (
-            analyzed.item_type
-            if isinstance(analyzed, CollectionType)
-            else analyzed
-        )
-        model = (
-            related.model_type if isinstance(related, RelatedType) else None
-        )
-        if model is None:
+        relation = _relation_of(prop.analyzed_type)
+        if relation is None:
             raise ValueError(
                 f"{cls.__name__}.{name} is not a related-object field"
             )
+        model = relation.related.model_type
+        collection = relation.collection is not None
         owner = next(
             base for base in model.__mro__ if "bulk_get_by_pks" in vars(base)
         )

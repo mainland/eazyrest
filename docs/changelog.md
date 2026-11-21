@@ -548,6 +548,12 @@ the hook. `cls.api` continues to return the registered API.
   definition of another conversion that had the same name. A value of another
   form, such as a bare schema name, is left as it is. A tag in a `mapping` that
   is named like a keyword, such as `"$id"`, is a tag and no longer raises.
+- `Hyperlinked()` and the hook `bulk_get_by_urls()` no longer exist, so
+  importing `Hyperlinked` raises `ImportError`. Declare the relation by key, as
+  `owner: User`, which the server's serializer sends as the related object's
+  primary key, or as an embedded object. A relation by key is read, written,
+  queried, and prefetched with `bulk_get_by_pks()`. An object that is known
+  only by its URL no longer exists.
 
 ## New features
 

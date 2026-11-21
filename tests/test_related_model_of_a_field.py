@@ -1,0 +1,190 @@
+"""Every read of a field's type finds the same related model.
+
+A field names a related model if its type, inside ``Optional`` and ``NewType``,
+is the model or a collection of it. Prefetching, querying by a model object,
+assigning a related object, and the use of the type as a key decide from the
+same annotation whether it does.
+"""
+
+from __future__ import annotations
+
+from typing import Any, NewType, Optional
+
+import pytest
+import requests_mock
+
+from eazyrest import (
+    API,
+    JSONObject,
+    PrefetchNotSupported,
+    json_object,
+)
+from eazyrest._models import (
+    CollectionType,
+    NewTypeType,
+    OptionalType,
+    RelatedType,
+    _holds_model,
+    _relation_of,
+)
+
+BASE = "https://related-model-of-a-field.example/"
+
+
+class Base(JSONObject):
+    """Models served by the mocked API."""
+
+
+Base.register_api(API(BASE))
+
+
+@json_object
+class Owner(Base):
+    """A related model that does not implement a bulk lookup."""
+
+    class_url = "/owners/"
+    id: int
+
+
+Ref = NewType("Ref", Owner)
+Refs = NewType("Refs", list[Owner])
+MaybeRef = NewType("MaybeRef", Optional[Owner])  # type: ignore[valid-newtype]  # noqa: UP045
+Ints = NewType("Ints", list[int])
+
+
+@json_object
+class Thing(Base):
+    """A model with a field of each shape that a type may take."""
+
+    class_url = "/things/"
+    id: int
+    plain: int
+    numbers: list[int]
+    new_numbers: Ints
+    one: Owner
+    maybe: Owner | None
+    many: list[Owner]
+    maybe_many: list[Owner] | None
+    as_set: set[Owner]
+    new_one: Ref
+    new_many: Refs
+    new_maybe: Optional[MaybeRef]  # noqa: UP045
+
+
+FULL: dict[str, Any] = {
+    "id": 1,
+    "plain": 1,
+    "numbers": [],
+    "new_numbers": [],
+    "one": 2,
+    "maybe": None,
+    "many": [],
+    "maybe_many": None,
+    "as_set": [],
+    "new_one": 2,
+    "new_many": [],
+    "new_maybe": None,
+}
+
+# Whether each field names a related model, and whether it holds many.
+RELATIONS: dict[str, tuple[bool, bool]] = {
+    "plain": (False, False),
+    "numbers": (False, False),
+    "new_numbers": (False, False),
+    "one": (True, False),
+    "maybe": (True, False),
+    "many": (True, True),
+    "maybe_many": (True, True),
+    "as_set": (True, True),
+    "new_one": (True, False),
+    "new_many": (True, True),
+    "new_maybe": (True, False),
+}
+
+
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_a_type_that_holds_a_model_is_found_as_one(field: str) -> None:
+    """The check at declaration agrees with the table."""
+    analyzed = getattr(Thing, field).analyzed_type
+    assert _holds_model(analyzed) is RELATIONS[field][0]
+
+
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_prefetch_reads_a_relation_where_the_type_names_one(
+    field: str,
+) -> None:
+    """A relation is refused for its missing bulk lookup, and no other."""
+    expected = PrefetchNotSupported if RELATIONS[field][0] else ValueError
+    with requests_mock.Mocker() as mock:
+        with pytest.raises(expected) as caught:
+            list(Thing.filter(prefetch=field))
+        assert mock.call_count == 0
+    assert (type(caught.value) is PrefetchNotSupported) is RELATIONS[field][0]
+
+
+_RELATED = RelatedType(Owner)
+_MANY = CollectionType(list, _RELATED)
+
+
+@pytest.mark.parametrize(
+    ("analyzed", "many"),
+    [
+        (_RELATED, False),
+        (OptionalType(_RELATED), False),
+        (NewTypeType(Ref, _RELATED), False),
+        (OptionalType(NewTypeType(Ref, OptionalType(_RELATED))), False),
+        (_MANY, True),
+        (OptionalType(_MANY), True),
+        (NewTypeType(Refs, _MANY), True),
+        (CollectionType(list, NewTypeType(Ref, _RELATED)), True),
+    ],
+    ids=[
+        "one",
+        "optional",
+        "new type",
+        "wrappers",
+        "many",
+        "optional many",
+        "new type of many",
+        "new type item",
+    ],
+)
+def test_the_relation_is_found_inside_every_wrapper(
+    analyzed: Any, many: bool
+) -> None:
+    """The relation and the collection that holds it are both returned."""
+    relation = _relation_of(analyzed)
+    assert relation is not None
+    assert relation.related == _RELATED
+    assert (relation.collection is not None) is many
+
+
+@pytest.mark.parametrize(
+    "field", [name for name, (named, _) in RELATIONS.items() if named]
+)
+def test_assigning_the_objects_that_a_field_holds_changes_nothing(
+    field: str,
+) -> None:
+    """The stored keys compare equal to the objects that name them."""
+    many = RELATIONS[field][1]
+    thing = Thing(json={**FULL, field: [2] if many else 2}, write_mode="eager")
+    owner = Owner(id=2)
+    with requests_mock.Mocker() as mock:
+        setattr(
+            thing,
+            field,
+            ({owner} if field == "as_set" else [owner]) if many else owner,
+        )
+        assert mock.call_count == 0
+
+
+@pytest.mark.parametrize("stored", [{"x": 1}, {"id": None}])
+def test_an_object_without_a_key_is_not_replaced_by_the_key_zero(
+    stored: dict[str, Any],
+) -> None:
+    """Embedded JSON that names no key differs from every key, zero too."""
+    thing = Thing(json={**FULL, "one": stored}, write_mode="eager")
+    with requests_mock.Mocker() as mock:
+        mock.patch(BASE + "things/1/", json={**FULL, "one": 0})
+        thing.one = Owner(id=0)
+        assert mock.call_count == 1
