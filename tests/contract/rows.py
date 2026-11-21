@@ -320,6 +320,37 @@ def deque_reads_as_a_deque(world: World) -> None:
     reads_as(Optional[deque[Tag]], collections.deque)
 
 
+def refused_form(annotation: Any, *named: str) -> str:
+    """Assert that a field type is refused, naming ``items`` and the texts.
+
+    Returns:
+        The message of the error.
+    """
+    error = None
+    try:
+        declare_field(annotation)
+    except TypeError as caught:
+        if type(caught) is not TypeError:
+            raise AssertionError(
+                f"{type(caught).__name__} was raised"
+            ) from caught
+        error = caught
+    assert error is not None, "the declaration was admitted"
+    names(str(error), "T.items", *named)
+    return str(error)
+
+
+@row(DECL)
+def optional_items_refused(world: World) -> None:
+    for annotation in (
+        list[Optional[Tag]],
+        list[Tag | None],
+        set[Optional[Tag]],
+        tuple[Tag | None, ...],
+    ):
+        refused_form(annotation, "every item has a key")
+
+
 @row(DECL)
 def collections_of_values_admitted(world: World) -> None:
     model = declare_field(list[int])

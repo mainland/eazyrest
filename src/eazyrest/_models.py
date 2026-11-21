@@ -3682,6 +3682,53 @@ def _refuse_unassignable_name(obj: JSONObject, name: str) -> None:
         )
 
 
+def _declaration_error(message: str) -> TypeError:
+    """Return the error for a field's declaration that is refused.
+
+    Args:
+        message: What is refused and what to declare instead.
+
+    Returns:
+        A ``TypeError`` that a conversion reports as a plain ``TypeError``, as
+        decorating the class does, not as the conversion of a value.
+    """
+    error = TypeError(message)
+    setattr(error, _RAISED_AS_IS, True)
+    return error
+
+
+def _check_relation_collection(subject: str, analyzed: AnalyzedType) -> None:
+    """Refuse a collection of relations whose items are optional.
+
+    Every item of a collection of relations has a key, so no item is ``None``.
+    A collection that is itself optional, and a collection of values that are
+    not models, are not refused.
+
+    Args:
+        subject: What is declared, for the message, as ``Post.tags`` for a
+            field.
+        analyzed: Analyzed type of the field or the annotation.
+
+    Raises:
+        TypeError: If the type, inside any optional or ``NewType``, is a
+            collection of relations whose item type is optional.
+    """
+    analyzed = _inside_wrappers(analyzed)
+    if not isinstance(analyzed, CollectionType):
+        return
+    relation = _relation_of(analyzed)
+    if relation is None:
+        return
+    model = relation.related.model_type.__name__
+    if isinstance(analyzed.item_type, OptionalType):
+        raise _declaration_error(
+            f"{subject} is a collection of optional {model}, "
+            f"but every item has a key, so no item is None. Declare "
+            f"{model} as the item type, and the collection optional if the "
+            "server may send none."
+        )
+
+
 def _check_api_attribute(
     cls: type[JSONObject], error: type[Exception]
 ) -> None:
@@ -3765,6 +3812,7 @@ def encode_json(
             f"encode_json(model=) must be a JSONObject subclass, got {model!r}"
         )
     analyzed = analyze_type(annotation)
+    _check_relation_collection("The annotation", analyzed)
     _check_admitted(analyzed, _table_of(model), late=True)
     return model._to_written_json(value, analyzed)
 
@@ -4176,12 +4224,17 @@ def _literal_member(
     return _copy_json(value)
 
 
-def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
+def _check_field_type(
+    ty: Any, table: Mapping[Any, Conversion]
+) -> AnalyzedType:
     """Check enum members, the hashability of set items, and the conversion.
 
     Args:
         ty: Type of a field.
         table: Conversion table of the model that owns the field.
+
+    Returns:
+        The field's analyzed type.
 
     Raises:
         TypeError: If an enum or a ``Literal`` has a value that cannot be read,
@@ -4191,6 +4244,7 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
     analyzed = analyze_type(ty)
     _check_field_unions(analyzed, table)
     _check_admitted(analyzed, table)
+    return analyzed
 
 
 def _checked_json(value: Any, path: str = "") -> Any:
@@ -5245,9 +5299,12 @@ class JSONProperty:
             return
         try:
             self._checked_type(resolved)
-            _check_field_type(resolved, _table_of(model))
+            analyzed = _check_field_type(resolved, _table_of(model))
         except TypeError as error:
             raise TypeError(_in_field(model, self.field, error)) from error
+        _check_relation_collection(
+            f"{self.cls.__name__}.{self.field}", analyzed
+        )
 
     def _admit(self, model: type[JSONObject]) -> None:
         """Check once that a model can have this field.
@@ -5266,6 +5323,9 @@ class JSONProperty:
                 read.
         """
         if model not in self._admitted:
+            _check_relation_collection(
+                f"{self.cls.__name__}.{self.field}", self.analyzed_type
+            )
             _check_admitted(self.analyzed_type, _table_of(model), late=True)
             self._admitted.add(model)
 
