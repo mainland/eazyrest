@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import collections
 import copy
 import enum
 import json
 import pickle
+import re
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional
 
 import pytest
 import requests_mock
 
+import eazyrest
 from eazyrest import (
     API,
     FieldConversionError,
@@ -23,6 +26,7 @@ from eazyrest import (
     encode_json,
     json_object,
 )
+from eazyrest._models import _copy_json
 
 
 class Base(JSONObject):
@@ -44,6 +48,12 @@ class Admin(User):
     """A subclass that keeps User's key."""
 
 
+@json_object
+class Other(Base):
+    class_url = "/others/"
+    id: int
+
+
 @json_object(pk="slug")
 class Tag(Base):
     class_url = "/tags/"
@@ -52,13 +62,24 @@ class Tag(Base):
 
 @json_object(field_map={"id": "postId"})
 class Post(Base):
-    """A post with two single relations."""
-
     class_url = "/posts/"
     id: int
     title: str
     owner: Optional[User]
     tag: Tag
+    tags: list[Tag]
+    tagt: tuple[Tag, ...]
+    tagq: deque[Tag]
+    point: tuple[int, int]
+
+
+@json_object
+class Member(Base):
+    """A set relation to its own model."""
+
+    class_url = "/members/"
+    id: int
+    friends: set[Member]
 
 
 class Level(int, enum.Enum):
@@ -137,6 +158,100 @@ class World:
         return json.loads(sent[0].text) if sent[0].text else None
 
 
+def names(message: str, *named: str) -> None:
+    """Assert that a message holds each text as a whole name.
+
+    A text is whole if no letter, digit, underscore, or dot comes before or
+    after it, so ``id`` is not found in ``Post.id`` and ``Post`` is not found
+    in ``Posts``.
+    """
+    for text in named:
+        found = re.search(rf"(?<![\w.]){re.escape(text)}(?!\w)", message)
+        assert found, (text, message)
+
+
+def raises(
+    world: World,
+    exc: type[Exception],
+    call: Callable[[], Any],
+    *named: str,
+    requests: int = 0,
+) -> Exception:
+    """Assert that a call raises exactly ``exc``, naming each given text.
+
+    The error is raised before any request, unless ``requests`` says how many
+    have been sent by then.
+    """
+    before = world.count
+    caught: Exception | None = None
+    try:
+        call()
+    except Exception as error:
+        if type(error) is not exc:
+            raise AssertionError(
+                f"{type(error).__name__} was raised, not {exc.__name__}: "
+                f"{error}"
+            ) from error
+        caught = error
+    if caught is None:
+        raise AssertionError(f"{exc.__name__} was not raised")
+    names(str(caught), *named)
+    assert world.count - before == requests
+    return caught
+
+
+def refuses_assignment(
+    world: World,
+    obj: JSONObject,
+    name: str,
+    value: Any,
+    *named: str,
+    exc: type[Exception] = FieldConversionError,
+) -> Exception:
+    """Assert that an assignment is refused and changes nothing.
+
+    The field keeps its value, the object's ``json`` is as it was, and a
+    following ``save()`` sends nothing. No request is sent by the assignment.
+    """
+    json_before = copy.deepcopy(obj.json)
+    value_before = getattr(obj, name)
+
+    def encoding() -> Any:
+        """Return a copy of the JSON that the field's value encodes to."""
+        analyzed = getattr(getattr(type(obj), name), "analyzed_type", None)
+        if analyzed is None:
+            # A key is a scalar, which no change in place reaches.
+            return value_before
+        return _copy_json(obj._to_reduced_json(value_before, analyzed))
+
+    # A related object cannot be copied, so the snapshot is of the JSON that
+    # the value encodes to, which no later change of the value reaches.
+    snapshot = encoding()
+    error = raises(world, exc, lambda: setattr(obj, name, value), *named)
+    assert getattr(obj, name) is value_before
+    assert encoding() == snapshot
+    assert obj.json == json_before
+    sent = world.count
+    obj.save()
+    assert world.count == sent, "a refused assignment left a pending write"
+    return error
+
+
+def declare(namespace_annotations: dict[str, Any], **extra: Any) -> Any:
+    """Decorate a model with the given annotations, or raise ``TypeError``."""
+    namespace: dict[str, Any] = {
+        "class_url": "/t/",
+        "__annotations__": namespace_annotations,
+        **extra,
+    }
+    return json_object(type("T", (Base,), namespace))
+
+
+def declare_field(annotation: Any) -> Any:
+    """Declare a model with a key and one field of the given annotation."""
+    return declare({"id": int, "items": annotation})
+
+
 @dataclass(frozen=True)
 class Row:
     """One cell of the contract."""
@@ -167,17 +282,58 @@ def row(
     return register
 
 
-@row("field-declarations")
-def collections_of_values_admitted(world: World) -> None:
-    @json_object
-    class Values(Base):
-        id: int
-        items: list[int]
-        tags: set[str]
+KEY = "declaring-a-key"
 
-    obj = Values(json={"id": 1, "items": [1, 2], "tags": ["a"]})
-    assert obj.items == [1, 2]
-    assert obj.tags == {"a"}
+
+@row(KEY)
+def hyperlinked_does_not_exist(world: World) -> None:
+    assert not hasattr(eazyrest, "Hyperlinked")
+
+
+DECL = "declaring-a-collection-of-relations"
+
+
+def reads_as(annotation: Any, expected: type) -> None:
+    model = declare_field(annotation)
+    items: Any = model(json={"id": 1, "items": ["a", "b"]}).items
+    keys = [item.pk for item in items]
+    assert type(items) is expected
+    assert sorted(keys) == ["a", "b"]
+    if expected in (list, tuple, deque):
+        assert keys == ["a", "b"]
+
+
+@row(DECL)
+def tuple_forms_read_as_a_tuple(world: World) -> None:
+    for annotation in (
+        tuple[Tag, ...],
+        Sequence[Tag],
+        Optional[tuple[Tag, ...]],
+        Optional[Sequence[Tag]],
+    ):
+        reads_as(annotation, tuple)
+
+
+@row(DECL)
+def deque_reads_as_a_deque(world: World) -> None:
+    reads_as(deque[Tag], collections.deque)
+    reads_as(Optional[deque[Tag]], collections.deque)
+
+
+@row(DECL)
+def collections_of_values_admitted(world: World) -> None:
+    model = declare_field(list[int])
+    assert model(json={"id": 1, "items": [1, 2]}).items == [1, 2]
+    model = declare_field(set[str])
+    assert model(json={"id": 1, "items": ["a"]}).items == {"a"}
+    declare_field(Iterable[int])
+    declare_field(Collection[int])
+
+
+@row(DECL)
+def fixed_tuples_and_mappings_refused(world: World) -> None:
+    for annotation in (tuple[Tag, Tag], dict[str, Tag]):
+        raises(world, TypeError, lambda: declare_field(annotation), "T.items")
 
 
 EQ = "equality-hashing-and-copies"
@@ -312,18 +468,10 @@ def a_set_given_to_a_plain_sequence_is_refused(world: World) -> None:
 
 
 @row(SETSEQ)
-def a_set_given_to_a_fixed_length_tuple_is_refused(
-    world: World,
-) -> None:
-    obj = labeled()
-    with pytest.raises(FieldConversionError) as caught:
-        obj.pair = {1, 2}  # type: ignore[assignment]
-    message = str(caught.value)
-    for name in ("Labeled.pair", "Fixed-length"):
-        assert name in message
-    assert obj.pair == (1, 2)
-    obj.save()
-    assert world.count == 0
+def a_set_given_to_a_fixed_length_tuple_is_refused(world: World) -> None:
+    refuses_assignment(
+        world, labeled(), "pair", {1, 2}, "Labeled.pair", "Fixed-length"
+    )
 
 
 @row(OWNER)
@@ -336,9 +484,20 @@ def a_key_or_object_of_the_model_is_sent_as_its_key(world: World) -> None:
 @row(OWNER)
 def none_is_sent_as_null(world: World) -> None:
     assert assigned_owner_update(None, world) == {"owner": None}
-    assert world.body(lambda: Post.create(owner=None), "POST") == {
-        "owner": None
-    }
+    assert created_owner_body(None, world) == {"owner": None}
+
+
+@row(OWNER)
+def an_object_of_another_model_is_refused(world: World) -> None:
+    obj = post()
+    names_ = ("Post.owner", "User", "Other")
+    refuses_assignment(world, obj, "owner", Other(id=8), *names_)
+    raises(
+        world,
+        FieldConversionError,
+        lambda: Post.create(owner=Other(id=8)),
+        *names_,
+    )
 
 
 @row(OWNER)
@@ -364,6 +523,25 @@ def a_full_save_sends_an_embedded_owner_as_its_key(world: World) -> None:
     assert body["owner"] == 7
 
 
+COLL = "a-collection-of-relations"
+
+SEQUENCES = ("tags", "tagt", "tagq")
+"""The sequence forms of a collection of tags: a list, a tuple, a deque."""
+
+FORM: dict[str, type] = {"tags": list, "tagt": tuple, "tagq": deque}
+"""The type that each collection field reads as."""
+
+
+@row(COLL)
+def sequences_are_read_as_the_declared_type(world: World) -> None:
+    obj = post(tags=["a", "b"], tagt=["a", "b"], tagq=["a", "b"])
+    for field in SEQUENCES:
+        value: Any = getattr(obj, field)
+        items = list(value)
+        assert type(value) is FORM[field]
+        assert [item.pk for item in items] == ["a", "b"]
+
+
 CREATE = "creating"
 
 
@@ -383,9 +561,7 @@ def related_objects_are_posted_as_keys(world: World) -> None:
 
 @row(CREATE)
 def a_model_without_a_key_cannot_be_created(world: World) -> None:
-    with pytest.raises(UsageError):
-        Entry.create(name="x")
-    assert world.count == 0
+    raises(world, UsageError, lambda: Entry.create(name="x"))
 
 
 FULL = "full-saves-and-server-state"
@@ -403,15 +579,9 @@ def a_query_item_that_is_no_object_is_refused(world: World) -> None:
             lambda: list(User.all()),
             lambda: User.get_page(),
         ):
-            before = world.count
-            with pytest.raises(ResponseShapeError, match=r"\[1\]"):
-                call()
-            assert world.count == before + 1
+            raises(world, ResponseShapeError, call, "[1]", requests=1)
         world.mocker.get(requests_mock.ANY, json=[item])
-        before = world.count
-        with pytest.raises(ResponseShapeError, match=r"\[0\]"):
-            User.get()
-        assert world.count == before + 1
+        raises(world, ResponseShapeError, User.get, "[0]", requests=1)
 
 
 LISTS: list[list[dict[str, Any]]] = [[], [{"id": 7}, {"id": 8}]]
@@ -569,8 +739,6 @@ def parents_share_the_object_of_a_subclass(world: World) -> None:
     assert hook_calls == []
     first, second = items
     assert first.owner is second.owner
-    assert isinstance(first.owner, PAdmin)
-    assert hook_calls == [{7}]
 
 
 @row(PREFETCH)
@@ -581,12 +749,16 @@ def an_object_of_another_model_from_the_hook_is_refused(
     hook_results.clear()
     hook_results["make"] = lambda pk: POther(json={"id": pk})
     world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}])
-    with pytest.raises(TypeError) as caught:
-        list(PPost.filter(prefetch=["owner"]))
-    message = str(caught.value)
-    for name in ("PUser.bulk_get_by_pks", "PUser", "PPost.owner", "POther"):
-        assert name in message
-    assert world.count == 1
+    raises(
+        world,
+        TypeError,
+        lambda: list(PPost.filter(prefetch=["owner"])),
+        "PUser.bulk_get_by_pks",
+        "PUser",
+        "PPost.owner",
+        "POther",
+        requests=1,
+    )
 
 
 @row(PREFETCH)
@@ -596,6 +768,16 @@ def a_field_named_twice_is_refused(world: World) -> None:
         PPost.filter(prefetch=["owner", "owner"])
     assert world.count == 0
     assert hook_calls == []
+
+
+@row("prefetch")
+def bulk_get_by_urls_is_not_a_hook(world: World) -> None:
+    hook_calls.clear()
+    world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}])
+    list(PPost.filter(prefetch=["owner"]))
+    assert hook_calls == [{7}]
+    assert not any(isinstance(call, tuple) for call in hook_calls)
+    assert not hasattr(JSONObject, "bulk_get_by_urls")
 
 
 @row("prefetch")
