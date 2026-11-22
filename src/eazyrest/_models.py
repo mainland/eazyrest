@@ -3088,6 +3088,12 @@ def _is_default_enum_entry(found: _Found | None) -> bool:
     )
 
 
+_NULL_ITEM = (
+    "A collection of relations holds relations, so no item is null. Leave "
+    "the item out"
+)
+
+
 def _declaration_error(message: str) -> TypeError:
     """Return the error for a field's declaration that is refused.
 
@@ -5605,17 +5611,18 @@ class JSONObject:
 
                 def read_item(item: Any) -> Any:
                     if relation is not None:
+                        if item is None:
+                            raise ValueError(_NULL_ITEM)
                         return self.create_related(
                             item, relation.related.model_type
                         )
                     return self._from_json(item, item_type)
 
                 kind = _READ_AS[collection_type]
+                items = _ordered_items(value, read_item)
                 if kind in (set, frozenset):
-                    return _read_collection(
-                        kind, [read_item(item) for item in value]
-                    )
-                return kind(_ordered_items(value, read_item))
+                    return _read_collection(kind, items)
+                return kind(items)
 
             case BaseType(base_type):
                 found = _conversion_of(base_type, _table_of(type(self)))
@@ -5834,18 +5841,20 @@ class JSONObject:
                         "Collection field values must be collections, "
                         f"got {type(value).__name__}"
                     )
+
+                def write_item(item: Any) -> Any:
+                    if relation is not None and item is None:
+                        raise ValueError(_NULL_ITEM)
+                    return cls._encode_value(item, item_type)
+
                 if _READ_AS[collection_type] in (set, frozenset):
-                    return _distinct_sorted(
-                        cls._encode_value(arg, item_type) for arg in value
-                    )
+                    return _distinct_sorted(write_item(arg) for arg in value)
                 if isinstance(value, AbstractSet):
                     raise TypeError(
                         "A set has no order to write as a sequence. Give a "
                         "list or a tuple, or declare the field as a set"
                     )
-                return _ordered_items(
-                    value, lambda arg: cls._encode_value(arg, item_type)
-                )
+                return _ordered_items(value, write_item)
 
             case BaseType(base_type):
                 found = _conversion_of(base_type, _table_of(cls))

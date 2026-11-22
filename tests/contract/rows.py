@@ -90,6 +90,7 @@ class Post(Base):
     tagq: deque[Tag]
     tagset: set[Tag]
     tagfs: frozenset[Tag]
+    watchers: set[User]
 
 
 def post(**over: Any) -> Post:
@@ -105,6 +106,7 @@ def post(**over: Any) -> Post:
             "tagset": ["b", "a"],
             "tagfs": ["b", "a"],
             "readers": [7],
+            "watchers": [7],
             **over,
         }
     )
@@ -865,6 +867,54 @@ def tag(slug: str) -> Tag:
 
 
 @row(COLL)
+def a_null_item_is_refused_on_read(world: World) -> None:
+    raises(
+        world,
+        FieldConversionError,
+        lambda: post(readers=[None]).readers,
+        "Post.readers",
+        "[0]",
+    )
+    raises(
+        world,
+        FieldConversionError,
+        lambda: post(watchers=[None, 7]).watchers,
+        "Post.watchers",
+        "[0]",
+    )
+
+
+@row(COLL)
+def a_null_item_is_refused_on_write(world: World) -> None:
+    p = post()
+    refuses_assignment(world, p, "readers", [None], "Post.readers", "[0]")
+    p.readers.append(None)  # type: ignore[arg-type]
+    raises(world, FieldConversionError, p.save, "Post.readers", "[1]")
+    raises(
+        world,
+        FieldConversionError,
+        lambda: Post.create(readers=[None]),
+        "Post.readers",
+        "[0]",
+    )
+    # A set has no positions, so its message names none.
+    error = refuses_assignment(
+        world, post(), "watchers", {None}, "Post.watchers"
+    )
+    assert "[0]" not in str(error)
+    q = post(watchers=[])
+    q.watchers.add(None)  # type: ignore[arg-type]
+    error = raises(world, FieldConversionError, q.save, "Post.watchers")
+    assert "[0]" not in str(error)
+    raises(
+        world,
+        FieldConversionError,
+        lambda: Post.create(watchers={None, User(id=7)}),
+        "Post.watchers",
+    )
+
+
+@row(COLL)
 def sequences_are_read_as_the_declared_type(world: World) -> None:
     obj = post(tags=["a", "b"], tagt=["a", "b"], tagq=["a", "b"])
     for field in SEQUENCES:
@@ -872,6 +922,13 @@ def sequences_are_read_as_the_declared_type(world: World) -> None:
         items = list(value)
         assert type(value) is FORM[field]
         assert [item.pk for item in items] == ["a", "b"]
+
+
+@row(COLL)
+def an_embedded_item_is_read_by_its_key(world: World) -> None:
+    for field in SEQUENCES:
+        obj = post(**{field: [{"slug": "a"}]})
+        assert [item.pk for item in getattr(obj, field)] == ["a"]
 
 
 @row(COLL)
@@ -915,6 +972,13 @@ def an_assigned_collection_is_sent_as_keys(world: World) -> None:
             setattr(obj, field, value)
             assert world.body(obj.save, "PATCH") == {field: ["b"]}
             assert type(getattr(obj, field)) is FORM[field]
+
+
+@row(COLL)
+def an_assigned_item_of_another_model_is_refused(world: World) -> None:
+    for field in SEQUENCES:
+        obj = post()
+        refuses_assignment(world, obj, field, [Other(id=1)], f"Post.{field}")
 
 
 @row(COLL)

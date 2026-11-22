@@ -193,3 +193,23 @@ def test_an_object_without_a_key_is_not_replaced_by_the_key_zero(
         mock.patch(BASE + "things/1/", json={**FULL, "one": 0})
         thing.one = Owner(id=0)
         assert mock.call_count == 1
+
+
+_WRAPPED_ITEMS = CollectionType(list, NewTypeType(Ref, _RELATED))
+
+
+def test_a_wrapped_relation_is_an_item_that_names_a_key_when_read() -> None:
+    """A null item and a scalar value are refused as for a relation."""
+    thing = Thing(json=FULL)
+    with pytest.raises(ValueError, match="no item is null"):
+        thing._from_json([None], _WRAPPED_ITEMS)
+    with pytest.raises(TypeError, match="Related collection values"):
+        thing._from_json(5, _WRAPPED_ITEMS)
+
+
+def test_a_wrapped_relation_is_an_item_that_is_never_null_when_written() -> (
+    None
+):
+    """A null item is refused, as for a relation."""
+    with pytest.raises(ValueError, match="no item is null"):
+        Thing._encode_value([None], _WRAPPED_ITEMS)

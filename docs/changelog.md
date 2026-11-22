@@ -580,6 +580,11 @@ the hook. `cls.api` continues to return the registered API.
   as the members that its iteration yields, each as a key, so a model that
   iterates as `1, 2, 3` sent `{"members": [1, 2, 3]}` and related the wrong
   objects. Pass `[user]`.
+- A `null` item in a collection of relations raises `FieldConversionError`
+  naming the field and, for a sequence, the item's position, when the field is
+  read, and before any request when a `None` item is assigned, added in place
+  and saved, or given to `create()`. `v1.0.0a5` read it as `None`, kept it in a
+  set, and sent it as `null`.
 
 ## New features
 
