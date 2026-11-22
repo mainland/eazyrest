@@ -168,8 +168,10 @@ leaves it unchanged.
 `HyperlinkedModelSerializer` puts each object's own URL in a JSON field named
 `url`, in place of its primary key. eazyrest identifies an object by its key,
 so add the key to the serializer's fields, as in
-`fields = ["url", "id", "name"]`. `url` is reserved for `JSONObject.url`, so
-map the field to another attribute name:
+`fields = ["url", "id", "name"]`. Without it, an item that a query returns
+names no object, so the query raises `ResponseShapeError` naming the key field
+and the item's position. `url` is reserved for `JSONObject.url`, so map the
+field to another attribute name:
 
 ```python
 @json_object(field_map={"resource_url": "url"})
@@ -179,6 +181,12 @@ class Todo(DRFObject):
     id: int
     resource_url: str
 ```
+
+If the server cannot add the key, read the collection with the API and build
+each object from its URL's last segment, as in
+`Todo(id=int(item["url"].rstrip("/").rsplit("/", 1)[-1]))`, or declare a model
+without a key field to read the items as values. A later 1.x release may let a
+model use its URL as its identity.
 
 A `HyperlinkedRelatedField`, which `HyperlinkedModelSerializer` uses for every
 relation, represents a related object by its URL rather than its primary key.
@@ -618,6 +626,12 @@ def bulk_get_by_pks(cls, pks, *, api, **kwargs):
 Server-side, continue using Django ORM `select_related()` and
 `prefetch_related()` inside the bulk endpoint when it helps serializers avoid
 database N+1 queries.
+
+Prefetch passes `bulk_get_by_pks()` each key in the form that the related model
+writes, which is the value that the server sent for an `int` or `str` key and
+the canonical text for a `UUID`. The method receives a `UUID` key as `str`, and
+`filter(id__in=sorted(pks))` builds each key, so it takes that text for a
+`UUID` key and refuses a text `"3"` for an `int` key.
 
 ## Preserve laziness with batch prefetch
 

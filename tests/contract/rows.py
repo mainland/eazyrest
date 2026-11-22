@@ -49,6 +49,11 @@ from eazyrest import (
 )
 from eazyrest._models import _copy_json
 
+U = uuid.UUID("abcdef12-1234-5678-1234-567812345abc")
+UP = str(U).upper()
+UC = U.hex
+LOWER = str(U)
+
 
 class Base(JSONObject):
     """Models served by the mocked API."""
@@ -88,6 +93,12 @@ class Crew(Tag):
     def __iter__(self) -> Iterator[str]:
         """Return members that are not the tag's key."""
         return iter(["x", "y"])
+
+
+@json_object
+class Doc(Base):
+    class_url = "/docs/"
+    id: uuid.UUID
 
 
 @json_object(field_map={"id": "postId"})
@@ -196,6 +207,12 @@ class World:
         self.mocker = mocker
         mocker.get(requests_mock.ANY, json=[{"postId": 1, "id": 1}])
         mocker.post(requests_mock.ANY, json={"postId": 9, "id": 9})
+        # A collection or a created object names a key of its model's type. A
+        # row that registers its own reply replaces these.
+        for path, item in (("docs", {"id": LOWER}), ("tags", {"slug": "a"})):
+            url = re.compile(rf"https://rows\.example/{path}/")
+            mocker.get(url, json=[item])
+            mocker.post(url, json=item)
         mocker.patch(requests_mock.ANY, json={})
         mocker.put(requests_mock.ANY, json={})
 
@@ -698,6 +715,136 @@ def fixed_tuples_and_mappings_refused(world: World) -> None:
         raises(world, TypeError, lambda: declare_field(annotation), "T.items")
 
 
+BUILD = "building-an-object"
+
+
+@row(BUILD)
+def key_given_builds_the_url(world: World) -> None:
+    user = User(id=7)
+    assert user.pk == 7
+    assert user.url == "/users/7/"
+    assert world.count == 0
+
+
+@row(BUILD)
+def key_of_the_wrong_json_type_refused(world: World) -> None:
+    for value in ("7", True, 7.0, [7], {"id": 7}):
+        raises(world, FieldConversionError, lambda: User(id=value), "User.id")
+
+
+@row(BUILD)
+def a_model_object_as_the_key_refused(world: World) -> None:
+    for value in (User(id=7), Admin(id=7), Other(id=7)):
+        raises(world, FieldConversionError, lambda: User(id=value), "User.id")
+
+
+@row(BUILD)
+def key_read_from_json(world: World) -> None:
+    assert User(json={"id": 7}).pk == 7
+
+
+@row(BUILD)
+def a_wrong_key_in_json_is_refused(world: World) -> None:
+    raises(
+        world,
+        FieldConversionError,
+        lambda: User(json={"id": "7"}),
+        "User.id",
+    )
+
+
+@row(BUILD)
+def a_missing_key_is_refused(world: World) -> None:
+    for build in (lambda: User(), lambda: User(id=None)):
+        raises(world, TypeError, build, "User.id", "create()")
+
+
+@row(BUILD)
+def fields_without_the_key_are_refused(world: World) -> None:
+    raises(world, TypeError, lambda: User(name="a"), "User.id", "create()")
+
+
+@row(BUILD)
+def json_without_the_key_is_refused(world: World) -> None:
+    for body in ({}, {"id": None}):
+        raises(
+            world,
+            FieldConversionError,
+            lambda: User(json=body),
+            "User.id",
+        )
+
+
+@row(BUILD)
+def a_slug_key_is_quoted_in_the_url(world: World) -> None:
+    assert Tag(slug="a/b").url == "/tags/a%2Fb/"
+
+
+@row(BUILD)
+def a_slug_that_makes_no_path_has_no_url(world: World) -> None:
+    for slug in ("", ".", ".."):
+        raises(world, ValueError, lambda: Tag(slug=slug).url)
+
+
+@row(BUILD)
+def a_slug_key_of_the_wrong_type_refused(world: World) -> None:
+    raises(world, FieldConversionError, lambda: Tag(slug=7), "Tag.slug")
+
+
+@row(BUILD)
+def a_uuid_key_is_read_from_any_spelling(world: World) -> None:
+    for doc in (
+        Doc(id=U),
+        Doc(id=LOWER),
+        Doc(id=UP),
+        Doc(id=UC),
+        Doc(json={"id": UP}),
+    ):
+        assert doc.pk == U
+        assert doc.url == f"/docs/{LOWER}/"
+
+
+@row(BUILD)
+def a_uuid_key_is_read_from_the_braced_and_urn_forms(world: World) -> None:
+    for text in (f"{{{LOWER}}}", f"urn:uuid:{LOWER}"):
+        # Uppercase hex digits, with the "urn:uuid:" prefix as it is.
+        for spelling in (text, text.replace(LOWER, UP)):
+            doc = Doc(id=spelling)
+            assert doc.pk == U
+            assert doc.url == f"/docs/{LOWER}/"
+
+
+@row(BUILD)
+def a_uuid_key_refuses_a_spelling_outside_the_four_forms(
+    world: World,
+) -> None:
+    digits = U.hex
+    for text in (
+        "0x" + digits[2:],
+        "+" + digits[1:],
+        digits[:15] + "_" + digits[16:],
+        "-".join(digits[i : i + 4] for i in range(0, 32, 4)),
+        " " + digits[1:],
+        digits[:-1] + "\n",
+        digits[:-1] + chr(0xFF17),
+    ):
+        raises(world, FieldConversionError, lambda: Doc(id=text), "Doc.id")
+        raises(
+            world,
+            FieldConversionError,
+            lambda: Doc(json={"id": text}),
+            "Doc.id",
+        )
+        for call in queries(Doc, id=text):
+            raises(world, FieldConversionError, call, "Doc.id")
+
+
+@row(BUILD)
+def a_bad_uuid_refused(world: World) -> None:
+    for value in ("not-a-uuid", 7):
+        raises(world, FieldConversionError, lambda: Doc(id=value), "Doc.id")
+
+
 EQ = "equality-hashing-and-copies"
 
 
@@ -782,9 +929,15 @@ def an_object_rebuilt_from_the_json_keeps_the_api_given(
 
 
 REFUSED_ASSIGNMENTS: list[tuple[str, Callable[[], Any], tuple[str, ...]]] = [
+    ("owner", lambda: "8", ("Post.owner",)),
+    ("owner", lambda: True, ("Post.owner",)),
+    ("owner", lambda: 8.0, ("Post.owner",)),
     ("owner", lambda: Other(id=8), ("Post.owner", "User", "Other")),
+    ("owner", lambda: {"id": 8}, ("Post.owner",)),
     ("readers", lambda: [Other(id=1)], ("Post.readers",)),
     ("readers", lambda: [None], ("Post.readers", "[0]")),
+    ("readers", lambda: [{"id": 8}], ("Post.readers",)),
+    ("readers", lambda: ["8"], ("Post.readers",)),
     ("readers", lambda: User(id=8), ("Post.readers", "collections")),
     ("tags", lambda: Crew(slug="a"), ("Post.tags", "collections")),
     ("tagset", lambda: {None}, ("Post.tagset",)),
@@ -807,6 +960,26 @@ def a_refused_assignment_to_an_unloaded_object_sends_nothing(
                 *named,
             )
             assert obj._json is None
+
+
+ASSIGN = "assigning-the-key"
+
+
+@row(ASSIGN)
+def another_key_is_refused_for_a_keyed_object(world: World) -> None:
+    for attribute in ("id", "pk"):
+        user = User(json={"id": 7, "name": "a"})
+        refuses_assignment(world, user, attribute, 8, exc=AttributeError)
+        assert user.pk == 7
+
+
+@row(ASSIGN)
+def the_same_key_does_nothing(world: World) -> None:
+    user = User(id=7)
+    user.id = 7
+    assert user.pk == 7
+    user.save()
+    assert world.count == 0
 
 
 OWNER = "a-single-relation"
@@ -902,6 +1075,18 @@ def an_object_of_another_model_is_refused(world: World) -> None:
         FieldConversionError,
         lambda: Post.create(owner=Other(id=8)),
         *names_,
+    )
+
+
+@row(OWNER)
+def a_mapping_is_refused_for_a_relation(world: World) -> None:
+    obj = post()
+    refuses_assignment(world, obj, "owner", {"id": 8}, "Post.owner")
+    raises(
+        world,
+        FieldConversionError,
+        lambda: Post.create(owner={"id": 8}),
+        "Post.owner",
     )
 
 
@@ -1471,6 +1656,20 @@ OWN = "queries-on-the-models-own-key"
 
 
 @row(OWN)
+def an_iterable_model_is_sent_as_the_key(world: World) -> None:
+    crew = Crew(slug="a")
+    for name, expected in (("slug", "slug=a"), ("pk", "pk=a")):
+        sends_query_but_refuses_creation(
+            world,
+            Tag,
+            expected,
+            FieldConversionError,
+            "Tag.slug",
+            **{name: crew},
+        )
+
+
+@row(OWN)
 def a_model_is_refused_by_a_lookup_of_several_values(world: World) -> None:
     refuses_query(world, Tag, ValueError, "pk__in", pk__in=Crew(slug="a"))
     refuses_query(world, Post, ValueError, "id__range", id__range=Crowd(id=5))
@@ -1692,18 +1891,78 @@ def a_model_that_can_be_iterated_is_sent_as_its_key_under_any_name(
 CREATE = "creating"
 
 
+def creating(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that create an object: create and get_or_create."""
+    return [
+        lambda: model.create(**kw),
+        lambda: model.get_or_create(**kw),
+    ]
+
+
+def posted(world: World, model: type[JSONObject], **kw: Any) -> list[Any]:
+    """Return the body that each way of creating an object posts.
+
+    ``get_or_create()`` finds nothing, so it creates the object, and its
+    ``POST`` is the last request.
+    """
+    world.mocker.get(requests_mock.ANY, json=[])
+    bodies = []
+    for call in creating(model, **kw):
+        sent = world.bodies(call)
+        assert sent[-1][0] == "POST", sent
+        bodies.append(sent[-1][1])
+    return bodies
+
+
+def refuses_creation(
+    world: World,
+    model: type[JSONObject],
+    exc: type[Exception],
+    *named: str,
+    **kw: Any,
+) -> None:
+    """Assert that both ways of creating an object raise before a request."""
+    for call in creating(model, **kw):
+        raises(world, exc, call, *named)
+
+
+@row(CREATE)
+def a_key_and_a_field_are_posted(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"id": 7, "name": "a"})
+    for body in posted(world, User, id=7, name="a"):
+        assert body == {"id": 7, "name": "a"}
+    assert world.requests[-1].path == "/users/"
+
+
+@row(CREATE)
+def pk_is_posted_as_the_key(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"id": 7})
+    for body in posted(world, User, pk=7):
+        assert body == {"id": 7}
+    assert world.requests[-1].path == "/users/"
+
+
+@row(CREATE)
+def a_key_of_the_wrong_type_is_refused_on_create(world: World) -> None:
+    refuses_creation(world, User, FieldConversionError, "User.id", id="7")
+
+
+@row(CREATE)
+def a_uuid_key_is_posted_in_its_canonical_form(world: World) -> None:
+    for body in posted(world, Doc, id=UP):
+        assert body == {"id": LOWER}
+
+
 @row(CREATE)
 def a_related_object_is_posted_as_its_key(world: World) -> None:
-    assert world.body(lambda: Post.create(tag=Tag(slug="a")), "POST") == {
-        "tag": "a"
-    }
-    assert world.body(lambda: Post.create(tag="a"), "POST") == {"tag": "a"}
+    for body in posted(world, Post, owner=User(id=8)):
+        assert body == {"owner": 8}
 
 
 @row("creation")
 def related_objects_are_posted_as_keys(world: World) -> None:
-    body = world.body(lambda: PPost.create(members=[PUser(id=7)]), "POST")
-    assert body == {"members": [7]}
+    for body in posted(world, Post, tags=[Tag(slug="a")]):
+        assert body == {"tags": ["a"]}
 
 
 @row(CREATE)
@@ -1979,7 +2238,6 @@ class PPost(Base):
     class_url = "/pposts/"
     id: int
     owner: PUser
-    members: list[PUser]
 
 
 def prefetched(world: World, *owners: Any) -> list[PPost]:
@@ -2036,17 +2294,19 @@ def an_object_of_another_model_from_the_hook_is_refused(
 @row(PREFETCH)
 def a_field_named_twice_is_refused(world: World) -> None:
     hook_calls.clear()
-    with pytest.raises(ValueError, match=r"owner.*twice"):
-        PPost.filter(prefetch=["owner", "owner"])
-    assert world.count == 0
+    raises(
+        world,
+        ValueError,
+        lambda: list(PPost.filter(prefetch=["owner", "owner"])),
+        "owner",
+        "twice",
+    )
     assert hook_calls == []
 
 
-@row("prefetch")
+@row(PREFETCH)
 def bulk_get_by_urls_is_not_a_hook(world: World) -> None:
-    hook_calls.clear()
-    world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}])
-    list(PPost.filter(prefetch=["owner"]))
+    prefetched(world, 7)
     assert hook_calls == [{7}]
     assert not any(isinstance(call, tuple) for call in hook_calls)
     assert not hasattr(JSONObject, "bulk_get_by_urls")
@@ -2108,12 +2368,31 @@ def each_batch_reads_only_its_own_parents(world: World) -> None:
         PPost.prefetch_batch_size = saved
 
 
+OVERRIDE = "a-class-that-overrides-url"
+
+
+@json_object
+class Slot(Base):
+    class_url = "/slots/"
+    id: int
+    name: str
+
+    @property
+    def url(self) -> str:
+        return f"/slots/{self.pk}/x/"
+
+
+@row(OVERRIDE)
+def a_url_may_use_the_key(world: World) -> None:
+    assert Slot(id=3).url == "/slots/3/x/"
+
+
 SCHEMA = "keys-in-the-json-schema"
 
 
 @row(SCHEMA)
 def the_write_schema_requires_nothing(world: World) -> None:
-    for model in (User, Tag, Post):
+    for model in (User, Tag, Doc, Post):
         assert "required" not in model.json_schema("write")
 
 

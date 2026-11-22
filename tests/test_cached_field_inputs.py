@@ -155,6 +155,18 @@ def test_stored_unordered_carriers_compare_by_key(
     assert all(members[child.pk] is child for child in parent.members)
 
 
+@pytest.mark.parametrize("carrier", [tuple, deque])
+def test_merge_replaces_a_collection_with_an_invalid_key(
+    carrier: Callable[[list[dict[str, Any]]], Any],
+) -> None:
+    """An integer-key child cannot represent an updated float key."""
+    parent = parent_from(many=carrier([{"id": 7}]))
+    assert parent.many[0].pk == 7
+    parent.update_from_json({"many": carrier([{"id": 7.0}])})
+    with pytest.raises(FieldConversionError, match="many"):
+        _ = parent.many
+
+
 @pytest.mark.parametrize("carrier", [list, iter])
 def test_nested_relation_after_an_unrelated_patch(
     carrier: Callable[[list[int]], Any],
