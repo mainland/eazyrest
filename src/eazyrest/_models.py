@@ -5327,7 +5327,12 @@ def json_object(
 
     Args:
         cls: Class being decorated when used as ``@json_object``.
-        pk: Name of the primary-key field in the class.
+        pk: Name of the primary-key field. It must be a field declared on the
+            class or the primary key that the class inherits. If omitted, the
+            class keeps the primary key it inherits, and a redeclaration of
+            that field must have the base's type. A class that inherits none
+            uses a field named ``id`` declared on the class. The guide's "What
+            a key may be" says which types a key may have.
         field_map: Optional mapping from Python attribute name to JSON key.
         exclude: Set of annotated attribute names to ignore.
         write_map: Optional mapping from Python attribute name to the JSON
@@ -5363,6 +5368,24 @@ def json_object(
             on the class, if ``exclude`` names no annotated attribute of the
             class, or if two fields, declared or inherited, map to the same
             JSON key.
+        TypeError: If the class is no ``JSONObject`` subclass, or a field has a
+            default in the class body. Also if it overrides a hook that takes
+            ``api``, such as ``collection_items()``, with a method that takes
+            no ``**kwargs``. Also raised if a field's type is a model without a
+            primary-key field, alone or inside an optional, a collection, or a
+            ``NewType``. Declare nested JSON without a key as a ``TypedDict``
+            or a dataclass. Also raised if a field is a ``Collection`` or an
+            ``Iterable`` of a model, alone or inside an optional or a
+            ``NewType``, which does not say whether order counts, or a
+            collection of models whose item type is optional or is itself a
+            collection of models. A class defined later raises when the field
+            is first used. A key whose type is not yet defined raises when the
+            key is first used. Also raised if the class redeclares the key
+            field that it inherits with another type, such as a ``NewType`` or
+            an optional of the base's type. Also raised if the key's type is
+            not one that a key may have, such as a relation, a ``float``, or a
+            class that Pydantic configures. The message names the types that a
+            key may be.
     """
     if field_map is None:
         field_map = {}
@@ -5467,6 +5490,9 @@ def json_object(
 
         # pylint: disable=protected-access
         cls._json_fields = frozenset(fields)
+        above = _key_declared_above(cls, pk_field)
+        if above is not None and pk_field in _declared_fields(cls, exclude):
+            _check_redeclared_key(cls, above, vars(cls)[pk_field])
 
         if defaulted:
             raise TypeError(
@@ -5530,6 +5556,91 @@ def json_object(
 
     # We're called as @json_object without parens.
     return wrap(cls)
+
+
+def _key_declared_above(
+    cls: type[JSONObject], field: str
+) -> JSONProperty | None:
+    """Return the nearest declaration of a key field in the bases of a class.
+
+    A base that chose another key field still has the field, as an ordinary
+    one, so only a declaration that was the key counts, wherever in the bases
+    it is. A class that chooses the field as its key again, after a base chose
+    another, then has the key's type that its bases gave the field.
+
+    Args:
+        cls: The class that is decorated.
+        field: The name of the class's key field.
+
+    Returns:
+        The declaration of ``field`` that was a primary key in the nearest base
+        that declares it so, or ``None``.
+    """
+    for base in cls.__mro__[1:]:
+        declared = vars(base).get(field)
+        if isinstance(declared, JSONProperty) and declared.is_primary_key:
+            return declared
+    return None
+
+
+def _annotation_text(annotation: Any) -> str:
+    """Return an annotation as it reads in source, for a message.
+
+    Args:
+        annotation: A declared type, or its text if it was written as a string.
+
+    Returns:
+        The text itself, a class's name, or the representation of a generic
+        form such as ``Optional[int]`` without its module.
+    """
+    if isinstance(annotation, str):
+        return annotation
+    if typing.get_origin(annotation) is None and hasattr(
+        annotation, "__name__"
+    ):
+        return str(annotation.__name__)
+    return repr(annotation).replace("typing.", "")
+
+
+def _check_redeclared_key(
+    cls: type[JSONObject], inherited: JSONProperty, prop: JSONProperty
+) -> None:
+    """Refuse a subclass that redeclares its key field with another type.
+
+    The subclass's objects are written to a relation to the base, and matched
+    by prefetch, by the base's key, so a key of another type would name the
+    base's resources by keys that the base does not have.
+
+    Args:
+        cls: The subclass that is decorated.
+        inherited: The nearest declaration of that key field in the bases.
+        prop: The subclass's own declaration of that field.
+
+    Raises:
+        TypeError: If the two annotations differ. A name that is not defined
+            yet in either is compared as it is written.
+    """
+    try:
+        base_type = inherited._resolve_type()
+        own_type = prop._resolve_type()
+    except Exception:  # noqa: BLE001
+        # A name that is not defined yet cannot be resolved, so the annotations
+        # are compared as they are written.
+        base_type = _annotations(inherited.cls).get(inherited.field)
+        own_type = _annotations(cls).get(prop.field)
+    if own_type == base_type:
+        return
+    shown = _annotation_text(
+        _annotations(inherited.cls).get(inherited.field, base_type)
+    )
+    error = TypeError(
+        f"{cls.__name__}.{prop.field} redeclares the primary key that "
+        f"{inherited.cls.__name__} declares as {shown}, with another type. A "
+        f"subclass keeps its base's key, so declare {prop.field} as {shown}, "
+        "or leave it out."
+    )
+    setattr(error, _RAISED_AS_IS, True)
+    raise error
 
 
 def _base_schema(
@@ -6507,6 +6618,10 @@ class JSONProperty:
                 or getattr(err, _RAISED_AS_IS, False)
                 or (self.is_primary_key and isinstance(err, AttributeError))
             ):
+                raise
+            if self.is_primary_key and isinstance(err, _UnresolvedAliasError):
+                # The key's own error, not a conversion of a value.
+                setattr(err, _RAISED_AS_IS, True)
                 raise
             raise FieldConversionError(self.cls, self.field, err) from err
 

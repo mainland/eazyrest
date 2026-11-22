@@ -48,9 +48,18 @@ by an ordinary field, the read raises `FieldConversionError` with the
 attribute exists, the same object can retry. The descriptor caches a successful
 resolution on first use.
 
-Use `field_map=` when the Python attribute name should differ from the JSON
-key. Use `exclude=` for annotated attributes that should not become JSON-backed
-fields. An attribute annotated with `ClassVar`, such as
+Use `pk=` when the primary-key attribute is not named `id`. A decorated
+subclass keeps the primary key it inherits, unless it passes `pk=`. It may
+redeclare that field only with the base's type, because its objects are the
+base's resources too: a relation to the base writes them by the base's key,
+except an object of a subclass that chooses another key, which it writes by
+that key. Another annotation, such as a `NewType` or an optional of the base's
+type, raises `TypeError` when the subclass is decorated, naming the subclass,
+the field, and the base's annotation as the base wrote it. That holds when a
+base between them chose another key field and the subclass chooses the field
+again. Use `field_map=` when the Python attribute name should differ from the
+JSON key. Use `exclude=` for annotated attributes that should not become
+JSON-backed fields. An attribute annotated with `ClassVar`, such as
 `class_url: ClassVar[str]`, is a class attribute and never becomes a field.
 `@json_object` raises `ValueError` if `pk=` names neither a field declared on
 the class nor the primary key that it inherits, if a `field_map=` key names no
