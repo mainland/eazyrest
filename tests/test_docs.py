@@ -209,3 +209,37 @@ def test_fields_never_sent_reports_only_fields_that_no_object_has() -> None:
     ]
 
     assert fields_never_sent(Machine, objects) == {"deployed"}
+
+
+def test_typed_property_example_keeps_the_service_key() -> None:
+    """A region keyed by its text exposes the enum as a property."""
+    region_type: Any = run_guide_example("class Region")["Region"]
+    south = region_type(json={"id": "south", "label": "S"})
+
+    assert south.pk == "south"
+    assert south.url == "/regions/south/"
+    assert south.code.value == "south"
+    assert south != region_type(json={"id": "north", "label": "N"})
+
+
+def test_related_key_property_example_builds_the_related_object() -> None:
+    """A profile keyed by its user's key reads the user as a property."""
+
+    @json_object
+    class User(JSONObject):
+        class_url = "/users/"
+
+        id: int
+        name: str
+
+    profile_type: Any = run_guide_example(
+        "class Profile(JSONObject)",
+        User=User,
+        JSONObject=JSONObject,
+        json_object=json_object,
+    )["Profile"]
+    profile = profile_type(json={"user": 2, "bio": "b"})
+
+    assert profile.pk == 2
+    assert profile.url == "/profiles/2/"
+    assert profile.user.pk == 2

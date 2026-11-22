@@ -415,3 +415,11 @@ def test_a_grandchild_reads_a_late_member_as_its_parent_does() -> None:
         del globals()["LaterGrandchild"]
 
     assert read.inner == ipaddress.IPv4Address("10.0.0.1")
+
+
+def test_a_key_of_a_class_with_no_conversion_is_still_refused() -> None:
+    """A primary key of such a class is refused, as it was."""
+    body = {"__module__": __name__, "__annotations__": {"id": Plain}}
+
+    with pytest.raises(TypeError):
+        json_object(type("Keyed", (JSONObject,), body))

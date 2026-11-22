@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import collections
 import copy
+import datetime
 import enum
 import json
 import pickle
 import re
+import uuid
 from collections import deque
 from collections.abc import (
     Callable,
@@ -19,7 +21,16 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NewType, Optional
+from decimal import Decimal
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Literal,
+    NewType,
+    Optional,
+    Union,
+)
 from urllib.parse import unquote, urlsplit
 
 import pytest
@@ -308,6 +319,11 @@ def declare(namespace_annotations: dict[str, Any], **extra: Any) -> Any:
         **extra,
     }
     return json_object(type("T", (Base,), namespace))
+
+
+def declare_key(annotation: Any, **extra: Any) -> Any:
+    """Declare a model whose key field has the given annotation."""
+    return declare({"id": annotation}, **extra)
 
 
 def declare_field(annotation: Any) -> Any:
@@ -868,6 +884,107 @@ def the_write_schema_requires_nothing(world: World) -> None:
 
 
 KEY = "declaring-a-key"
+
+
+class Colour(enum.Enum):
+    RED = "red"
+
+
+def refused_key(world: World, annotation: Any, **extra: Any) -> None:
+    """Assert that a key type is refused, and the types to declare named.
+
+    The message names the field and offers ``str``, ``int``, and ``UUID``, and
+    no type that a key may not be.
+    """
+    error = raises(
+        world,
+        TypeError,
+        lambda: declare_key(annotation, **extra),
+        "T.id",
+        "str",
+        "int",
+        "UUID",
+    )
+    for other in ("datetime", "Decimal", "enum"):
+        if other.lower() not in repr(annotation).lower():
+            assert other not in str(error), (other, str(error))
+
+
+@row(KEY)
+def int_str_uuid_admitted(world: World) -> None:
+    for annotation in (int, str, uuid.UUID):
+        declare_key(annotation)
+
+
+@row(KEY)
+def optional_keys_admitted(world: World) -> None:
+    declare_key(Optional[int])
+    declare_key(Optional[str])
+    declare_key(Union[int, None])
+    declare_key(int | None)
+
+
+@row(KEY)
+def annotated_key_admitted(world: World) -> None:
+    declare_key(Annotated[int, "doc"])
+
+
+@row(KEY)
+def literal_key_refused(world: World) -> None:
+    for annotation in (Literal["a", "b"], Literal[1, 2]):
+        refused_key(world, annotation)
+
+
+@row(KEY)
+def enum_decimal_temporal_key_refused(world: World) -> None:
+    for annotation in (
+        Colour,
+        Decimal,
+        datetime.datetime,
+        datetime.date,
+        datetime.time,
+        datetime.timedelta,
+    ):
+        refused_key(world, annotation)
+
+
+@row(KEY)
+def other_key_types_refused(world: World) -> None:
+    class Slug(str):
+        pass
+
+    class Count(int):
+        pass
+
+    for annotation in (
+        bool,
+        float,
+        Slug,
+        Count,
+        list[int],
+        dict[str, int],
+        Union[int, str],
+    ):
+        raises(world, TypeError, lambda: declare_key(annotation), "T.id")
+
+
+@row(KEY)
+def relation_key_refused(world: World) -> None:
+    def build() -> None:
+        json_object(
+            pk="user",
+        )(
+            type(
+                "Profile",
+                (Base,),
+                {
+                    "class_url": "/profiles/",
+                    "__annotations__": {"user": User},
+                },
+            )
+        )
+
+    raises(world, TypeError, build, "Profile.user", "int")
 
 
 @row(KEY)

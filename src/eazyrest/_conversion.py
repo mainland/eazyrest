@@ -651,7 +651,7 @@ def _decode_uuid(value: Any) -> uuid.UUID:
 
 
 def _uuid_wire_text(value: uuid.UUID) -> str:
-    """Return the text that a UUID field sends for a UUID.
+    """Return the text that a UUID field or key sends for a UUID.
 
     Args:
         value: UUID to send, of any subclass.

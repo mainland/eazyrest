@@ -710,6 +710,26 @@ the hook. `cls.api` continues to return the registered API.
   that the query passed to the hook, where `v1.0.0a5` kept the options on every
   object that the hook built. An object that uses another client is left as it
   is.
+- A primary key is a `str`, an `int`, or a `UUID`, alone or inside `T | None`,
+  `Annotated`, or a `NewType`. Any other key raises `TypeError` when the class
+  is decorated, naming the field and the types that a key may be. 0.9.0
+  accepted enums, datetimes, decimals, and relations as keys. `v1.0.0a5` also
+  admitted an enum, a `Literal`, a `Decimal`, a `datetime`, a `date`, a `time`,
+  a `timedelta`, a `bool`, a `float`, any class that a conversion converts, and
+  a relation. A type that a conversion in the model's `conversions` converts is
+  refused too, even a `NewType` of `str`, `int`, or `UUID`, and so is a `UUID`
+  when the model replaces eazyrest's conversion of it. A conversion may map two
+  of the service's identifiers to one value, as an enum's `_missing_()` does
+  for a value that it does not list or a `datetime` does for timestamps that
+  differ past the microsecond, and then a write to one resource changed
+  another. Declare the key as the type that the service sends, and expose the
+  richer value as a property, as in `id: str` with a property `code` that
+  returns `Code(self.id)`. A key that was a relation, as `pk="user"` with
+  `user: User`, is declared as the related model's key type, as `user_id: int`
+  with `field_map={"user_id": "user"}`, and a property `user` that returns
+  `User(id=self.user_id)` gives the related object. A key whose type names a
+  class that is not defined yet raises the same `TypeError` when the key is
+  first used. The guide's "What a key may be" shows both patterns.
 
 ## New features
 

@@ -985,6 +985,9 @@ field or the inherited primary key. Each name in `field_map=` identifies a
 field declared on the class, and each name in `exclude=` identifies a direct
 annotation.
 
+A primary key is a `str`, an `int`, or a `UUID`, as
+[What a key may be](#what-a-key-may-be) says.
+
 A decorated subclass keeps the fields and primary key of its base. Set `pk=` on
 the subclass to choose another key. The former key then behaves as an ordinary
 field on instances of the subclass. A model can inherit from a chain of
@@ -1179,6 +1182,84 @@ whatever its `__str__()` gives. That is so wherever a value is encoded: in a
 JSON body, in a form field of a write with `files=`, in a value inside `Any`,
 `list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
 from `encode_json()`. The caller's value is not changed.
+
+### What a key may be
+
+A key's type is the type of the identifier that the service sends for it: a
+`str`, an `int`, or a `UUID`, alone or inside `T | None`, `Annotated`, or a
+`NewType`, such as `UserId = NewType("UserId", int)`. Each names a resource one
+way:
+
+- A `str` key is the text as given, with its case and its leading zeros, so
+  `"A"` and `"a"` are two keys.
+- An `int` key is an integer that is not a `bool`. A related key given as
+  `"7"`, `7.0`, or `True` raises `FieldConversionError`.
+- A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. It is
+  written in its lowercase hyphenated form.
+
+Any other key raises `TypeError` when the class is decorated, naming the field
+and the types that a key may be. That includes an enum, a `Literal`, a
+`Decimal`, a `datetime`, a `date`, a `time`, and a `timedelta`, a `bool` or a
+`float`, a subclass of `str` or `int`, a collection, a mapping, a fixed-length
+tuple, a `TypedDict`, a `NamedTuple`, a dataclass, a union of more than one
+type besides `None`, `Any`, and a class that Pydantic configures. It also
+includes any type that a conversion in the model's `conversions` converts, even
+a `NewType` of `str`, `int`, or `UUID`, and a `UUID` when the model replaces
+eazyrest's conversion of it. A conversion may map two of the service's
+identifiers to one value, as an enum's `_missing_()` does for a value that it
+does not list, or a `datetime` does for two timestamps that differ past the
+microsecond. The two resources would then be one object, with one URL, and a
+write to one would change the other. eazyrest's own conversion of `UUID` maps
+each spelling of one UUID to one value, and a key of that type is built without
+it.
+
+A model whose service identifies resources by a richer value declares the type
+that the service sends, and exposes the richer value as a property:
+
+```python
+import enum
+
+from eazyrest import JSONObject, json_object
+
+
+class Code(enum.Enum):
+    NORTH = "north"
+    SOUTH = "south"
+
+
+@json_object
+class Region(JSONObject):
+    class_url = "/regions/"
+
+    id: str
+    label: str
+
+    @property
+    def code(self) -> Code:
+        return Code(self.id)
+```
+
+A key cannot be a relation either. `pk="user"` with `user: User` raises
+`TypeError` when the class is decorated, naming the field and the related
+model's key type. Declare the key as that type, under another attribute name if
+the relation's name is wanted for the related object, and expose the related
+object as a property:
+
+```python
+@json_object(pk="user_id", field_map={"user_id": "user"})
+class Profile(JSONObject):
+    class_url = "/profiles/"
+
+    user_id: int
+    bio: str
+
+    @property
+    def user(self) -> User:
+        return User(id=self.user_id)
+```
+
+A name in the key's annotation may not be defined yet when the class is
+decorated. The class is then checked when its key is first used.
 
 ## Custom field conversion
 

@@ -230,3 +230,22 @@ def test_a_query_takes_a_model_object_for_a_relation_only(field: str) -> None:
             with pytest.raises((FieldConversionError, ValueError)):
                 list(Thing.filter(**params))
             assert mock.call_count == 0
+
+
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_a_relation_is_no_key_type(field: str) -> None:
+    """A key of a relation's type is refused for being a relation."""
+    body: dict[str, Any] = {
+        "__module__": __name__,
+        "__annotations__": {"id": Thing.__annotations__[field]},
+    }
+    named, many = RELATIONS[field]
+    keyed = type("Keyed", (Base,), body)
+    if named and not many:
+        with pytest.raises(TypeError, match="relation"):
+            json_object(keyed)
+    else:
+        try:
+            json_object(keyed)
+        except TypeError as err:
+            assert "relation" not in str(err).lower()  # noqa: PT017

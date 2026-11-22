@@ -480,3 +480,25 @@ def test_annotated_types_constraints_are_accepted() -> None:
     model = _model(typing.Annotated[int, annotated_types.Gt(0)])
 
     assert model(json={"id": 1, "value": -1}).value == -1
+
+
+@pytest.mark.parametrize("name", ["model", "root_model"])
+def test_a_class_configured_for_pydantic_is_refused_as_a_primary_key(
+    name: str,
+) -> None:
+    """A primary key of such a class gets the refusal of any key type.
+
+    A key cannot be converted, so advice to register a conversion would be
+    wrong. The refusal names the types that a key may be.
+
+    Args:
+        name: Which class.
+    """
+    cls, _ = _CLASSES[name]
+    body = {"__module__": __name__, "__annotations__": {"id": cls}}
+
+    with pytest.raises(TypeError, match=r"Keyed\.id") as caught:
+        json_object(type("Keyed", (JSONObject,), body))
+    for text in ("str", "int", "UUID"):
+        assert text in str(caught.value)
+    assert "Conversion" not in str(caught.value)
