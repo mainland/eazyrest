@@ -809,3 +809,10 @@ def test_the_error_of_a_creation_with_a_bad_list_item_names_the_field_once(
     assert str(error.value).count("Post.readers") == 1
     assert "[0]" in str(error.value)
     assert not post.called
+
+
+def test_a_key_given_as_none_through_pk_is_refused() -> None:
+    """``pk=None`` names no resource, as ``id=None`` does."""
+    for kwargs in ({"pk": None}, {"id": None}):
+        with pytest.raises(TypeError, match=r"User\.id"):
+            User(**kwargs)

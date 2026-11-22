@@ -7007,7 +7007,8 @@ class JSONProperty:
             UsageError: If the model has no primary-key field, so that its
                 objects are read-only values.
             FieldConversionError: If ``check_stored`` finds an unsupported
-                stored relation carrier.
+                stored relation carrier, or the value is no key that the model
+                builds, as ``None`` is not.
         """
         _refuse_keyless_assignment(type(obj))
         if self.read_only:
@@ -7017,6 +7018,11 @@ class JSONProperty:
         self._check_relation_apis(type(obj))
         with _converting(type(obj), self.field):
             if self._is_key_of(obj):
+                if value is None:
+                    raise ValueError(
+                        "A new object's key cannot be None. Leave "
+                        "the key out to let the server assign it"
+                    )
                 # The key is sent as it is built, under its write key, and kept
                 # under its JSON key for the response merge.
                 return _build_key(type(obj), value)
@@ -10224,7 +10230,22 @@ class JSONObject:
                 not of the key's type. The resource may have been created, and
                 the error's ``response`` holds the response.
             TypeError: If the model's key type is refused, which is checked
-                before any request.
+                before any request. Also raised if ``files`` is not a mapping
+                of string names, if a field is given both as a keyword argument
+                and in ``fields``, if ``request_options`` is not a mapping,
+                sets the body, or has ``headers`` or ``hooks`` that cannot be
+                merged, or if a field's value cannot be sent as a form field
+                with ``files``. Also raised for response streaming or
+                conflicting wire names, and for a value under a name that is no
+                field that is not made of JSON types, as a tuple, or a mapping
+                with a key that is not a string.
+            AttributeError: If an ordinary value names a read-only field.
+            APIError: If the server returns an HTTP error status.
+            RedirectError: If the server answers the write with a redirect.
+            LimitExceeded: If a request or its JSON exceeds the API's limits.
+            FieldConversionError: If a field's value cannot be converted, or
+                the key is ``None``. Leave the key out to let the server assign
+                it.
         """
         _check_files(files)
         _require_decorated(cls)
