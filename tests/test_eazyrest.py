@@ -16,6 +16,7 @@ import typing
 import uuid
 from collections import deque
 from collections.abc import (
+    Callable,
     Collection,
     Iterable,
     Iterator,
@@ -39,7 +40,7 @@ import pytest
 import requests
 from hypothesis import given
 from hypothesis import strategies as st
-from typing_extensions import TypeAliasType
+from typing_extensions import TypeAliasType, TypedDict
 
 from eazyrest import (
     API,
@@ -4852,3 +4853,618 @@ def test_relation_to_a_model_of_another_api_is_refused(
         _ = invoice.account
 
     assert requests_mock.call_count == 0
+
+
+class _UserPair(typing.NamedTuple):
+    """A ``NamedTuple`` that holds a related model."""
+
+    user: User
+    size: int
+
+
+class _UserRecord(TypedDict):
+    """A ``TypedDict`` that holds a related model."""
+
+    user: User
+
+
+@dataclasses.dataclass
+class _UserEntry:
+    """A dataclass that holds a related model."""
+
+    user: User
+
+
+class _NestedRecord(TypedDict):
+    """A ``TypedDict`` that holds a list of another one that holds a model."""
+
+    records: list[_UserRecord]
+
+
+@pytest.mark.parametrize(
+    "key_type",
+    [
+        pytest.param(dict[str, User], id="mapping"),
+        pytest.param(dict[str, list[User]], id="mapping-of-lists"),
+        pytest.param(tuple[User, int], id="fixed-tuple"),
+        pytest.param(tuple[int, User] | None, id="optional-fixed-tuple"),
+        pytest.param(_UserPair, id="named-tuple"),
+        pytest.param(_UserRecord, id="typed-dict"),
+        pytest.param(_UserEntry, id="dataclass"),
+        pytest.param(list[_UserRecord], id="list-of-typed-dicts"),
+        pytest.param(_NestedRecord, id="typed-dict-in-typed-dict"),
+    ],
+)
+def test_a_primary_key_cannot_hold_related_objects_in_any_container(
+    key_type: Any,
+) -> None:
+    """Decorating a model whose key holds a model in a container is refused.
+
+    Mappings, fixed-length tuples, ``TypedDict``, ``NamedTuple``, and dataclass
+    keys are refused as a collection is, when the class is decorated, and the
+    error is a plain ``TypeError`` that names the field.
+
+    Args:
+        key_type: Declared type of the primary key.
+    """
+    with pytest.raises(
+        TypeError,
+        match=r"Crate\.id is the primary key, whose type must be",
+    ) as error:
+        json_object(
+            type(
+                "Crate",
+                (ModelBase,),
+                {"__annotations__": {"id": key_type}, "class_url": "/crates/"},
+            )
+        )
+
+    assert not isinstance(error.value, FieldConversionError)
+
+
+class _PlainPair(typing.NamedTuple):
+    """A ``NamedTuple`` of plain values."""
+
+    left: int
+    right: int
+
+
+class _PlainRecord(TypedDict):
+    """A ``TypedDict`` of plain values."""
+
+    left: int
+
+
+@dataclasses.dataclass
+class _PlainEntry:
+    """A dataclass of plain values."""
+
+    left: int
+
+
+class _Token:
+    """Key type that a conversion of the model's table converts."""
+
+    def __init__(self, text: str) -> None:
+        """Keep the text."""
+        self.text = text
+
+
+_PlainPairKey = NewType("_PlainPairKey", _PlainPair)
+
+_ConvertedCount = NewType("_ConvertedCount", int)
+"""A ``NewType`` of ``int`` that ``_CRATE_CONVERSIONS`` converts."""
+
+
+@pytest.mark.parametrize(
+    "key_type",
+    [
+        pytest.param(list[int], id="list"),
+        pytest.param(set[int], id="set"),
+        pytest.param(tuple[int, ...], id="variable-tuple"),
+        pytest.param(tuple[int, int], id="fixed-tuple"),
+        pytest.param(dict[str, int], id="mapping"),
+        pytest.param(list, id="bare-list"),
+        pytest.param(dict, id="bare-mapping"),
+        pytest.param(typing.Any, id="any"),
+        pytest.param(_PlainRecord, id="typed-dict"),
+        pytest.param(_PlainPair, id="named-tuple"),
+        pytest.param(_PlainEntry, id="dataclass"),
+        pytest.param(_PlainPairKey, id="new-type-of-named-tuple"),
+        pytest.param(int | str, id="union"),
+        pytest.param(Optional[list[int]], id="optional-list"),  # noqa: UP045
+        pytest.param(list[User], id="list-of-relations"),
+        pytest.param(datetime.datetime, id="datetime"),
+        pytest.param(datetime.date, id="date"),
+        pytest.param(datetime.time, id="time"),
+        pytest.param(datetime.timedelta, id="timedelta"),
+        pytest.param(decimal.Decimal, id="decimal"),
+        pytest.param(IssueStatus, id="enum"),
+        pytest.param(typing.Literal["a", "b"], id="literal"),
+        pytest.param(Optional[decimal.Decimal], id="optional-decimal"),  # noqa: UP045
+        pytest.param(NewType("_Stamp", datetime.datetime), id="new-type"),
+        pytest.param(_Token, id="class-with-a-conversion"),
+        pytest.param(_PlainPairKey, id="new-type-with-a-conversion"),
+        pytest.param(_ConvertedCount, id="new-type-of-int-with-a-conversion"),
+        pytest.param(bool, id="bool"),
+        pytest.param(float, id="float"),
+    ],
+)
+def test_a_primary_key_that_is_not_a_key_type_is_refused(
+    key_type: Any,
+) -> None:
+    """Decorating a model whose key is not a str, an int, or a UUID is refused.
+
+    A type that a conversion converts is refused too, even a ``NewType`` of
+    ``int``, since a conversion may map two of the service's keys to one value.
+    The error is a plain ``TypeError`` that names the field and the types that
+    a key may be.
+
+    Args:
+        key_type: Declared type of the primary key.
+    """
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"Crate\.id is the primary key, whose type must be the one that "
+            r"the service sends for it: a str, an int, or a UUID"
+        ),
+    ) as error:
+        json_object(
+            type(
+                "Crate",
+                (ModelBase,),
+                {
+                    "__annotations__": {"id": key_type},
+                    "class_url": "/crates/",
+                    "conversions": _CRATE_CONVERSIONS,
+                },
+            )
+        )
+
+    assert not isinstance(error.value, FieldConversionError)
+
+
+def test_two_objects_keyed_by_a_mapping_cannot_be_declared() -> None:
+    """A mapping key has no one spelling, so its model is refused.
+
+    Two mappings with the same items in another order would be equal, and would
+    format as different URLs.
+    """
+    with pytest.raises(TypeError, match=r"Crate\.id is the primary key"):
+
+        @json_object
+        class Crate(ModelBase):
+            class_url = "/crates/"
+
+            id: dict[str, int]
+
+
+@pytest.mark.parametrize(
+    "key_type",
+    [
+        pytest.param(User, id="relation"),
+        pytest.param(Optional[User], id="optional-relation"),  # noqa: UP045
+        pytest.param(NewType("_UserRef", User), id="new-type-of-relation"),
+    ],
+)
+def test_a_primary_key_that_is_a_relation_is_refused(key_type: Any) -> None:
+    """A relation as the key is refused, naming the related key's type.
+
+    Args:
+        key_type: Declared type of the primary key.
+    """
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"Settings\.profile is the primary key and a relation to User, "
+            r"and a primary key cannot be a relation\. Declare it as int"
+        ),
+    ):
+        json_object(pk="profile")(
+            type(
+                "Settings",
+                (ModelBase,),
+                {
+                    "__annotations__": {"profile": key_type},
+                    "class_url": "/settings/",
+                },
+            )
+        )
+
+
+def _decode_token(value: str, cls: type[_Token]) -> _Token:
+    return cls(value)
+
+
+_CRATE_CONVERSIONS: dict[Any, Conversion] = {
+    _Token: Conversion(
+        decode=_decode_token,
+        encode=lambda token, cls: token.text,
+    ),
+    _PlainPairKey: Conversion(
+        decode=lambda text, cls: _PlainPair(len(text), 0),
+        encode=lambda pair, cls: "a" * pair.left,
+    ),
+    _ConvertedCount: Conversion(
+        decode=lambda value, cls: _ConvertedCount(value),
+        encode=lambda value, cls: int(value),
+    ),
+}
+"""Conversions of types that a key cannot be, which a model may declare."""
+
+
+@pytest.mark.parametrize(
+    ("key_type", "value"),
+    [
+        pytest.param(int, 1, id="int"),
+        pytest.param(str, "a", id="str"),
+        pytest.param(
+            uuid.UUID, "12345678-1234-5678-1234-567812345678", id="uuid"
+        ),
+        pytest.param(Annotated[int, "a note"], 1, id="annotated"),
+        pytest.param(Optional[int], 1, id="optional"),  # noqa: UP045
+        pytest.param(NewType("_Id", int), 1, id="new-type"),
+        pytest.param(NewType("_Slug", str), "a", id="new-type-of-str"),
+        pytest.param(
+            Annotated[NewType("_Ref", uuid.UUID) | None, "a note"],
+            "12345678-1234-5678-1234-567812345678",
+            id="wrapped-uuid",
+        ),
+    ],
+)
+def test_a_primary_key_of_a_key_type_is_accepted(
+    key_type: Any, value: Any
+) -> None:
+    """A str, an int, or a UUID, in the wrappers that a key may have, works.
+
+    A conversion that the model declares for another type leaves the key alone.
+
+    Args:
+        key_type: Declared type of the primary key.
+        value: JSON of a key of that type.
+    """
+    crate_type: Any = json_object(
+        type(
+            "Crate",
+            (ModelBase,),
+            {
+                "__annotations__": {"id": key_type},
+                "class_url": "/crates/",
+                "conversions": _CRATE_CONVERSIONS,
+            },
+        )
+    )
+    crate = crate_type(json={"id": value})
+
+    assert crate.url.startswith("/crates/")
+
+
+def _box_keyed_by(form: Any) -> Any:
+    """Return a model whose key has a form.
+
+    Args:
+        form: The type of the model's key field.
+
+    Returns:
+        The model class.
+    """
+    return json_object(
+        type(
+            "Box",
+            (ModelBase,),
+            {"__annotations__": {"id": form}, "class_url": "/boxes/"},
+        )
+    )
+
+
+class _KeyUser:
+    """A class for a key annotation that names a class as a type."""
+
+
+@pytest.mark.parametrize(
+    "form",
+    [typing.Final[int], type[_KeyUser], Callable[[int], int]],
+    ids=["final", "type-of-class", "callable"],
+)
+def test_a_key_type_that_cannot_convert_is_refused_when_decorated(
+    form: Any,
+) -> None:
+    """A key whose annotation resolves and cannot convert names the field.
+
+    The refusal is the key's declaration, a plain ``TypeError``, raised when
+    the class is decorated, not a ``url`` that cannot be built or a key that
+    cannot be hashed once the object exists.
+
+    Args:
+        form: The type of the model's key field.
+    """
+    with pytest.raises(TypeError, match=r"Box\.id is the primary key") as e:
+        _box_keyed_by(form)
+    assert not isinstance(e.value, FieldConversionError)
+    assert isinstance(e.value.__cause__, TypeError)
+
+
+def test_a_primary_key_cannot_be_a_relation_to_its_own_model() -> None:
+    """Decorating a model keyed by itself is refused, naming the model."""
+    with pytest.raises(TypeError, match=r"Node\.parent is the primary key"):
+
+        @json_object(pk="parent")
+        class Node(ModelBase):
+            class_url = "/nodes/"
+
+            parent: Node
+
+
+@json_object(write_only={"password"})
+class Operator(ModelBase):
+    """Model with a write-only field."""
+
+    class_url = "/operators/"
+
+    id: int
+    name: str
+    password: str
+
+
+OPERATOR_URL = "https://example.com/v1/operators/4/"
+
+
+def test_write_only_write_to_an_unloaded_object_leaves_nothing_pending(
+    requests_mock: Any,
+) -> None:
+    """A write of only write-only fields answered by an empty body is spent.
+
+    The object never keeps a write-only value, so a later ``save()`` must not
+    send the password again.
+    """
+    patch = requests_mock.patch(OPERATOR_URL, json={})
+    operator = Operator(id=4)
+    operator.password = "secret"
+
+    operator.save()
+
+    assert patch.call_count == 1
+    assert operator._pending_updates == {}
+    operator.save()
+    assert patch.call_count == 1
+
+
+_UserPairKey = NewType("_UserPairKey", _UserPair)
+_UserRecordKey = NewType(  # type: ignore[valid-newtype]
+    "_UserRecordKey", _UserRecord
+)
+_UserEntryKey = NewType("_UserEntryKey", _UserEntry)
+
+
+@pytest.mark.parametrize(
+    "newtype",
+    [_UserPairKey, _UserRecordKey, _UserEntryKey],
+    ids=["named-tuple", "typed-dict", "dataclass"],
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param(lambda ty: ty, id="alone"),
+        pytest.param(
+            lambda ty: Optional[ty],  # noqa: UP045
+            id="optional",
+        ),
+        pytest.param(
+            lambda ty: dict[str, ty],  # type: ignore[valid-type]
+            id="mapping",
+        ),
+        pytest.param(
+            lambda ty: list[ty],  # type: ignore[valid-type]
+            id="list",
+        ),
+        pytest.param(
+            lambda ty: tuple[ty, int],  # type: ignore[valid-type]
+            id="fixed-tuple",
+        ),
+    ],
+)
+def test_a_primary_key_cannot_hold_related_objects_through_a_new_type(
+    newtype: Any, shape: Callable[[Any], Any]
+) -> None:
+    """A ``NewType`` of a form that holds a model is refused as the form is.
+
+    Args:
+        newtype: ``NewType`` of a ``NamedTuple``, ``TypedDict``, or dataclass
+            that holds a model.
+        shape: Wraps the ``NewType`` in the container that the key declares.
+    """
+    with pytest.raises(
+        TypeError,
+        match=r"Crate\.id is the primary key, whose type must be",
+    ) as error:
+        json_object(
+            type(
+                "Crate",
+                (ModelBase,),
+                {
+                    "__annotations__": {"id": shape(newtype)},
+                    "class_url": "/crates/",
+                },
+            )
+        )
+
+    assert not isinstance(error.value, FieldConversionError)
+
+
+def test_a_primary_key_cannot_hold_related_objects_in_a_list_new_type() -> (
+    None
+):
+    """A ``NewType`` of a list of a form that holds a model is refused."""
+    with pytest.raises(TypeError, match=r"Crate\.id is the primary key"):
+        json_object(
+            type(
+                "Crate",
+                (ModelBase,),
+                {
+                    "__annotations__": {
+                        "id": NewType("_Records", list[_UserRecord])
+                    },
+                    "class_url": "/crates/",
+                },
+            )
+        )
+
+
+def _decode_pair(value: Any, cls: Any) -> _UserPair:
+    return _UserPair(User(id=value), 0)
+
+
+def _decode_record(value: Any, cls: Any) -> _UserRecord:
+    return {"user": User(id=value)}
+
+
+def _decode_entry(value: Any, cls: Any) -> _UserEntry:
+    return _UserEntry(User(id=value))
+
+
+@pytest.mark.parametrize(
+    ("form", "key_type", "decode", "encode", "expected"),
+    [
+        pytest.param(
+            _UserPair,
+            _UserPair,
+            _decode_pair,
+            lambda value, cls: value.user.pk,
+            _UserPair(User(id=7), 0),
+            id="named-tuple",
+        ),
+        pytest.param(
+            _UserRecord,
+            _UserRecord,
+            _decode_record,
+            lambda value, cls: value["user"].pk,
+            {"user": User(id=7)},
+            id="typed-dict",
+        ),
+        pytest.param(
+            _UserEntry,
+            _UserEntry,
+            _decode_entry,
+            lambda value, cls: value.user.pk,
+            _UserEntry(User(id=7)),
+            id="dataclass",
+        ),
+        pytest.param(
+            _UserEntry,
+            _UserEntryKey,
+            _decode_entry,
+            lambda value, cls: value.user.pk,
+            _UserEntry(User(id=7)),
+            id="new-type-of-dataclass",
+        ),
+        pytest.param(
+            _UserEntryKey,
+            _UserEntryKey,
+            _decode_entry,
+            lambda value, cls: value.user.pk,
+            _UserEntry(User(id=7)),
+            id="new-type-with-its-own-entry",
+        ),
+    ],
+)
+def test_a_key_that_a_conversion_converts_is_refused_whatever_it_reads(
+    form: Any,
+    key_type: Any,
+    decode: Callable[[Any, Any], Any],
+    encode: Callable[[Any, Any], Any],
+    expected: Any,
+) -> None:
+    """A conversion replaces a key class's structure, but no key converts.
+
+    The conversion reads and writes the related model's key, and the key is
+    refused as any converted key is, when the class is decorated.
+
+    Args:
+        form: Type that the conversion table has an entry for.
+        key_type: Declared type of the primary key.
+        decode: The entry's ``decode``.
+        encode: The entry's ``encode``.
+        expected: What ``pk`` would read for the key 7.
+    """
+    with pytest.raises(
+        TypeError, match=r"Crate\.id is the primary key, whose type must be"
+    ):
+        json_object(
+            type(
+                "Crate",
+                (ModelBase,),
+                {
+                    "__annotations__": {"id": key_type, "label": str},
+                    "class_url": "/crates/",
+                    "conversions": {
+                        form: Conversion(decode=decode, encode=encode)
+                    },
+                },
+            )
+        )
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="The type statement is new in 3.12."
+)
+def test_a_key_alias_of_a_later_class_decorates_and_is_checked_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key alias that names a class defined later is not refused early.
+
+    The class is not defined when the model is decorated, so the model
+    decorates. Once the class is defined and is not one value, first use
+    refuses the key.
+
+    Args:
+        monkeypatch: Defines the class as a global, after the model is
+            decorated.
+    """
+    namespace: dict[str, Any] = {}
+    exec("type PendingLaterKey = LaterAliasedKey", namespace)  # noqa: S102
+    box = _box_keyed_by(namespace["PendingLaterKey"])
+    monkeypatch.setitem(namespace, "LaterAliasedKey", list[int])
+
+    with pytest.raises(TypeError, match=r"Box\.id is the primary key"):
+        box(json={"id": [1]}).url  # noqa: B018
+
+
+def test_a_relation_takes_an_object_of_a_subclass(requests_mock: Any) -> None:
+    """An object of a subclass of the related model is written as one."""
+    requests_mock.post(
+        "https://example.com/v1/todos/",
+        json={"id": 5, "userId": 3, "title": "t", "completed": False},
+    )
+
+    Todo.create(user=Admin(id=3), title="t", completed=False)
+
+    assert requests_mock.last_request.json()["userId"] == 3
+
+
+def test_a_key_alias_of_a_string_naming_nothing_yet_is_checked_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key alias whose string names nothing yet decorates, then resolves.
+
+    Until the name is defined, using the key raises the ``TypeError`` that
+    says the alias cannot be resolved, which is no conversion error.
+
+    Args:
+        monkeypatch: Defines the name as a global, after the model is
+            decorated.
+    """
+    PendingStringKey = TypeAliasType(
+        "PendingStringKey",
+        "LaterStringKey",  # type: ignore[name-defined]  # noqa: F821
+    )
+    box = _box_keyed_by(PendingStringKey)
+
+    with pytest.raises(TypeError, match="cannot be resolved") as error:
+        box(json={"id": 1}).url  # noqa: B018
+    assert not isinstance(error.value, FieldConversionError)
+    assert "analyzed_type" not in vars(box._pk)
+
+    monkeypatch.setitem(globals(), "LaterStringKey", int)
+
+    assert box(json={"id": 1}).url == "/boxes/1/"

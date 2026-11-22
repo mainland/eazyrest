@@ -286,10 +286,11 @@ the hook. `cls.api` continues to return the registered API.
   `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`, `Mapping`, or
   `Sequence`, their aliases in `typing`, and any class that no entry of
   `conversions` converts, a subclass of `str` or `int` among them, at the field
-  and inside a collection, a mapping, or a `TypedDict`. Annotate the field
-  `Any` to keep its JSON, give a bare collection its items, as `set[Any]` or
-  `Mapping[str, Any]`, or register a `Conversion` for the class. A subclass's
-  `conversions` decide for the fields that it inherits.
+  and inside a collection, a mapping, or a `TypedDict`. A `NewType` of `str` or
+  `int` serves for a key. Annotate the field `Any` to keep its JSON, give a
+  bare collection its items, as `set[Any]` or `Mapping[str, Any]`, or register
+  a `Conversion` for the class. A subclass's `conversions` decide for the
+  fields that it inherits.
 - eazyrest has no Pydantic integration. The `pydantic` extra and the
   `eazyrest.pydantic` module, with its types `Datetime`, `Date`, `Time`,
   `Duration`, `UUID`, and `Decimal`, are gone, and a field converts by its
@@ -710,6 +711,34 @@ the hook. `cls.api` continues to return the registered API.
   that the query passed to the hook, where `v1.0.0a5` kept the options on every
   object that the hook built. An object that uses another client is left as it
   is.
+- A primary key is a `str`, an `int`, or a `UUID`, alone or inside `T | None`,
+  `Annotated`, or a `NewType`. Any other key raises `TypeError` when the class
+  is decorated, naming the field and the types that a key may be. 0.9.0
+  accepted enums, datetimes, decimals, and relations as keys. `v1.0.0a5` also
+  admitted an enum, a `Literal`, a `Decimal`, a `datetime`, a `date`, a `time`,
+  a `timedelta`, a `bool`, a `float`, any class that a conversion converts, and
+  a relation. A type that a conversion in the model's `conversions` converts is
+  refused too, even a `NewType` of `str`, `int`, or `UUID`, and so is a `UUID`
+  when the model replaces eazyrest's conversion of it. A conversion may map two
+  of the service's identifiers to one value, as an enum's `_missing_()` does
+  for a value that it does not list or a `datetime` does for timestamps that
+  differ past the microsecond, and then a write to one resource changed
+  another. Declare the key as the type that the service sends, and expose the
+  richer value as a property, as in `id: str` with a property `code` that
+  returns `Code(self.id)`. A key that was a relation, as `pk="user"` with
+  `user: User`, is declared as the related model's key type, as `user_id: int`
+  with `field_map={"user_id": "user"}`, and a property `user` that returns
+  `User(id=self.user_id)` gives the related object. A key whose type names a
+  class that is not defined yet raises the same `TypeError` when the key is
+  first used. The guide's "What a key may be" shows both patterns.
+- A decorated subclass that redeclares the key field that it inherits with
+  another annotation, such as `id: NewType("AID", int)` or `id: int | None`
+  under `id: int`, raises `TypeError` when it is decorated, naming the
+  subclass, the field, and the base's annotation as written. A subclass that
+  chooses the field as its key again after a base chose another field is
+  refused the same way. `v1.0.0a5` decorated it, and a relation to the base
+  refused its objects only when they were written. Redeclare the field with the
+  base's type, or leave it out.
 
 ## New features
 
