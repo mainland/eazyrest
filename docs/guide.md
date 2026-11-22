@@ -203,7 +203,9 @@ object:
 The canonical key is built from the key that the program or the server gives,
 as it is, before any conversion of the field: the text of a `str` key, the
 integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
-subclass of `str`, `int`, or `UUID` gives the plain value.
+subclass of `str`, `int`, or `UUID` gives the plain value. The canonical key is
+what `create()`, a relation, a query by the key field's name, and a full save
+send for the key, so it is the key as the server names the resource.
 
 ### What a key may be
 
@@ -215,20 +217,18 @@ way:
 - A `str` key is the text as given, with its case and its leading zeros, so
   `"A"` and `"a"` are two keys.
 - An `int` key is an integer that is not a `bool`. A key given as `"7"`, `7.0`,
-  or `True` raises `FieldConversionError`, except that `create()` sends its own
-  key, and a query its `pk` parameter, with or without a suffix, as it is
-  given.
+  or `True` raises `FieldConversionError`, except that a query sends its `pk`
+  parameter, with or without a suffix, as it is given.
 - A `UUID` key is the 128-bit value, given as a `uuid.UUID` or as a string in
   one of four forms, in ASCII hex of either case: the hyphenated form, the
   compact form without hyphens, the hyphenated form in braces, and the
   hyphenated form after `urn:uuid:`. It is written in its lowercase hyphenated
-  form, except that `create()` sends its own key, and a query its `pk`
-  parameter, with or without a suffix, as it was given. Any other string raises
-  `FieldConversionError`, though `uuid.UUID` reads it, as a `0x` prefix, a
-  sign, an underscore, hyphens in other places, surrounding whitespace, and
-  digits that are not ASCII are, so that two texts never name one key by
-  accident. Declare a `str` key for a service that tells two spellings of one
-  UUID apart.
+  form, except that a query sends its `pk` parameter, with or without a suffix,
+  as it was given. Any other string raises `FieldConversionError`, though
+  `uuid.UUID` reads it, as a `0x` prefix, a sign, an underscore, hyphens in
+  other places, surrounding whitespace, and digits that are not ASCII are, so
+  that two texts never name one key by accident. Declare a `str` key for a
+  service that tells two spellings of one UUID apart.
 
 Any other key raises `TypeError` when the class is decorated, naming the field
 and the types that a key may be. That includes an enum, a `Literal`, a
@@ -292,7 +292,12 @@ class Profile(JSONObject):
 ```
 
 A name in the key's annotation may not be defined yet when the class is
-decorated. The class is then checked when its key is first used.
+decorated. The class is then checked when its key is first used. `create()` and
+`get_or_create()` raise the error of resolving the name before the first
+request, the lookup of `get_or_create()` included, since they read the response
+for a key. Nothing of that is kept on the class, so once the name is defined,
+objects build with their keys, and a key that is refused then raises its
+`TypeError` when an object is built.
 
 Reading a field resolves its own annotation. A type imported only for type
 checking can remain undefined until a field annotated with it is read or
