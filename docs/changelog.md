@@ -580,6 +580,11 @@ the hook. `cls.api` continues to return the registered API.
   as the members that its iteration yields, each as a key, so a model that
   iterates as `1, 2, 3` sent `{"members": [1, 2, 3]}` and related the wrong
   objects. Pass `[user]`.
+- Assigning a relation, or a collection of relations, the object or the
+  collection that it holds sends nothing when the server embedded the object,
+  as `post.owner = post.owner` for `"owner": {"id": 7, "name": "a"}`, where
+  `v1.0.0a5` sent `{"owner": 7}`. An assignment compares the keys. Another key
+  is still sent.
 - A `null` item in a collection of relations raises `FieldConversionError`
   naming the field and, for a sequence, the item's position, when the field is
   read, and before any request when a `None` item is assigned, added in place

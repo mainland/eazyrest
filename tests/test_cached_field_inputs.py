@@ -16,6 +16,14 @@ URL = ROOT + "parents/1/"
 
 
 @json_object
+class Child(JSONObject):
+    """A related object."""
+
+    class_url = "children/"
+    id: int
+
+
+@json_object
 class Parent(JSONObject):
     """A parent with a field that exposes raw types and sharing."""
 
@@ -23,6 +31,7 @@ class Parent(JSONObject):
     id: int
     name: str
     raw: Any
+    child: Child
 
 
 def save_cyclic_field() -> None:
@@ -127,6 +136,43 @@ def test_graph_comparison_preserves_raw_representation() -> None:
     assert not _same_representation(((deque([0], 1), deque([0], 2)),))
     assert not _same_representation((({"x": 1, "y": 2}, {"y": 2, "x": 1}),))
     assert not _same_representation((({0}, frozenset({0})),))
+
+
+def test_eager_comparison_failure_preserves_backing_state() -> None:
+    """Plan eager cache installation before committing a response."""
+
+    class BrokenRecord(dict[str, Any]):
+        """Fail when relation comparison attempts to obtain the key."""
+
+        def get(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("Cannot inspect this record")
+
+    @json_object
+    class BrokenResponse(Parent):
+        """Install a caller-defined record only for the first write."""
+
+        def merge_response(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = super().merge_response(*args, **kwargs)
+            if result.get("broken"):
+                result["child"] = BrokenRecord(id=7)
+            return result
+
+    parent = BrokenResponse(id=1, write_mode="eager", api=API(ROOT))
+    parent.update_from_json({"child": 8, "raw": 42})
+    assert parent.raw == 42
+    assigned = Child(id=7)
+    with requests_mock.Mocker() as http:
+        http.patch(URL, json={"broken": True, "raw": 3})
+        with pytest.raises(RuntimeError, match="Cannot inspect"):
+            parent.child = assigned
+        assert parent.json == {"id": 1, "child": 8, "raw": 42}
+        assert parent.raw == 42
+        assert http.call_count == 1
+
+        http.patch(URL, status_code=204)
+        parent.child = assigned
+        assert parent.child is assigned
+        assert http.call_count == 2
 
 
 if __name__ == "__main__":

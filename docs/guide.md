@@ -151,7 +151,9 @@ closures, and weak targets alone. A slot that holds the namespace explicitly is
 checked like any other slot.
 
 You may give constructor fields in any order. eazyrest sets the primary key
-before assigning a field that may need to load the object.
+before assigning a field that may need to load the object. Before the first
+request, the constructor also checks the stored container in `json=` for each
+relation collection whose keyword assignment compares its items.
 
 A model without a primary-key field can be read on its own, as in
 `Entry(json=item)` for each item of an endpoint's collection. Its objects are
@@ -429,8 +431,13 @@ users. A list, set, or frozenset of users reads as the declared container.
 Reading a member’s primary key needs no request. Reading another field can
 fetch the member’s details. Assign keys or related objects to update the field.
 
-A related collection in a JSON response must be an array. Reading a string,
-object, or number as the collection raises `TypeError`.
+Other collection payloads must be JSON arrays or another iterable collection
+shape. Strings, bytes-like values (`bytes`, `bytearray`, and `memoryview`), and
+dictionaries are rejected for collection fields so malformed payloads fail
+before they can be interpreted item by item. The same holds for values assigned
+to collection fields or passed to `create()`, which raise `TypeError` unless
+they are collections. A single model object is refused for a collection of
+related objects even if it defines `__iter__`, so pass `[user]` and not `user`.
 
 Repeated reads of a converted field return the same Python object. A PATCH
 response keeps that object when its JSON has the same representation, including
@@ -442,6 +449,39 @@ because its reader can also use other fields.
 With the default `create_related()`, assigning a related object to a single
 related field keeps that object and its unsaved changes. If the server returns
 a different key or an embedded record, the field reads the returned value.
+
+A related object that a field returns keeps your unsaved changes for as long as
+the field's JSON is unchanged. Loading missing fields and merging a payload
+with `update_from_json()` keep related objects whose JSON is unchanged. An
+embedded record must keep its raw values, including their types and shared
+references. An opaque Python value, such as an instance of a user-defined
+class, matches only the same instance.
+
+Assigning a related object or a collection of them keeps the objects you
+assigned. Assigning a field the object or the collection that it holds, as in
+`post.owner = post.owner`, sends nothing, also when the server embedded the
+object, since an assignment compares the keys. Assigning the same bare key or
+collection of keys also keeps the matching related objects the field holds. For
+a collection, the assignment supplies the membership and, for a sequence, the
+order and multiplicity. When the server changes a relation, the field reads new
+related objects, and an object that you still hold keeps its own changes, which
+its `save()` sends.
+
+The stored value of a collection of relations must be an exact `list`, `tuple`,
+or `collections.deque`. A set field also accepts an exact `set` or `frozenset`.
+A JSON array meets this rule. For caller-supplied JSON and collection hooks,
+materialize each relation field before returning or passing the record,
+including fields in embedded records. Put the items of a sequence field in
+their intended order. If a producer reuses a mutable record, copy the record
+and any descendants it changes at each yield before advancing the producer. The
+outer collection hook may still stream records, and you may still assign an
+iterable to a relation.
+
+Reading or fully saving a relation raises `FieldConversionError` for an
+unsupported carrier without iterating it. Prefetch and assignment also refuse
+an unsupported iterable before scanning the stored relation for keys. A partial
+save of another field can leave an unread relation in place, and assigning
+`None` to an optional field can replace its unread value.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, call `save()`. An eager write
