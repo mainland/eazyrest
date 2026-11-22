@@ -33,21 +33,6 @@ class User(JSONObject):
     display_label: str
 ```
 
-Python must be able to supply the class's annotations before eazyrest can check
-any field, so an annotation that Python cannot evaluate stops the whole class,
-not one field. Without postponed annotations, a partially quoted union such as
-`"datetime.date" | None` raises `TypeError` in the class body on Python 3.11
-through 3.13, or when the decorator asks for the annotations on Python 3.14 and
-later. Quote the whole expression, `"datetime.date | None"`, or use
-`datetime.date | None` when the type is already defined.
-
-A read checks the field's annotation before loading a missing field. If a name
-is undefined, the read raises `NameError`. If a module lacks an attribute named
-by an ordinary field, the read raises `FieldConversionError` with the
-`AttributeError` as its cause. Other fields remain usable. Once the name or
-attribute exists, the same object can retry. The descriptor caches a successful
-resolution on first use.
-
 Use `pk=` when the primary-key attribute is not named `id`. A decorated
 subclass keeps the primary key it inherits, unless it passes `pk=`. It may
 redeclare that field only with the base's type, because its objects are the
@@ -68,11 +53,6 @@ does not annotate, so a misspelled option does not go unnoticed. It also raises
 `ValueError` if two fields, including inherited ones, map to the same JSON key,
 because each field caches its own value and assigning one would leave the other
 stale.
-
-An assignment checks its field's type before loading or changing the object. If
-the type cannot be resolved, earlier pending writes remain available to
-`save()`. Saving a change to another field does not require resolving an
-untouched field in the stored JSON or in the response.
 
 A primary key is a `str`, an `int`, or a `UUID`, as
 [What a key may be](#what-a-key-may-be) says.
@@ -160,6 +140,27 @@ raises `AttributeError`. A change made in place to a read-only value, such as
 appending to a list, is not tracked or sent. A read-only primary key can still
 identify a lazy object, as in `User(id=1)`. Explicit `files=` uploads are
 separate from the returned value and may name a read-only file field.
+
+Python must be able to supply the class's annotations before eazyrest can check
+any field, so an annotation that Python cannot evaluate stops the whole class,
+not one field. Without postponed annotations, a partially quoted union such as
+`"datetime.date" | None` raises `TypeError` in the class body on Python 3.11
+through 3.13, or when the decorator asks for the annotations on Python 3.14 and
+later. Quote the whole expression, `"datetime.date | None"`, or use
+`datetime.date | None` when the type is already defined.
+
+A field that is not the key raises a `NameError` when its annotation, or a type
+alias in it, names the class that is not defined yet. It raises a
+`FieldConversionError` when the name is in a `TypedDict`, `NamedTuple`, or
+dataclass that the field names, or in a string in a type alias's value. It
+raises a `FieldConversionError` too when a dotted annotation names an attribute
+that its module does not have yet. Whatever else keeps eazyrest from reading
+the field's type when the field is used, such as a closed `TypedDict`, raises a
+`FieldConversionError` naming the model and the field, with the error as its
+`__cause__`, so that every use of the field raises it alike: a read, an
+assignment, a lookup, a prefetch, both schemas, and a write that sends the
+field. The object's other fields still read and write, and the field reads once
+the name is defined.
 
 ### A key from construction
 
@@ -292,16 +293,26 @@ class Profile(JSONObject):
 ```
 
 A name in the key's annotation may not be defined yet when the class is
-decorated. The class is then checked when its key is first used. `create()` and
-`get_or_create()` raise the error of resolving the name before the first
-request, the lookup of `get_or_create()` included, since they read the response
-for a key. Nothing of that is kept on the class, so once the name is defined,
-objects build with their keys, and a key that is refused then raises its
-`TypeError` when an object is built.
+decorated. The class is then checked when its key is first used, which is when
+an object of it is built, since every object has its key from construction. A
+name is not defined yet when its class is not, as during a circular import, or
+when a module does not have the attribute yet. Until it is defined, building an
+object of the model, from its key or from JSON, raises the error that resolving
+the name raised: a `NameError` for a class that is not defined, an
+`AttributeError` for an attribute of a module, and a `TypeError` that says so
+for a string in a type alias's value that cannot be resolved. A query raises it
+as it builds the objects, and a prefetch of a relation to such a model raises
+it before its bulk request. `create()` and `get_or_create()` raise it before
+the first request, the lookup of `get_or_create()` included, since they read
+the response for a key. Nothing of that is kept on the class, so once the name
+is defined, objects build with their keys, and a key that is refused then
+raises its `TypeError` when an object is built.
 
-Reading a field resolves its own annotation. A type imported only for type
-checking can remain undefined until a field annotated with it is read or
-assigned.
+Only the model's own key resolves when an object is built. A relation to a
+model that is not defined yet, or to a model whose key names a class that is
+not, does not stop its owner from being built. Reading the relation raises the
+error of the undefined name instead, and once the name is defined the relation
+reads.
 
 ## Loading and caching
 
@@ -987,6 +998,13 @@ change before then. In eager mode, a change made in place is therefore sent by
 the next `save()` or eager assignment, not immediately. Assigning the field,
 `refresh()`, and an `update_from_json()` payload that holds the field each
 discard a change made in place that has not been sent.
+
+A field whose annotation resolves, and whose own type eazyrest does not
+convert, raises `TypeError` when the class is decorated. The message is
+`Model.field:` and the reason, which is also the error's `__cause__`. Such
+types are `Counter[str]`, `int | list[int]`, a mapping whose keys are not
+strings, a model inside a mapping or a fixed-length tuple, and a type alias
+that refers to itself.
 
 ## Custom field conversion
 

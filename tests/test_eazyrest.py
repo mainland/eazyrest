@@ -7345,6 +7345,108 @@ def test_a_key_in_a_container_that_holds_a_model_is_refused_on_first_use(
         Rack(json={"id": [1]}) == Rack(json={"id": [1]})  # noqa: B015
 
 
+def test_an_object_whose_key_annotation_names_a_later_class_is_built_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key annotated by a class defined later is built once it is defined.
+
+    Until the class is defined, building an object raises the ``NameError`` of
+    the undefined name, and nothing is kept, so afterwards objects build with
+    their keys. A field that is not the key still raises a plain ``NameError``
+    when it is read.
+
+    Args:
+        monkeypatch: Defines the class as a global, after the objects fail.
+    """
+
+    @json_object
+    class Slot(ModelBase):
+        class_url = "/slots/"
+
+        id: LaterSlotKey
+
+    @json_object
+    class Note(ModelBase):
+        class_url = "/notes/"
+
+        id: int
+        body: LaterSlotKey
+
+    monkeypatch.setitem(globals(), "Slot", Slot)
+
+    builds: list[Callable[[], Any]] = [
+        lambda: Slot(json={"id": 1}),
+        lambda: Slot(id=1),
+    ]
+    for build in builds:
+        with pytest.raises(NameError, match="LaterSlotKey") as undefined:
+            build()
+        assert not isinstance(undefined.value, TypeError)
+    assert "analyzed_type" not in vars(Slot._pk)
+    # A field that is not the key raises a NameError alone, which no handler of
+    # a conversion's TypeError reads as a refusal.
+    note = Note(json={"id": 1, "body": 1})
+    with pytest.raises(NameError, match="LaterSlotKey") as undefined:
+        note.body  # noqa: B018
+    assert not isinstance(undefined.value, TypeError)
+
+    LaterSlotKey = NewType("LaterSlotKey", int)
+
+    monkeypatch.setitem(globals(), "LaterSlotKey", LaterSlotKey)
+
+    built = Slot(json={"id": 1})
+    assert built.url == "/slots/1/"
+    assert built.pk == Slot(id=1).pk
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda model: model(json={"id": 1}), id="json"),
+        pytest.param(lambda model: model(id=1), id="key"),
+        pytest.param(lambda model: model(pk=1), id="pk"),
+    ],
+)
+def test_a_key_naming_a_later_class_raises_the_name_error_and_no_other_type(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[[Any], Any],
+) -> None:
+    """The error of an undefined key class is a ``NameError`` and nothing else.
+
+    A ``TypeError`` or a ``ValueError`` would be taken for bad data or a failed
+    conversion by the code that handles those. So building an object, from its
+    JSON or from its key, raises the ``NameError`` of the undefined name. It
+    sends nothing, and once the class is defined the object builds.
+
+    Args:
+        requests_mock: Fails the test if a request is sent.
+        monkeypatch: Defines the class as a global, after the build fails.
+        build: Builds an object of the model.
+    """
+
+    @json_object
+    class Stall(ModelBase):
+        class_url = "/stalls/"
+
+        id: LaterStallKey
+
+    monkeypatch.setitem(globals(), "Stall", Stall)
+
+    with pytest.raises(NameError, match="LaterStallKey") as undefined:
+        build(Stall)
+    assert not isinstance(undefined.value, (TypeError, ValueError))
+    assert requests_mock.call_count == 0
+    assert "analyzed_type" not in vars(Stall._pk)
+
+    LaterStallKey = NewType("LaterStallKey", int)
+
+    monkeypatch.setitem(globals(), "LaterStallKey", LaterStallKey)
+
+    assert build(Stall).pk == Stall(json={"id": 1}).pk
+    assert requests_mock.call_count == 0
+
+
 def _form_keyed_by(shape: str, member: Any) -> tuple[Any, Any]:
     """Return a key form with one member, and the JSON of a value of it.
 
@@ -7363,6 +7465,71 @@ def _form_keyed_by(shape: str, member: Any) -> tuple[Any, Any]:
     return dataclasses.make_dataclass("Entry", [("n", member)]), {"n": 1}
 
 
+def test_an_owner_of_a_relation_to_a_later_model_is_built_before_it(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the model's own key resolves at construction, not its relations.
+
+    An owner whose relation names a model that is not defined yet, or a model
+    whose own key names a class not defined yet, as a circular import leaves
+    them, is built from its JSON. Reading the relation raises the undefined
+    name, and once it is defined the relation reads.
+
+    Args:
+        requests_mock: Fails the test if a request is sent.
+        monkeypatch: Defines the classes as globals, after the owners are
+            built.
+    """
+
+    @json_object
+    class Post(ModelBase):
+        class_url = "/posts/"
+
+        id: int
+        owner: LaterOwner
+
+    @json_object
+    class Reply(ModelBase):
+        class_url = "/replies/"
+
+        id: int
+        author: Author
+
+    @json_object
+    class Author(ModelBase):
+        class_url = "/authors/"
+
+        id: LaterAuthorKey
+
+    monkeypatch.setitem(globals(), "Author", Author)
+    post = Post(json={"id": 1, "owner": 7})
+    reply = Reply(json={"id": 1, "author": 7})
+
+    assert post.pk == 1
+    assert reply.pk == 1
+    with pytest.raises(NameError, match="LaterOwner"):
+        post.owner  # noqa: B018
+    with pytest.raises(NameError, match="LaterAuthorKey"):
+        reply.author  # noqa: B018
+
+    @json_object
+    class LaterOwner(ModelBase):
+        class_url = "/owners/"
+
+        id: int
+
+    LaterAuthorKey = NewType("LaterAuthorKey", int)
+
+    monkeypatch.setitem(globals(), "LaterOwner", LaterOwner)
+    monkeypatch.setitem(globals(), "LaterAuthorKey", LaterAuthorKey)
+
+    owner: Any = post.owner
+    author: Any = reply.author
+    assert owner.pk == LaterOwner(id=7).pk
+    assert author.pk == Author(id=7).pk
+    assert requests_mock.call_count == 0
+
+
 def _box_keyed_by(form: Any) -> Any:
     """Return a model whose key has a form.
 
@@ -7379,6 +7546,61 @@ def _box_keyed_by(form: Any) -> Any:
             {"__annotations__": {"id": form}, "class_url": "/boxes/"},
         )
     )
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="The type statement is new in 3.12."
+)
+def test_a_key_alias_of_a_later_class_is_built_after() -> None:
+    """An alias that names a class defined later is unresolved until then.
+
+    The alias is a ``type`` statement's, which evaluates its value on first
+    use. Until the class is defined, building an object raises the
+    ``NameError`` of the undefined name, and nothing is kept, so afterwards
+    objects build with their keys.
+    """
+    namespace: dict[str, Any] = {}
+    exec("type PendingKey = LaterKey", namespace)  # noqa: S102
+    box = _box_keyed_by(namespace["PendingKey"])
+
+    with pytest.raises(NameError, match="LaterKey"):
+        box(json={"id": 1})
+    assert "analyzed_type" not in vars(box._pk)
+
+    namespace["LaterKey"] = int
+
+    built = box(json={"id": 1})
+    assert built.url == "/boxes/1/"
+    assert built.pk == box(id=1).pk
+
+
+def test_an_object_keyed_by_a_module_attribute_is_built_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key named as an attribute of a module is unresolved until it is set.
+
+    Reading an attribute that the module does not have yet raises an
+    ``AttributeError``. Until the attribute is set, building an object raises
+    it, as for a class that is not defined yet, and nothing is kept, so
+    afterwards objects build with their keys.
+
+    Args:
+        monkeypatch: Defines the module as a global, and sets the attribute
+            after the build fails.
+    """
+    later = types.ModuleType("later_attribute_module")
+    monkeypatch.setitem(globals(), "later_attribute_module", later)
+    box = _box_keyed_by("later_attribute_module.LaterAttributeKey")
+
+    with pytest.raises(AttributeError, match="LaterAttributeKey"):
+        box(json={"id": 1})
+    assert "analyzed_type" not in vars(box._pk)
+
+    later.LaterAttributeKey = int  # type: ignore[attr-defined]
+
+    built = box(json={"id": 1})
+    assert built.url == "/boxes/1/"
+    assert built.pk == box(id=1).pk
 
 
 @pytest.mark.skipif(
