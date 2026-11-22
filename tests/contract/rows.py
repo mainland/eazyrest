@@ -510,6 +510,25 @@ def other_key_types_refused(world: World) -> None:
 
 
 @row(KEY)
+def relation_key_refused(world: World) -> None:
+    def build() -> None:
+        json_object(
+            pk="user",
+        )(
+            type(
+                "Profile",
+                (Base,),
+                {
+                    "class_url": "/profiles/",
+                    "__annotations__": {"user": User},
+                },
+            )
+        )
+
+    raises(world, TypeError, build, "Profile.user", "int")
+
+
+@row(KEY)
 def hyperlinked_does_not_exist(world: World) -> None:
     assert not hasattr(eazyrest, "Hyperlinked")
 

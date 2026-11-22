@@ -6753,6 +6753,17 @@ def test_a_field_that_is_not_the_key_raises_the_name_error_of_a_later_alias(
     assert getattr(obj, field) == values[field]
 
 
+def test_a_primary_key_cannot_be_a_relation_to_its_own_model() -> None:
+    """Decorating a model keyed by itself is refused, naming the model."""
+    with pytest.raises(TypeError, match=r"Node\.parent is the primary key"):
+
+        @json_object(pk="parent")
+        class Node(ModelBase):
+            class_url = "/nodes/"
+
+            parent: Node
+
+
 class _PlainPair(typing.NamedTuple):
     """A ``NamedTuple`` of plain values."""
 
@@ -6869,6 +6880,39 @@ def test_two_objects_keyed_by_a_mapping_cannot_be_declared() -> None:
             class_url = "/crates/"
 
             id: dict[str, int]
+
+
+@pytest.mark.parametrize(
+    "key_type",
+    [
+        pytest.param(User, id="relation"),
+        pytest.param(Optional[User], id="optional-relation"),  # noqa: UP045
+        pytest.param(NewType("_UserRef", User), id="new-type-of-relation"),
+    ],
+)
+def test_a_primary_key_that_is_a_relation_is_refused(key_type: Any) -> None:
+    """A relation as the key is refused, naming the related key's type.
+
+    Args:
+        key_type: Declared type of the primary key.
+    """
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"Settings\.profile is the primary key and a relation to User, "
+            r"and a primary key cannot be a relation\. Declare it as int"
+        ),
+    ):
+        json_object(pk="profile")(
+            type(
+                "Settings",
+                (ModelBase,),
+                {
+                    "__annotations__": {"profile": key_type},
+                    "class_url": "/settings/",
+                },
+            )
+        )
 
 
 def _decode_token(value: str, cls: type[_Token]) -> _Token:

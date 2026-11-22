@@ -2463,6 +2463,22 @@ def _relation_of(analyzed: AnalyzedType) -> _Relation | None:
     return None
 
 
+def _related_key_type(analyzed_type: AnalyzedType) -> RelatedType | None:
+    """Return the relation that a primary key's type names, if it does.
+
+    Args:
+        analyzed_type: Analyzed type metadata of a primary key field.
+
+    Returns:
+        The relation inside any optional or ``NewType`` wrappers, or ``None``
+        if the type is not a relation.
+    """
+    relation = _relation_of(analyzed_type)
+    if relation is None or relation.collection is not None:
+        return None
+    return relation.related
+
+
 def _json_identity(owner: type[Any], field: str, value: Any) -> str:
     """Return a text that tells a JSON value from every other.
 
@@ -4046,6 +4062,43 @@ def _key_type_error(cls: type[JSONObject], field: str) -> TypeError:
     return error
 
 
+def _relation_key_error(
+    cls: type[JSONObject], field: str, model_type: type[JSONObject]
+) -> TypeError:
+    """Return the refusal of a primary key that is a relation.
+
+    Args:
+        cls: Model class that declares the key.
+        field: Name of the primary-key field.
+        model_type: Model that the relation names.
+
+    Returns:
+        A ``TypeError`` that a conversion reports as a plain one, as decorating
+        the class does, not as the conversion of a value.
+    """
+    name = model_type.__name__
+    related = _pk_property_of(model_type)
+    kind = None
+    if related is not None:
+        try:
+            kind = _key_kind(
+                analyze_type(related._resolve_type()), _table_of(model_type)
+            )
+        except Exception:  # noqa: BLE001
+            # The message names the type only if it can be resolved now, and
+            # the related model's own key is refused where it is used.
+            kind = None
+    key_type = f"{kind}, " if kind is not None else ""
+    error = TypeError(
+        f"{cls.__name__}.{field} is the primary key and a relation to "
+        f"{name}, and a primary key cannot be a relation. Declare it as "
+        f"{key_type}the type of {name}'s key, and expose the related object "
+        f"as a property that builds the {name} from the key."
+    )
+    setattr(error, _RAISED_AS_IS, True)
+    return error
+
+
 def _refuses_key_type(error: TypeError) -> bool:
     """Return whether a ``TypeError`` from analyzing a key refuses its type.
 
@@ -4129,9 +4182,12 @@ def _check_key_type(
         analyzed: Analyzed type of the field.
 
     Raises:
-        TypeError: If the key's type is not one that ``_key_kind()`` admits, as
-            a class that Pydantic configures is not.
+        TypeError: If the key is a relation, or its type is not one that
+            ``_key_kind()`` admits, as a class that Pydantic configures is not.
     """
+    related = _related_key_type(analyzed)
+    if related is not None:
+        raise _relation_key_error(cls, field, related.model_type)
     if _key_kind(analyzed, _table_of(cls)) is None:
         raise _key_type_error(cls, field)
 
