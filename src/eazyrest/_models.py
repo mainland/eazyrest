@@ -67,6 +67,7 @@ from ._aliases import (
     _UnresolvedAliasError,
 )
 from ._conversion import (
+    _UUID_TEXT,
     DEFAULT_CONVERSIONS,
     Conversion,
     _annotated_supertype,
@@ -2886,10 +2887,10 @@ def _build_identifier(kind: str, value: Any) -> int | str:
     conversion, so no conversion can map two keys to one. An ``int`` key is an
     ``int`` that is not a ``bool``, so a float and a numeric string are
     refused. A ``str`` key is the text as given. A ``UUID`` key is a
-    ``uuid.UUID`` or a string that ``uuid.UUID`` reads, in any spelling, and is
-    sent in its lowercase hyphenated form. A subclass of ``int``, ``str``, or
-    ``UUID`` gives the plain value, so a key has one spelling whatever its
-    class prints.
+    ``uuid.UUID`` or a string in the hyphenated, compact, braced, or URN form,
+    in ASCII hex of either case, and is sent in its lowercase hyphenated form.
+    A subclass of ``int``, ``str``, or ``UUID`` gives the plain value, so a key
+    has one spelling whatever its class prints.
 
     Args:
         kind: The key type, as ``_key_kind()`` returns it.
@@ -2901,7 +2902,8 @@ def _build_identifier(kind: str, value: Any) -> int | str:
     Raises:
         TypeError: If the value is not of the key type. The message does not
             quote it.
-        ValueError: If a string is not a UUID for a ``UUID`` key.
+        ValueError: If a string is not in one of the four forms of a UUID, for
+            a ``UUID`` key.
     """
     if kind == "int":
         if isinstance(value, int) and not isinstance(value, bool):
@@ -2912,6 +2914,8 @@ def _build_identifier(kind: str, value: Any) -> int | str:
     elif isinstance(value, uuid.UUID):
         return _uuid_wire_text(value)
     elif isinstance(value, str):
+        if _UUID_TEXT.fullmatch(value) is None:
+            raise ValueError("UUID is not valid")
         return str(uuid.UUID(value))
     else:
         raise TypeError(

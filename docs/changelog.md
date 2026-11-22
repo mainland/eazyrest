@@ -765,6 +765,12 @@ the hook. `cls.api` continues to return the registered API.
   field when the field is read. An object therefore always equals the objects
   of its model with its key and hashes, and the refusals of an object without a
   key in relation writes, queries, and prefetch are gone with it.
+- A `UUID` key reads a string only in the hyphenated, compact, braced, or
+  `urn:uuid:` form, in ASCII hex of either case, from the program, from JSON,
+  in a query, and in a relation. Any other string raises `FieldConversionError`
+  naming the field, where `v1.0.0a5` read every string that `uuid.UUID` reads,
+  such as one with a `0x` prefix, a sign, surrounding whitespace, or digits
+  that are not ASCII, as the UUID that its digits name.
 - An object of a model whose key annotation names a class that is not defined
   yet, as during a circular import, raises the error that resolving the name
   raises when the object is built, a `NameError`, an `AttributeError` for a

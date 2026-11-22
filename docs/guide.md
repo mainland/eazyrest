@@ -1267,8 +1267,15 @@ way:
   `"A"` and `"a"` are two keys.
 - An `int` key is an integer that is not a `bool`. A key given as `"7"`, `7.0`,
   or `True` raises `FieldConversionError`.
-- A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. It is
-  written in its lowercase hyphenated form.
+- A `UUID` key is the 128-bit value, given as a `uuid.UUID` or as a string in
+  one of four forms, in ASCII hex of either case: the hyphenated form, the
+  compact form without hyphens, the hyphenated form in braces, and the
+  hyphenated form after `urn:uuid:`. It is written in its lowercase hyphenated
+  form. Any other string raises `FieldConversionError`, though `uuid.UUID`
+  reads it, as a `0x` prefix, a sign, an underscore, hyphens in other places,
+  surrounding whitespace, and digits that are not ASCII are, so that two texts
+  never name one key by accident. Declare a `str` key for a service that tells
+  two spellings of one UUID apart.
 
 Any other key raises `TypeError` when the class is decorated, naming the field
 and the types that a key may be. That includes an enum, a `Literal`, a

@@ -51,6 +51,11 @@ from eazyrest._models import _copy_json
 if TYPE_CHECKING:
     from fractions import Fraction
 
+U = uuid.UUID("abcdef12-1234-5678-1234-567812345abc")
+UP = str(U).upper()
+UC = U.hex
+LOWER = str(U)
+
 
 class Base(JSONObject):
     """Models served by the mocked API."""
@@ -86,6 +91,14 @@ class Other(Base):
 
     class_url = "/others/"
     id: int
+
+
+@json_object
+class Doc(Base):
+    """A model with a UUID key."""
+
+    class_url = "/docs/"
+    id: uuid.UUID
 
 
 @json_object
@@ -135,6 +148,12 @@ class World:
         mocker.patch(requests_mock.ANY, json={})
         mocker.put(requests_mock.ANY, json={})
         mocker.post(requests_mock.ANY, json={"id": 1})
+        # A collection or a created object names a key of its model's type. A
+        # row that registers its own reply replaces these.
+        for path, item in (("docs", {"id": LOWER}), ("tags", {"slug": "a"})):
+            url = re.compile(rf"https://rows\.example/{path}/")
+            mocker.get(url, json=[item])
+            mocker.post(url, json=item)
 
     @property
     def requests(self) -> list[Any]:
@@ -1829,6 +1848,60 @@ def a_slug_that_makes_no_path_has_no_url(world: World) -> None:
 @row(BUILD)
 def a_slug_key_of_the_wrong_type_refused(world: World) -> None:
     raises(world, FieldConversionError, lambda: Tag(slug=7), "Tag.slug")
+
+
+@row(BUILD)
+def a_uuid_key_is_read_from_any_spelling(world: World) -> None:
+    for doc in (
+        Doc(id=U),
+        Doc(id=LOWER),
+        Doc(id=UP),
+        Doc(id=UC),
+        Doc(json={"id": UP}),
+    ):
+        assert doc.pk == U
+        assert doc.url == f"/docs/{LOWER}/"
+
+
+@row(BUILD)
+def a_uuid_key_is_read_from_the_braced_and_urn_forms(world: World) -> None:
+    for text in (f"{{{LOWER}}}", f"urn:uuid:{LOWER}"):
+        # Uppercase hex digits, with the "urn:uuid:" prefix as it is.
+        for spelling in (text, text.replace(LOWER, UP)):
+            doc = Doc(id=spelling)
+            assert doc.pk == U
+            assert doc.url == f"/docs/{LOWER}/"
+
+
+@row(BUILD)
+def a_uuid_key_refuses_a_spelling_outside_the_four_forms(
+    world: World,
+) -> None:
+    digits = U.hex
+    for text in (
+        "0x" + digits[2:],
+        "+" + digits[1:],
+        digits[:15] + "_" + digits[16:],
+        "-".join(digits[i : i + 4] for i in range(0, 32, 4)),
+        " " + digits[1:],
+        digits[:-1] + "\n",
+        digits[:-1] + chr(0xFF17),
+    ):
+        raises(world, FieldConversionError, lambda: Doc(id=text), "Doc.id")
+        raises(
+            world,
+            FieldConversionError,
+            lambda: Doc(json={"id": text}),
+            "Doc.id",
+        )
+        for call in queries(Doc, id=text):
+            raises(world, FieldConversionError, call, "Doc.id")
+
+
+@row(BUILD)
+def a_bad_uuid_refused(world: World) -> None:
+    for value in ("not-a-uuid", 7):
+        raises(world, FieldConversionError, lambda: Doc(id=value), "Doc.id")
 
 
 ASSIGN = "assigning-the-key"

@@ -5734,3 +5734,156 @@ def test_a_load_that_omits_the_key_keeps_the_key_the_object_was_saved_under(
     assert operator.pk == 4
     assert operator.url == "/operators/4/"
     assert repr(operator) == "<Operator id=4>"
+
+
+BOOKING_TOKEN = uuid.UUID("6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40")
+
+
+@json_object
+class UUIDTeam(ModelBase):
+    """Model with scalar and collection relations to UUID-keyed users."""
+
+    class_url = "/uuid-teams/"
+
+    id: int
+    owner: UUIDUser
+    members: list[UUIDUser]
+
+
+@pytest.mark.parametrize(
+    "related",
+    [
+        BOOKING_TOKEN,
+        UUIDUser(key=BOOKING_TOKEN),
+        UUIDUser(json={"ID": str(BOOKING_TOKEN), "name": "Ada"}),
+    ],
+)
+def test_uuid_relations_encode_primary_keys(
+    requests_mock: Any, related: Any
+) -> None:
+    """Related UUID keys encode for creation and field assignments.
+
+    Args:
+        related: Related user, given as a UUID key or as a ``UUIDUser``.
+    """
+    payload = {
+        "id": 1,
+        "owner": str(BOOKING_TOKEN),
+        "members": [str(BOOKING_TOKEN)],
+    }
+    post = requests_mock.post(
+        "https://example.com/v1/uuid-teams/", json=payload
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/uuid-teams/1/", status_code=204
+    )
+
+    UUIDTeam.create(owner=related, members=[related])
+    team = UUIDTeam(json={"id": 1, "owner": None, "members": []})
+    team.owner = related
+    team.members = [related]
+    team.save()
+
+    expected = {"owner": str(BOOKING_TOKEN), "members": [str(BOOKING_TOKEN)]}
+    assert post.last_request.json() == expected
+    assert patch.last_request.json() == expected
+
+
+def test_lazy_related_uuid_primary_keys_are_decoded(
+    requests_mock: Any,
+) -> None:
+    """A related key read from JSON has the key field's type before loading."""
+    team = UUIDTeam(
+        json={
+            "id": 1,
+            "owner": str(BOOKING_TOKEN),
+            "members": [BOOKING_TOKEN.hex.upper()],
+        }
+    )
+
+    assert team.owner.key == BOOKING_TOKEN
+    assert team.owner.pk == BOOKING_TOKEN
+    assert [member.pk for member in team.members] == [BOOKING_TOKEN]
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "key", [BOOKING_TOKEN, str(BOOKING_TOKEN), BOOKING_TOKEN.hex]
+)
+def test_constructor_decodes_uuid_primary_key(
+    requests_mock: Any, key: Any
+) -> None:
+    """Any accepted spelling of a key reads back as the decoded value.
+
+    Args:
+        key: Primary key given to the constructor, as a UUID or one of its
+            string spellings.
+    """
+    user = UUIDUser(key=key)
+
+    assert isinstance(user.key, uuid.UUID)
+    assert user.pk == BOOKING_TOKEN
+    assert user.url == f"/uuid-users/{BOOKING_TOKEN}/"
+    assert requests_mock.call_count == 0
+
+
+def test_constructor_rejects_invalid_uuid_primary_key() -> None:
+    """A key that the field cannot decode fails when the object is made."""
+    with pytest.raises(ValueError, match="UUID is not valid"):
+        UUIDUser(key="not-a-uuid")
+
+
+def test_json_with_a_key_that_is_no_uuid_is_refused_by_the_constructor() -> (
+    None
+):
+    """The key's field is named, and no object is made."""
+    with pytest.raises(FieldConversionError, match=r"TokenOwner\.id"):
+        TokenOwner(json={"id": "not-a-uuid"})
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_update_from_json_matches_decoded_uuid_primary_keys(
+    requests_mock: Any, loaded: bool
+) -> None:
+    """Equivalent UUID spellings identify the same loaded or lazy object.
+
+    Args:
+        loaded: Whether the user starts from its JSON or from only its primary
+            key.
+    """
+    user = (
+        UUIDUser(json={"ID": str(BOOKING_TOKEN), "name": "Ada"})
+        if loaded
+        else UUIDUser(key=BOOKING_TOKEN)
+    )
+
+    user.update_from_json({"ID": BOOKING_TOKEN.hex.upper(), "name": "Grace"})
+
+    assert user.pk == BOOKING_TOKEN
+    assert user.name == "Grace"
+    assert requests_mock.call_count == 0
+
+
+def test_partial_update_seeds_uuid_primary_key_as_json(
+    requests_mock: Any,
+) -> None:
+    """A partial payload leaves a lazy object's UUID key readable."""
+    user = UUIDUser(key=BOOKING_TOKEN)
+
+    user.update_from_json({"name": "Grace"})
+
+    assert user.pk == BOOKING_TOKEN
+    assert user.json["ID"] == str(BOOKING_TOKEN)
+    assert user.name == "Grace"
+    assert requests_mock.call_count == 0
+
+
+def test_update_from_json_rejects_different_uuid_primary_key() -> None:
+    """Normalizing UUIDs must still reject updates for another object."""
+    user = UUIDUser(json={"ID": str(BOOKING_TOKEN), "name": "Ada"})
+
+    with pytest.raises(ValueError, match="primary key"):
+        user.update_from_json({"ID": str(uuid.UUID(int=0)), "name": "Grace"})
+
+    assert user.pk == BOOKING_TOKEN
+    assert user.name == "Ada"
