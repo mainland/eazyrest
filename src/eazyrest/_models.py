@@ -2854,6 +2854,36 @@ class JSONObject:
         return dict(result)
 
     @classmethod
+    def _created_field(cls, name: str) -> str:
+        """Return the field or extra member named in a creation request.
+
+        A field's Python name takes precedence. The primary key also accepts
+        its JSON key, write key, and the name ``pk``.
+        """
+        fields = getattr(cls, "_json_fields", ())
+        key: JSONProperty | None = getattr(cls, "_pk", None)
+        if name in fields or key is None:
+            return name
+        if name == "pk":
+            return key.field
+        if name not in (key.json_field, key.write_field):
+            return name
+        others = sorted(
+            field
+            for field in fields
+            if field != key.field
+            and name
+            in ((prop := getattr(cls, field)).json_field, prop.write_field)
+        )
+        if others:
+            raise TypeError(
+                f"{cls.__name__}.create() was given {name}, which names the "
+                f"key {key.field} and also {', '.join(others)}. Pass each "
+                "by its Python name."
+            )
+        return key.field
+
+    @classmethod
     def create(
         cls: type[Self],
         *,
@@ -2882,7 +2912,8 @@ class JSONObject:
         reader = object.__new__(cls)
         JSONObject.__init__(reader, json={}, api=query.api)
         payload: dict[str, Any] = {}
-        for name, value in values.items():
+        for given, value in values.items():
+            name = cls._created_field(given)
             if name in cls._json_fields:
                 descriptor: JSONProperty = getattr(cls, name)
                 key = descriptor.json_field

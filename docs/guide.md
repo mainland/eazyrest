@@ -255,6 +255,12 @@ creating a task with `owner=user` sends the related user's key. An extra key
 and its JSON value pass through to the POST. Two names that map to the same
 JSON key raise `TypeError` before the request.
 
+The name `pk` and the primary key's read and write names also supply the key on
+creation. The POST uses its write name, and the returned object keeps it under
+its read name. Give the key once. A Python field name takes precedence. If a
+wire name identifies the primary key and another field, use their Python names
+instead.
+
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
