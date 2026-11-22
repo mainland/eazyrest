@@ -2511,8 +2511,8 @@ def _key_kind_of(cls: type[JSONObject]) -> str:
 
     Raises:
         TypeError: If the model's key declaration is refused.
-        Exception: Whatever resolving a name in the key's type raises, such as
-            a ``NameError`` for a class that is not defined yet.
+        Exception: Whatever resolving a name in the key's type raises, as
+            ``_resolve_key()`` raises it.
     """
     kind: str = cls._pk._identifier_kind
     return kind
@@ -2565,8 +2565,9 @@ def _build_identifier(kind: str, value: Any) -> int | str:
 def _build_key(cls: type[JSONObject], value: Any) -> int | str | None:
     """Build a model's key from the value that names it, as every key is built.
 
-    A relation's key and the prefetch table derive from the result, so a key
-    has one spelling wherever it names a related object.
+    Every identity of a key derives from the result: the URL, a relation's
+    write, the prefetch table, a query that compares the key, and a full
+    ``PUT``.
 
     Args:
         cls: Model whose key the value names.
@@ -7200,6 +7201,10 @@ class JSONObject:
     Reading a field of an object that has not been loaded sends a ``GET``
     request, so field access can raise ``requests`` exceptions. Instances cache
     state without locking and are not safe to share between threads.
+
+    Every object of a model with a key field has its key from construction,
+    given to the constructor or read from its JSON, and a constructor without
+    one raises.
     """
 
     class_url: ClassVar[str]
@@ -7387,11 +7392,22 @@ class JSONObject:
                 falls back to ``"lazy"`` when no API is bound. ``"lazy"``
                 batches assignments until ``save()``. ``"eager"`` persists each
                 assignment immediately.
-            **kwargs: Field values, typically including the primary key.
+            **kwargs: Field values. Without ``json``, they include the primary
+                key, by its field's name or as ``pk``. Every other field value
+                is an assignment, as after construction: it loads the object if
+                ``json`` is omitted, and in ``"eager"`` mode it sends a
+                ``PATCH``. A model without a primary-key field takes none.
 
         Raises:
-            FieldConversionError: If a keyword assignment would compare the
-                items of an unsupported relation iterable in ``json``.
+            TypeError: If ``json`` is given and is not a mapping of string
+                names. Also if the model has a key field, ``json`` is omitted,
+                and no key is given, or ``None`` is. The message names the key
+                field and points to ``create()``, which makes a new resource.
+            FieldConversionError: If the key that is given, or the key in
+                ``json``, is not of the key's type, or ``json`` lacks the key
+                or holds ``null`` for it. Also if a keyword assignment would
+                compare the items of an unsupported relation iterable in
+                ``json``.
             UsageError: If field values are given for a model without a
                 primary-key field. Its objects are read-only values, built with
                 ``json=``. Also if a field that is given is a relation to a
@@ -9016,13 +9032,16 @@ class JSONObject:
     def refresh(self) -> None:
         """Mark this object stale and discard pending local updates.
 
+        The key does not change, so the object keeps its ``url``.
+
         Raises:
             UsageError: If the model has no key field, so that the object has
                 nothing to reload, or the model declares no ``class_url``.
 
             ValueError: If the object has no URL to reload from, because its
                 primary key is empty or a dot segment. Nothing is discarded
-                then.
+                then. Before 1.0.0, an object with an empty key was reset
+                without an error.
         """
         _refuse_keyless_request(type(self), "refresh")
         # An object without a URL cannot reload, so refuse before discarding
@@ -9086,13 +9105,17 @@ class JSONObject:
     def url(self) -> str:
         """Return the resource URL for this object.
 
+        The primary key is written as it is sent and percent-encoded, so it
+        always forms a single path segment.
+
         Returns:
             Relative URL for this object. It ends with ``/`` unless the API's
             ``trailing_slash`` is ``False``.
 
         Raises:
             ValueError: If the primary key is empty or a dot segment, or the
-                class has no primary-key field.
+                class has no primary-key field. The URL would name another
+                resource, such as the collection.
 
         A subclass that overrides this property must return a ``str``. A
         request that reads it raises ``TypeError`` for any other result.

@@ -161,6 +161,22 @@ appending to a list, is not tracked or sent. A read-only primary key can still
 identify a lazy object, as in `User(id=1)`. Explicit `files=` uploads are
 separate from the returned value and may name a read-only file field.
 
+### A key from construction
+
+Every object of a model that declares a key field has its key from
+construction. The object that `create()` passes to `merge_response()` is the
+exception, since it has no key yet. The key is given to the constructor, as
+`User(id=1)` or `User(pk=1)`, or read from the object's JSON, as
+`User(json={"id": 1, "name": "Ada"})` does. A constructor without a key raises,
+before any request:
+
+- `User()`, `User(id=None)`, and `User(name="Ada")` raise `TypeError`, naming
+  `User.id` and pointing to `create()`, which makes a new resource and returns
+  its object.
+- `User(json={})`, `User(json={"id": None})`, and a key that is not of the
+  key's type, such as `User(json={"id": "7"})`, raise `FieldConversionError`
+  naming `User.id`.
+
 ### What a key may be
 
 A key's type is the type of the identifier that the service sends for it: a
@@ -170,9 +186,9 @@ way:
 
 - A `str` key is the text as given, with its case and its leading zeros, so
   `"A"` and `"a"` are two keys.
-- An `int` key is an integer that is not a `bool`. A related key that the
-  server sends as `"7"`, `7.0`, or `True` raises `FieldConversionError` when
-  the field is read.
+- An `int` key is an integer that is not a `bool`. A key given to the
+  constructor or read from JSON as `"7"`, `7.0`, or `True` raises
+  `FieldConversionError`.
 - A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. `url`
   writes it in its lowercase hyphenated form, and a bare key that the program
   gives to a relation or to `create()` is sent as it was given.
@@ -449,8 +465,29 @@ api = API("https://api.example.com/")
 api.trailing_slash = False
 ```
 
-The `url` property appends the percent-encoded primary key as one path segment.
-An override of `url` must return a `str`. Any other result raises `TypeError`
+`url` writes the primary key as it is sent before percent-encoding it, so a key
+always forms one path segment. A string key is its own text, an integer key is
+written in decimal, and a `UUID` key in its lowercase hyphenated form. For
+example, the key `a/b` becomes `a%2Fb`.
+
+The keys `""`, `"."`, and `".."` have no resource URL. Accessing `url` raises
+`ValueError` because those keys could address the collection or another
+resource, and so do `delete()` and `refresh()`.
+
+Reading `pk` never sends a request, because the object has its key from
+construction, whether or not it has loaded.
+
+A class may override `url`, as one whose detail route adds a suffix to the
+default does, and its objects still need their keys. A resource at a fixed URL,
+such as the current user at `/me/`, is read with the API and built as an object
+of its model, from the response, which names its key:
+
+```python
+me = User(json=api.json(api.get("/me/")))
+```
+
+Its `url` is the model's own, such as `/users/7/`, and it saves and reloads
+there. An override must return a `str`. Any other result raises `TypeError`
 naming the class and `url` from the request that reads it, not an
 `AttributeError`, which `hasattr()` and `getattr()` with a default would
 swallow.
@@ -683,16 +720,16 @@ and no item is a collection of related objects: `list[User | None]` and
 `list[list[User]]`, also optional, in a `NewType`, or under another collection
 type, raise `TypeError` when the class is decorated, naming the field. An item
 that the server embeds without one raises `FieldConversionError` naming the
-field and the item's position when the field is read, and so does a `null`
-item. A `None` item in a list, tuple, deque, or set that you assign, add in
-place and save, or pass to `create()` raises `FieldConversionError` naming the
-field, and for a sequence the item's position, before any request. An item that
-you add in place is a related object, as in `team.members.append(user)`. A bare
-key added so, as in `team.members.append(7)`, raises the same error when you
-save, where an assignment such as `team.members = [7]` takes the keys. A save
-of another field does not read or send a collection that you did not read.
-Declare items that have no key as a `TypedDict` or a dataclass, which need
-none.
+field and the item's position when the field is read, as an embedded single
+relation without a key does, and so does a `null` item. A `None` item in a
+list, tuple, deque, or set that you assign, add in place and save, or pass to
+`create()` raises `FieldConversionError` naming the field, and for a sequence
+the item's position, before any request. An item that you add in place is a
+related object, as in `team.members.append(user)`. A bare key added so, as in
+`team.members.append(7)`, raises the same error when you save, where an
+assignment such as `team.members = [7]` takes the keys. A save of another field
+does not read or send a collection that you did not read. Declare items that
+have no key as a `TypedDict` or a dataclass, which need none.
 
 A related object that a field returns keeps your unsaved changes for as long as
 the field's JSON is unchanged. Loading missing fields and merging a payload
@@ -1128,8 +1165,9 @@ write schema requires nothing, because the server may assign the key. No other
 field is required, and every field reads `null` as `None`, but the schema
 allows `null` only where the annotation does, so that it describes the declared
 types, as a server's schema does. It allows properties that the class does not
-declare, which a server may send. Validating a payload with the schema is
-therefore not the same as reading it.
+declare, which a server may send. JSON Schema's `integer` takes `7.0`, which an
+`int` key refuses with `FieldConversionError`, so validating a payload with the
+schema is not the same as reading it.
 
 The schema is in the JSON Schema 2020-12 dialect, which its `$schema` names.
 OpenAPI 3.1 uses the same dialect, but OpenAPI 3.0, which Django REST

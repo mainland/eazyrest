@@ -185,8 +185,8 @@ the hook. `cls.api` continues to return the registered API.
   model collection URLs. Byte URIs are decoded as UTF-8.
 - An object URL percent-encodes the primary key. An empty key or a dot segment
   has no URL, and `refresh()` raises `ValueError` for such an object, where
-  0.9.0 reset it without an error. Read `absolute_url` for the fully resolved
-  URL.
+  0.9.0 reset it without an error. The same check runs before `refresh()`
+  discards any state. Read `absolute_url` for the fully resolved URL.
 - `all()` and `filter()` return iterables of model instances.
 - `get_or_create()` applies `defaults` only when creating an object.
 - In `get_or_create()`, a key that contains `__` and is not a field, such as
@@ -736,6 +736,15 @@ the hook. `cls.api` continues to return the registered API.
   refused the same way. `v1.0.0a5` decorated it, and a relation to the base
   refused its objects only when they were written. Redeclare the field with the
   base's type, or leave it out.
+- An object of a model whose key annotation names a class that is not defined
+  yet, as during a circular import, raises the error that resolving the name
+  raises when the object is built, a `NameError`, an `AttributeError` for a
+  module's attribute, or a `TypeError` for a type alias's string that names
+  nothing. `v1.0.0a5` built the object, whose `==` was `False` and whose `url`
+  and `hash()` raised until the name was defined. A key that is refused once
+  its name resolves raises its `TypeError` when an object is built, where `==`
+  and `hash()` raised it. A relation to such a model, or to a model that is not
+  defined yet, still lets its owner be built, and raises when it is read.
 
 ## New features
 
