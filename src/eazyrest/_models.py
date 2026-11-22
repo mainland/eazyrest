@@ -2587,6 +2587,28 @@ def _build_key(cls: type[JSONObject], value: Any) -> int | str | None:
     return _build_identifier(_key_kind_of(cls), value)
 
 
+def _related_wire_key(value: JSONObject, model_type: type[Any]) -> Any:
+    """Return the wire value of a related object's key, as a relation reads it.
+
+    The relation's model builds the key, as every key is built, so a related
+    object whose key that model would not read is refused here and not written.
+
+    Args:
+        value: Related object, of ``model_type`` or a subclass that keeps its
+            key field.
+        model_type: Model that the relation's field names.
+
+    Returns:
+        The key's wire value, a string or an integer.
+
+    Raises:
+        TypeError: If ``model_type`` cannot build the key from the object's.
+        ValueError: If ``model_type`` cannot build the key from the object's,
+            as a ``UUID`` key cannot from a ``str`` key that is not a UUID.
+    """
+    return _build_key(model_type, value._key)
+
+
 def _json_identity(owner: type[Any], field: str, value: Any) -> str:
     """Return a text that tells a JSON value from every other.
 
@@ -8094,7 +8116,8 @@ class JSONObject:
             case RelatedType(model_type):
                 if isinstance(value, JSONObject):
                     _check_related_class(value, model_type)
-                    return value.pk
+                    return _related_wire_key(value, model_type)
+
                 return value
 
             case BaseType(base_type):
@@ -9731,7 +9754,7 @@ class JSONObject:
                 return cls._to_json(item, conversion)
             if not isinstance(item, JSONObject):
                 return item
-            return cls._to_json(item, RelatedType(type(item)))
+            return item._key
 
         whole = cls._takes_whole_value(name, value)
         several = parameter.several
