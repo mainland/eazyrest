@@ -10,7 +10,9 @@ import requests_mock
 
 from eazyrest import (
     API,
+    DoesNotExist,
     JSONObject,
+    MultipleObjectsReturned,
     ResponseShapeError,
     json_object,
 )
@@ -38,6 +40,15 @@ KEYED: dict[str, tuple[Callable[[], Any], int]] = {
     "get_or_create": (lambda: Item.get_or_create(id=7, name="a"), 2),
 }
 
+SHAPES = {
+    "a_string": '"created"',
+    "a_number": "5",
+    "null": "null",
+    "an_empty_list": "[]",
+    "a_list_of_two": '[{"id": 1}, {"id": 2}]',
+    "a_list_of_one_string": '["x"]',
+}
+
 
 def refused(call: Callable[[], Any], body: str, requests: int) -> Any:
     """Return the error that a creation raises for a response body."""
@@ -48,6 +59,40 @@ def refused(call: Callable[[], Any], body: str, requests: int) -> Any:
             call()
         assert mocker.call_count == requests
     return caught.value
+
+
+@pytest.mark.parametrize("which", CALLS)
+@pytest.mark.parametrize("body", SHAPES.values(), ids=SHAPES.keys())
+def test_a_body_that_is_not_one_object_holds_the_response(
+    which: str, body: str
+) -> None:
+    """A body that is no JSON object raises ResponseShapeError."""
+    call, requests = CALLS[which]
+    error = refused(call, body, requests)
+    assert error.response is not None
+    assert error.response.text == body
+    assert not isinstance(error, (DoesNotExist, MultipleObjectsReturned))
+    assert "Item" in str(error)
+
+
+@pytest.mark.parametrize("which", CALLS)
+def test_a_list_body_says_that_the_resource_may_exist(which: str) -> None:
+    """A list is refused as the creation's response, not as a query."""
+    call, requests = CALLS[which]
+    error = refused(call, "[]", requests)
+    assert "may have been created" in str(error)
+    assert isinstance(error.__cause__, DoesNotExist)
+    error = refused(call, '[{"id": 1}, {"id": 2}]', requests)
+    assert isinstance(error.__cause__, MultipleObjectsReturned)
+
+
+@pytest.mark.parametrize("which", CALLS)
+def test_a_body_that_is_not_json_holds_the_response(which: str) -> None:
+    """A body that does not decode raises with the response."""
+    call, requests = CALLS[which]
+    error = refused(call, "<html>", requests)
+    assert error.response is not None
+    assert error.response.text == "<html>"
 
 
 @pytest.mark.parametrize("which", CALLS)

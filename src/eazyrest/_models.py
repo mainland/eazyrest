@@ -10870,47 +10870,70 @@ class JSONObject:
 
         return payload
 
-    @classmethod
     def _object_from_response(
-        cls, payload: Any, resp: Response
+        self, payload: Any, resp: Response
     ) -> dict[str, Any]:
-        """Return the mapping extracted by the model's single-object hook.
+        """Return the JSON object that a single-object response holds.
 
         Args:
             payload: Decoded JSON payload of the response.
             resp: The response that the payload was decoded from.
 
         Returns:
-            The mapping that ``object_json()`` extracts.
+            A copy of the mapping that ``object_json()`` extracts.
+
+        Raises:
+            ResponseShapeError: If ``object_json()`` raises ``DoesNotExist`` or
+                ``MultipleObjectsReturned`` for a payload that is a list, or
+                does not return a mapping, or if the payload is no object and
+                ``object_json()`` is the default hook. The error holds the
+                response. Any other error of ``object_json()``, those two for
+                another payload included, reaches the caller unchanged.
         """
+        cls = type(self)
         try:
-            value = cls.object_json(payload)
+            json = cls.object_json(payload)
         except (DoesNotExist, MultipleObjectsReturned) as err:
+            # A list is not the object that a write, a load, or a creation
+            # returns. These errors describe a query, which none of them is.
+            # The default hook raises them for a list only, so one that an
+            # override raises for another payload is its own error.
             if not isinstance(payload, list):
                 raise
+            if self._wire_key is _BEFORE_CREATION:
+                where = (
+                    f"creation of a {cls.__name__} is not one object, "
+                    "although the resource may have been created"
+                )
+            else:
+                where = f"write or load of a {cls.__name__} is not one object"
             raise ResponseShapeError(
-                f"The response for {cls.__name__} is not one object: {err}",
-                response=resp,
+                f"The response to the {where}: {err}", response=resp
             ) from err
         if not cls._overrides_hook("object_json") and not isinstance(
-            value, Mapping
+            json, Mapping
         ):
             # The default hook returns any payload that is no list, so the
             # server's answer is what is wrong, and the program wrote no hook
             # to blame.
             raise ResponseShapeError(
-                f"{cls.__name__} response is not a JSON object, "
-                f"but a {type(value).__name__}",
+                "The response to the "
+                + (
+                    f"creation of a {cls.__name__}"
+                    if self._wire_key is _BEFORE_CREATION
+                    else f"write or load of a {cls.__name__}"
+                )
+                + f" is not a JSON object, but a {type(json).__name__}",
                 response=resp,
             )
-        value = _hook_result(cls, "object_json", value, resp=resp)
+        json = _hook_result(cls, "object_json", json, resp=resp)
         if cls._overrides_hook("object_json"):
             # An override may keep what it returns and change it for a later
             # response, which would change this object's JSON under its cached
             # fields. The default returns part of a payload that nothing else
             # holds.
-            return _copy_json_members(value)
-        return dict(value)
+            return _copy_json_members(json)
+        return dict(json)
 
     @classmethod
     def _open_query(
@@ -11592,10 +11615,17 @@ class JSONObject:
                 registered on another API than this model. No request is sent.
 
             MultipleObjectsReturned: If lookup matches multiple objects.
-            FieldConversionError: If the creation could not send a value, such
-                as a model for a field of another type. No request is sent.
             ValueError: If a lookup parameter has a value that requests would
                 not send intact.
+            FieldConversionError: If a field's value cannot be converted, as
+                when a field that holds a collection is given a single item, or
+                if the creation's key is ``None``. Also if a lookup value is of
+                the wrong type for its field.
+            ResponseShapeError: If an item of the lookup's response is not a
+                JSON object, or holds no key, or a key that is not of the key's
+                type. The creation raises what ``create()`` raises, as
+                ``APIError`` for an HTTP error status and
+                ``ResponseShapeError`` for a response that names no key.
             TypeError: If a parameter is given both as a keyword argument and
                 in ``params``, ``params`` or ``defaults`` is not a mapping or
                 has a name that is not a string, ``request_options`` is not
