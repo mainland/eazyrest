@@ -2612,6 +2612,20 @@ def the_hook_receives_the_keys(world: World) -> None:
 
 
 @row(PREFETCH)
+def a_key_of_the_wrong_type_is_refused_before_the_hook(world: World) -> None:
+    hook_calls.clear()
+    world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": "7"}])
+    raises(
+        world,
+        FieldConversionError,
+        lambda: list(PPost.filter(prefetch=["owner"])),
+        "PPost.owner",
+        requests=1,
+    )
+    assert hook_calls == []
+
+
+@row(PREFETCH)
 def parents_share_the_object_of_a_subclass(world: World) -> None:
     hook_calls.clear()
     hook_results.clear()

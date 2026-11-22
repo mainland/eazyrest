@@ -1524,6 +1524,40 @@ for todo in todos:
     print(todo.title, todo.user.name)
 ```
 
+Explicit prefetch requires the related model to implement `bulk_get_by_pks()`.
+The method receives the primary keys found in the parent payloads, each once
+and as the related model writes it, and as `api` the client to request them
+with, which is the query's own client: its `api=` or else the API registered
+for the parent's class, with the query's `request_options=` if it has any. The
+related model builds each key, as it does when a parent reads the field, so a
+payload that holds a value that the model cannot build as a key, such as `"7"`
+or `true` for an `int` key, or a list, raises `FieldConversionError` naming the
+relation field before the method is called. It must return related objects
+keyed by primary key:
+
+```python
+@json_object
+class User(JSONObject):
+    class_url = "/users/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(cls, pks, *, api, **kwargs):
+        resp = api.get(cls.class_url, params={"id": sorted(pks)})
+        return {
+            user.pk: user
+            for user in (cls(json=item, api=api) for item in api.json(resp))
+        }
+```
+
+The exact implementation depends on the API. Some APIs accept repeated
+parameters such as `?id=1&id=2`, which `filter()` does not send for `id`, and
+others use a comma-separated parameter such as `?id__in=1,2`, which
+`cls.filter(id__in=pks, api=api)` sends, or a dedicated bulk endpoint. Put that
+API-specific shape in `bulk_get_by_pks()`.
+
 Related objects inherit their parent's write mode, including when they are
 prefetched. A prefetched object is shared by the parents in its batch, so it
 takes the write mode that they have when the batch is loaded. Changing one
@@ -1551,29 +1585,8 @@ request. A query without `api=` whose prefetch names a related model with no
 registered API raises `UsageError`, also before sending a request, since the
 bulk lookup goes through that model's API.
 
-Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
-`all()` to load their keys together. Implement
-`bulk_get_by_pks(pks, *, api, **kwargs)` on the related model and return a
-mapping of the loaded objects. Its `api` is the query's own client: its `api=`
-or else the API registered for the parent's class, with the query's
-`request_options=` if it has any. Its values are matched by their own primary
-keys. Parents in the same batch share the loaded object for a common key.
-Embedded objects already have their data.
-
-For example, a service that accepts one query parameter for each key can
-implement the related model's hook as follows.
-
-```python
-@classmethod
-def bulk_get_by_pks(cls, pks, *, api, **kwargs):
-    response = api.get(cls.class_url, params={"slug": sorted(pks)})
-    return {item["slug"]: cls(json=item, api=api) for item in response.json()}
-```
-
-`bulk_get_by_pks()` receives distinct keys from the parent response. A value of
-the wrong JSON type for an integer or text key raises before the call. Reading
-an embedded related object sends no bulk request for it. If `bulk_get_by_pks()`
-omits a key, that object loads on demand.
+Reading an embedded related object sends no bulk request for it. If
+`bulk_get_by_pks()` omits a key, that object loads on demand.
 
 ## Response-shape hooks
 
