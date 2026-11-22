@@ -162,6 +162,25 @@ def test_an_assigned_related_object_is_kept_where_the_type_names_one(
     assert kept[0] is owner
 
 
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_a_relation_is_no_key_type(field: str) -> None:
+    """A key of a relation's type is refused for being a relation."""
+    body: dict[str, Any] = {
+        "__module__": __name__,
+        "__annotations__": {"id": Thing.__annotations__[field]},
+    }
+    named, many = RELATIONS[field]
+    keyed = type("Keyed", (Base,), body)
+    if named and not many:
+        with pytest.raises(TypeError, match="relation"):
+            json_object(keyed)
+    else:
+        try:
+            json_object(keyed)
+        except TypeError as err:
+            assert "relation" not in str(err).lower()  # noqa: PT017
+
+
 _RELATED = RelatedType(Owner)
 _MANY = CollectionType(list, _RELATED)
 

@@ -82,6 +82,7 @@ from ._conversion import (
     _schema_parts,
     _supertype,
     _table_of,
+    _uuid_wire_text,
 )
 from ._errors import (
     _DEFAULT_MAX_JSON_DEPTH,
@@ -2192,6 +2193,10 @@ def _typed_dict_keys(ty: type[Any]) -> dict[str, AnalyzedType]:
     return keys
 
 
+class _ModelInContainerError(TypeError):
+    """A model inside a ``TypedDict``, a mapping, a tuple, or the like."""
+
+
 def _holds_model(analyzed: AnalyzedType) -> bool:
     """Return whether an analyzed type reads related objects.
 
@@ -2332,7 +2337,7 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
     match analyzed:
         case RelatedType(model_type):
             name = getattr(container, "__name__", repr(container))
-            raise TypeError(
+            raise _ModelInContainerError(
                 f"{name} holds the model {model_type.__name__}, which "
                 "eazyrest does not convert inside a TypedDict, a mapping, a "
                 "fixed-length tuple, a NamedTuple, or a dataclass. Annotate "
@@ -2459,6 +2464,108 @@ def _relation_of(analyzed: AnalyzedType) -> _Relation | None:
     return None
 
 
+def _related_key_type(analyzed_type: AnalyzedType) -> RelatedType | None:
+    """Return the relation that a primary key's type names, if it does.
+
+    Args:
+        analyzed_type: Analyzed type metadata of a primary key field.
+
+    Returns:
+        The relation inside any optional or ``NewType`` wrappers, or ``None``
+        if the type is not a relation.
+    """
+    relation = _relation_of(analyzed_type)
+    if relation is None or relation.collection is not None:
+        return None
+    return relation.related
+
+
+def _key_kind_of(cls: type[JSONObject]) -> str:
+    """Return the key type of a model that has a key field.
+
+    Args:
+        cls: Model class that has a primary key.
+
+    Returns:
+        ``"int"``, ``"str"``, or ``"UUID"``.
+
+    Raises:
+        TypeError: If the model's key declaration is refused.
+        Exception: Whatever resolving a name in the key's type raises, such as
+            a ``NameError`` for a class that is not defined yet.
+    """
+    kind: str = cls._pk._identifier_kind
+    return kind
+
+
+def _build_identifier(kind: str, value: Any) -> int | str:
+    """Build the wire scalar of a key from the value that names it.
+
+    The value is the one that the caller or the server gave, before any field
+    conversion, so no conversion can map two keys to one. An ``int`` key is an
+    ``int`` that is not a ``bool``, so a float and a numeric string are
+    refused. A ``str`` key is the text as given. A ``UUID`` key is a
+    ``uuid.UUID`` or a string that ``uuid.UUID`` reads, in any spelling, and is
+    sent in its lowercase hyphenated form. A subclass of ``int``, ``str``, or
+    ``UUID`` gives the plain value, so a key has one spelling whatever its
+    class prints.
+
+    Args:
+        kind: The key type, as ``_key_kind()`` returns it.
+        value: The key, from JSON or from the program.
+
+    Returns:
+        The key's wire scalar, an ``int`` or a ``str``.
+
+    Raises:
+        TypeError: If the value is not of the key type. The message does not
+            quote it.
+        ValueError: If a string is not a UUID for a ``UUID`` key.
+    """
+    if kind == "int":
+        if isinstance(value, int) and not isinstance(value, bool):
+            return int.__index__(value)
+    elif kind == "str":
+        if isinstance(value, str):
+            return str.__str__(value)
+    elif isinstance(value, uuid.UUID):
+        return _uuid_wire_text(value)
+    elif isinstance(value, str):
+        return str(uuid.UUID(value))
+    else:
+        raise TypeError(
+            "The key must be a UUID or a JSON str, not a "
+            f"{type(value).__name__}"
+        )
+    raise TypeError(
+        f"The key must be a JSON {kind}, not a {type(value).__name__}"
+    )
+
+
+def _build_key(cls: type[JSONObject], value: Any) -> int | str | None:
+    """Build a model's key from the value that names it, as every key is built.
+
+    A relation's key and the prefetch table derive from the result, so a key
+    has one spelling wherever it names a related object.
+
+    Args:
+        cls: Model whose key the value names.
+        value: The key, from JSON or from the program.
+
+    Returns:
+        The key's wire scalar, or ``None`` if the value is ``None``.
+
+    Raises:
+        TypeError: If the value is not of the model's key type.
+        ValueError: If a string is not a UUID for a ``UUID`` key.
+        Exception: If the key's type cannot be resolved yet, whatever resolving
+            it raises, as a ``NameError`` does for a class that is not defined.
+    """
+    if value is None:
+        return None
+    return _build_identifier(_key_kind_of(cls), value)
+
+
 def _json_identity(owner: type[Any], field: str, value: Any) -> str:
     """Return a text that tells a JSON value from every other.
 
@@ -2483,6 +2590,39 @@ def _json_identity(owner: type[Any], field: str, value: Any) -> str:
     except (TypeError, ValueError) as err:
         with _converting(owner, field):
             raise ValueError("The key is not a hashable JSON value") from err
+
+
+def _prefetch_keys(
+    owner: type[Any],
+    field: str,
+    model_type: type[Any],
+    values: Iterable[Any],
+) -> set[Any]:
+    """Build the keys that prefetch hands to ``bulk_get_by_pks()``.
+
+    The related model builds each key, as it does when a parent reads the
+    field, so the hook and the bulk request get no key that reading would
+    refuse.
+
+    Args:
+        owner: Class of the parent objects.
+        field: Name of the relation's field.
+        model_type: Model that the field names.
+        values: The distinct values that the parents hold, as the server sent
+            them.
+
+    Returns:
+        The keys' wire values.
+
+    Raises:
+        FieldConversionError: If a value is not a key that ``model_type``
+            reads. It names the relation's field.
+    """
+    keys: set[Any] = set()
+    for value in values:
+        with _converting(owner, field):
+            keys.add(_build_key(model_type, value))
+    return keys
 
 
 def _json_equal(left: Any, right: Any) -> bool:
@@ -3549,23 +3689,6 @@ def _copy_json_members(json: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _related_key(model: type[JSONObject], value: Any) -> Any:
-    """Read an integer or text key using the related model's declaration."""
-    key_type = model._pk.ty
-    if key_type is int:
-        if isinstance(value, int) and not isinstance(value, bool):
-            return int.__index__(value)
-    elif key_type is str:
-        if isinstance(value, str):
-            return str.__str__(value)
-    else:
-        return value
-    raise TypeError(
-        f"The key must be a JSON {key_type.__name__}, "
-        f"not a {type(value).__name__}"
-    )
-
-
 def _prefetch_type_error(prefetch: object) -> TypeError:
     """Return the error for a ``prefetch=`` that names no field."""
     return TypeError(
@@ -4012,6 +4135,171 @@ def _class_url_of(cls: type[JSONObject]) -> str:
     return url
 
 
+_KEY_TYPES: Mapping[Any, str] = MappingProxyType(
+    {int: "int", str: "str", uuid.UUID: "UUID"}
+)
+"""The types that a primary key may be, by the name of each."""
+
+_KEY_TYPE_OF_KIND: Mapping[str, type] = MappingProxyType(
+    {kind: ty for ty, kind in _KEY_TYPES.items()}
+)
+"""The type of each kind of key, as ``_key_kind_of()`` names it."""
+
+
+def _key_type_error(cls: type[JSONObject], field: str) -> TypeError:
+    """Return the refusal of a primary key whose type is not a key type.
+
+    Args:
+        cls: Model class that declares the key.
+        field: Name of the primary-key field.
+
+    Returns:
+        A ``TypeError`` that a conversion reports as a plain one, as decorating
+        the class does, not as the conversion of a value.
+    """
+    error = TypeError(
+        f"{cls.__name__}.{field} is the primary key, whose type must be the "
+        "one that the service sends for it: a str, an int, or a UUID, alone "
+        "or inside T | None, Annotated, or a NewType that no conversion of "
+        "the model converts. A conversion may map two of the service's keys "
+        "to one value, so a key cannot be converted. Declare the key as the "
+        "service's type, and expose another view of it as a property, such "
+        "as one that returns Code(self.id)."
+    )
+    setattr(error, _RAISED_AS_IS, True)
+    return error
+
+
+def _relation_key_error(
+    cls: type[JSONObject], field: str, model_type: type[JSONObject]
+) -> TypeError:
+    """Return the refusal of a primary key that is a relation.
+
+    Args:
+        cls: Model class that declares the key.
+        field: Name of the primary-key field.
+        model_type: Model that the relation names.
+
+    Returns:
+        A ``TypeError`` that a conversion reports as a plain one, as decorating
+        the class does, not as the conversion of a value.
+    """
+    name = model_type.__name__
+    related = _pk_property_of(model_type)
+    kind = None
+    if related is not None:
+        try:
+            kind = _key_kind(
+                analyze_type(related._resolve_type()), _table_of(model_type)
+            )
+        except Exception:  # noqa: BLE001
+            # The message names the type only if it can be resolved now, and
+            # the related model's own key is refused where it is used.
+            kind = None
+    key_type = f"{kind}, " if kind is not None else ""
+    error = TypeError(
+        f"{cls.__name__}.{field} is the primary key and a relation to "
+        f"{name}, and a primary key cannot be a relation. Declare it as "
+        f"{key_type}the type of {name}'s key, and expose the related object "
+        f"as a property that builds the {name} from the key."
+    )
+    setattr(error, _RAISED_AS_IS, True)
+    return error
+
+
+def _refuses_key_type(error: TypeError) -> bool:
+    """Return whether a ``TypeError`` from analyzing a key refuses its type.
+
+    A name that is not defined yet is no refusal. It waits for the key's first
+    use. A refusal that already says why, such as a model without a key, keeps
+    its own message.
+
+    Args:
+        error: Error that ``analyze_type()`` raised for a key's type.
+
+    Returns:
+        Whether the key's type cannot convert, as opposed to one that cannot
+        resolve yet or one that has its own error.
+    """
+    return not (
+        isinstance(
+            error,
+            _KeylessFieldTypeError
+            | _UnresolvedAliasError
+            | _PydanticMetadataError,
+        )
+        or getattr(error, _RAISED_AS_IS, False)
+    )
+
+
+def _key_kind(
+    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+) -> str | None:
+    """Return the key type that a primary key's type declares, if any.
+
+    A key type is ``int``, ``str``, or ``UUID``, which may be optional, and
+    inside ``Annotated`` or a ``NewType``. A ``NewType`` that a conversion of
+    the model converts is no key type, and neither is ``UUID`` if the model
+    replaces eazyrest's conversion of it. Any other type is no key type: a
+    conversion of it may map two of the service's keys to one value, as an
+    enum's ``_missing_()`` or a timestamp past microseconds does.
+
+    Args:
+        analyzed: Analyzed type of a primary key field.
+        table: Conversion table of the model that declares the key.
+
+    Returns:
+        ``"int"``, ``"str"``, or ``"UUID"``, or ``None`` for any other type.
+    """
+    while isinstance(analyzed, OptionalType):
+        analyzed = analyzed.inner_type
+    if not isinstance(analyzed, BaseType):
+        return None
+    ty: Any = analyzed.base_type
+    while True:
+        if typing.get_origin(ty) is Annotated:
+            ty = typing.get_args(ty)[0]
+            continue
+        supertype = _supertype(ty)
+        if supertype is None:
+            break
+        if ty in table:
+            return None
+        ty = supertype
+    try:
+        kind = _KEY_TYPES.get(ty)
+    except TypeError:
+        # An unhashable annotation is no key type.
+        return None
+    if kind == "UUID" and table.get(uuid.UUID) is not DEFAULT_CONVERSIONS.get(
+        uuid.UUID
+    ):
+        return None
+    return kind
+
+
+def _check_key_type(
+    cls: type[JSONObject], field: str, analyzed: AnalyzedType
+) -> None:
+    """Refuse a primary key whose type is not a key type.
+
+    Args:
+        cls: Model class whose key it is, which is the class that decorates or
+            uses an inherited key, not the base that declares it.
+        field: Name of the primary-key field.
+        analyzed: Analyzed type of the field.
+
+    Raises:
+        TypeError: If the key is a relation, or its type is not one that
+            ``_key_kind()`` admits, as a class that Pydantic configures is not.
+    """
+    related = _related_key_type(analyzed)
+    if related is not None:
+        raise _relation_key_error(cls, field, related.model_type)
+    if _key_kind(analyzed, _table_of(cls)) is None:
+        raise _key_type_error(cls, field)
+
+
 def _refuse_bare_items(value: Any, conversion: AnalyzedType) -> None:
     """Refuse a bare key that was added in place to a collection of relations.
 
@@ -4158,7 +4446,7 @@ def _relation_item_key(stored: Any, model: type[JSONObject]) -> Any:
     if stored is None:
         return _MISSING
     try:
-        return _related_key(model, stored)
+        return _build_key(model, stored)
     except (NameError, AttributeError, TypeError, ValueError):
         return _MISSING
 
@@ -4347,6 +4635,189 @@ def _check_relation_collection(subject: str, analyzed: AnalyzedType) -> None:
         "not say whether the order of its items counts, so eazyrest cannot "
         f"tell a change made in place from none. Declare {advice}."
     )
+
+
+def _analyze_field(
+    prop: JSONProperty,
+    resolved: Any,
+    *,
+    owner: type[JSONObject],
+) -> AnalyzedType:
+    """Analyze and check the resolved type of a field.
+
+    Args:
+        prop: The field.
+        resolved: The field's annotation, resolved.
+        owner: The class whose conversions decide what a primary key may be,
+            which is the class that is decorated or in use, not the base that
+            declares an inherited key.
+
+    Returns:
+        The field's analyzed type.
+
+    Raises:
+        TypeError: If the annotation is ``None`` as a whole, or the type is
+            refused, such as a model without a key, or a primary key that is
+            not a ``str``, an ``int``, or a ``UUID``.
+        Exception: If a name in a type alias is not defined yet, whatever
+            evaluating it raises.
+    """
+    if resolved is None or resolved is type(None):
+        raise TypeError(
+            "its annotation is None, so eazyrest cannot convert it. A field "
+            "whose name is the name of its type, as in date: date = None, "
+            "shadows the type in the class body, where the default has "
+            "already replaced it. Rename the field with field_map=, or "
+            "annotate the type by a name that is not shadowed, such as "
+            "datetime.date."
+        )
+    try:
+        analyzed = analyze_type(resolved)
+    except TypeError as err:
+        if prop.is_primary_key and _refuses_key_type(err):
+            raise _key_type_error(prop.cls, prop.field) from err
+        raise
+    if prop.is_primary_key:
+        _check_key_type(owner, prop.field, analyzed)
+    _check_relation_collection(f"{prop.cls.__name__}.{prop.field}", analyzed)
+    return analyzed
+
+
+def _field_type(prop: JSONProperty) -> AnalyzedType:
+    """Resolve, analyze, and check a field's type: the one compilation path.
+
+    Args:
+        prop: The field.
+
+    Returns:
+        The field's analyzed type.
+
+    Raises:
+        TypeError: If the type is refused, as ``_analyze_field()`` describes.
+        Exception: If the annotation cannot be resolved, as for a class that is
+            not defined yet, whatever resolving it raises.
+    """
+    return _analyze_field(prop, prop._resolve_type(), owner=prop._owner)
+
+
+def _refuse_declared_type(
+    cls: type[JSONObject], prop: JSONProperty, *, inherited: bool = False
+) -> None:
+    """Refuse one field whose own type eazyrest does not convert.
+
+    The kinds of error are told apart by where they arise and their type, never
+    by their message. Whatever resolving the annotation raises waits for the
+    field's first use, and so does a type alias that names something not
+    defined yet. Any other ``TypeError`` from analyzing the resolved annotation
+    is a refusal. So is a union in the field's own type with a member that the
+    model's conversion table converts, which reading the field would refuse.
+
+    Args:
+        cls: Decorated model class.
+        prop: The field.
+        inherited: Whether a base class declares the field. Only its unions are
+            checked, against ``cls``'s table, since the base has checked the
+            rest.
+
+    Raises:
+        TypeError: If the field's type is refused. Its message is
+            ``Model.field: `` and the reason, which is its cause. A refusal
+            already marked as a declaration error, and a keyless model, are
+            raised as they are.
+    """
+    resolving = True
+    try:
+        resolved = prop._resolve_type()
+        resolving = False
+        if inherited:
+            analyzed = analyze_type(resolved)
+        else:
+            analyzed = _analyze_field(prop, resolved, owner=cls)
+        _check_field_unions(analyzed, _table_of(cls))
+        _check_admitted(analyzed, _table_of(cls))
+    except Exception as err:
+        if (
+            resolving
+            or not isinstance(err, TypeError)
+            or isinstance(err, _UnresolvedAliasError)
+        ):
+            return
+        if isinstance(err, _KeylessFieldTypeError) or getattr(
+            err, _RAISED_AS_IS, False
+        ):
+            raise
+        refusal = TypeError(_in_field(cls, prop.field, err))
+        setattr(refusal, _RAISED_AS_IS, True)
+        raise refusal from err
+
+
+def _refuse_declared_types(
+    cls: type[JSONObject], declared: Iterable[JSONProperty]
+) -> None:
+    """Refuse at decoration a field whose own type eazyrest does not convert.
+
+    Each declared field and the primary key are resolved and analyzed once. A
+    field whose annotation cannot be resolved yet, or whose type alias names a
+    class that is not defined yet, waits for the field's first use. So does a
+    member of a ``TypedDict``, a dataclass, or a ``NamedTuple``, which is
+    analyzed when it is first needed. Any other ``TypeError`` from analyzing
+    the resolved type is a refusal, whose message names the field and whose
+    cause is the reason. A field that a base declares is checked again for a
+    union, when the class's conversions differ from the base's.
+
+    Args:
+        cls: Decorated model class.
+        declared: The fields that the class declares.
+
+    Raises:
+        TypeError: If a field's type is refused, such as ``Counter[str]``, a
+            union of a scalar and a list, a mapping whose keys are not strings,
+            a model without a primary-key field, or a primary key whose type is
+            not ``int``, ``str``, or ``UUID``, alone or optional. The first
+            field in declaration order raises, and then the primary key.
+    """
+    own = [*declared]
+    props = [*own]
+    pk = _pk_property_of(cls)
+    if pk is not None and pk not in props:
+        props.append(pk)
+    for prop in props:
+        _refuse_declared_type(cls, prop)
+    # An inherited key is checked as the class's own above, and is bound like
+    # any other inherited field, so that its first use reads ``cls``'s table.
+    for prop in _inherited_fields_with_new_table(cls, own):
+        _refuse_declared_type(cls, prop, inherited=True)
+        bound = prop._owned_by(cls)
+        setattr(cls, prop.field, bound)
+        if _pk_property_of(cls) is prop:
+            cls._pk = bound
+
+
+def _inherited_fields_with_new_table(
+    cls: type[JSONObject], checked: Iterable[JSONProperty]
+) -> list[JSONProperty]:
+    """Return the inherited fields that a class's conversions may change.
+
+    A union is refused when a member has a conversion, so a subclass whose
+    table differs from its base's can make an inherited field's union one that
+    eazyrest cannot convert.
+
+    Args:
+        cls: Decorated model class.
+        checked: The fields that were checked as the class's own.
+
+    Returns:
+        The fields that a base declares, in name order, whose owner has a
+        conversion table that differs from ``cls``'s.
+    """
+    table = _table_of(cls)
+    own = {prop.field for prop in checked}
+    props = []
+    for name in sorted(cls._json_fields - own):
+        prop = inspect.getattr_static(cls, name, None)
+        if isinstance(prop, JSONProperty) and _table_of(prop._owner) != table:
+            props.append(prop)
+    return props
 
 
 def _check_api_attribute(
@@ -4863,29 +5334,6 @@ def _literal_member(
     return _copy_json(value)
 
 
-def _check_field_type(
-    ty: Any, table: Mapping[Any, Conversion], subject: str
-) -> None:
-    """Check a collection of relations, enum members, set items, conversions.
-
-    Args:
-        ty: Type of a field.
-        table: Conversion table of the model that owns the field.
-        subject: The field, for the message, as ``Post.tags``.
-
-    Raises:
-        TypeError: If the type is a collection of relations that is refused, as
-            ``_check_relation_collection()`` describes, if an enum or a
-            ``Literal`` has a value that cannot be read, if a set holds items
-            that have no hash, or if eazyrest has no conversion for the type or
-            an item of it.
-    """
-    analyzed = analyze_type(ty)
-    _check_relation_collection(subject, analyzed)
-    _check_field_unions(analyzed, table)
-    _check_admitted(analyzed, table)
-
-
 def _checked_json(value: Any, path: str = "") -> Any:
     """Return a value after checking that it is made only of JSON types.
 
@@ -5004,7 +5452,12 @@ def json_object(
 
     Args:
         cls: Class being decorated when used as ``@json_object``.
-        pk: Name of the primary-key field in the class.
+        pk: Name of the primary-key field. It must be a field declared on the
+            class or the primary key that the class inherits. If omitted, the
+            class keeps the primary key it inherits, and a redeclaration of
+            that field must have the base's type. A class that inherits none
+            uses a field named ``id`` declared on the class. The guide's "What
+            a key may be" says which types a key may have.
         field_map: Optional mapping from Python attribute name to JSON key.
         exclude: Set of annotated attribute names to ignore.
         write_map: Optional mapping from Python attribute name to the JSON
@@ -5040,6 +5493,24 @@ def json_object(
             on the class, if ``exclude`` names no annotated attribute of the
             class, or if two fields, declared or inherited, map to the same
             JSON key.
+        TypeError: If the class is no ``JSONObject`` subclass, or a field has a
+            default in the class body. Also if it overrides a hook that takes
+            ``api``, such as ``collection_items()``, with a method that takes
+            no ``**kwargs``. Also raised if a field's type is a model without a
+            primary-key field, alone or inside an optional, a collection, or a
+            ``NewType``. Declare nested JSON without a key as a ``TypedDict``
+            or a dataclass. Also raised if a field is a ``Collection`` or an
+            ``Iterable`` of a model, alone or inside an optional or a
+            ``NewType``, which does not say whether order counts, or a
+            collection of models whose item type is optional or is itself a
+            collection of models. A class defined later raises when the field
+            is first used. A key whose type is not yet defined raises when the
+            key is first used. Also raised if the class redeclares the key
+            field that it inherits with another type, such as a ``NewType`` or
+            an optional of the base's type. Also raised if the key's type is
+            not one that a key may have, such as a relation, a ``float``, or a
+            class that Pydantic configures. The message names the types that a
+            key may be.
     """
     if field_map is None:
         field_map = {}
@@ -5054,10 +5525,20 @@ def json_object(
 
         Returns:
             The same class after descriptor installation.
+
+        Raises:
+            ValueError: If a field would replace a ``JSONObject`` attribute, if
+                an option names no field of the class, or if two fields map to
+                the same JSON key.
+            TypeError: If ``cls`` is no ``JSONObject`` subclass, or a field has
+                a default in the class body. Also if a field's type is a model
+                without a primary-key field, a ``Collection`` or an
+                ``Iterable`` of a model, or a collection of models with an
+                optional item or an item that is a collection of models. Also
+                if the key's type is not one that a key may have.
         """
         reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
         fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
-        inherited_names = frozenset(fields)
         _refuse_hidden_fields(cls, fields, set(_declared_fields(cls, exclude)))
         read_keys = dict(field_map)
         write_keys = dict(write_map)
@@ -5093,10 +5574,20 @@ def json_object(
         else:
             pk_field = "id"
 
+        # We only process annotations for this class *without* any annotations
+        # for superclasses, so we don't use typing.get_type_hints. Fields of
+        # decorated superclasses already have descriptors. We also want to
+        # delay resolving references, whereas typing.get_type_hints *does*
+        # resolve references.
+        declared: list[JSONProperty] = []
         defaulted: list[str] = []
         for field, annotation in _annotations(cls).items():
             if field in exclude or _is_class_var(annotation):
                 continue
+
+            given = vars(cls).get(field, _MISSING)
+            if given is not _MISSING and not isinstance(given, JSONProperty):
+                defaulted.append(field)
 
             if field in reserved:
                 raise ValueError(
@@ -5104,10 +5595,9 @@ def json_object(
                     f"JSONObject.{field}. Use another attribute name and map "
                     f"it to the JSON key {field!r} with field_map."
                 )
-            given = vars(cls).get(field, _MISSING)
-            if given is not _MISSING and not isinstance(given, JSONProperty):
-                defaulted.append(field)
+
             json_field, write_field = _field_keys(field, read_keys, write_keys)
+
             prop = JSONProperty(
                 cls,
                 json_field,
@@ -5117,24 +5607,24 @@ def json_object(
                 write_only=field in hidden,
                 read_only=field in readonly,
             )
-            prop._check_declaration()
-            setattr(cls, field, prop)
-            fields.add(field)
 
-        # What a field's type may be depends on the conversions of the model
-        # that owns it, so the fields that this class inherits are checked
-        # against its own.
-        for field in sorted(
-            inherited_names.difference(_declared_fields(cls, exclude))
-        ):
-            inherited_prop = inspect.getattr_static(cls, field)
-            assert isinstance(inherited_prop, JSONProperty)
-            inherited_prop._check_declaration(cls)
+            setattr(cls, field, prop)
+
+            fields.add(field)
+            declared.append(prop)
 
         # pylint: disable=protected-access
         cls._json_fields = frozenset(fields)
-
+        above = _key_declared_above(cls, pk_field)
+        if above is not None:
+            for prop in declared:
+                if prop.field == pk_field:
+                    _check_redeclared_key(cls, above, prop)
+        _refuse_declared_types(cls, declared)
         if defaulted:
+            # A default replaced the descriptor's place in the class body, and
+            # no read applies it. The refusal of a type that the default
+            # shadows, which is a likelier mistake, comes first.
             raise TypeError(
                 f"Field {cls.__name__}.{defaulted[0]} has a default in the "
                 "class body, which eazyrest does not apply, so reading the "
@@ -5196,6 +5686,91 @@ def json_object(
 
     # We're called as @json_object without parens.
     return wrap(cls)
+
+
+def _key_declared_above(
+    cls: type[JSONObject], field: str
+) -> JSONProperty | None:
+    """Return the nearest declaration of a key field in the bases of a class.
+
+    A base that chose another key field still has the field, as an ordinary
+    one, so only a declaration that was the key counts, wherever in the bases
+    it is. A class that chooses the field as its key again, after a base chose
+    another, then has the key's type that its bases gave the field.
+
+    Args:
+        cls: The class that is decorated.
+        field: The name of the class's key field.
+
+    Returns:
+        The declaration of ``field`` that was a primary key in the nearest base
+        that declares it so, or ``None``.
+    """
+    for base in cls.__mro__[1:]:
+        declared = vars(base).get(field)
+        if isinstance(declared, JSONProperty) and declared.is_primary_key:
+            return declared
+    return None
+
+
+def _annotation_text(annotation: Any) -> str:
+    """Return an annotation as it reads in source, for a message.
+
+    Args:
+        annotation: A declared type, or its text if it was written as a string.
+
+    Returns:
+        The text itself, a class's name, or the representation of a generic
+        form such as ``Optional[int]`` without its module.
+    """
+    if isinstance(annotation, str):
+        return annotation
+    if typing.get_origin(annotation) is None and hasattr(
+        annotation, "__name__"
+    ):
+        return str(annotation.__name__)
+    return repr(annotation).replace("typing.", "")
+
+
+def _check_redeclared_key(
+    cls: type[JSONObject], inherited: JSONProperty, prop: JSONProperty
+) -> None:
+    """Refuse a subclass that redeclares its key field with another type.
+
+    The subclass's objects are written to a relation to the base, and matched
+    by prefetch, by the base's key, so a key of another type would name the
+    base's resources by keys that the base does not have.
+
+    Args:
+        cls: The subclass that is decorated.
+        inherited: The nearest declaration of that key field in the bases.
+        prop: The subclass's own declaration of that field.
+
+    Raises:
+        TypeError: If the two annotations differ. A name that is not defined
+            yet in either is compared as it is written.
+    """
+    try:
+        base_type = inherited._resolve_type()
+        own_type = prop._resolve_type()
+    except Exception:  # noqa: BLE001
+        # A name that is not defined yet cannot be resolved, so the annotations
+        # are compared as they are written.
+        base_type = _annotations(inherited.cls).get(inherited.field)
+        own_type = _annotations(cls).get(prop.field)
+    if own_type == base_type:
+        return
+    shown = _annotation_text(
+        _annotations(inherited.cls).get(inherited.field, base_type)
+    )
+    error = TypeError(
+        f"{cls.__name__}.{prop.field} redeclares the primary key that "
+        f"{inherited.cls.__name__} declares as {shown}, with another type. A "
+        f"subclass keeps its base's key, so declare {prop.field} as {shown}, "
+        "or leave it out."
+    )
+    setattr(error, _RAISED_AS_IS, True)
+    raise error
 
 
 def _base_schema(
@@ -5365,7 +5940,7 @@ def _array_schema(items: list[Any]) -> dict[str, Any]:
 
 
 def _key_schema(cls: type[JSONObject], mode: str) -> dict[str, Any]:
-    """Return the JSON schema of a model's primary key.
+    """Return the JSON schema of the key that a model's builder sends.
 
     A key is built from the value as given, before any field conversion, and a
     model has no conversion of its key's type, so the schema is that of the
@@ -5376,16 +5951,14 @@ def _key_schema(cls: type[JSONObject], mode: str) -> dict[str, Any]:
         mode: ``"read"`` or ``"write"``.
 
     Returns:
-        The schema of the key's type, such as ``integer`` for an ``int`` key,
-        in reads and writes alike. A key is never ``null``, even if its
-        annotation is optional.
+        ``integer`` for an ``int`` key, ``string`` for a ``str`` key, and
+        ``string`` with the format ``uuid`` for a ``UUID`` key, in reads and
+        writes alike. A key is never ``null``, even if its annotation is
+        optional.
     """
-    analyzed = cls._pk.analyzed_type
-    if isinstance(analyzed, OptionalType):
-        analyzed = analyzed.inner_type
-    if isinstance(analyzed, BaseType):
-        return _base_schema(analyzed.base_type, mode, DEFAULT_CONVERSIONS)
-    return {}
+    return _base_schema(
+        _KEY_TYPE_OF_KIND[_key_kind_of(cls)], mode, DEFAULT_CONVERSIONS
+    )
 
 
 def _json_schema_of(
@@ -5574,22 +6147,6 @@ def _at_position(err: FieldConversionError, index: int) -> Exception:
     error = FieldConversionError(err.model, err.field, indexed)
     error.__cause__ = indexed
     return error
-
-
-def _without_metadata(ty: Any) -> Any:
-    """Return a type without the ``Annotated`` metadata inside it.
-
-    Expanding an alias can bring in an ``Annotated`` that the hints of the
-    field, which were read without extras, did not have.
-
-    Args:
-        ty: Type to strip.
-
-    Returns:
-        ``ty``, with each ``Annotated[T, ...]`` replaced by ``T``.
-    """
-    holder = type("Holder", (), {"__annotations__": {"value": ty}})
-    return typing.get_type_hints(holder, include_extras=False)["value"]
 
 
 def _each_item(
@@ -5860,13 +6417,13 @@ class JSONProperty:
             read_only: Whether the Python field value cannot be written.
         """
         self.cls = cls
+        self._owner = cls
         self.field = field
         self.json_field = json_field
         self.is_primary_key = is_primary_key
         self.write_only = write_only
         self.read_only = read_only
         self.write_field = write_field
-        self._admitted: weakref.WeakSet[type[JSONObject]] = weakref.WeakSet()
 
         # If this property is a primary key, then we store a reference to it in
         # the class's _pk attribute and the JSON field corresponding to the
@@ -6040,150 +6597,144 @@ class JSONProperty:
         Returns:
             Whether this property is ``cls``'s key.
         """
-        return getattr(cls, "_pk", None) is self
+        return _pk_property_of(cls) is self
 
-    def _resolve_type(self, *, include_extras: bool = True) -> Any:
-        """Resolve this field, with each named type alias expanded.
+    def _resolve_type(self) -> Any:
+        """Resolve the field type without caching it.
+
+        Returns:
+            Resolved Python type for the owning class attribute.
 
         Raises:
-            TypeError: If an alias refers to itself or cannot be expanded.
+            Exception: If the annotation names something undefined, as a
+                reference to a class defined later does until it is.
         """
-        declared = self._declared_type(include_extras)
-        expanded = _expand_aliases(declared)
-        if include_extras or expanded is declared:
-            return expanded
-        return _without_metadata(expanded)
-
-    def _declared_type(self, include_extras: bool) -> Any:
-        """Resolve this field in its declaring class and module.
-
-        The model's own name denotes the model even inside a function. Other
-        names use the module before the class, and descriptors cannot hide a
-        type. An unrelated field need not resolve.
-        """
-        owner = self.cls
-        holder = type(
-            owner.__name__,
-            (),
-            {
-                "__module__": owner.__module__,
-                "__annotations__": {"value": _annotations(owner)[self.field]},
-            },
-        )
-        module = sys.modules.get(owner.__module__)
-        module_names = vars(module) if module is not None else {}
-        localns = {
-            name: value
-            for name, value in vars(owner).items()
-            if name not in module_names and not isinstance(value, JSONProperty)
+        # json_object() put the fields in the class namespace as descriptors.
+        # In a plain class a field without a default is absent from it, so a
+        # string annotation such as "date" in ``date: date`` names the module's
+        # date, not the field.
+        hidden = {
+            name
+            for name, value in vars(self.cls).items()
+            if isinstance(value, JSONProperty)
         }
-        localns[owner.__name__] = owner
-        return typing.get_type_hints(
-            holder, localns=localns, include_extras=include_extras
-        )["value"]
-
-    def _check_declaration(
-        self, model: type[JSONObject] | None = None
-    ) -> None:
-        """Check an available annotation and retry a failed lookup at use.
-
-        Args:
-            model: The model whose conversions the type is checked against, or
-                ``None`` for the class that declares the field. A decorated
-                subclass checks the fields that it inherits against its own.
-
-        Raises:
-            TypeError: If the annotation is available and the model cannot have
-                a field of that type. The message names the field.
-        """
-        model = self.cls if model is None else model
-        try:
-            declared = self._declared_type(True)
-        except Exception:  # noqa: BLE001
-            return
-        try:
-            resolved = _expand_aliases(declared)
-        except _UnresolvedAliasError:
-            return
-        except TypeError as error:
-            raise TypeError(_in_field(model, self.field, error)) from error
-        except Exception:  # noqa: BLE001
-            return
-        try:
-            self._checked_type(resolved)
-            _check_field_type(
-                resolved,
-                _table_of(model),
-                f"{self.cls.__name__}.{self.field}",
-            )
-        except TypeError as error:
-            if getattr(error, _RAISED_AS_IS, False):
-                raise
-            raise TypeError(_in_field(model, self.field, error)) from error
-
-    def _admit(self, model: type[JSONObject]) -> None:
-        """Check once that a model can have this field.
-
-        What a field's type may be depends on the conversions of the model that
-        owns it, and a subclass has its own. A type that could not be resolved
-        when the class was decorated is checked here, the first time a model
-        uses the field.
-
-        Args:
-            model: The model whose object uses the field.
-
-        Raises:
-            TypeError: If the type has no conversion in the model's table, or
-                an enum or a ``Literal`` of the type has a value that cannot be
-                read.
-            FieldConversionError: If the type is a collection of relations that
-                declaring the model would have refused, such as a
-                ``Collection`` of a class that was not defined then.
-        """
-        if model not in self._admitted:
-            try:
-                _check_relation_collection(
-                    f"{self.cls.__name__}.{self.field}", self.analyzed_type
-                )
-            except TypeError as err:
-                raise FieldConversionError(self.cls, self.field, err) from err
-            _check_admitted(self.analyzed_type, _table_of(model), late=True)
-            self._admitted.add(model)
-
-    def _checked_type(self, resolved: Any) -> Any:
-        """Check the resolved annotation for this field."""
-        if resolved is None or resolved is type(None):
-            raise TypeError(
-                "its annotation is None. "
-                "A field named like its type, as in date: date = None, "
-                "shadows that type. Rename the field or qualify its type."
-            )
-        return resolved
-
-    @cached_property
-    def ty(self) -> Any:
-        """Resolve the type at first use and cache a successful result."""
-        try:
-            return self._checked_type(self._resolve_type(include_extras=False))
-        except Exception as err:
-            if (
-                isinstance(err, (NameError, EazyrestError))
-                or getattr(err, _RAISED_AS_IS, False)
-                or (self.is_primary_key and isinstance(err, AttributeError))
-            ):
-                raise
-            raise FieldConversionError(self.cls, self.field, err) from err
+        return _resolve_annotation(self.cls, self.field, hidden)
 
     @cached_property
     def analyzed_type(self) -> AnalyzedType:
-        """Analyze the resolved type at first use and cache a success.
+        """Resolve and cache recursive type metadata.
+
+        This is the one place that reads a field's type, so every use of the
+        field raises the same errors. Nothing is cached when it raises, so the
+        field reads once what it names is defined.
 
         Raises:
-            TypeError: If the type cannot be analyzed, such as a mapping whose
-                keys are not strings. Nothing is cached then, so the field
-                analyzes once what it names is defined.
+            NameError: If a field's annotation, or a type alias in it, names a
+                class that is not defined. It is raised as it is, for a primary
+                key too.
+            AttributeError: If a primary key's type, or the key type of a model
+                that it relates to, names an attribute that a module does not
+                have yet. It is raised as it is.
+            TypeError: If a primary key's type is refused, such as one that is
+                not a ``str``, an ``int``, or a ``UUID``, or holds a string in
+                a type alias's value that cannot be resolved. It is raised as
+                it is, as is the refusal of a model's declaration, which is
+                marked as one.
+            FieldConversionError: For every other failure to analyze or resolve
+                the type, with the original error as its ``__cause__``, such as
+                a ``TypedDict`` that is closed or has extra items, a member of
+                a structure that names a class that exists only for type
+                checkers, a dotted annotation whose module lacks the attribute
+                yet, or a member that is refused when the field is first used.
         """
-        return analyze_type(self.ty)
+        try:
+            analyzed = _field_type(self)
+        except Exception as err:  # noqa: BLE001
+            self._refuse_analysis(err)
+        try:
+            # Decoration could not check a member that names something not
+            # defined yet, so check it, once, now that the field is in use.
+            _check_admitted(analyzed, _table_of(self._owner), late=True)
+        except Exception as err:  # noqa: BLE001
+            self._refuse_analysis(err)
+        return analyzed
+
+    def _refuse_analysis(self, err: Exception) -> NoReturn:
+        """Raise what reading this field's type raises for a failure.
+
+        Args:
+            err: What analyzing or resolving the type raised.
+
+        Raises:
+            Exception: ``err`` itself if the documented errors of a field at
+                first use include it: a ``NameError``, an ``EazyrestError``,
+                the refusal of the declaration of a primary key, and, for a
+                primary key, what resolving its type raised.
+            FieldConversionError: Otherwise, naming the model and the field,
+                with ``err`` as its cause. That includes the refusal of the
+                field's own declaration, as of a collection of relations whose
+                order does not count, which decoration would have raised if the
+                related model had been defined then.
+        """
+        own_declaration = (
+            getattr(err, _RAISED_AS_IS, False) and not self.is_primary_key
+        )
+        if (
+            isinstance(err, FieldConversionError | NameError)
+            or (_passes_through(err) and not own_declaration)
+            or (
+                self.is_primary_key
+                and (
+                    isinstance(err, AttributeError)
+                    or (
+                        isinstance(err, TypeError)
+                        and not _refuses_key_type(err)
+                    )
+                )
+            )
+        ):
+            raise err
+        raise FieldConversionError(self._owner, self.field, err) from err
+
+    @cached_property
+    def _identifier_kind(self) -> str:
+        """Return the key type of a primary key, once its type resolves.
+
+        Returns:
+            ``"int"``, ``"str"``, or ``"UUID"``, which selects how the key is
+            built.
+
+        Raises:
+            NameError: As ``analyzed_type`` raises it.
+            AttributeError: As ``analyzed_type`` raises it.
+            TypeError: As ``analyzed_type`` raises it.
+            FieldConversionError: As ``analyzed_type`` raises it. Nothing is
+                cached when any of them is raised.
+        """
+        kind = _key_kind(self.analyzed_type, _table_of(self._owner))
+        # Analyzing the key's type refused every type that is no key type.
+        assert kind is not None
+        return kind
+
+    def _owned_by(self, owner: type[JSONObject]) -> JSONProperty:
+        """Return this field for a subclass whose conversions differ.
+
+        What eazyrest accepts of a field's type depends on the conversions of
+        the model that owns the field, so the descriptor that a base declares
+        cannot decide it for a subclass with other conversions.
+
+        Args:
+            owner: The subclass.
+
+        Returns:
+            A copy of the descriptor that checks its type against ``owner``'s
+            conversions, when it is first used.
+        """
+        bound = copy.copy(self)
+        bound.__dict__.pop("analyzed_type", None)
+        bound.__dict__.pop("_identifier_kind", None)
+        bound._owner = owner
+        return bound
 
     def __get__(
         self,
@@ -6216,9 +6767,7 @@ class JSONProperty:
 
         if self._is_key_of(obj) and obj._json is None:
             return getattr(obj, "_pk_value", None)
-        with _converting(type(obj), self.field):
-            conversion = self.analyzed_type
-            self._admit(type(obj))
+
         # A field that cannot be read, or a relation to a model of another API,
         # is refused whatever the object holds, and before a load, so that it
         # sends no request.
@@ -6232,8 +6781,8 @@ class JSONProperty:
         if self.field in obj._field_cache:
             return obj._field_cache[self.field]
 
-        with _reading(type(obj), self.field, conversion):
-            value = obj._from_json(raw, conversion, field=self.field)
+        with _reading(type(obj), self.field, self.analyzed_type):
+            value = obj._from_json(raw, self.analyzed_type, field=self.field)
         # A related object saves its own changes. A read-only value cannot be
         # sent, so a change made to it in place is not tracked, and it would
         # otherwise make every later write fail.
@@ -6245,8 +6794,8 @@ class JSONProperty:
             # so that save() can detect the change. Encoding the value rather
             # than copying the JSON keeps a different spelling of the same
             # value, such as "Z" for "+00:00", from counting as a change.
-            with _reading(type(obj), self.field, conversion):
-                encoded = obj._to_json(value, conversion, reading=True)
+            with _reading(type(obj), self.field, self.analyzed_type):
+                encoded = obj._to_json(value, self.analyzed_type, reading=True)
 
         # Cache the value only once its encoding is known, so that a field
         # whose value cannot be encoded fails on every read, rather than
@@ -6371,7 +6920,6 @@ class JSONProperty:
         self._check_relation_apis(type(obj))
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
-            self._admit(type(obj))
             new_value = obj._to_written_json(
                 value, conversion, captured_items=captured_items
             )
@@ -6560,7 +7108,6 @@ class JSONProperty:
         if self.write_only:
             self._check_relation_apis(type(obj))
             with _converting(type(obj), self.field):
-                self._admit(type(obj))
                 return obj._to_written_json(
                     value, self.analyzed_type
                 ), _MISSING
@@ -7006,10 +7553,16 @@ class JSONObject:
             arg: Either a JSON mapping for eager object creation, or a primary
                 key value for lazy lookup.
             ty: Related ``JSONObject`` subclass type.
-            field: Optional owning field name for prefetch lookup.
+            field: Optional owning field name for prefetch lookup and for the
+                error that a wrong key raises.
 
         Returns:
             Instance of ``ty``.
+
+        Raises:
+            UsageError: If a class in the MRO of ``ty`` had ``api`` assigned.
+            FieldConversionError: If a key is of another JSON type than the
+                related model's key. It names ``field`` when that is given.
         """
         # Refuse an assigned ``api`` before the object is built.
         _check_api_attribute(ty, UsageError)
@@ -7021,13 +7574,24 @@ class JSONObject:
             return ty(
                 json=_OwnedJSON(arg), api=api, write_mode=self.write_mode
             )
-        else:
-            key = _related_key(ty, arg)
-            if field is not None and field in self._prefetched_related:
-                prefetched = self._prefetched_related[field].get(key)
-                if prefetched is not None:
-                    return cast(T, prefetched)
-            return ty(pk=key, api=api, write_mode=self.write_mode)
+
+        try:
+            with _converting(ty, ty._pk.field):
+                key = _build_key(ty, arg)
+        except FieldConversionError as err:
+            # The server's value is the relation field's, so the error names
+            # that field and not the related model's key.
+            if field is None or err.__cause__ is None:
+                raise
+            raise FieldConversionError(
+                type(self), field, cast(Exception, err.__cause__)
+            ) from err.__cause__
+        if field is not None and field in self._prefetched_related:
+            prefetched = self._prefetched_related[field].get(key)
+            if prefetched is not None:
+                return cast(T, prefetched)
+
+        return ty(pk=key, api=api, write_mode=self.write_mode)
 
     def _read_at(
         self,
@@ -8197,9 +8761,7 @@ class JSONObject:
                 or descriptor.json_field not in json
             ):
                 continue
-            with _converting(type(self), field):
-                conversion = descriptor.analyzed_type
-                descriptor._admit(type(self))
+            conversion = descriptor.analyzed_type
             with _reading(type(self), field, conversion):
                 payload[descriptor.json_field] = self._to_json(
                     self._from_json(json[descriptor.json_field], conversion),
@@ -8827,14 +9389,13 @@ class JSONObject:
         """
         descriptor = getattr(cls, field)
         with _converting(cls, field):
+            structured = cls._writes_structure(field)
             collection = cls._query_collection(descriptor)
             analyzed = (
                 descriptor.analyzed_type
                 if collection is None
                 else collection.item_type
             )
-            descriptor._admit(cls)
-            structured = cls._writes_structure(field)
             key = None
             if descriptor is _pk_property_of(cls):
                 key = RelatedType(cls)
@@ -9578,7 +10139,6 @@ class JSONObject:
                     continue
                 key = descriptor.write_field
             with _converting(cls, field):
-                descriptor._admit(cls)
                 properties[key] = (
                     _key_schema(cls, mode)
                     if descriptor._is_key_of_class(cls)
@@ -9610,7 +10170,7 @@ class JSONObject:
             "properties": properties,
             "additionalProperties": True,
         }
-        key_property = getattr(cls, "_pk", None)
+        key_property = _pk_property_of(cls)
         if (
             mode == "read"
             and key_property is not None
@@ -9825,7 +10385,16 @@ class JSONObject:
                 f"{cls.__name__}.{field} cannot be prefetched, because "
                 f"{model_type.__name__} does not implement bulk_get_by_pks()"
             )
-        if model_type._pk.ty not in (int, str):
+        # The key type as ``ty`` read it: resolved, aliases expanded, and
+        # without ``Annotated``. An optional or a NewType is no plain key.
+        key = model_type._pk
+        try:
+            key_type = _expand_aliases(key._resolve_type())
+        except Exception as err:  # noqa: BLE001
+            key._refuse_analysis(err)
+        if typing.get_origin(key_type) is Annotated:
+            key_type = typing.get_args(key_type)[0]
+        if key_type not in (int, str):
             raise PrefetchNotSupported(
                 f"{cls.__name__}.{field} needs an integer or text key"
             )
@@ -9913,13 +10482,13 @@ class JSONObject:
 
             # The related model loads through the query's API.
             model_type = relation.related.model_type
-            keys: set[Any] = set()
-            for value in raw_keys.values():
-                keys.add(_related_key(model_type, value))
             related_objects = _hook_result(
                 model_type,
                 "bulk_get_by_pks",
-                model_type.bulk_get_by_pks(keys, api=query.client),
+                model_type.bulk_get_by_pks(
+                    _prefetch_keys(cls, field, model_type, raw_keys.values()),
+                    api=query.client,
+                ),
             )
             for obj in related_objects.values():
                 _check_prefetched_class(
@@ -9932,7 +10501,7 @@ class JSONObject:
             # above come first, so a refused result changes no object.
             _adopt_hook_results(query, related_objects.values())
             prefetched_related[field] = {
-                _related_key(model_type, obj.pk): obj
+                _build_key(model_type, obj.pk): obj
                 for obj in related_objects.values()
             }
 
