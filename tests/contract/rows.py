@@ -8,6 +8,7 @@ import enum
 import json
 import pickle
 import re
+import uuid
 from collections import deque
 from collections.abc import (
     Callable,
@@ -20,7 +21,13 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from typing import Any, NewType, Optional
+from typing import (
+    Annotated,
+    Any,
+    NewType,
+    Optional,
+    Union,
+)
 from urllib.parse import unquote, urlsplit
 
 import pytest
@@ -374,6 +381,11 @@ def declare(namespace_annotations: dict[str, Any], **extra: Any) -> Any:
     return json_object(type("T", (Base,), namespace))
 
 
+def declare_key(annotation: Any, **extra: Any) -> Any:
+    """Declare a model whose key field has the given annotation."""
+    return declare({"id": annotation}, **extra)
+
+
 def declare_field(annotation: Any) -> Any:
     """Declare a model with a key and one field of the given annotation."""
     return declare({"id": int, "items": annotation})
@@ -410,6 +422,25 @@ def row(
 
 
 KEY = "declaring-a-key"
+
+
+@row(KEY)
+def int_str_uuid_admitted(world: World) -> None:
+    for annotation in (int, str, uuid.UUID):
+        declare_key(annotation)
+
+
+@row(KEY)
+def optional_keys_admitted(world: World) -> None:
+    declare_key(Optional[int])
+    declare_key(Optional[str])
+    declare_key(Union[int, None])
+    declare_key(int | None)
+
+
+@row(KEY)
+def annotated_key_admitted(world: World) -> None:
+    declare_key(Annotated[int, "doc"])
 
 
 @row(KEY)

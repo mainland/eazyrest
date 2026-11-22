@@ -6662,6 +6662,94 @@ def test_a_field_that_is_not_the_key_raises_the_name_error_of_a_later_alias(
     assert getattr(obj, field) == values[field]
 
 
+class _PlainPair(typing.NamedTuple):
+    """A ``NamedTuple`` of plain values."""
+
+    left: int
+    right: int
+
+
+class _Token:
+    """Key type that a conversion of the model's table converts."""
+
+    def __init__(self, text: str) -> None:
+        """Keep the text."""
+        self.text = text
+
+
+_PlainPairKey = NewType("_PlainPairKey", _PlainPair)
+
+_ConvertedCount = NewType("_ConvertedCount", int)
+"""A ``NewType`` of ``int`` that ``_CRATE_CONVERSIONS`` converts."""
+
+
+def _decode_token(value: str, cls: type[_Token]) -> _Token:
+    return cls(value)
+
+
+_CRATE_CONVERSIONS: dict[Any, Conversion] = {
+    _Token: Conversion(
+        decode=_decode_token,
+        encode=lambda token, cls: token.text,
+    ),
+    _PlainPairKey: Conversion(
+        decode=lambda text, cls: _PlainPair(len(text), 0),
+        encode=lambda pair, cls: "a" * pair.left,
+    ),
+    _ConvertedCount: Conversion(
+        decode=lambda value, cls: _ConvertedCount(value),
+        encode=lambda value, cls: int(value),
+    ),
+}
+"""Conversions of types that a key cannot be, which a model may declare."""
+
+
+@pytest.mark.parametrize(
+    ("key_type", "value"),
+    [
+        pytest.param(int, 1, id="int"),
+        pytest.param(str, "a", id="str"),
+        pytest.param(
+            uuid.UUID, "12345678-1234-5678-1234-567812345678", id="uuid"
+        ),
+        pytest.param(Annotated[int, "a note"], 1, id="annotated"),
+        pytest.param(Optional[int], 1, id="optional"),  # noqa: UP045
+        pytest.param(NewType("_Id", int), 1, id="new-type"),
+        pytest.param(NewType("_Slug", str), "a", id="new-type-of-str"),
+        pytest.param(
+            Annotated[NewType("_Ref", uuid.UUID) | None, "a note"],
+            "12345678-1234-5678-1234-567812345678",
+            id="wrapped-uuid",
+        ),
+    ],
+)
+def test_a_primary_key_of_a_key_type_is_accepted(
+    key_type: Any, value: Any
+) -> None:
+    """A str, an int, or a UUID, in the wrappers that a key may have, works.
+
+    A conversion that the model declares for another type leaves the key alone.
+
+    Args:
+        key_type: Declared type of the primary key.
+        value: JSON of a key of that type.
+    """
+    crate_type: Any = json_object(
+        type(
+            "Crate",
+            (ModelBase,),
+            {
+                "__annotations__": {"id": key_type},
+                "class_url": "/crates/",
+                "conversions": _CRATE_CONVERSIONS,
+            },
+        )
+    )
+    crate = crate_type(json={"id": value})
+
+    assert crate.url.startswith("/crates/")
+
+
 def _model_with_field(annotation: Any) -> Any:
     """Decorate a model whose ``links`` field has the given annotation.
 
