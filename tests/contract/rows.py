@@ -49,6 +49,11 @@ from eazyrest import (
 )
 from eazyrest._models import _copy_json
 
+U = uuid.UUID("abcdef12-1234-5678-1234-567812345abc")
+UP = str(U).upper()
+UC = U.hex
+LOWER = str(U)
+
 
 class Base(JSONObject):
     """Models served by the mocked API."""
@@ -88,6 +93,12 @@ class Crew(Tag):
     def __iter__(self) -> Iterator[str]:
         """Return members that are not the tag's key."""
         return iter(["x", "y"])
+
+
+@json_object
+class Doc(Base):
+    class_url = "/docs/"
+    id: uuid.UUID
 
 
 @json_object(field_map={"id": "postId"})
@@ -196,6 +207,12 @@ class World:
         self.mocker = mocker
         mocker.get(requests_mock.ANY, json=[{"postId": 1, "id": 1}])
         mocker.post(requests_mock.ANY, json={"postId": 9, "id": 9})
+        # A collection or a created object names a key of its model's type. A
+        # row that registers its own reply replaces these.
+        for path, item in (("docs", {"id": LOWER}), ("tags", {"slug": "a"})):
+            url = re.compile(rf"https://rows\.example/{path}/")
+            mocker.get(url, json=[item])
+            mocker.post(url, json=item)
         mocker.patch(requests_mock.ANY, json={})
         mocker.put(requests_mock.ANY, json={})
 
@@ -772,6 +789,35 @@ def a_slug_that_makes_no_path_has_no_url(world: World) -> None:
 @row(BUILD)
 def a_slug_key_of_the_wrong_type_refused(world: World) -> None:
     raises(world, FieldConversionError, lambda: Tag(slug=7), "Tag.slug")
+
+
+@row(BUILD)
+def a_uuid_key_is_read_from_any_spelling(world: World) -> None:
+    for doc in (
+        Doc(id=U),
+        Doc(id=LOWER),
+        Doc(id=UP),
+        Doc(id=UC),
+        Doc(json={"id": UP}),
+    ):
+        assert doc.pk == U
+        assert doc.url == f"/docs/{LOWER}/"
+
+
+@row(BUILD)
+def a_uuid_key_is_read_from_the_braced_and_urn_forms(world: World) -> None:
+    for text in (f"{{{LOWER}}}", f"urn:uuid:{LOWER}"):
+        # Uppercase hex digits, with the "urn:uuid:" prefix as it is.
+        for spelling in (text, text.replace(LOWER, UP)):
+            doc = Doc(id=spelling)
+            assert doc.pk == U
+            assert doc.url == f"/docs/{LOWER}/"
+
+
+@row(BUILD)
+def a_bad_uuid_refused(world: World) -> None:
+    for value in ("not-a-uuid", 7):
+        raises(world, FieldConversionError, lambda: Doc(id=value), "Doc.id")
 
 
 EQ = "equality-hashing-and-copies"
@@ -1585,6 +1631,20 @@ OWN = "queries-on-the-models-own-key"
 
 
 @row(OWN)
+def an_iterable_model_is_sent_as_the_key(world: World) -> None:
+    crew = Crew(slug="a")
+    for name, expected in (("slug", "slug=a"), ("pk", "pk=a")):
+        sends_query_but_refuses_creation(
+            world,
+            Tag,
+            expected,
+            FieldConversionError,
+            "Tag.slug",
+            **{name: crew},
+        )
+
+
+@row(OWN)
 def a_model_is_refused_by_a_lookup_of_several_values(world: World) -> None:
     refuses_query(world, Tag, ValueError, "pk__in", pk__in=Crew(slug="a"))
     refuses_query(world, Post, ValueError, "id__range", id__range=Crowd(id=5))
@@ -2284,7 +2344,7 @@ SCHEMA = "keys-in-the-json-schema"
 
 @row(SCHEMA)
 def the_write_schema_requires_nothing(world: World) -> None:
-    for model in (User, Tag, Post):
+    for model in (User, Tag, Doc, Post):
         assert "required" not in model.json_schema("write")
 
 
