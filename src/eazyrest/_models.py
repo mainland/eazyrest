@@ -3779,6 +3779,25 @@ def _relation_occurrences(
     return occurrences
 
 
+def _same_relation_inputs(pairs: Iterable[tuple[Any, Any]]) -> bool:
+    """Compare corresponding relation inputs whose keys already match.
+
+    Args:
+        pairs: Raw bare keys or embedded records at matching positions.
+
+    Returns:
+        Whether each pair holds two bare keys or two equivalent records.
+    """
+    records = []
+    for left, right in pairs:
+        embedded = isinstance(left, dict)
+        if embedded != isinstance(right, dict):
+            return False
+        if embedded:
+            records.append((left, right))
+    return _same_representation(records)
+
+
 _NULL_ITEM = (
     "A collection of relations holds relations, so no item is null. Leave "
     "the item out"
@@ -5402,6 +5421,60 @@ class JSONProperty:
                 stored, ordered=relation.ordered_collection
             )
 
+    def _same_cached_input(self, old: Any, new: Any) -> bool:
+        """Check whether a field's reader would see equivalent raw input.
+
+        Args:
+            old: The input represented by the existing cache.
+            new: The input the field will receive after installation.
+
+        Returns:
+            Whether the inputs permit retaining the field's cache.
+        """
+        if old is _MISSING or new is _MISSING or old is None or new is None:
+            return old is new
+        try:
+            relation = _relation_of(self.analyzed_type)
+        except (NameError, AttributeError, TypeError):
+            return False
+        if relation is None:
+            return _same_representation(((old, new),))
+
+        model = relation.related.model_type
+        if relation.collection is None:
+            old_key = _relation_item_key(old, model)
+            new_key = _relation_item_key(new, model)
+            return (
+                old_key is not _MISSING
+                and old_key == new_key
+                and _same_relation_inputs(((old, new),))
+            )
+
+        ordered = relation.ordered_collection
+        try:
+            old_items = _stored_relation_items(old, ordered=ordered)
+            new_items = _stored_relation_items(new, ordered=ordered)
+        except TypeError:
+            return False
+        before = _relation_occurrences(old_items, model)
+        after = (
+            before
+            if old_items is new_items
+            else _relation_occurrences(new_items, model)
+        )
+        if before is None or after is None:
+            return False
+
+        if len(before) != len(after):
+            return False
+        return all(
+            old_key == new_key
+            for (old_key, _), (new_key, _) in zip(before, after, strict=True)
+        ) and _same_relation_inputs(
+            (old_item, new_item)
+            for (_, old_item), (_, new_item) in zip(before, after, strict=True)
+        )
+
     def _is_key_of(self, obj: JSONObject) -> bool:
         """Return whether this property is the primary key of ``obj``.
 
@@ -6744,8 +6817,24 @@ class JSONObject:
             merged = _merge_request_options(merged, block)
         return merged
 
-    def _update_json_field(self, json_field: str, value: Any) -> None:
-        """Queue one field or send it with any pending changes."""
+    def _update_json_field(
+        self,
+        json_field: str,
+        value: Any,
+        *,
+        assigned: JSONProperty | None = None,
+    ) -> bool:
+        """Send or queue a JSON field update, as the write mode says.
+
+        Args:
+            json_field: Name of the backing JSON field.
+            value: JSON-serializable field value.
+            assigned: The relation descriptor if the assignment supplies
+                related objects to keep.
+
+        Returns:
+            Whether the assigned objects can be kept after the update.
+        """
         if self.write_mode == "eager":
             self._queue_in_place_changes(replacing=json_field)
             payload = dict(self._pending_updates)
@@ -6755,9 +6844,13 @@ class JSONObject:
                 json=self._to_wire(payload),
                 **self._write_request_options(),
             )
-            self._apply_patch_response(resp, payload)
-        else:
-            self._queue_update(json_field, value)
+            candidate = None if assigned is None else (assigned, value)
+            return self._apply_patch_response(
+                resp, payload, assigned=candidate
+            )
+
+        self._queue_update(json_field, value)
+        return True
 
     @classmethod
     def _to_wire(cls, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -6918,12 +7011,19 @@ class JSONObject:
         self,
         resp: requests.Response,
         payload: Mapping[str, Any],
-    ) -> None:
+        *,
+        assigned: tuple[JSONProperty, Any] | None = None,
+    ) -> bool:
         """Update local state after a successful ``PATCH`` or ``PUT`` request.
 
         Args:
             resp: Response to the request.
             payload: JSON fields sent in the request.
+            assigned: Relation descriptor and encoding of an eager assignment
+                whose objects may be kept.
+
+        Returns:
+            Whether the assigned objects can be kept after the response.
 
         Raises:
             ResponseShapeError: If the response body does not hold a JSON
@@ -6939,7 +7039,7 @@ class JSONObject:
             if json:
                 self.update_from_json(json)
             self._pending_updates.clear()
-            return
+            return True
 
         current = {
             name: _copy_json(value, collection_root=True)
@@ -6949,9 +7049,10 @@ class JSONObject:
             name: _copy_json(value, collection_root=True)
             for name, value in sent.items()
         }
-        self._replace_json(
+        return self._replace_json(
             self._merged_response(resp, current, sent),
             clear_pending=True,
+            assigned=assigned,
         )
 
     def _merged_response(
@@ -6976,39 +7077,55 @@ class JSONObject:
 
     def _replace_json(
         self,
-        result: dict[str, Any],
+        json: dict[str, Any],
         *,
         clear_pending: bool = False,
         partial: bool | None = None,
-    ) -> None:
-        """Install a complete response after comparing its field inputs.
+        assigned: tuple[JSONProperty, Any] | None = None,
+    ) -> bool:
+        """Replace the server's JSON and keep caches with equivalent input.
+
+        Compare the old and new working JSON so that a surviving pending value
+        still covers the backing JSON. A write response is authoritative over
+        the updates it accepted.
 
         Args:
-            result: The JSON sent by the server or assembled from a response.
+            json: The JSON sent by the server or assembled from a response.
             clear_pending: Whether the write accepted the pending updates.
             partial: The new partial status, or ``None`` to keep it.
+            assigned: Relation descriptor and encoding of an eager assignment
+                whose objects may be kept.
+
+        Returns:
+            Whether the assigned objects can be installed with the new JSON.
         """
-        result = self._readable_json(result)
-        pending = {} if clear_pending else self._pending_updates
+        before = self._working_json()
+        json = self._readable_json(json)
+        after = self._laid_over(json, {} if clear_pending else None)
+
         stale = []
         for field in (
             self._field_cache.keys() | self._prefetched_related.keys()
         ):
-            name = getattr(type(self), field).json_field
-            old = self._working_value(name)
-            new = pending.get(name, result.get(name, _MISSING))
-            if (
-                old is _MISSING
-                or new is _MISSING
-                or not _same_representation(((old, new),))
-            ):
+            prop: JSONProperty = getattr(type(self), field)
+            old = before.get(prop.json_field, _MISSING)
+            new = after.get(prop.json_field, _MISSING)
+            if not prop._same_cached_input(old, new):
                 stale.append(field)
-        self._json = result
+
+        keep_assigned = True
+        if assigned is not None:
+            prop, encoded = assigned
+            new = after.get(prop.json_field, _MISSING)
+            keep_assigned = prop._same_cached_input(encoded, new)
+
+        self._json = json
         if clear_pending:
             self._pending_updates.clear()
         if partial is not None:
             self._json_is_partial = partial
         self._forget_fields(stale)
+        return keep_assigned
 
     def merge_response(
         self,
@@ -7474,6 +7591,8 @@ class JSONObject:
                 result[prop.json_field] = self._to_json(
                     self._pk_value, prop.analyzed_type
                 )
+        # Keep the values of fields that the load left unchanged, such as a
+        # related object with unsaved changes of its own.
         self._replace_json(result, partial=False)
         if hasattr(self, "_pk_value"):
             del self._pk_value

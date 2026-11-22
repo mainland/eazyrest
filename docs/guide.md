@@ -318,16 +318,6 @@ field, also inside an optional, a collection, or a `NewType`, and such a field
 raises `TypeError`. Declare nested JSON that has no key as a `TypedDict` or a
 dataclass instead, or declare the key field.
 
-Use `obj.update_from_json(payload)` to apply a full or partial server record,
-for example one received over a websocket. The object copies the payload. Its
-members replace pending writes to the same fields. Other pending writes
-survive. A supplied key must identify the same object. An unchanged single
-relation keeps its related object, including unsaved edits to that object.
-
-Merging a payload into an unloaded object makes the supplied fields available
-without a request. Reading a missing field fetches the full record once. A
-detail response that omits the key keeps the key used for the request.
-
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
@@ -1543,6 +1533,21 @@ class StatusObject(JSONObject):
 An empty list or a list containing several objects raises `ResponseShapeError`
 with the response attached.
 
+For out-of-band updates, such as a websocket message carrying a full or partial
+object payload, call `update_from_json()` to merge server state into an
+existing object without refetching it:
+
+```python
+todo.update_from_json({"id": 1, "completed": True})
+```
+
+Incoming fields are treated as authoritative server state, so queued lazy
+updates for those same JSON fields are discarded. If the object has not been
+loaded, the payload becomes its JSON without a request. Reading a field that
+the payload lacks then loads the full object. A payload that repeats the JSON
+of a single relation leaves its related object as it is, with its unsaved
+changes, as a load does.
+
 ## API client
 
 The `API` class wraps a `requests.Session`, resolves request URLs relative to
@@ -1773,6 +1778,15 @@ levels deep raises a `ValueError` too. A set, a frozenset, or a view of a
 dict's keys given for a sequence annotation such as `list[str]` raises
 `TypeError` saying that a set has no order to write, as an assignment does.
 Under `set[str]` it returns the items sorted.
+
+A related object that a field returns keeps your unsaved changes for as long as
+the field's JSON is unchanged, except that `update_from_json()` reads the items
+of a collection anew if the payload holds the collection. Loading missing
+fields and merging a payload with `update_from_json()` keep the related object
+of a single relation whose JSON is unchanged. An embedded record must keep its
+raw values, including their types and shared references. An opaque Python
+value, such as an instance of a user-defined class, matches only the same
+instance.
 
 ### Limits
 
