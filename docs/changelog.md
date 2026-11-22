@@ -197,10 +197,18 @@ the hook. `cls.api` continues to return the registered API.
   Every keyword argument is sent in the lookup's query string, so pass a value
   that only the creation needs, such as a password, in `defaults`. A
   single-pass iterable, such as a generator, is read once for both requests.
-- `get_or_create()` raises the error that `create()` would raise for a value it
-  could not send, such as a model that iterates as a collection for a key,
-  before it sends the lookup, so the error does not depend on whether the
-  server has a match.
+- `create()` raises `TypeError` before any request for a value under a name
+  that is no field when the value is a tuple or a mapping with a key that is
+  not a string, which `get_or_create()` already refused, where `v1.0.0a5` sent
+  the tuple as a list and the key as its text.
+- `get_or_create()` refuses an argument that `create()` could not send before
+  it sends the lookup. A model under a name that is no field, as in
+  `get_or_create(x=User(id=1))`, raises `TypeError`, and a single item for a
+  collection field raises `FieldConversionError`. The lookup's own checks come
+  first, so a lookup parameter that requests would not send intact still raises
+  `ValueError`. `v1.0.0a5` sent the lookup and raised only when nothing
+  matched, so a call that a match satisfied is now refused. Pass such a value
+  to `filter()` or `get()`.
 - `object_json()` extracts a single object from detail and write responses. The
   default accepts a JSON object or a list containing one object.
 - Collection queries can read an envelope or a response header through a model

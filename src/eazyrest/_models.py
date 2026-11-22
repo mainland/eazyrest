@@ -9319,13 +9319,15 @@ class JSONObject:
 
         A value that can be iterated only once, such as a generator, is read
         once, before the lookup, and its items are used for both requests. A
-        value that the field's conversion takes as a whole is not read.
+        value that the field's conversion takes as a whole is not read. Such a
+        value under a name that is no field cannot be a body, so the creation
+        refuses it as ``create()`` does.
 
         Before it sends the lookup, this method refuses an argument that
         ``create()`` could not send, after the checks that ``filter()`` makes
-        of the lookup. A model that can be iterated as a collection, for
-        example, is sent as its key in a lookup but cannot be a body. The error
-        therefore does not depend on whether the lookup finds an object.
+        of the lookup. A model under a name that is no field, for example, is
+        sent as its key in a lookup but cannot be a body. The error therefore
+        does not depend on whether the lookup finds an object.
 
         Args:
             defaults: Values applied only to the creation payload.
@@ -9349,8 +9351,10 @@ class JSONObject:
             ValueError: If a lookup parameter has a value that requests would
                 not send intact.
             TypeError: If a parameter is given both as a keyword argument and
-                in ``params``, or ``params`` or ``defaults`` is not a mapping
-                or has a name that is not a string.
+                in ``params``, ``params`` or ``defaults`` is not a mapping or
+                has a name that is not a string, or a creation payload value is
+                not made of JSON types, as a model under a name that is no
+                field.
             PaginationError: If a next-page link of the lookup leads to another
                 origin, or to a page that was already read.
         """
@@ -9362,24 +9366,37 @@ class JSONObject:
         # The lookup and the creation each iterate a collection value, so read
         # a single-pass iterable, such as a generator, only once.
 
-        def read_once(values: Mapping[str, Any]) -> dict[str, Any]:
+        def read_once(
+            values: Mapping[str, Any], *, creates: bool = False
+        ) -> dict[str, Any]:
             """Return ``values`` with each single-pass iterable read.
 
             A value that the field's conversion takes whole is no collection of
-            values, and the query reads it itself.
+            values, and the query reads it itself. A value under a name that
+            the creation sends as an extra, a name that is no field's, is left
+            as it is, so that the creation refuses it as ``create()`` does. A
+            name that only the lookup reads is not sent, so the lookup's
+            reading of it is the only one.
             """
+
+            def sent_as_an_extra(name: str) -> bool:
+                if not creates and "__" in name:
+                    return False
+                return cls._created_field(name) not in cls._json_fields
+
             return {
                 name: list(value)
                 if _is_collection_value(value)
                 and not isinstance(value, Collection)
                 and not cls._takes_whole_value(name, value)
+                and not sent_as_an_extra(name)
                 else value
                 for name, value in values.items()
             }
 
         query = read_once(query)
         if defaults is not None:
-            defaults = read_once(defaults)
+            defaults = read_once(defaults, creates=True)
         # A name that holds ``__`` is a lookup, which constrains the query and
         # is not a field of the creation.
         creation = {
