@@ -698,6 +698,33 @@ def fixed_tuples_and_mappings_refused(world: World) -> None:
         raises(world, TypeError, lambda: declare_field(annotation), "T.items")
 
 
+BUILD = "building-an-object"
+
+
+@row(BUILD)
+def key_given_builds_the_url(world: World) -> None:
+    user = User(id=7)
+    assert user.pk == 7
+    assert user.url == "/users/7/"
+    assert world.count == 0
+
+
+@row(BUILD)
+def key_read_from_json(world: World) -> None:
+    assert User(json={"id": 7}).pk == 7
+
+
+@row(BUILD)
+def a_slug_key_is_quoted_in_the_url(world: World) -> None:
+    assert Tag(slug="a/b").url == "/tags/a%2Fb/"
+
+
+@row(BUILD)
+def a_slug_that_makes_no_path_has_no_url(world: World) -> None:
+    for slug in ("", ".", ".."):
+        raises(world, ValueError, lambda: Tag(slug=slug).url)
+
+
 EQ = "equality-hashing-and-copies"
 
 
@@ -807,6 +834,18 @@ def a_refused_assignment_to_an_unloaded_object_sends_nothing(
                 *named,
             )
             assert obj._json is None
+
+
+ASSIGN = "assigning-the-key"
+
+
+@row(ASSIGN)
+def the_same_key_does_nothing(world: World) -> None:
+    user = User(id=7)
+    user.id = 7
+    assert user.pk == 7
+    user.save()
+    assert world.count == 0
 
 
 OWNER = "a-single-relation"
@@ -1692,18 +1731,55 @@ def a_model_that_can_be_iterated_is_sent_as_its_key_under_any_name(
 CREATE = "creating"
 
 
+def creating(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that create an object: create and get_or_create."""
+    return [
+        lambda: model.create(**kw),
+        lambda: model.get_or_create(**kw),
+    ]
+
+
+def posted(world: World, model: type[JSONObject], **kw: Any) -> list[Any]:
+    """Return the body that each way of creating an object posts.
+
+    ``get_or_create()`` finds nothing, so it creates the object, and its
+    ``POST`` is the last request.
+    """
+    world.mocker.get(requests_mock.ANY, json=[])
+    bodies = []
+    for call in creating(model, **kw):
+        sent = world.bodies(call)
+        assert sent[-1][0] == "POST", sent
+        bodies.append(sent[-1][1])
+    return bodies
+
+
+@row(CREATE)
+def a_key_and_a_field_are_posted(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"id": 7, "name": "a"})
+    for body in posted(world, User, id=7, name="a"):
+        assert body == {"id": 7, "name": "a"}
+    assert world.requests[-1].path == "/users/"
+
+
+@row(CREATE)
+def pk_is_posted_as_the_key(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"id": 7})
+    for body in posted(world, User, pk=7):
+        assert body == {"id": 7}
+    assert world.requests[-1].path == "/users/"
+
+
 @row(CREATE)
 def a_related_object_is_posted_as_its_key(world: World) -> None:
-    assert world.body(lambda: Post.create(tag=Tag(slug="a")), "POST") == {
-        "tag": "a"
-    }
-    assert world.body(lambda: Post.create(tag="a"), "POST") == {"tag": "a"}
+    for body in posted(world, Post, owner=User(id=8)):
+        assert body == {"owner": 8}
 
 
 @row("creation")
 def related_objects_are_posted_as_keys(world: World) -> None:
-    body = world.body(lambda: PPost.create(members=[PUser(id=7)]), "POST")
-    assert body == {"members": [7]}
+    for body in posted(world, Post, tags=[Tag(slug="a")]):
+        assert body == {"tags": ["a"]}
 
 
 @row(CREATE)
@@ -1979,7 +2055,6 @@ class PPost(Base):
     class_url = "/pposts/"
     id: int
     owner: PUser
-    members: list[PUser]
 
 
 def prefetched(world: World, *owners: Any) -> list[PPost]:
@@ -2036,17 +2111,19 @@ def an_object_of_another_model_from_the_hook_is_refused(
 @row(PREFETCH)
 def a_field_named_twice_is_refused(world: World) -> None:
     hook_calls.clear()
-    with pytest.raises(ValueError, match=r"owner.*twice"):
-        PPost.filter(prefetch=["owner", "owner"])
-    assert world.count == 0
+    raises(
+        world,
+        ValueError,
+        lambda: list(PPost.filter(prefetch=["owner", "owner"])),
+        "owner",
+        "twice",
+    )
     assert hook_calls == []
 
 
-@row("prefetch")
+@row(PREFETCH)
 def bulk_get_by_urls_is_not_a_hook(world: World) -> None:
-    hook_calls.clear()
-    world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}])
-    list(PPost.filter(prefetch=["owner"]))
+    prefetched(world, 7)
     assert hook_calls == [{7}]
     assert not any(isinstance(call, tuple) for call in hook_calls)
     assert not hasattr(JSONObject, "bulk_get_by_urls")
@@ -2106,6 +2183,25 @@ def each_batch_reads_only_its_own_parents(world: World) -> None:
         assert hook_calls == [{7, 8}, {7}]
     finally:
         PPost.prefetch_batch_size = saved
+
+
+OVERRIDE = "a-class-that-overrides-url"
+
+
+@json_object
+class Slot(Base):
+    class_url = "/slots/"
+    id: int
+    name: str
+
+    @property
+    def url(self) -> str:
+        return f"/slots/{self.pk}/x/"
+
+
+@row(OVERRIDE)
+def a_url_may_use_the_key(world: World) -> None:
+    assert Slot(id=3).url == "/slots/3/x/"
 
 
 SCHEMA = "keys-in-the-json-schema"

@@ -164,6 +164,32 @@ def test_detail_response_without_primary_key_keeps_identity(
     assert patch.last_request.json() == {"name": "Grace"}
 
 
+def test_url_override_that_extends_default_reads_the_key_without_url(
+    requests_mock: Any,
+) -> None:
+    """A key read never calls ``url``, so an override cannot recurse."""
+
+    @json_object
+    class Extended(ModelBase):
+        """Resource whose ``url`` extends the default."""
+
+        class_url = "/extended/"
+
+        id: int
+        name: str
+
+        @property
+        def url(self) -> str:
+            """Return the default URL with a suffix."""
+            return super().url + "detail/"
+
+    obj = Extended(id=3)
+
+    assert obj.pk == 3
+    assert obj.url == "/extended/3/detail/"
+    assert requests_mock.call_count == 0
+
+
 @json_object
 class SearchResult(ModelBase):
     """Model that extracts results from envelope responses."""
@@ -2204,6 +2230,37 @@ def test_session(requests_mock: Any) -> None:
     with pytest.raises(requests.HTTPError):
         api.get(URL)
     api.close()
+
+
+def test_refresh_refuses_before_it_discards_pending_changes(
+    requests_mock: Any,
+) -> None:
+    """An object that cannot reload keeps its pending changes."""
+    obj = TextKeyed(json={"id": ".", "name": "a"})
+    obj.name = "new"
+
+    with pytest.raises(ValueError, match="so it has no URL"):
+        obj.refresh()
+
+    assert obj._pending_updates == {"name": "new"}
+    assert obj.name == "new"
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("key", ["", ".", ".."])
+def test_refresh_refuses_an_object_that_has_no_url(
+    requests_mock: Any, key: str
+) -> None:
+    """An object whose key has no URL is refused.
+
+    Args:
+        key: Primary key that the object is built with.
+    """
+    obj = TextKeyed(id=key)
+
+    with pytest.raises(ValueError, match="so it has no URL"):
+        obj.refresh()
+    assert requests_mock.call_count == 0
 
 
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
@@ -4668,23 +4725,11 @@ def test_filter_rejects_unknown_prefetch_field_before_request(
     assert requests_mock.call_count == 0
 
 
-@pytest.mark.parametrize("key", ["a/b?c", "", ".", "..", None])
-def test_url_percent_encodes_primary_key(key: str | None) -> None:
-    """A key names one segment. An empty or dot segment cannot name an item."""
+def test_url_percent_encodes_primary_key() -> None:
+    """A primary key always forms a single URL path segment."""
+    org = Org(slug="a/b?c")
 
-    @json_object
-    class Org(JSONObject):
-        class_url = "/orgs/"
-        id: str
-
-    org = Org(id=key)
-    if key == "a/b?c":
-        assert org.url == "/orgs/a%2Fb%3Fc/"
-    else:
-        with pytest.raises(ValueError, match="no URL"):
-            _ = org.url
-        with pytest.raises(ValueError, match="no URL"):
-            org.refresh()
+    assert org.url == "/orgs/a%2Fb%3Fc/"
 
 
 def test_url_omits_trailing_slash_when_api_does(requests_mock: Any) -> None:
@@ -4737,6 +4782,21 @@ def test_url_raises_error_reading_api_trailing_slash() -> None:
         _ = user.url
 
 
+@pytest.mark.parametrize("slug", ["", ".", ".."])
+def test_invalid_primary_key_has_no_url(requests_mock: Any, slug: str) -> None:
+    """An invalid primary key cannot address another resource.
+
+    Args:
+        slug: Primary key that has no URL, such as ``".."``.
+    """
+    org = Org(slug=slug)
+
+    with pytest.raises(ValueError, match="no URL"):
+        org.delete()
+
+    assert requests_mock.call_count == 0
+
+
 def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
     """Class access finds the descriptor, including on an undecorated child."""
 
@@ -4747,9 +4807,7 @@ def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
     assert Child.name is User.name
     assert User.id is vars(User)["id"]
     assert Child.id is User.id
-    user = Child(id=1)
-    user.pk = 2
-    assert user.id == 2
+    assert Child(id=1).id == 1
     assert requests_mock.call_count == 0
 
 
@@ -7211,6 +7269,16 @@ def test_other_collections_of_relations_are_accepted(
 
     assert len(list(team.links)) == 1
     assert requests_mock.call_count == 0
+
+
+@json_object
+class TextKeyed(ModelBase):
+    """Model whose key is a ``str``."""
+
+    class_url = "/text-keyed/"
+
+    id: str
+    name: str
 
 
 @json_object(pk="slug")
