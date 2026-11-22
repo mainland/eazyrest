@@ -6760,6 +6760,40 @@ def test_prefetch_keeps_str_keys_of_another_case_apart(
     assert requests_mock.call_count == 1
 
 
+@json_object(write_only={"password"})
+class Operator(ModelBase):
+    """Model with a write-only field."""
+
+    class_url = "/operators/"
+
+    id: int
+    name: str
+    password: str
+
+
+OPERATOR_URL = "https://example.com/v1/operators/4/"
+
+
+def test_write_only_write_to_an_unloaded_object_leaves_nothing_pending(
+    requests_mock: Any,
+) -> None:
+    """A write of only write-only fields answered by an empty body is spent.
+
+    The object never keeps a write-only value, so a later ``save()`` must not
+    send the password again.
+    """
+    patch = requests_mock.patch(OPERATOR_URL, json={})
+    operator = Operator(id=4)
+    operator.password = "secret"
+
+    operator.save()
+
+    assert patch.call_count == 1
+    assert operator._pending_updates == {}
+    operator.save()
+    assert patch.call_count == 1
+
+
 @pytest.mark.parametrize("status", [300, 304])
 def test_filter_refuses_a_collection_redirect(
     requests_mock: Any, status: int

@@ -207,6 +207,7 @@ WRITES: dict[str, Any] = {
     "eager assignment": lambda f, v: assign(f, v, "eager"),
     "change in place": change_in_place,
     "create": lambda f, v: Doc.create(**{f: v}),
+    "get_or_create": lambda f, v: Doc.get_or_create(id=2, defaults={f: v})[0],
 }
 
 
@@ -248,6 +249,7 @@ def test_a_refused_assignment_leaves_the_field_and_the_queue(
 
 EXTRAS: dict[str, Any] = {
     "create": lambda v: Doc.create(extra=v),
+    "get_or_create": lambda v: Doc.get_or_create(id=2, defaults={"extra": v}),
 }
 
 
@@ -343,6 +345,8 @@ def test_create_refuses_a_deep_value_before_its_request(depth: int) -> None:
     with requests_mock.Mocker() as mocker:
         with pytest.raises(FieldConversionError, match=r"Holder\.value"):
             Holder.create(value=nested(depth))
+        with pytest.raises(FieldConversionError, match=r"Holder\.value"):
+            Holder.get_or_create(id=1, defaults={"value": nested(depth)})
         assert mocker.call_count == 0
 
 
