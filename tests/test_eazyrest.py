@@ -944,7 +944,7 @@ def test_invalid_related_collection_payload_raises_type_error(
 
     with pytest.raises(
         TypeError,
-        match=rf"Expected a collection of related objects, got {value_type}",
+        match=rf"Related collection values must be an exact.*{value_type}",
     ):
         _ = team.members
 
@@ -1329,7 +1329,7 @@ def test_invalid_nested_item_names_its_positions() -> None:
 def test_ordered_relations_read_each_item_through_the_related_factory() -> (
     None
 ):
-    """The factory makes each item, and validates every key."""
+    """The factory makes each item, and a null item never reaches it."""
     decoded = []
 
     class RecordedTeam(Team):
@@ -1338,9 +1338,9 @@ def test_ordered_relations_read_each_item_through_the_related_factory() -> (
             return super().create_related(arg, ty)
 
     team = RecordedTeam(json={"id": 1, "members": [3, None]})
-    with pytest.raises(FieldConversionError, match=r"members: \[1\]: The key"):
+    with pytest.raises(FieldConversionError, match=r"members: \[1\]: .*null"):
         _ = team.members
-    assert decoded == [3, None]
+    assert decoded == [3]
 
 
 class IssueStatus(str, enum.Enum):  # noqa: UP042

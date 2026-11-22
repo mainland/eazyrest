@@ -548,6 +548,43 @@ the hook. `cls.api` continues to return the registered API.
   definition of another conversion that had the same name. A value of another
   form, such as a bare schema name, is left as it is. A tag in a `mapping` that
   is named like a keyword, such as `"$id"`, is a tag and no longer raises.
+- `Hyperlinked()` and the hook `bulk_get_by_urls()` no longer exist, so
+  importing `Hyperlinked` raises `ImportError`. Declare the relation by key, as
+  `owner: User`, which the server's serializer sends as the related object's
+  primary key, or as an embedded object. A relation by key is read, written,
+  queried, and prefetched with `bulk_get_by_pks()`. An object that is known
+  only by its URL no longer exists.
+- A field that is a collection of related objects must say whether the order of
+  its items counts. `Collection[User]` and `Iterable[User]`, also optional or
+  in a `NewType`, raise `TypeError` when the class is decorated, naming the
+  field, where `v1.0.0a5` read the first as a tuple and the second as a lazy
+  collection that could be iterated once. Declare a sequence, such as
+  `list[User]` or `Sequence[User]`, or a set, such as `set[User]`. A set is
+  sent as its distinct keys, sorted.
+- Store each collection of relations in an exact `list`, `tuple`, or
+  `collections.deque`. A set field also accepts an exact `set` or `frozenset`.
+  JSON arrays already meet this rule. Materialize each relation inside caller
+  JSON and collection hook records before handing off the record. For a
+  sequence field, put the items in their intended order. Assignments can still
+  take iterables.
+- The items of a collection of related objects are not optional and are not
+  collections of related objects. `list[User | None]`, `set[User | None]`, and
+  `tuple[User | None, ...]` raise `TypeError` when the class is decorated,
+  naming the field, as do `list[list[User]]`, `list[set[User]]`, and any other
+  collection of such collections. `v1.0.0a5` admitted both, and read a `null`
+  item as `None`, though the server's serializer never sends one. Declare the
+  items as `User`, and the collection optional if the server may send none.
+- A model object given alone as the value of a collection of related objects,
+  as in `Team.create(members=user)` or `team.members = user`, raises
+  `FieldConversionError` even if the model defines `__iter__`. It was written
+  as the members that its iteration yields, each as a key, so a model that
+  iterates as `1, 2, 3` sent `{"members": [1, 2, 3]}` and related the wrong
+  objects. Pass `[user]`.
+- A `null` item in a collection of relations raises `FieldConversionError`
+  naming the field and, for a sequence, the item's position, when the field is
+  read, and before any request when a `None` item is assigned, added in place
+  and saved, or given to `create()`. `v1.0.0a5` read it as `None`, kept it in a
+  set, and sent it as `null`.
 
 ## New features
 
