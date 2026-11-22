@@ -731,6 +731,14 @@ the hook. `cls.api` continues to return the registered API.
   `User(id=self.user_id)` gives the related object. A key whose type names a
   class that is not defined yet raises the same `TypeError` when the key is
   first used. The guide's "What a key may be" shows both patterns.
+- A decorated subclass that redeclares the key field that it inherits with
+  another annotation, such as `id: NewType("AID", int)` or `id: int | None`
+  under `id: int`, raises `TypeError` when it is decorated, naming the
+  subclass, the field, and the base's annotation as written. A subclass that
+  chooses the field as its key again after a base chose another field is
+  refused the same way. `v1.0.0a5` decorated it, and a relation to the base
+  refused its objects only when they were written. Redeclare the field with the
+  base's type, or leave it out.
 
 ## New features
 

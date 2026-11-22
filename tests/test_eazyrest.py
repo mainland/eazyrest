@@ -5428,3 +5428,43 @@ def test_a_key_alias_of_a_later_class_decorates_and_is_checked_on_first_use(
 
     with pytest.raises(TypeError, match=r"Box\.id is the primary key"):
         box(json={"id": [1]}).url  # noqa: B018
+
+
+def test_a_relation_takes_an_object_of_a_subclass(requests_mock: Any) -> None:
+    """An object of a subclass of the related model is written as one."""
+    requests_mock.post(
+        "https://example.com/v1/todos/",
+        json={"id": 5, "userId": 3, "title": "t", "completed": False},
+    )
+
+    Todo.create(user=Admin(id=3), title="t", completed=False)
+
+    assert requests_mock.last_request.json()["userId"] == 3
+
+
+def test_a_key_alias_of_a_string_naming_nothing_yet_is_checked_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key alias whose string names nothing yet decorates, then resolves.
+
+    Until the name is defined, using the key raises the ``TypeError`` that
+    says the alias cannot be resolved, which is no conversion error.
+
+    Args:
+        monkeypatch: Defines the name as a global, after the model is
+            decorated.
+    """
+    PendingStringKey = TypeAliasType(
+        "PendingStringKey",
+        "LaterStringKey",  # type: ignore[name-defined]  # noqa: F821
+    )
+    box = _box_keyed_by(PendingStringKey)
+
+    with pytest.raises(TypeError, match="cannot be resolved") as error:
+        box(json={"id": 1}).url  # noqa: B018
+    assert not isinstance(error.value, FieldConversionError)
+    assert "analyzed_type" not in vars(box._pk)
+
+    monkeypatch.setitem(globals(), "LaterStringKey", int)
+
+    assert box(json={"id": 1}).url == "/boxes/1/"

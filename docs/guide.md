@@ -994,6 +994,14 @@ field on instances of the subclass. A model can inherit from a chain of
 decorated classes and from undecorated mixins. A class that inherits from two
 independent decorated models raises `TypeError` at its definition.
 
+A subclass may redeclare the key field that it inherits only with the base's
+type, because its objects are the base's resources too: a relation to the base
+writes them by the base's key. Another annotation, such as a `NewType` or an
+optional of the base's type, raises `TypeError` when the subclass is decorated,
+naming the subclass, the field, and the base's annotation as the base wrote it.
+That holds when a base between them chose another key field and the subclass
+chooses the field again.
+
 A subclass of a decorated model that sets its own `conversions` must be
 decorated too. The fields that it inherits were checked against its base's
 conversions, and what a field's type may be depends on the conversions of the

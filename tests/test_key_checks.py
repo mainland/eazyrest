@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import dataclasses
 import decimal
 import enum
 import pathlib
+import sys
 import uuid
-from typing import Annotated, Any, Literal, NewType
+from typing import Annotated, Any, Literal, NewType, Optional
 
 import pytest
 
-from eazyrest import API, Conversion, JSONObject, json_object
+from eazyrest import (
+    API,
+    Conversion,
+    FieldConversionError,
+    JSONObject,
+    json_object,
+)
 
 
 class KeyBase(JSONObject):
@@ -167,3 +175,204 @@ def test_a_key_of_a_str_or_int_subclass_is_refused_with_its_remedy(
 def test_a_new_type_of_str_or_int_is_a_key(key_type: Any) -> None:
     """A NewType is the way to a distinct key type without a conversion."""
     _declare_key(key_type)
+
+
+@pytest.mark.parametrize("field_type", [Slug, Code, list[Slug], Slug | None])
+def test_a_field_of_a_str_or_int_subclass_is_refused_with_its_remedy(
+    field_type: Any,
+) -> None:
+    """A field of a subclass of str or int has no JSON form to read."""
+    namespace = {
+        "__annotations__": {"id": int, "value": field_type},
+        "class_url": "/things/",
+    }
+
+    with pytest.raises(
+        TypeError, match=r"Thing\.value.*register a Conversion"
+    ):
+        json_object(type("Thing", (KeyBase,), namespace))
+
+
+@dataclasses.dataclass(frozen=True)
+class LateCode:
+    """Class of an application that a key names before it exists."""
+
+    value: str
+
+
+LATE_CODE = Conversion(
+    decode=lambda value, cls: cls(value),
+    encode=lambda value, cls: value.value,
+)
+
+
+def test_a_subclass_whose_conversion_converts_a_late_key_class_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An inherited key that names a late class is refused once it resolves.
+
+    The subclass's conversion converts the class, which no key may be, so the
+    subclass is refused when it is decorated.
+    """
+    late = LateCode
+    monkeypatch.delattr(sys.modules[__name__], "LateCode")
+    base: Any = json_object(
+        type(
+            "LateBase",
+            (KeyBase,),
+            {
+                "__module__": __name__,
+                "class_url": "/late/",
+                "__annotations__": {"id": "LateCode"},
+            },
+        )
+    )
+    monkeypatch.setattr(sys.modules[__name__], "LateCode", late, raising=False)
+
+    with pytest.raises(TypeError, match=r"LateSub\.id is the primary key"):
+        json_object(
+            type(
+                "LateSub",
+                (base,),
+                {"__module__": __name__, "conversions": {late: LATE_CODE}},
+            )
+        )
+
+
+@json_object
+class Member(KeyBase):
+    """Model keyed by an ``int``, for subclasses."""
+
+    class_url = "/members/"
+
+    id: int
+    name: str
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        pytest.param(NewType("MemberId", int), id="new-type"),
+        pytest.param(int | None, id="optional"),
+        pytest.param(str, id="another-type"),
+        pytest.param("LaterMemberKey", id="name-not-defined-yet"),
+    ],
+)
+def test_a_subclass_that_redeclares_its_key_with_another_type_is_refused(
+    annotation: Any,
+) -> None:
+    """The subclass's objects would be the base's resources by another key.
+
+    The message names the subclass, the field, and the base's type.
+    """
+    namespace = {"__annotations__": {"id": annotation}}
+
+    with pytest.raises(
+        TypeError,
+        match=r"^Extra\.id redeclares the primary key that Member declares as "
+        r"int\b",
+    ) as error:
+        json_object(type("Extra", (Member,), namespace))
+    assert not isinstance(error.value, FieldConversionError)
+
+
+def test_a_subclass_that_keeps_its_key_type_is_admitted() -> None:
+    """A subclass that inherits the key, or redeclares it alike, decorates."""
+
+    @json_object
+    class Inheriting(Member):
+        pass
+
+    @json_object
+    class Redeclaring(Member):
+        id: int
+
+    assert Inheriting(id=1).pk == 1
+    assert Redeclaring(id=1).pk == 1
+    assert Redeclaring(id=1) != Member(id=1)
+
+
+@json_object(pk="code")
+class ByCode(Member):
+    """A subclass that chose another key field, keeping ``id`` as a field."""
+
+    code: str
+
+
+def test_choosing_the_key_field_again_cannot_change_its_type() -> None:
+    """A detour through another key field does not change the key's type."""
+    with pytest.raises(
+        TypeError,
+        match=r"^Back\.id redeclares the primary key that Member declares as "
+        r"int\b",
+    ):
+        json_object(
+            type(
+                "Back",
+                (ByCode,),
+                {"__annotations__": {"id": str}},
+            ),
+            pk="id",
+        )
+
+
+def test_a_subclass_that_chooses_the_key_field_again_may_keep_its_type() -> (
+    None
+):
+    """Redeclaring the field with the type that its base gave it is allowed."""
+
+    @json_object(pk="id")
+    class Alike(ByCode):
+        id: int
+
+    assert Alike(id=1).pk == 1
+
+
+def test_a_subclass_that_chooses_another_key_inherits_its_base_fields() -> (
+    None
+):
+    """A subclass that declares no key field is not refused."""
+
+    @json_object
+    class Inheriting(ByCode):
+        pass
+
+    assert Inheriting(code="a").pk == "a"
+
+
+@pytest.mark.parametrize(
+    ("annotation", "written"),
+    [
+        pytest.param(
+            Optional[int],  # noqa: UP045
+            r"(?:Optional\[int\]|int \| None)",
+            id="optional",
+        ),
+        pytest.param(
+            Annotated[int, "doc"], r"Annotated\[int, 'doc'\]", id="annotated"
+        ),
+        pytest.param(int | None, r"int \| None", id="union"),
+        pytest.param(NewType("BaseId", int), r"BaseId", id="new-type"),
+    ],
+)
+def test_the_refusal_of_a_redeclared_key_names_the_base_annotation_as_written(
+    annotation: Any, written: str
+) -> None:
+    """The message does not name a wrapper such as Optional or Annotated."""
+    base: Any = json_object(
+        type(
+            "WrappedBase",
+            (KeyBase,),
+            {
+                "class_url": "/wrapped/",
+                "__annotations__": {"id": annotation},
+            },
+        )
+    )
+    with pytest.raises(
+        TypeError,
+        match=rf"^Sub\.id redeclares the primary key that WrappedBase "
+        rf"declares as {written}, with another type\. A subclass keeps its "
+        rf"base's key, so declare id as {written}, or leave it out\.$",
+    ):
+        json_object(type("Sub", (base,), {"__annotations__": {"id": str}}))
