@@ -8583,7 +8583,7 @@ class JSONObject:
             Whether the assigned objects can be kept after the update.
         """
         if self.write_mode == "eager":
-            self._queue_in_place_changes(replacing=json_field)
+            self._queue_changes(self._changes_in_place(replacing=json_field))
             payload = dict(self._pending_updates)
             payload[json_field] = value
             resp = self._request_api().patch(
@@ -8724,22 +8724,31 @@ class JSONObject:
         """
         self._pending_updates[json_field] = value
 
-    def _queue_in_place_changes(self, *, replacing: str | None = None) -> None:
-        """Queue changed encodings only after every value can be prepared.
+    def _changes_in_place(
+        self, *, replacing: str | None = None
+    ) -> list[tuple[str, JSONProperty, Any]]:
+        """Find the cached values that were changed in place.
 
-        A cached value comes from a read or an assignment, and both load the
-        object first, so the updates are made to the object that the server
-        has.
+        Every changed value is encoded, so a value that cannot be encoded fails
+        before anything is queued.
 
         Every caller has refused an object of a model without a key, which is a
         read-only value that can never be written, before it asks.
+
+        Args:
+            replacing: Backing JSON key of the field whose cached value an
+                eager assignment supersedes.
+
+        Returns:
+            Each changed field, its descriptor, and the value's new encoding.
+
+        Raises:
+            FieldConversionError: If a changed value cannot be encoded.
         """
-        changes = {}
-        snapshots = []
+        changed: list[tuple[str, JSONProperty, Any]] = []
         for field, snapshot in self._field_snapshots.items():
             descriptor = getattr(type(self), field)
-            name = descriptor.json_field
-            if name == replacing:
+            if descriptor.json_field == replacing:
                 continue
             current = self._field_cache[field]
             with _converting(type(self), field):
@@ -8754,13 +8763,34 @@ class JSONObject:
                 if _json_equal(encoded, snapshot):
                     continue
                 _check_write_depth(encoded, "")
-            changes[name] = _copy_json(encoded)
-            snapshots.append((field, descriptor, encoded))
-        self._pending_updates.update(changes)
-        for field, descriptor, encoded in snapshots:
+            changed.append((field, descriptor, encoded))
+        return changed
+
+    def _queue_changes(
+        self, changed: list[tuple[str, JSONProperty, Any]]
+    ) -> None:
+        """Queue the updates for values that were changed in place.
+
+        Args:
+            changed: The changes that ``_changes_in_place()`` found.
+        """
+        for field, descriptor, encoded in changed:
+            self._queue_update(descriptor.json_field, _copy_json(encoded))
             descriptor._record_snapshot(
                 self, self._field_cache[field], encoded
             )
+
+    def _queue_in_place_changes(self) -> None:
+        """Queue updates for cached values that were changed in place.
+
+        A cached value comes from a read or an assignment, and both load the
+        object first, so the updates are made to the object that the server
+        has.
+
+        Raises:
+            FieldConversionError: If a changed value cannot be encoded.
+        """
+        self._queue_changes(self._changes_in_place())
 
     def _apply_patch_response(
         self,
@@ -9495,7 +9525,8 @@ class JSONObject:
 
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
-        self._queue_in_place_changes()
+        # Reloading drops cached values, so queue their in-place changes first.
+        self._queue_changes(self._changes_in_place())
         resp = self._request_api().get(_object_url(self))
         json = self._object_from_response(self.api.json(resp), resp)
 
