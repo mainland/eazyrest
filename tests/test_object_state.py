@@ -1,12 +1,21 @@
 """Stateful property tests of an object's local state against a server.
 
-A rule-based state machine applies random sequences of assignments, in-place
-changes, saves, refreshes, pushed updates, and write-mode changes to one
-object, which it loads or creates, and changes the values that the caller
-passed to ``create()``. A fake server records every write, and a model of the
-server, of the object's stored JSON, and of the values that reads return
-predicts the outcome of each step. A detail load keeps an edited related
-object when its stored representation stays the same.
+A rule-based state machine applies random sequences of assignments, refused key
+changes, in-place changes, saves, full saves, failed and unconfirmed writes,
+refreshes, pushed updates, and write-mode changes to one object, which it
+loads, creates, or makes partial, and changes the values that the caller passed
+to ``create()``. A write that would send a value it cannot encode fails before
+sending anything. A related object with unsaved changes survives a load that
+leaves its JSON as it was. A save with a file sends the changes as form fields,
+which the fake server parses as Django REST Framework would.
+
+A fake server records every write, and a model of the server, of the object's
+stored JSON, and of the values that reads return predicts the outcome of each
+step.
+
+The model has the field kinds that a Django REST Framework client meets: a
+related object read nested and written by key with ``write_map``, and a
+write-only field that the server accepts but never returns.
 """
 
 from __future__ import annotations
@@ -53,7 +62,8 @@ class StateBase(JSONObject):
 BASE = "https://state.example.com"
 StateBase.register_api(API(f"{BASE}/"))
 
-URL = "https://state.example.com/docs/1/"
+DOC_URL = re.compile(r"https://state\.example\.com/docs/(\d+)/(\?.*)?$")
+"""URL of a server object, whose key the fake server checks."""
 
 
 @json_object
@@ -110,6 +120,7 @@ DECLARED = (*FIELDS, "owner")
 
 WORDS = st.text(alphabet="abc", max_size=3)
 OWNERS = st.integers(min_value=1, max_value=3)
+KEYS = st.integers(min_value=1, max_value=4)
 VALUES = {
     "title": WORDS,
     "count": st.integers(min_value=-3, max_value=3),
@@ -248,6 +259,9 @@ class ObjectStateMachine(RuleBasedStateMachine):
     ``pending_secret`` is the write-only value assigned but not saved, and
     ``in_place`` names the fields changed in place but not detected.
 
+    The object's key is 1 throughout, because a key cannot change. The fake
+    server answers only at that key.
+
     A subclass can model a subclass of ``Doc`` with more fields by setting
     the class attributes, adding rules for the new fields, and extending
     ``python_value()``.
@@ -291,9 +305,9 @@ class ObjectStateMachine(RuleBasedStateMachine):
         super().__init__()
         self.mocker = requests_mock.Mocker()
         self.mocker.start()
-        self.mocker.get(URL, text=self.handle_get)
-        self.mocker.patch(URL, text=self.handle_patch)
-        self.mocker.put(URL, text=self.handle_put)
+        self.mocker.get(DOC_URL, text=self.handle_get)
+        self.mocker.patch(DOC_URL, text=self.handle_patch)
+        self.mocker.put(DOC_URL, text=self.handle_put)
         self.mocker.post(f"{BASE}/docs/", text=self.handle_post)
         self.mocker.register_uri(
             requests_mock.ANY, OWNER_URL, text=self.handle_owner
@@ -306,6 +320,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
         # The status of a redirect that fails a write, and whether its
         # Location is the object's own URL ("same") or another origin.
         self.redirect: tuple[int, str] = (307, "same")
+        # The key of the fake server's object.
+        self.server_id = 1
         # The content of each file that a write uploaded, by form name.
         self.uploads: dict[str, bytes] = {}
         # A related object whose name was changed but not saved, and the name.
@@ -399,17 +415,42 @@ class ObjectStateMachine(RuleBasedStateMachine):
             self.fake_secret = body.pop("secret")
         return body
 
+    def misaddressed(self, request: Any, context: Any) -> str | None:
+        """Refuse a request that names a key other than the object's.
+
+        Args:
+            request: Request that the mock received.
+            context: Mock response context, whose status code becomes 404
+                for a request to another key.
+
+        Returns:
+            The response text of a 404, or ``None`` if the request names the
+            server object's current key.
+        """
+        match = DOC_URL.match(request.url)
+        assert match is not None
+        if int(match.group(1)) == self.server_id:
+            return None
+        self.violations.append(f"{request.method} sent to {request.url}")
+        context.status_code = 404
+        return json.dumps({"detail": "Not found."})
+
     def handle_get(self, request: Any, context: Any) -> str:
         """Return the fake server's object.
 
         Args:
-            request: Request that the mock received, which is ignored.
-            context: Mock response context, which is left unchanged.
+            request: Request that the mock received.
+            context: Mock response context, set only for a 404.
 
         Returns:
-            JSON text of the fake server's object, with ``id`` 1.
+            JSON text of the fake server's object, with its key.
         """
-        return json.dumps({"id": 1, **self.representation(self.fake)})
+        refused = self.misaddressed(request, context)
+        if refused is not None:
+            return refused
+        return json.dumps(
+            {"id": self.server_id, **self.representation(self.fake)}
+        )
 
     def fail(self, request: Any, context: Any) -> str | None:
         """Answer a write that ``failure`` says fails before it is applied.
@@ -433,7 +474,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
             status, target = self.redirect
             context.status_code = status
             context.headers["Location"] = (
-                f"{BASE}/docs/1/?moved=1"
+                f"{BASE}/docs/{self.server_id}/?moved=1"
                 if target == "same"
                 else "https://evil.example/docs/1/"
             )
@@ -465,13 +506,16 @@ class ObjectStateMachine(RuleBasedStateMachine):
             return json.dumps(self.representation(body))
         if self.response_mode == "echo":
             return json.dumps(sent_fields(request)[0])
-        return json.dumps({"id": 1, **self.representation(self.fake)})
+        return json.dumps(
+            {"id": self.server_id, **self.representation(self.fake)}
+        )
 
     def handle_patch(self, request: Any, context: Any) -> str:
         """Apply a PATCH and answer it.
 
-        A multipart body's form fields are applied as a JSON body's members
-        are, and its files are recorded in ``uploads``.
+        A body that holds the key is a violation, because a write never sends
+        one. A multipart body's form fields are applied as a JSON body's
+        members are, and its files are recorded in ``uploads``.
 
         Args:
             request: Request that the mock received, whose JSON or multipart
@@ -480,14 +524,20 @@ class ObjectStateMachine(RuleBasedStateMachine):
                 set.
 
         Returns:
-            The response text that ``fail()`` or ``answer()`` returns.
+            The response text that ``misaddressed()``, ``fail()``, or
+            ``answer()`` returns.
         """
+        refused = self.misaddressed(request, context)
+        if refused is not None:
+            return refused
         failed = self.fail(request, context)
         if failed is not None:
             return failed
         fields, files = sent_fields(request)
         self.uploads.update(files)
         body = self.accept(fields)
+        if "id" in body:
+            self.violations.append(f"key sent by a PATCH: {body}")
         self.fake.update(body)
         return self.answer(request, body, context)
 
@@ -495,7 +545,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
         """Replace the whole object with a PUT and answer it.
 
         A field that the body lacks is removed, as an API that replaces the
-        whole object on ``PUT`` would clear it.
+        whole object on ``PUT`` would clear it, and the body's key moves the
+        object to that key.
 
         Args:
             request: Request that the mock received, whose JSON body holds the
@@ -504,15 +555,19 @@ class ObjectStateMachine(RuleBasedStateMachine):
                 set.
 
         Returns:
-            The response text that ``fail()`` or ``answer()`` returns.
+            The response text that ``misaddressed()``, ``fail()``, or
+            ``answer()`` returns.
         """
+        refused = self.misaddressed(request, context)
+        if refused is not None:
+            return refused
         failed = self.fail(request, context)
         if failed is not None:
             return failed
         body = self.accept(request.json())
-        assert body.pop("id") == 1
+        self.server_id = body.pop("id", self.server_id)
         self.fake = body
-        return self.answer(request, {"id": 1, **body}, context)
+        return self.answer(request, {"id": self.server_id, **body}, context)
 
     def handle_post(self, request: Any, context: Any) -> str:
         """Answer the creation of the server's object.
@@ -527,13 +582,15 @@ class ObjectStateMachine(RuleBasedStateMachine):
             and otherwise of its key only.
         """
         body = self.accept(request.json())
-        assert body.pop("id") == 1
+        self.server_id = body.pop("id")
         if body != self.fake:
             self.violations.append(f"create() sent {request.json()}")
         context.status_code = 201
         if self.create_body == "full":
-            return json.dumps({"id": 1, **self.representation(self.fake)})
-        return json.dumps({"id": 1})
+            return json.dumps(
+                {"id": self.server_id, **self.representation(self.fake)}
+            )
+        return json.dumps({"id": self.server_id})
 
     @initialize(
         data=st.data(),
@@ -878,6 +935,26 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.pending.clear()
         self.pending_secret = None
 
+    @rule(key=KEYS)
+    def change_key(self, key: int) -> None:
+        """Assign a primary key, which is refused unless it is the object's.
+
+        Nothing is sent, and the object is as it was. The object does not load
+        or detect changes made in place either.
+
+        Args:
+            key: Primary key to assign.
+        """
+        before = len(self.mocker.request_history)
+        state = copy.deepcopy(vars(self.obj)["_pending_updates"])
+        if key == 1:
+            self.obj.id = key
+        else:
+            with pytest.raises(AttributeError, match="cannot change"):
+                self.obj.id = key
+        assert len(self.mocker.request_history) == before
+        assert vars(self.obj)["_pending_updates"] == state
+
     @precondition(lambda self: "tags" in self.cached)
     @rule(word=WORDS)
     def append_tag(self, word: str) -> None:
@@ -1177,6 +1254,17 @@ class ObjectStateMachine(RuleBasedStateMachine):
         if hasattr(self, "server"):
             assert self.fake == self.server
             assert self.fake_secret == self.server_secret
+            assert self.server_id == 1
+
+    @invariant()
+    def key_matches_model(self) -> None:
+        """The object has its key and its URL, which read without a load."""
+        if not hasattr(self, "obj"):
+            return
+        before = len(self.mocker.request_history)
+        assert self.obj.pk == 1
+        assert self.obj.url == "/docs/1/"
+        assert len(self.mocker.request_history) == before
 
     @invariant()
     def json_matches_model(self) -> None:

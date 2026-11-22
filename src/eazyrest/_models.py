@@ -7287,8 +7287,10 @@ class JSONObject:
     The key never changes. Another spelling of a ``UUID`` key, such as its
     uppercase text, is the same key and is taken. A key of type ``int`` or
     ``str`` refuses a value of another JSON type where it is given, so
-    ``User(id="1")`` raises ``FieldConversionError`` for an ``int`` key.
-    Assigning the key field or ``pk`` a value that names another key raises
+    ``User(id="1")`` raises ``FieldConversionError`` for an ``int`` key. Server
+    state that names another key, from a load, a write's response, or
+    ``update_from_json()``, is refused with ``ResponseShapeError``. Assigning
+    the key field or ``pk`` a value that names another key raises
     ``AttributeError``, before anything is sent. A key is a ``str``, an
     ``int``, or a ``UUID``, so it cannot be changed in place.
     """
@@ -8763,6 +8765,31 @@ class JSONObject:
             return _copy_json_members(merged)
         return merged
 
+    def _refuse_other_key(self, key: Any) -> None:
+        """Refuse server state that names another key than the object's.
+
+        An object's key never changes. A spelling of the same key is the same
+        key.
+
+        Args:
+            key: The JSON that the server's state holds for the key field.
+
+        Raises:
+            ResponseShapeError: If the state names no key, as ``null`` does, or
+                a key that is not of the key's type, or another key. Nothing
+                has changed.
+        """
+        try:
+            named = _build_key(type(self), key)
+        except (TypeError, ValueError):
+            named = None
+        if named == self._key:
+            return
+        raise ResponseShapeError(
+            "Incoming JSON primary key does not match this "
+            f"{type(self).__name__} object, whose key cannot change"
+        )
+
     def _replace_json(
         self,
         json: dict[str, Any],
@@ -8786,9 +8813,17 @@ class JSONObject:
 
         Returns:
             Whether the assigned objects can be installed with the new JSON.
+
+        Raises:
+            ResponseShapeError: If the server's JSON names another key than the
+                object's. The object is unchanged.
         """
         before = self._working_json()
         json = self._readable_json(json)
+        if _pk_property_of(type(self)) is not None:
+            key: str = type(self)._pk.json_field
+            if key in json:
+                self._refuse_other_key(json[key])
         after = self._laid_over(json, {} if clear_pending else None)
 
         stale = []
@@ -8824,7 +8859,18 @@ class JSONObject:
         sent: Mapping[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Return the state to install after a successful write.
+        """Return this object's JSON after a successful write.
+
+        ``save()``, eager field assignments, and ``create()`` call this hook
+        once the server has accepted a write, and the result becomes the
+        object's JSON. The default applies the sent fields to the current JSON,
+        then merges over them the object that the response body holds, if there
+        is a body. A body that omits fields, or no body at all, as with
+        ``204 No Content``, therefore keeps their values. A field that the
+        server computes, such as a modification time, keeps its old value
+        unless the body holds it. The body may change any field, but not the
+        primary key. A body that names another key makes the object raise
+        ``ResponseShapeError`` when it records the body.
 
         For ``create()``, there is no object yet, because the response has not
         named its key, so ``self`` is an object of the class with no key and no
@@ -9037,45 +9083,45 @@ class JSONObject:
                 "@json_object"
             )
         payload = _copy_json(dict(json), caller_json=True)
-        old = self._json
-        backing = {} if old is None else old
-        prop = getattr(type(self), "_pk", None)
-        if prop is not None:
-            name = prop.json_field
-            if old is None:
-                backing[name] = self._key
-            if name in backing and name in payload:
-                current = self._from_json(
-                    self._pending_updates.get(name, backing[name]),
-                    prop.analyzed_type,
-                )
-                if (
-                    self._from_json(payload[name], prop.analyzed_type)
-                    != current
-                ):
-                    raise ValueError(
-                        "Incoming JSON primary key does not match this object"
-                    )
-
-        stale = []
-        for field in (
-            self._field_cache.keys() | self._prefetched_related.keys()
+        if (
+            _pk_property_of(type(self)) is not None
+            and self._pk_json_field in payload
         ):
-            descriptor: JSONProperty = getattr(type(self), field)
-            name = descriptor.json_field
-            if name not in payload:
-                continue
-            if self._keeps_related_objects(
-                descriptor, backing.get(name, _MISSING), payload[name]
+            self._refuse_other_key(payload[self._pk_json_field])
+        self._merge_json(payload)
+
+    def _merge_json(self, payload: dict[str, Any]) -> None:
+        """Merge authoritative JSON, clearing updates to the named fields.
+
+        A named field keeps its related objects if it has no pending update,
+        its raw input is unchanged, and its cached collection was not edited.
+
+        Args:
+            payload: JSON members to merge.
+        """
+        old = self._json
+        backing = {self._pk_json_field: self._key} if old is None else old
+        readable = self._readable_json(payload)
+        stale = []
+        for field in self._json_fields:
+            prop: JSONProperty = getattr(type(self), field)
+            name = prop.json_field
+            if name in readable and not self._keeps_related_objects(
+                prop, backing.get(name, _MISSING), readable[name]
             ):
-                continue
-            stale.append(field)
-        self._json = backing | self._readable_json(payload)
+                stale.append(field)
+
+        pending = {
+            name: value
+            for name, value in self._pending_updates.items()
+            if name not in payload
+        }
+        merged = backing | readable
+        self._json = merged
+        self._pending_updates = pending
         if old is None:
             self._json_is_partial = True
         self._forget_fields(stale)
-        for name in payload:
-            self._pending_updates.pop(name, None)
 
     def _keeps_related_objects(
         self, prop: JSONProperty, old: Any, new: Any
@@ -9359,17 +9405,17 @@ class JSONObject:
         """Load the detail record, keeping its key and pending writes."""
         self._queue_in_place_changes()
         resp = self._request_api().get(_object_url(self))
-        result = self._object_from_response(self.api.json(resp), resp)
-        prop = getattr(type(self), "_pk", None)
-        if prop is not None and prop.json_field not in result:
-            if self._json is not None and prop.json_field in self._json:
-                result[prop.json_field] = self._json[prop.json_field]
+        json = self._object_from_response(self.api.json(resp), resp)
+        pk_json_field = getattr(type(self), "_pk_json_field", None)
+        if pk_json_field is not None and pk_json_field not in json:
+            if self._json is not None and pk_json_field in self._json:
+                json[pk_json_field] = self._json[pk_json_field]
             else:
-                result[prop.json_field] = self._key
+                json[pk_json_field] = self._key
 
         # Keep the values of fields that the load left unchanged, such as a
         # related object with unsaved changes of its own.
-        self._replace_json(result, partial=False)
+        self._replace_json(json, partial=False)
 
     def _json_having(self, json_field: str) -> Any:
         """Return a field's working value, loading when it may be missing.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import datetime
 import decimal
@@ -7361,6 +7362,53 @@ def test_other_collections_of_relations_are_accepted(
     team = _model_with_field(annotation)(json={"id": 1, "links": links})
 
     assert len(list(team.links)) == 1
+    assert requests_mock.call_count == 0
+
+
+@json_object
+class TokenOwner(ModelBase):
+    """Model whose key is a ``UUID``, which JSON can spell wrongly."""
+
+    class_url = "/token-owners/"
+
+    id: uuid.UUID
+
+
+@pytest.mark.parametrize(
+    ("make", "payload"),
+    [
+        (lambda: User(json={"id": 5, "name": "a"}), {"id": None}),
+        (lambda: User(json={"id": 5, "name": "a"}), {"id": "5"}),
+        (
+            lambda: TokenOwner(
+                json={"id": "12345678-1234-5678-1234-567812345678"}
+            ),
+            {"id": "not-a-uuid"},
+        ),
+    ],
+    ids=["null", "another-json-type", "unreadable"],
+)
+def test_update_from_json_refuses_a_payload_whose_key_cannot_be_read(
+    make: Callable[[], JSONObject],
+    payload: dict[str, Any],
+    requests_mock: Any,
+) -> None:
+    """A payload whose key is ``null`` or not of the key's type is refused.
+
+    Such a payload names no resource, so it does not name this object, and the
+    object keeps its JSON.
+
+    Args:
+        make: Builds the object.
+        payload: The payload, which has the key field.
+    """
+    obj = make()
+    before = copy.deepcopy(obj._json)
+
+    with pytest.raises(ValueError, match="primary key does not match"):
+        obj.update_from_json(payload)
+
+    assert obj._json == before
     assert requests_mock.call_count == 0
 
 

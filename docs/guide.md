@@ -177,6 +177,17 @@ before any request:
   key's type, such as `User(json={"id": "7"})`, raise `FieldConversionError`
   naming `User.id`.
 
+Server state may name only that key, and `refresh()` leaves it. The program
+cannot change it either, as Django's key field cannot be renamed through the
+object:
+
+- Assigning the key field or `pk` a value that names another key raises
+  `AttributeError`, as assigning a read-only field does, and sends nothing.
+  Assigning the key that the object has does nothing and sends nothing. To name
+  another object, build it, as `User(id=2)`.
+- A key is a `str`, an `int`, or a `UUID`, none of which can be changed in
+  place.
+
 The canonical key is built from the key that the program or the server gives,
 as it is, before any conversion of the field: the text of a `str` key, the
 integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
@@ -738,10 +749,11 @@ have no key as a `TypedDict` or a dataclass, which need none.
 
 A related object that a field returns keeps your unsaved changes for as long as
 the field's JSON is unchanged. Loading missing fields and merging a payload
-with `update_from_json()` keep related objects whose JSON is unchanged. An
-embedded record must keep its raw values, including their types and shared
-references. An opaque Python value, such as an instance of a user-defined
-class, matches only the same instance.
+with `update_from_json()` keep related objects whose JSON is unchanged.
+Prefetch lookups and `update_from_json()` compare canonical keys. An embedded
+record must keep its raw values, including their types and shared references.
+An opaque Python value, such as an instance of a user-defined class, matches
+only the same instance.
 
 Assigning a related object or a collection of them keeps the objects you
 assigned. The keys an assignment writes and the objects it keeps come from the
