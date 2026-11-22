@@ -831,6 +831,31 @@ class ObjectStateMachine(RuleBasedStateMachine):
         if field == "days":
             self.poisoned = False
 
+    @rule(owner=OWNERS)
+    def assign_owner(self, owner: int) -> None:
+        """Assign a related object, which a write sends by its key.
+
+        As for any field, an assignment that leaves the object's JSON unchanged
+        sends nothing. A load or a response holds the related object nested,
+        and an assignment compares it by the key that it holds, so assigning
+        the same key is unchanged. An object that has not loaded, or that lacks
+        the owner, loads to compare, so the assignment is compared with the
+        owner that the load brings, which ``stored`` holds.
+
+        Args:
+            owner: Key of the related object to assign.
+        """
+        self.detect_before_load("owner")
+        unchanged = self.same_assignment(
+            "owner", self.stored["owner"] == owner
+        )
+        if self.poisoned and self.sends(unchanged):
+            self.refused(lambda: setattr(self.obj, "owner", Owner(id=owner)))
+            return
+
+        self.obj.owner = Owner(id=owner)
+        self.assign_value("owner", owner, unchanged)
+
     @rule(secret=WORDS)
     def assign_secret(self, secret: str) -> None:
         """Assign a write-only field, which the object sends but never keeps.
@@ -1194,6 +1219,32 @@ class FixedData:
             The next given value.
         """
         return self.values.pop(0)
+
+
+def test_unloaded_object_assigned_its_owner_sends_nothing() -> None:
+    """A write that changes nothing keeps a pending write-only value pending.
+
+    Assigning the owner that the server holds loads the unloaded object, finds
+    the owner unchanged, and sends nothing, so the secret stays pending.
+    """
+    machine = ObjectStateMachine()
+    try:
+        # The draws are the server's fields, in the order of ``DECLARED``.
+        machine.create_object(
+            FixedData("", 0, [], {}, {}, [], [], 1), how="load", secret=None
+        )
+        machine.assign_secret("")
+        machine.set_write_mode("eager")
+        machine.assign_owner(1)
+        machine.server_matches_model()
+        machine.json_matches_model()
+        assert machine.pending_secret == ""
+        assert not any(
+            request.method != "GET"
+            for request in machine.mocker.request_history
+        )
+    finally:
+        machine.teardown()
 
 
 def test_invalid_assignment_keeps_an_in_place_change_unqueued() -> None:

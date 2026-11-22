@@ -171,7 +171,9 @@ references within the entries. Other Python values use their own
 Reading the primary key of a related object needs no request.
 
 You may give constructor fields in any order. eazyrest sets the primary key
-before assigning a field that may need to load the object.
+before assigning a field that may need to load the object. Before the first
+request, the constructor also checks the stored container in `json=` for each
+relation collection whose keyword assignment compares its items.
 
 A field assignment converts the value before it loads a missing record. A
 conversion error leaves the object unloaded. A valid value assigned to a field
@@ -535,6 +537,31 @@ in a different order leaves the field unchanged. A set's item type must have a
 hash. A known unhashable item type is refused at decoration, and a forward
 reference is checked when it resolves.
 
+The stored value of a collection of relations must be an exact `list`, `tuple`,
+or `collections.deque`. A set field also accepts an exact `set` or `frozenset`.
+A JSON array meets this rule. For caller-supplied JSON and collection hooks,
+materialize each relation field before returning or passing the record,
+including fields in embedded records. Put the items of a sequence field in
+their intended order. If a producer reuses a mutable record, copy the record
+and any descendants it changes at each yield before advancing the producer. The
+outer collection hook may still stream records, and you may still assign an
+iterable to a relation.
+
+Reading or fully saving a relation raises `FieldConversionError` for an
+unsupported carrier without iterating it. Prefetch and assignment also refuse
+an unsupported iterable, other than a string, a bytes-like value, or a JSON
+object, before scanning the stored relation for keys. A partial save of another
+field can leave an unread relation in place, and assigning `None` to an
+optional field can replace its unread value.
+
+Other collection payloads must be JSON arrays or another iterable collection
+shape. Strings, bytes-like values (`bytes`, `bytearray`, and `memoryview`), and
+dictionaries are rejected for collection fields so malformed payloads fail
+before they can be interpreted item by item. The same holds for values assigned
+to collection fields or passed to `create()`, which raise `TypeError` unless
+they are collections. A single model object is refused for a collection of
+related objects even if it defines `__iter__`, so pass `[user]` and not `user`.
+
 A `TypedDict` field reads a JSON object whose declared keys convert by their
 annotations, as fields do, and writes each declared key in its JSON form. A key
 that the `TypedDict` does not declare is kept as JSON, so that writing the
@@ -670,9 +697,6 @@ the value. To write an edit to a nested item, call `save()`. An eager write
 includes edits to other fields in the same PATCH. Reading a missing field from
 a partial object keeps those edits for the next save. Refreshing the object
 discards them.
-
-A related collection in a JSON response must be an array. Reading a string,
-object, or number as the collection raises `TypeError`.
 
 ## Custom field conversion
 

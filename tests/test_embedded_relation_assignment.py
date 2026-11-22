@@ -43,6 +43,26 @@ BODY = {
 }
 
 
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("field", ["owner"])
+def test_assigning_a_field_its_own_value_sends_nothing(
+    field: str, mode: Any
+) -> None:
+    """The objects stay, and no request is sent."""
+    card = Card(json=BODY, write_mode=mode)
+    value = getattr(card, field)
+    held = [value] if field == "owner" else list(value)
+    with requests_mock.Mocker() as mocker:
+        setattr(card, field, getattr(card, field))
+        card.save()
+        assert mocker.call_count == 0
+    now = getattr(card, field)
+    for before, after in zip(
+        held, [now] if field == "owner" else now, strict=True
+    ):
+        assert after is before
+
+
 def test_unsaved_changes_of_an_embedded_object_stay() -> None:
     """The object that the field holds is not replaced by a new one."""
     card = Card(json=BODY)

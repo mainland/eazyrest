@@ -3733,6 +3733,52 @@ def _refuse_unassignable_name(obj: JSONObject, name: str) -> None:
         )
 
 
+def _relation_item_key(stored: Any, model: type[JSONObject]) -> Any:
+    """Return a stored item's canonical key, or mark an invalid item.
+
+    Args:
+        stored: A bare key or the JSON of an embedded related object.
+        model: The declared related model.
+
+    Returns:
+        The canonical key, ``None`` for an embedded keyless object, or
+        ``_MISSING`` for an invalid item or a key type still unresolved.
+    """
+    if isinstance(stored, dict):
+        prop = _pk_property_of(model)
+        if prop is None:
+            return None
+        stored = stored.get(prop.json_field)
+    if stored is None:
+        return _MISSING
+    try:
+        return _related_key(model, stored)
+    except (NameError, AttributeError, TypeError, ValueError):
+        return _MISSING
+
+
+def _relation_occurrences(
+    items: Iterable[Any], model: type[JSONObject]
+) -> list[tuple[int | str, Any]] | None:
+    """Pair each raw item, in position order, with its canonical key.
+
+    Args:
+        items: The occurrences offered by the stored collection.
+        model: The declared related model, which has a key for a collection.
+
+    Returns:
+        The key and raw item of each occurrence, or ``None`` if any key is
+        invalid.
+    """
+    occurrences = []
+    for item in items:
+        key = _relation_item_key(item, model)
+        if key is _MISSING or key is None:
+            return None
+        occurrences.append((key, item))
+    return occurrences
+
+
 _NULL_ITEM = (
     "A collection of relations holds relations, so no item is null. Leave "
     "the item out"
@@ -5289,6 +5335,73 @@ class JSONProperty:
             cls._pk = self
             cls._pk_json_field = json_field
 
+    def _compare_assignment(
+        self, obj: JSONObject, stored: Any, assigned: Any
+    ) -> tuple[bool, list[tuple[int | str, Any]] | None]:
+        """Check whether an assignment would change the stored encoding.
+
+        Args:
+            obj: Object that holds the field.
+            stored: Working JSON for the field.
+            assigned: The assignment's encoding.
+
+        Returns:
+            Whether the write would leave the encoding unchanged, and the
+            stored relation occurrences available for no-op recovery.
+        """
+        relation = _relation_of(self.analyzed_type)
+        if relation is None:
+            conversion = _inside_wrappers(self.analyzed_type)
+            if (
+                isinstance(conversion, CollectionType)
+                and _READ_AS[conversion.collection_type] in (set, frozenset)
+                and isinstance(stored, list)
+            ):
+                stored = _distinct_sorted(stored)
+            return _json_equal(stored, assigned), None
+
+        if stored is None or assigned is None:
+            return stored is assigned, None
+        model = relation.related.model_type
+        if relation.collection is None:
+            key = _relation_item_key(stored, model)
+            return key is not _MISSING and key == assigned, None
+
+        items = self._stored_assignment_items(obj, stored, relation)
+        if items is None:
+            return False, None
+        occurrences = _relation_occurrences(items, model)
+        if occurrences is None:
+            return False, None
+        keys = [key for key, _ in occurrences]
+        if relation.ordered_collection:
+            return keys == assigned, occurrences
+        return set(keys) == set(assigned), occurrences
+
+    def _stored_assignment_items(
+        self, obj: JSONObject, stored: Any, relation: _Relation
+    ) -> Iterable[Any] | None:
+        """Check the stored assignment carrier without scanning its items.
+
+        Args:
+            obj: Object that holds the field.
+            stored: Working JSON for the field.
+            relation: Relation collection metadata.
+
+        Returns:
+            Items to compare, or ``None`` if the stored value has no collection
+            shape and can be replaced without comparing items.
+
+        Raises:
+            FieldConversionError: If the stored iterable is unsupported.
+        """
+        if not _is_collection_value(stored):
+            return None
+        with _converting(type(obj), self.field):
+            return _stored_relation_items(
+                stored, ordered=relation.ordered_collection
+            )
+
     def _is_key_of(self, obj: JSONObject) -> bool:
         """Return whether this property is the primary key of ``obj``.
 
@@ -5540,7 +5653,12 @@ class JSONProperty:
         self._apply_assignment(obj, value, self._encode_value(obj, value))
 
     def _encode_value(
-        self, obj: JSONObject, value: Any, *, count_depth: bool = True
+        self,
+        obj: JSONObject,
+        value: Any,
+        *,
+        count_depth: bool = True,
+        check_stored: bool = False,
     ) -> Any:
         """Check the write policy and encode a value for the field.
 
@@ -5550,6 +5668,8 @@ class JSONProperty:
             count_depth: Whether to refuse an encoding deeper than
                 ``_MAX_WRITE_DEPTH``. A caller that compares the encoding with
                 the value that was read counts it only for a change.
+            check_stored: Whether to check an already loaded relation carrier
+                before the constructor applies any assignments.
 
         Returns:
             The encoding of ``value``, as plain JSON.
@@ -5557,6 +5677,8 @@ class JSONProperty:
         Raises:
             UsageError: If the model has no primary-key field, so that its
                 objects are read-only values.
+            FieldConversionError: If ``check_stored`` finds an unsupported
+                stored relation carrier.
         """
         _refuse_keyless_assignment(type(obj))
         if self.read_only:
@@ -5567,8 +5689,20 @@ class JSONProperty:
             conversion = self.analyzed_type
             self._admit(type(obj))
             if count_depth:
-                return obj._to_written_json(value, conversion)
-            return obj._to_reduced_json(value, conversion)
+                new_value = obj._to_written_json(value, conversion)
+            else:
+                new_value = obj._to_reduced_json(value, conversion)
+        relation = _relation_of(conversion)
+        if (
+            check_stored
+            and new_value is not None
+            and relation is not None
+            and relation.collection is not None
+        ):
+            self._stored_assignment_items(
+                obj, obj._working_value(self.json_field), relation
+            )
+        return new_value
 
     def _apply_assignment(
         self, obj: JSONObject, value: Any, new_value: Any
@@ -5581,23 +5715,8 @@ class JSONProperty:
         stored = obj._json_with_field(self.json_field, self.field)
         analyzed = _inside_wrappers(self.analyzed_type)
         relation = _relation_of(analyzed)
-        if (
-            relation is not None
-            and relation.collection is not None
-            and _is_collection_value(stored)
-        ):
-            # Refuse a stored iterable before anything is compared or sent.
-            with _converting(type(obj), self.field):
-                _stored_relation_items(
-                    stored, ordered=relation.ordered_collection
-                )
-        if (
-            isinstance(analyzed, CollectionType)
-            and _READ_AS[analyzed.collection_type] in (set, frozenset)
-            and isinstance(stored, list)
-        ):
-            stored = _distinct_sorted(stored)
-        changed = not _json_equal(stored, new_value)
+        unchanged, _ = self._compare_assignment(obj, stored, new_value)
+        changed = not unchanged
         if changed or (
             obj.write_mode == "eager"
             and self.json_field in obj._pending_updates
@@ -5818,6 +5937,8 @@ class JSONObject:
             **kwargs: Field values, typically including the primary key.
 
         Raises:
+            FieldConversionError: If a keyword assignment would compare the
+                items of an unsupported relation iterable in ``json``.
             UsageError: If field values are given for a model without a
                 primary-key field. Its objects are read-only values, built with
                 ``json=``.
@@ -5877,7 +5998,9 @@ class JSONObject:
                 if descriptor is primary and self._json is None:
                     self._pk_value = value
                     continue
-                encoded = descriptor._encode_value(self, value)
+                encoded = descriptor._encode_value(
+                    self, value, check_stored=True
+                )
                 assignments.append((name, value, descriptor, encoded))
             else:
                 assignments.append((name, value, None, None))
@@ -5994,10 +6117,10 @@ class JSONObject:
         *,
         field: str | None = None,
     ) -> T:
-        """Create a related object from embedded JSON or a foreign key.
+        """Create a related object from embedded JSON or a key.
 
         Args:
-            arg: Either a JSON mapping for eager object creation or a primary
+            arg: Either a JSON mapping for eager object creation, or a primary
                 key value for lazy lookup.
             ty: Related ``JSONObject`` subclass type.
             field: Optional owning field name for prefetch lookup.

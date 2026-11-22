@@ -682,6 +682,25 @@ def a_full_save_sends_an_embedded_owner_as_its_key(world: World) -> None:
     assert body["owner"] == 7
 
 
+@row(OWNER)
+def an_embedded_owner_assigned_its_own_object_sends_nothing(
+    world: World,
+) -> None:
+    obj = post(owner={"id": 7, "name": "a"})
+    held = obj.owner
+
+    def assign_own_object(p: Post) -> None:
+        p.owner = p.owner
+
+    assert patch_after(world, obj, assign_own_object) is None
+    assert obj.owner is held
+
+    def assign_another(p: Post) -> None:
+        p.owner = User(id=8)
+
+    assert patch_after(world, obj, assign_another) == {"owner": 8}
+
+
 COLL = "a-collection-of-relations"
 
 SEQUENCES = ("tags", "tagt", "tagq")
@@ -870,6 +889,28 @@ def an_iterable_model_is_refused_for_a_collection_and_kept_in_a_lookup(
 
 
 @row(COLL)
+def embedded_items_assigned_their_own_collection_send_nothing(
+    world: World,
+) -> None:
+    for field in SEQUENCES:
+        obj = post(**{field: [{"slug": "a"}]})
+        held = getattr(obj, field)
+
+        def assign_own_collection(p: Post) -> None:
+            setattr(p, field, getattr(p, field))
+
+        assert patch_after(world, obj, assign_own_collection) is None
+        assert getattr(obj, field) is not None
+        assert pks(getattr(obj, field)) == ["a"]
+        assert type(getattr(obj, field)) is type(held)
+
+        def assign_another(p: Post) -> None:
+            setattr(p, field, [tag("b")])
+
+        assert patch_after(world, obj, assign_another) == {field: ["b"]}
+
+
+@row(COLL)
 def a_new_object_of_the_same_key_sends_nothing(world: World) -> None:
     for field in CHANGED_IN_PLACE:
         obj = post()
@@ -913,6 +954,15 @@ def an_unread_collection_without_keys_is_not_sent(world: World) -> None:
 
 
 @row(COLL)
+def a_key_assigned_over_a_float_key_is_sent(world: World) -> None:
+    for stored in ([7.0], [{"id": 7.0}]):
+        for value in ([User(id=7)], [7]):
+            obj = post(readers=stored)
+            obj.readers = value  # type: ignore[assignment]
+            assert world.body(obj.save, "PATCH") == {"readers": [7]}
+
+
+@row(COLL)
 def a_set_given_to_a_sequence_of_relations_is_refused(world: World) -> None:
     tags = {Tag(slug="a"), Tag(slug="b")}
     readers = {User(id=1), User(id=2)}
@@ -936,6 +986,17 @@ def a_set_given_to_a_sequence_of_relations_is_refused(world: World) -> None:
             f"Post.{field}",
             "order",
         )
+
+
+@row(OWNER)
+def a_key_assigned_over_a_float_key_is_sent_for_a_single_relation(
+    world: World,
+) -> None:
+    for stored in (7.0, {"id": 7.0}):
+        for value in (User(id=7), 7):
+            obj = post(owner=stored)
+            obj.owner = value  # type: ignore[assignment]
+            assert world.body(obj.save, "PATCH") == {"owner": 7}
 
 
 SET = "a-set-of-relations"
