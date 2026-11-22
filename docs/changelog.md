@@ -897,7 +897,10 @@ the hook. `cls.api` continues to return the registered API.
   name that is the key's JSON or write key and also another field's raises
   `TypeError`. `get_or_create(pk=post)` for a `Post` object raises
   `FieldConversionError` naming the key field before the lookup, as
-  `get_or_create(id=post)` does.
+  `get_or_create(id=post)` does. The lookup of `get_or_create()` builds a key
+  given under its JSON or write key as its creation does, so the query and the
+  `POST` hold one spelling of a `UUID`, where the query sent the spelling that
+  it was given.
 - `get_or_create()` raises `ValueError` naming the parameter, before any
   request, for a JSON key or write key that holds `__`, as `doc__id` for a key
   `id` or `the__title` for a field `title`, where `v1.0.0a5` looked up the name

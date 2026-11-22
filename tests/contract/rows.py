@@ -102,6 +102,14 @@ class Doc(Base):
     id: uuid.UUID
 
 
+@json_object(field_map={"id": "docId"})
+class Note(Base):
+    """A model whose key is a UUID under another JSON name."""
+
+    class_url = "/notes/"
+    id: uuid.UUID
+
+
 @json_object
 class Post(Base):
     """A post with two single relations and three sequences of tags."""
@@ -760,6 +768,16 @@ def related_objects_are_posted_as_keys(world: World) -> None:
 
 @row("creation")
 def get_or_create_posts_the_key_when_nothing_is_found(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"ID": 7})
+    sent = world.bodies(lambda: User.get_or_create(pk=7))
+    assert sent == [("GET", None), ("POST", {"ID": 7})]
+    assert [r.path for r in world.requests] == ["/users/", "/users/"]
+    assert unquote(urlsplit(world.requests[-2].url).query) == "pk=7"
+
+
+@row(OWNER)
+def get_or_create_by_id_posts_the_key(world: World) -> None:
     world.mocker.get(requests_mock.ANY, json=[])
     world.mocker.post(requests_mock.ANY, json={"ID": 7})
     sent = world.bodies(lambda: User.get_or_create(id=7))
@@ -2469,6 +2487,23 @@ def a_json_name_is_posted_as_given(world: World) -> None:
     world.mocker.post(requests_mock.ANY, json={"ID": 7})
     for body in posted(world, User, ID=7):
         assert body == {"ID": 7}
+
+
+@row(CREATE)
+def a_json_name_of_the_wrong_type_is_refused_on_create(world: World) -> None:
+    refuses_creation(world, User, FieldConversionError, "User.id", ID="7")
+
+
+@row(CREATE)
+def get_or_create_looks_up_a_uuid_key_under_its_json_name_as_built(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"docId": LOWER})
+    sent = world.bodies(lambda: Note.get_or_create(docId=UP))
+    assert sent == [("GET", None), ("POST", {"docId": LOWER})]
+    assert unquote(urlsplit(world.requests[-2].url).query) == f"docId={LOWER}"
+    assert world.query(lambda: list(Note.filter(docId=UP))) == f"docId={UP}"
 
 
 @row(CREATE)

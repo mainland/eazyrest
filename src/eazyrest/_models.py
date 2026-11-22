@@ -10572,7 +10572,9 @@ class JSONObject:
         key, as ``filter()`` does. Every key in ``kwargs`` is sent in the
         lookup's query string, which servers and proxies may log, so pass a
         value that only the creation needs, such as a password, in
-        ``defaults``.
+        ``defaults``. The lookup sends a key that is given under its JSON or
+        write name as it is built, as the creation sends it, where ``filter()``
+        sends that name as given.
 
         As in Django, a key that contains ``__`` and does not name a field,
         such as ``name__iexact`` or ``created__gte``, is a lookup rather than a
@@ -10723,7 +10725,23 @@ class JSONObject:
         cls._encode_query(query, chosen.client)
         _checked_payload(cls, cls._creation_payload(creation, chosen)[1])
         options = _checked_request_options(request_options, "query")
-        lookup: dict[str, Any] = {"api": api, "params": query}
+        # The creation sends the key as it is built, so the lookup does too,
+        # under the JSON or write name that the caller gave. filter() sends
+        # such a name as given, because it is an ordinary query parameter.
+        lookup_params = {}
+        for name, value in query.items():
+            named = names[name]
+            if (
+                key_property is not None
+                and named is not None
+                and named.field == key_property.field
+                and named.by in ("json", "write")
+                and named.suffix is None
+            ):
+                with _converting(cls, key_property.field):
+                    value = _build_key(cls, value)
+            lookup_params[name] = value
+        lookup: dict[str, Any] = {"api": api, "params": lookup_params}
         if request_options is not None:
             request_options = _reusable_response_hooks(
                 request_options, defer=True
