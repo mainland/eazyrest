@@ -7267,6 +7267,51 @@ def test_a_key_that_a_conversion_converts_is_refused_whatever_it_reads(
         )
 
 
+def test_a_key_in_a_container_that_holds_a_model_is_refused_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key that names a class defined later is refused when it resolves.
+
+    The refusal is a plain ``TypeError``, from ``url`` and from ``==``, for a
+    mapping and for a ``NamedTuple`` whose field names the later class.
+
+    Args:
+        monkeypatch: Defines the classes as globals, after the models that name
+            them are decorated.
+    """
+
+    @json_object
+    class Shelf(ModelBase):
+        class_url = "/shelves/"
+
+        id: dict[str, Item]
+
+    @json_object
+    class Rack(ModelBase):
+        class_url = "/racks/"
+
+        id: Slot
+
+    @json_object
+    class Item(ModelBase):
+        class_url = "/items/"
+
+        id: int
+
+    class Slot(typing.NamedTuple):
+        item: Item
+
+    monkeypatch.setitem(globals(), "Item", Item)
+    monkeypatch.setitem(globals(), "Slot", Slot)
+
+    with pytest.raises(TypeError, match=r"Shelf\.id is the primary key"):
+        Shelf(json={"id": {"a": 1}}).url  # noqa: B018
+    with pytest.raises(TypeError, match=r"Rack\.id is the primary key"):
+        Rack(json={"id": [1]}).url  # noqa: B018
+    with pytest.raises(TypeError, match=r"Rack\.id is the primary key"):
+        Rack(json={"id": [1]}) == Rack(json={"id": [1]})  # noqa: B015
+
+
 def _form_keyed_by(shape: str, member: Any) -> tuple[Any, Any]:
     """Return a key form with one member, and the JSON of a value of it.
 
@@ -7358,6 +7403,42 @@ def test_a_field_that_is_not_the_key_raises_the_name_error_of_a_later_alias(
     assert getattr(obj, field) == values[field]
 
 
+def test_building_raises_a_key_declaration_refused_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A declaration that is refused once it resolves refuses every object.
+
+    Building an object resolves its key, so it raises the refusal, whether the
+    object is built from its JSON or from its key.
+
+    Args:
+        monkeypatch: Defines the class as a global, after the model that names
+            it is decorated.
+    """
+
+    @json_object(pk="later")
+    class Anchor(ModelBase):
+        class_url = "/anchors/"
+
+        later: Later
+        x: str
+
+    @json_object
+    class Later(ModelBase):
+        class_url = "/laters/"
+
+        id: int
+
+    monkeypatch.setitem(globals(), "Later", Later)
+    message = r"Anchor\.later is the primary key and a relation to Later"
+
+    with pytest.raises(TypeError, match=message) as error:
+        Anchor(json={"later": 1, "x": "p"})
+    assert not isinstance(error.value, FieldConversionError)
+    with pytest.raises(TypeError, match=message):
+        Anchor(later=1)
+
+
 def test_a_primary_key_cannot_be_a_relation_to_its_own_model() -> None:
     """Decorating a model keyed by itself is refused, naming the model."""
     with pytest.raises(TypeError, match=r"Node\.parent is the primary key"):
@@ -7367,6 +7448,38 @@ def test_a_primary_key_cannot_be_a_relation_to_its_own_model() -> None:
             class_url = "/nodes/"
 
             parent: Node
+
+
+def test_a_key_cycle_through_a_class_defined_later_is_refused_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relation key that decoration cannot see is refused when it resolves.
+
+    Neither model's key names a class that is defined when the model is
+    decorated, so decoration refuses nothing. Each key is a relation, which a
+    key cannot be.
+
+    Args:
+        monkeypatch: Defines the classes as globals, after they are decorated.
+    """
+
+    @json_object(pk="later")
+    class Earlier(ModelBase):
+        class_url = "/earlier/"
+
+        later: Later
+
+    @json_object(pk="earlier")
+    class Later(ModelBase):
+        class_url = "/later/"
+
+        earlier: Earlier
+
+    monkeypatch.setitem(globals(), "Earlier", Earlier)
+    monkeypatch.setitem(globals(), "Later", Later)
+
+    with pytest.raises(TypeError, match=r"Earlier\.later is the primary key"):
+        Earlier(json={"later": 1}).url  # noqa: B018
 
 
 class _PlainPair(typing.NamedTuple):
@@ -7585,6 +7698,36 @@ def test_a_primary_key_of_a_key_type_is_accepted(
     crate = crate_type(json={"id": value})
 
     assert crate.url.startswith("/crates/")
+
+
+def test_a_key_of_a_later_class_that_is_not_one_value_is_refused_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key that names a class defined later is refused when it resolves.
+
+    Until the class is defined, the undefined name is raised as it is, and
+    afterwards the refusal is a plain ``TypeError``.
+
+    Args:
+        monkeypatch: Defines the classes as globals, after the models that name
+            them are decorated.
+    """
+
+    @json_object
+    class Roster(ModelBase):
+        class_url = "/rosters/"
+
+        id: LaterRosterKey
+
+    with pytest.raises(NameError, match="LaterRosterKey"):
+        Roster(json={"id": [1]}).url  # noqa: B018
+
+    LaterRosterKey = list[int]
+    monkeypatch.setitem(globals(), "LaterRosterKey", LaterRosterKey)
+
+    with pytest.raises(TypeError, match=r"Roster\.id is the primary key") as e:
+        Roster(json={"id": [1]}).url  # noqa: B018
+    assert not isinstance(e.value, FieldConversionError)
 
 
 def _model_with_field(annotation: Any) -> Any:
