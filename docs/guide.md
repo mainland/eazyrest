@@ -258,6 +258,12 @@ parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
 the object partial. Reading a missing field loads the detail record.
 
+The name `pk` and the primary key's read and write names also supply the key on
+creation. The POST uses its write name, and the returned object keeps it under
+its read name. Give the key once. A Python field name takes precedence. If a
+wire name identifies the primary key and another field, use their Python names
+instead.
+
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary
