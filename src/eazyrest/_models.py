@@ -5786,39 +5786,142 @@ class JSONProperty:
             return
 
         stored = obj._json_with_field(self.json_field, self.field)
-        analyzed = _inside_wrappers(self.analyzed_type)
-        relation = _relation_of(analyzed)
-        unchanged, _ = self._compare_assignment(obj, stored, new_value)
-        changed = not unchanged
-        if changed or (
+
+        # Build the collection that the field keeps before anything is sent or
+        # queued, so that a value it cannot hold, such as an object that has no
+        # hash for a set, writes nothing.
+        kept = self._assigned_related(value)
+
+        # A pending update is not on the server, even though the working JSON
+        # holds it. In eager mode, assigning the same value must send it.
+        unsent = (
             obj.write_mode == "eager"
             and self.json_field in obj._pending_updates
-        ):
-            obj._update_json_field(self.json_field, _copy_json(new_value))
-            obj._forget_fields([self.field])
-        elif self.field in obj._field_snapshots:
-            # An explicit assignment replaces any outstanding edit to the
-            # decoded value, even if its encoding equals the stored JSON.
-            obj._forget_fields([self.field])
+        )
+        # An embedded related object is the same as its key, so assigning the
+        # object that the field holds sends nothing.
+        unchanged, occurrences = (
+            (False, None)
+            if unsent
+            else self._compare_assignment(obj, stored, new_value)
+        )
+        install_assigned = True
+        if not unchanged:
+            # Store a copy, so that changing the assigned value in place later
+            # cannot match the stored JSON and suppress the next update.
+            install_assigned = obj._update_json_field(
+                self.json_field,
+                _copy_json(new_value),
+                assigned=self if kept is not _MISSING else None,
+            )
 
-        # A related-object override can construct a different child from the
-        # same key.
+        prefetched = None
+        if unchanged and kept is _MISSING:
+            kept = self._retain_related_assignment(obj, occurrences, new_value)
+            prefetched = obj._prefetched_related.get(self.field)
+
+        # Drop cached values only now, because the update may read this field.
+        # An assignment also replaces any change made in place to the old
+        # value.
+        obj._forget_fields([self.field])
+        if prefetched is not None:
+            obj._prefetched_related[self.field] = prefetched
+
+        if install_assigned and kept is not _MISSING:
+            # The next read returns the assigned objects with their unsaved
+            # changes.
+            obj._field_cache[self.field] = kept
+            if not isinstance(kept, JSONObject):
+                # The caller can change a collection in place, as one read
+                # from JSON.
+                obj._field_snapshots[self.field] = _copy_json(new_value)
+
+    def _retain_related_assignment(
+        self,
+        obj: JSONObject,
+        occurrences: list[tuple[int | str, Any]] | None,
+        assigned: Any,
+    ) -> Any:
+        """Rebuild an unchanged relation with the children it already holds.
+
+        Args:
+            obj: Object that holds the relation field.
+            occurrences: Stored collection items captured by the comparison.
+            assigned: Encoded replacement, with the keys in assignment order
+                for a sequence and distinct for a set.
+
+        Returns:
+            The value to cache, or ``_MISSING`` if the field has no cached
+            related value to retain.
+        """
+        cached = obj._field_cache.get(self.field, _MISSING)
+        relation = _relation_of(self.analyzed_type)
+        if cached is _MISSING or relation is None or assigned is None:
+            return _MISSING
+        if relation.collection is None:
+            return cached
+
+        model = relation.related.model_type
+        children: dict[Any, collections.deque[JSONObject]] = (
+            collections.defaultdict(collections.deque)
+        )
+        for child in cached:
+            if isinstance(child, model):
+                key = _relation_item_key(child.pk, model)
+                if isinstance(key, (int, str)):
+                    children[key].append(child)
+
+        originals: dict[Any, collections.deque[Any]] = collections.defaultdict(
+            collections.deque
+        )
+        assert occurrences is not None
+        for key, item in occurrences:
+            originals[key].append(item)
+
+        items = []
+        with _reading(type(obj), self.field, self.analyzed_type):
+            for key in assigned:
+                raw = originals[key].popleft()
+                child = children[key].popleft() if children[key] else None
+                if child is None:
+                    child = obj._from_json(
+                        raw, relation.collection.item_type, field=self.field
+                    )
+                items.append(child)
+            return _read_collection(
+                _READ_AS[relation.collection.collection_type], items
+            )
+
+    def _assigned_related(self, value: Any) -> Any:
+        """Return the field value that keeps assigned related objects.
+
+        Args:
+            value: Value assigned to this field.
+
+        Returns:
+            ``value``, if it is a related object for a related field. For a
+            collection of related objects, a new collection of the field's type
+            that holds the same objects. ``_MISSING`` for any other value,
+            which the field reads from its JSON instead.
+        """
+        relation = _relation_of(self.analyzed_type)
+        if relation is None:
+            return _MISSING
+        if relation.collection is None:
+            return value if isinstance(value, JSONObject) else _MISSING
+
         if (
-            relation is not None
-            and relation.collection is None
-            and isinstance(value, relation.related.model_type)
-            and new_value is not None
-            and not isinstance(new_value, dict)
-            and _same_representation(
-                ((new_value, obj._working_value(self.json_field)),)
+            # A one-shot iterable was used up by encoding it.
+            not isinstance(value, Collection)
+            or not _is_collection_value(value)
+            or not all(
+                item is None or isinstance(item, JSONObject) for item in value
             )
         ):
-            # Keep a malformed key subject to the normal read error.
-            try:
-                _related_key(relation.related.model_type, new_value)
-            except TypeError:
-                return
-            obj._field_cache[self.field] = value
+            return _MISSING
+
+        # Abstract collection types read as concrete ones, as in _from_json().
+        return _READ_AS[relation.collection.collection_type](value)
 
 
 class JSONObject:

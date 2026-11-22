@@ -44,7 +44,7 @@ BODY = {
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
-@pytest.mark.parametrize("field", ["owner"])
+@pytest.mark.parametrize("field", ["owner", "people", "crowd"])
 def test_assigning_a_field_its_own_value_sends_nothing(
     field: str, mode: Any
 ) -> None:

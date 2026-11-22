@@ -57,7 +57,7 @@ def post() -> Post:
     return Post(json={"id": 1, "tags": ["a"], "first": "a", "tagset": ["a"]})
 
 
-def test_a_newtype_of_a_model_reads_and_takes_an_assigned_object() -> None:
+def test_a_newtype_of_a_model_reads_and_keeps_an_assigned_object() -> None:
     """A ``NewType`` of a model, or of a collection of models, is its type."""
     obj = post()
     assert isinstance(obj.first, Tag)
@@ -68,7 +68,7 @@ def test_a_newtype_of_a_model_reads_and_takes_an_assigned_object() -> None:
     tag = Tag(slug="b")
     obj.tags = Tags([tag])
     obj.first = OneTag(tag)
-    assert [item.pk for item in obj.tags] == ["b"]
+    assert obj.tags[0] is tag
     assert obj.first is tag
 
 

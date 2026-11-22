@@ -3791,6 +3791,28 @@ def test_load_keeps_unchanged_related_objects(
     assert lead._pending_updates == {"name": "local"}
 
 
+def test_assigning_a_related_list_keeps_its_objects(
+    requests_mock: Any,
+) -> None:
+    """``crew.members = crew.members`` keeps the members and their changes.
+
+    The list is still checked for changes made in place.
+    """
+    patch = requests_mock.patch("https://example.com/v1/crews/1/", json={})
+    crew = Crew(json=deepcopy(CREW_JSON))
+    member = crew.members[0]
+    member.name = "local"
+
+    crew.members = crew.members
+
+    assert crew.members[0] is member
+    assert member._pending_updates == {"name": "local"}
+    assert requests_mock.call_count == 0
+    crew.members.append(User(json={"id": 4, "name": "new"}))
+    crew.save()
+    assert patch.last_request.json() == {"members": [3, 4]}
+
+
 def test_related_object_inherits_instance_api_override(
     requests_mock: Any,
 ) -> None:

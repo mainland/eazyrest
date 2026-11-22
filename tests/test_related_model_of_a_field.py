@@ -122,6 +122,29 @@ def test_prefetch_reads_a_relation_where_the_type_names_one(
     assert (type(caught.value) is PrefetchNotSupported) is RELATIONS[field][0]
 
 
+@pytest.mark.parametrize(
+    "field", [name for name, (named, _) in RELATIONS.items() if named]
+)
+def test_an_assigned_related_object_is_kept_where_the_type_names_one(
+    field: str,
+) -> None:
+    """Reading the field returns the objects that were assigned."""
+    thing = Thing(json=FULL)
+    owner = Owner(id=2)
+    many = RELATIONS[field][1]
+    with requests_mock.Mocker() as mock:
+        mock.get(BASE + "things/1/", json={"id": 1})
+        mock.patch(BASE + "things/1/", json={"id": 1})
+        setattr(
+            thing,
+            field,
+            {owner} if field == "as_set" else ([owner] if many else owner),
+        )
+        value = getattr(thing, field)
+    kept = list(value) if many else [value]
+    assert kept[0] is owner
+
+
 _RELATED = RelatedType(Owner)
 _MANY = CollectionType(list, _RELATED)
 

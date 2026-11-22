@@ -527,6 +527,25 @@ in a different order leaves the field unchanged. A set's item type must have a
 hash. A known unhashable item type is refused at decoration, and a forward
 reference is checked when it resolves.
 
+A related object that a field returns keeps your unsaved changes for as long as
+the field's JSON is unchanged, except that `update_from_json()` reads the items
+of a collection anew if the payload holds the collection. Loading missing
+fields and merging a payload with `update_from_json()` keep the related object
+of a single relation whose JSON is unchanged. An embedded record must keep its
+raw values, including their types and shared references. An opaque Python
+value, such as an instance of a user-defined class, matches only the same
+instance.
+
+Assigning a related object or a collection of them keeps the objects you
+assigned. Assigning a field the object or the collection that it holds, as in
+`post.owner = post.owner`, sends nothing, also when the server embedded the
+object, since an assignment compares the keys. Assigning the same bare key or
+collection of keys also keeps the matching related objects the field holds. For
+a collection, the assignment supplies the membership and, for a sequence, the
+order and multiplicity. When the server changes a relation, the field reads new
+related objects, and an object that you still hold keeps its own changes, which
+its `save()` sends.
+
 The stored value of a collection of relations must be an exact `list`, `tuple`,
 or `collections.deque`. A set field also accepts an exact `set` or `frozenset`.
 A JSON array meets this rule. For caller-supplied JSON and collection hooks,
@@ -1778,15 +1797,6 @@ levels deep raises a `ValueError` too. A set, a frozenset, or a view of a
 dict's keys given for a sequence annotation such as `list[str]` raises
 `TypeError` saying that a set has no order to write, as an assignment does.
 Under `set[str]` it returns the items sorted.
-
-A related object that a field returns keeps your unsaved changes for as long as
-the field's JSON is unchanged, except that `update_from_json()` reads the items
-of a collection anew if the payload holds the collection. Loading missing
-fields and merging a payload with `update_from_json()` keep the related object
-of a single relation whose JSON is unchanged. An embedded record must keep its
-raw values, including their types and shared references. An opaque Python
-value, such as an instance of a user-defined class, matches only the same
-instance.
 
 ### Limits
 
