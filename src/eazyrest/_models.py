@@ -2192,6 +2192,10 @@ def _typed_dict_keys(ty: type[Any]) -> dict[str, AnalyzedType]:
     return keys
 
 
+class _ModelInContainerError(TypeError):
+    """A model inside a ``TypedDict``, a mapping, a tuple, or the like."""
+
+
 def _holds_model(analyzed: AnalyzedType) -> bool:
     """Return whether an analyzed type reads related objects.
 
@@ -2332,7 +2336,7 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
     match analyzed:
         case RelatedType(model_type):
             name = getattr(container, "__name__", repr(container))
-            raise TypeError(
+            raise _ModelInContainerError(
                 f"{name} holds the model {model_type.__name__}, which "
                 "eazyrest does not convert inside a TypedDict, a mapping, a "
                 "fixed-length tuple, a NamedTuple, or a dataclass. Annotate "
@@ -4012,6 +4016,126 @@ def _class_url_of(cls: type[JSONObject]) -> str:
     return url
 
 
+_KEY_TYPES: Mapping[Any, str] = MappingProxyType(
+    {int: "int", str: "str", uuid.UUID: "UUID"}
+)
+"""The types that a primary key may be, by the name of each."""
+
+
+def _key_type_error(cls: type[JSONObject], field: str) -> TypeError:
+    """Return the refusal of a primary key whose type is not a key type.
+
+    Args:
+        cls: Model class that declares the key.
+        field: Name of the primary-key field.
+
+    Returns:
+        A ``TypeError`` that a conversion reports as a plain one, as decorating
+        the class does, not as the conversion of a value.
+    """
+    error = TypeError(
+        f"{cls.__name__}.{field} is the primary key, whose type must be the "
+        "one that the service sends for it: a str, an int, or a UUID, alone "
+        "or inside T | None, Annotated, or a NewType that no conversion of "
+        "the model converts. A conversion may map two of the service's keys "
+        "to one value, so a key cannot be converted. Declare the key as the "
+        "service's type, and expose another view of it as a property, such "
+        "as one that returns Code(self.id)."
+    )
+    setattr(error, _RAISED_AS_IS, True)
+    return error
+
+
+def _refuses_key_type(error: TypeError) -> bool:
+    """Return whether a ``TypeError`` from analyzing a key refuses its type.
+
+    A name that is not defined yet is no refusal. It waits for the key's first
+    use. A refusal that already says why, such as a model without a key, keeps
+    its own message.
+
+    Args:
+        error: Error that ``analyze_type()`` raised for a key's type.
+
+    Returns:
+        Whether the key's type cannot convert, as opposed to one that cannot
+        resolve yet or one that has its own error.
+    """
+    return not (
+        isinstance(
+            error,
+            _KeylessFieldTypeError
+            | _UnresolvedAliasError
+            | _PydanticMetadataError,
+        )
+        or getattr(error, _RAISED_AS_IS, False)
+    )
+
+
+def _key_kind(
+    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+) -> str | None:
+    """Return the key type that a primary key's type declares, if any.
+
+    A key type is ``int``, ``str``, or ``UUID``, which may be optional, and
+    inside ``Annotated`` or a ``NewType``. A ``NewType`` that a conversion of
+    the model converts is no key type, and neither is ``UUID`` if the model
+    replaces eazyrest's conversion of it. Any other type is no key type: a
+    conversion of it may map two of the service's keys to one value, as an
+    enum's ``_missing_()`` or a timestamp past microseconds does.
+
+    Args:
+        analyzed: Analyzed type of a primary key field.
+        table: Conversion table of the model that declares the key.
+
+    Returns:
+        ``"int"``, ``"str"``, or ``"UUID"``, or ``None`` for any other type.
+    """
+    while isinstance(analyzed, OptionalType):
+        analyzed = analyzed.inner_type
+    if not isinstance(analyzed, BaseType):
+        return None
+    ty: Any = analyzed.base_type
+    while True:
+        if typing.get_origin(ty) is Annotated:
+            ty = typing.get_args(ty)[0]
+            continue
+        supertype = _supertype(ty)
+        if supertype is None:
+            break
+        if ty in table:
+            return None
+        ty = supertype
+    try:
+        kind = _KEY_TYPES.get(ty)
+    except TypeError:
+        # An unhashable annotation is no key type.
+        return None
+    if kind == "UUID" and table.get(uuid.UUID) is not DEFAULT_CONVERSIONS.get(
+        uuid.UUID
+    ):
+        return None
+    return kind
+
+
+def _check_key_type(
+    cls: type[JSONObject], field: str, analyzed: AnalyzedType
+) -> None:
+    """Refuse a primary key whose type is not a key type.
+
+    Args:
+        cls: Model class whose key it is, which is the class that decorates or
+            uses an inherited key, not the base that declares it.
+        field: Name of the primary-key field.
+        analyzed: Analyzed type of the field.
+
+    Raises:
+        TypeError: If the key's type is not one that ``_key_kind()`` admits, as
+            a class that Pydantic configures is not.
+    """
+    if _key_kind(analyzed, _table_of(cls)) is None:
+        raise _key_type_error(cls, field)
+
+
 def _refuse_bare_items(value: Any, conversion: AnalyzedType) -> None:
     """Refuse a bare key that was added in place to a collection of relations.
 
@@ -4347,6 +4471,41 @@ def _check_relation_collection(subject: str, analyzed: AnalyzedType) -> None:
         "not say whether the order of its items counts, so eazyrest cannot "
         f"tell a change made in place from none. Declare {advice}."
     )
+
+
+def _analyze_field(
+    prop: JSONProperty,
+    resolved: Any,
+    *,
+    owner: type[JSONObject],
+) -> AnalyzedType:
+    """Analyze the resolved type of a field, and check a key's type.
+
+    Args:
+        prop: The field.
+        resolved: The field's annotation, resolved.
+        owner: The class whose conversions decide what a primary key may be,
+            which is the class that is decorated or in use, not the base that
+            declares an inherited key.
+
+    Returns:
+        The field's analyzed type.
+
+    Raises:
+        TypeError: If the type is refused, such as a model without a key, or a
+            primary key that is not a ``str``, an ``int``, or a ``UUID``.
+        Exception: If a name in a type alias is not defined yet, whatever
+            evaluating it raises.
+    """
+    try:
+        analyzed = analyze_type(resolved)
+    except TypeError as err:
+        if prop.is_primary_key and _refuses_key_type(err):
+            raise _key_type_error(prop.cls, prop.field) from err
+        raise
+    if prop.is_primary_key:
+        _check_key_type(owner, prop.field, analyzed)
+    return analyzed
 
 
 def _check_api_attribute(
@@ -5054,6 +5213,17 @@ def json_object(
 
         Returns:
             The same class after descriptor installation.
+
+        Raises:
+            ValueError: If a field would replace a ``JSONObject`` attribute, if
+                an option names no field of the class, or if two fields map to
+                the same JSON key.
+            TypeError: If ``cls`` is no ``JSONObject`` subclass, or a field has
+                a default in the class body. Also if a field's type is a model
+                without a primary-key field, a ``Collection`` or an
+                ``Iterable`` of a model, or a collection of models with an
+                optional item or an item that is a collection of models. Also
+                if the key's type is not one that a key may have.
         """
         reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
         fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
@@ -6111,13 +6281,17 @@ class JSONProperty:
             return
         try:
             self._checked_type(resolved)
+            if self.is_primary_key:
+                _analyze_field(self, resolved, owner=model)
             _check_field_type(
                 resolved,
                 _table_of(model),
                 f"{self.cls.__name__}.{self.field}",
             )
         except TypeError as error:
-            if getattr(error, _RAISED_AS_IS, False):
+            if isinstance(error, _KeylessFieldTypeError) or getattr(
+                error, _RAISED_AS_IS, False
+            ):
                 raise
             raise TypeError(_in_field(model, self.field, error)) from error
 
@@ -6183,7 +6357,7 @@ class JSONProperty:
                 keys are not strings. Nothing is cached then, so the field
                 analyzes once what it names is defined.
         """
-        return analyze_type(self.ty)
+        return _analyze_field(self, self.ty, owner=self.cls)
 
     def __get__(
         self,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import datetime
 import enum
 import json
 import pickle
@@ -21,9 +22,11 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import (
     Annotated,
     Any,
+    Literal,
     NewType,
     Optional,
     Union,
@@ -424,6 +427,30 @@ def row(
 KEY = "declaring-a-key"
 
 
+class Colour(enum.Enum):
+    RED = "red"
+
+
+def refused_key(world: World, annotation: Any, **extra: Any) -> None:
+    """Assert that a key type is refused, and the types to declare named.
+
+    The message names the field and offers ``str``, ``int``, and ``UUID``, and
+    no type that a key may not be.
+    """
+    error = raises(
+        world,
+        TypeError,
+        lambda: declare_key(annotation, **extra),
+        "T.id",
+        "str",
+        "int",
+        "UUID",
+    )
+    for other in ("datetime", "Decimal", "enum"):
+        if other.lower() not in repr(annotation).lower():
+            assert other not in str(error), (other, str(error))
+
+
 @row(KEY)
 def int_str_uuid_admitted(world: World) -> None:
     for annotation in (int, str, uuid.UUID):
@@ -441,6 +468,45 @@ def optional_keys_admitted(world: World) -> None:
 @row(KEY)
 def annotated_key_admitted(world: World) -> None:
     declare_key(Annotated[int, "doc"])
+
+
+@row(KEY)
+def literal_key_refused(world: World) -> None:
+    for annotation in (Literal["a", "b"], Literal[1, 2]):
+        refused_key(world, annotation)
+
+
+@row(KEY)
+def enum_decimal_temporal_key_refused(world: World) -> None:
+    for annotation in (
+        Colour,
+        Decimal,
+        datetime.datetime,
+        datetime.date,
+        datetime.time,
+        datetime.timedelta,
+    ):
+        refused_key(world, annotation)
+
+
+@row(KEY)
+def other_key_types_refused(world: World) -> None:
+    class Slug(str):
+        pass
+
+    class Count(int):
+        pass
+
+    for annotation in (
+        bool,
+        float,
+        Slug,
+        Count,
+        list[int],
+        dict[str, int],
+        Union[int, str],
+    ):
+        raises(world, TypeError, lambda: declare_key(annotation), "T.id")
 
 
 @row(KEY)
