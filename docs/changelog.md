@@ -213,6 +213,12 @@ the hook. `cls.api` continues to return the registered API.
 - The constructor checks keyword names and encodes the values before applying
   them. Constructor keyword assignments bypass model overrides of
   `__setattr__()`.
+- The constructor checks every name and converts every value of its keywords
+  before its first request, so a keyword that is refused after another, as a
+  name that is no field, a read-only field, a second key, or a value that
+  cannot convert, leaves no `GET` or `PATCH` behind. `v1.0.0a5` assigned the
+  keywords in order, so the caller had no object after requests that had
+  changed the server.
 - An invalid field value raises its conversion error before a lazy load.
 - Assignments now queue changes until `save()` by default. Select eager mode
   for immediate writes. An eager assignment also sends a matching pending

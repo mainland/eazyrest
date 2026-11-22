@@ -2683,6 +2683,28 @@ def _prefetch_keys(
     return keys
 
 
+def _bare_wire_key(value: Any, model_type: type[Any]) -> Any:
+    """Return the wire value of a key that a relation is given as it is.
+
+    The relation's model builds the key from the value itself, as it builds the
+    key of a related object, so a value that model would not read is refused
+    here and not written.
+
+    Args:
+        value: The key, as ``pk`` of the related model returns it.
+        model_type: Model that the relation's field names.
+
+    Returns:
+        The key's wire value, a string or an integer.
+
+    Raises:
+        TypeError: If ``model_type`` cannot build the key from the value.
+        ValueError: If ``model_type`` cannot build the key from it, as from a
+            string that is not a UUID for a ``UUID`` key.
+    """
+    return _build_key(model_type, value)
+
+
 def _json_equal(left: Any, right: Any) -> bool:
     """Compare JSON values without equating booleans with numbers.
 
@@ -8178,8 +8200,7 @@ class JSONObject:
                     _check_related_class(value, model_type)
                     return _related_wire_key(value, model_type)
 
-                return value
-
+                return _bare_wire_key(value, model_type)
             case BaseType(base_type):
                 found = _conversion_of(base_type, _table_of(cls))
                 # A subclass of the key reads as the key's type, such as a

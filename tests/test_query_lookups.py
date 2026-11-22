@@ -142,6 +142,8 @@ def test_a_value_lookup_on_a_relation_builds_the_key(
 
     assert first == {name: ["4"]}
     assert second == {name: ["5"]}
+    with pytest.raises(FieldConversionError, match=r"Task\.owner"):
+        _sent(requests_mock, **{name: "5"})
 
 
 @pytest.mark.parametrize("name", ["status__exact", "due__lt", "flag__in"])

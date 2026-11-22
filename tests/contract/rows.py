@@ -858,9 +858,15 @@ def an_object_rebuilt_from_the_json_keeps_the_api_given(
 
 
 REFUSED_ASSIGNMENTS: list[tuple[str, Callable[[], Any], tuple[str, ...]]] = [
+    ("owner", lambda: "8", ("Post.owner",)),
+    ("owner", lambda: True, ("Post.owner",)),
+    ("owner", lambda: 8.0, ("Post.owner",)),
     ("owner", lambda: Other(id=8), ("Post.owner", "User", "Other")),
+    ("owner", lambda: {"id": 8}, ("Post.owner",)),
     ("readers", lambda: [Other(id=1)], ("Post.readers",)),
     ("readers", lambda: [None], ("Post.readers", "[0]")),
+    ("readers", lambda: [{"id": 8}], ("Post.readers",)),
+    ("readers", lambda: ["8"], ("Post.readers",)),
     ("readers", lambda: User(id=8), ("Post.readers", "collections")),
     ("tags", lambda: Crew(slug="a"), ("Post.tags", "collections")),
     ("tagset", lambda: {None}, ("Post.tagset",)),
@@ -998,6 +1004,18 @@ def an_object_of_another_model_is_refused(world: World) -> None:
         FieldConversionError,
         lambda: Post.create(owner=Other(id=8)),
         *names_,
+    )
+
+
+@row(OWNER)
+def a_mapping_is_refused_for_a_relation(world: World) -> None:
+    obj = post()
+    refuses_assignment(world, obj, "owner", {"id": 8}, "Post.owner")
+    raises(
+        world,
+        FieldConversionError,
+        lambda: Post.create(owner={"id": 8}),
+        "Post.owner",
     )
 
 

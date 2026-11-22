@@ -202,12 +202,14 @@ way:
 
 - A `str` key is the text as given, with its case and its leading zeros, so
   `"A"` and `"a"` are two keys.
-- An `int` key is an integer that is not a `bool`. A key given to the
-  constructor or read from JSON as `"7"`, `7.0`, or `True` raises
-  `FieldConversionError`.
-- A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. `url`
-  writes it in its lowercase hyphenated form, and a bare key that the program
-  gives to a relation or to `create()` is sent as it was given.
+- An `int` key is an integer that is not a `bool`. A key given as `"7"`, `7.0`,
+  or `True` raises `FieldConversionError`, except that `create()` sends its own
+  key, and a query its `pk` parameter, with or without a suffix, as it is
+  given.
+- A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. It is
+  written in its lowercase hyphenated form, except that `create()` sends its
+  own key, and a query its `pk` parameter, with or without a suffix, as it was
+  given.
 
 Any other key raises `TypeError` when the class is decorated, naming the field
 and the types that a key may be. That includes an enum, a `Literal`, a

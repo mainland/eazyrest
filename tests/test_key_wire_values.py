@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import enum
+import re
 import uuid
 from typing import Annotated, Any, Literal, NewType, Optional
 
+import jsonschema
 import pytest
 
 from eazyrest import (
@@ -39,6 +41,16 @@ class Label(WireBase):
     class_url = "/labels/"
 
     id: str
+
+
+@json_object
+class Holder(WireBase):
+    """Model that relates to an item."""
+
+    class_url = "/holders/"
+
+    id: int
+    item: Item
 
 
 def _declare_key(key_type: Any, **extra: Any) -> Any:
@@ -214,6 +226,21 @@ def test_a_key_given_as_a_subclass_gives_the_plain_key(
     assert obj.pk == model(json={"id": wire}).pk
 
 
+def test_a_query_sends_the_plain_key_of_a_subclass(requests_mock: Any) -> None:
+    """A query on the key, or on a relation to it, sends the built key."""
+    requests_mock.get(re.compile(r"https://wire\.example/"), json=[])
+
+    list(Doc.filter(id=LoudUUID(int=U.int)))
+    list(Cover.filter(doc=LoudUUID(int=U.int)))
+    list(Holder.filter(item=Tag.ONE))
+
+    assert [r.qs for r in requests_mock.request_history] == [
+        {"id": [str(U)]},
+        {"doc": [str(U)]},
+        {"item": ["1"]},
+    ]
+
+
 @pytest.mark.parametrize(
     ("model", "key", "url"),
     [
@@ -246,3 +273,33 @@ def test_top_level_key_of_another_json_type_is_refused(key: Any) -> None:
     """Such a key names no resource, so no object is built."""
     with pytest.raises(FieldConversionError, match=r"Item\.id"):
         Item(json={"id": key})
+
+
+@json_object
+class Cover(WireBase):
+    """Model that relates to a document."""
+
+    class_url = "/covers/"
+
+    id: int
+    doc: Doc
+
+
+def test_the_write_schema_of_a_relation_takes_the_key_that_it_sends(
+    requests_mock: Any,
+) -> None:
+    """A relation is written as the related model's built key."""
+    posted = requests_mock.post("https://wire.example/covers/", json={})
+    validator = jsonschema.Draft202012Validator(
+        Cover.json_schema("write"),
+        format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+    )
+
+    Cover.create(id=1, doc=U.hex.upper())
+
+    validator.validate(posted.last_request.json())
+    assert posted.last_request.json() == {"id": 1, "doc": str(U)}
+    assert Cover.json_schema("write")["properties"]["doc"] == {
+        "type": "string",
+        "format": "uuid",
+    }
