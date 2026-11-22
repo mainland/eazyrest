@@ -67,6 +67,7 @@ from ._aliases import (
     _UnresolvedAliasError,
 )
 from ._conversion import (
+    _UUID_TEXT,
     DEFAULT_CONVERSIONS,
     Conversion,
     _annotated_supertype,
@@ -1159,6 +1160,17 @@ class _OwnedJSON(dict[str, Any]):
     because the caller may change it later. Internal construction from a
     response or a parent's JSON wraps the mapping in this class instead.
     """
+
+
+class _BeforeCreation:
+    """The key of the object that ``merge_response()`` reads in ``create()``.
+
+    The response has not been read yet, so the object has no key.
+    """
+
+
+_BEFORE_CREATION = _BeforeCreation()
+"""The one key of every object that reads a creation's response."""
 
 
 _NONE_TYPE = type(None)
@@ -2830,6 +2842,27 @@ def _related_key_type(analyzed_type: AnalyzedType) -> RelatedType | None:
     return relation.related
 
 
+def _resolve_key(cls: type[JSONObject]) -> None:
+    """Resolve a model's whole key type, before any use of the key.
+
+    Every use of a key resolves its type through this, before it builds
+    anything. Resolving the type is everything that building a key would
+    resolve: the key's annotation and the value of each type alias in it.
+    Building a key then resolves no name. The result is cached on the key's
+    property, and only once it is complete.
+
+    Args:
+        cls: Model class that has a primary key.
+
+    Raises:
+        TypeError: If the model's key declaration is refused, which carries a
+            mark that tells it from a name that is not defined yet.
+        Exception: Whatever resolving a name in the key's type raises, such as
+            a ``NameError`` or an ``AttributeError``.
+    """
+    _ = cls._pk.analyzed_type
+
+
 def _key_kind_of(cls: type[JSONObject]) -> str:
     """Return the key type of a model that has a key field.
 
@@ -2841,8 +2874,8 @@ def _key_kind_of(cls: type[JSONObject]) -> str:
 
     Raises:
         TypeError: If the model's key declaration is refused.
-        Exception: Whatever resolving a name in the key's type raises, such as
-            a ``NameError`` for a class that is not defined yet.
+        Exception: Whatever resolving a name in the key's type raises, as
+            ``_resolve_key()`` raises it.
     """
     kind: str = cls._pk._identifier_kind
     return kind
@@ -2855,10 +2888,10 @@ def _build_identifier(kind: str, value: Any) -> int | str:
     conversion, so no conversion can map two keys to one. An ``int`` key is an
     ``int`` that is not a ``bool``, so a float and a numeric string are
     refused. A ``str`` key is the text as given. A ``UUID`` key is a
-    ``uuid.UUID`` or a string that ``uuid.UUID`` reads, in any spelling, and is
-    sent in its lowercase hyphenated form. A subclass of ``int``, ``str``, or
-    ``UUID`` gives the plain value, so a key has one spelling whatever its
-    class prints.
+    ``uuid.UUID`` or a string in the hyphenated, compact, braced, or URN form,
+    in ASCII hex of either case, and is sent in its lowercase hyphenated form.
+    A subclass of ``int``, ``str``, or ``UUID`` gives the plain value, so a key
+    has one spelling whatever its class prints.
 
     Args:
         kind: The key type, as ``_key_kind()`` returns it.
@@ -2870,7 +2903,8 @@ def _build_identifier(kind: str, value: Any) -> int | str:
     Raises:
         TypeError: If the value is not of the key type. The message does not
             quote it.
-        ValueError: If a string is not a UUID for a ``UUID`` key.
+        ValueError: If a string is not in one of the four forms of a UUID, for
+            a ``UUID`` key.
     """
     if kind == "int":
         if isinstance(value, int) and not isinstance(value, bool):
@@ -2881,6 +2915,8 @@ def _build_identifier(kind: str, value: Any) -> int | str:
     elif isinstance(value, uuid.UUID):
         return _uuid_wire_text(value)
     elif isinstance(value, str):
+        if _UUID_TEXT.fullmatch(value) is None:
+            raise ValueError("UUID is not valid")
         return str(uuid.UUID(value))
     else:
         raise TypeError(
@@ -2895,8 +2931,9 @@ def _build_identifier(kind: str, value: Any) -> int | str:
 def _build_key(cls: type[JSONObject], value: Any) -> int | str | None:
     """Build a model's key from the value that names it, as every key is built.
 
-    A relation's key and the prefetch table derive from the result, so a key
-    has one spelling wherever it names a related object.
+    Every identity of a key derives from the result: the URL, a relation's
+    write, the prefetch table, a query that compares the key, and a full
+    ``PUT``.
 
     Args:
         cls: Model whose key the value names.
@@ -2914,6 +2951,65 @@ def _build_key(cls: type[JSONObject], value: Any) -> int | str | None:
     if value is None:
         return None
     return _build_identifier(_key_kind_of(cls), value)
+
+
+def _public_key(cls: type[JSONObject], wire: Any) -> Any:
+    """Return the value that ``pk`` gives for a key's wire scalar.
+
+    Args:
+        cls: Model whose key it is.
+        wire: The key's wire scalar, or ``None``.
+
+    Returns:
+        A ``UUID`` for a ``UUID`` key, and the wire scalar for any other.
+    """
+    if wire is not None and _key_kind_of(cls) == "UUID":
+        return uuid.UUID(wire)
+    return wire
+
+
+def _related_wire_key(value: JSONObject, model_type: type[Any]) -> Any:
+    """Return the wire value of a related object's key, as a relation reads it.
+
+    The relation's model builds the key, as every key is built, so a related
+    object whose key that model would not read is refused here and not written.
+
+    Args:
+        value: Related object, of ``model_type`` or a subclass that keeps its
+            key field.
+        model_type: Model that the relation's field names.
+
+    Returns:
+        The key's wire value, a string or an integer.
+
+    Raises:
+        TypeError: If ``model_type`` cannot build the key from the object's.
+        ValueError: If ``model_type`` cannot build the key from the object's,
+            as a ``UUID`` key cannot from a ``str`` key that is not a UUID.
+    """
+    return _build_key(model_type, value._key)
+
+
+def _bare_wire_key(value: Any, model_type: type[Any]) -> Any:
+    """Return the wire value of a key that a relation is given as it is.
+
+    The relation's model builds the key from the value itself, as it builds the
+    key of a related object, so a value that model would not read is refused
+    here and not written.
+
+    Args:
+        value: The key, as ``pk`` of the related model returns it.
+        model_type: Model that the relation's field names.
+
+    Returns:
+        The key's wire value, a string or an integer.
+
+    Raises:
+        TypeError: If ``model_type`` cannot build the key from the value.
+        ValueError: If ``model_type`` cannot build the key from it, as from a
+            string that is not a UUID for a ``UUID`` key.
+    """
+    return _build_key(model_type, value)
 
 
 def _holds_model(analyzed: AnalyzedType) -> bool:
@@ -6234,8 +6330,10 @@ class JSONProperty:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} is write-only"
             )
-        if self._is_key_of(obj) and obj._json is None:
-            return getattr(obj, "_pk_value", None)
+        if self._is_key_of(obj):
+            # The object has its key from construction, which the JSON's key
+            # names, so reading it needs no load.
+            return obj._key_value()
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
@@ -6298,11 +6396,37 @@ class JSONProperty:
                 registered on another API than ``obj``'s model.
             AttributeError: If the backing JSON does not contain this field.
         """
-        if self._is_key_of(obj) and obj._json is None:
-            obj._pk_value = value
+        if self._is_key_of(obj):
+            self._set_key(obj, value)
             return
         kept, encoded = self._encode_assigned(obj, value)
         self._apply_assignment(obj, kept, encoded)
+
+    def _set_key(self, obj: JSONObject, value: Any) -> None:
+        """Check that an assignment to an object's key keeps its key.
+
+        An object has its key from construction, and it cannot change, so
+        assigning the same key does nothing, and any other key is refused.
+
+        Args:
+            obj: Object whose key is assigned.
+            value: The key, as a value of the key's type or its JSON.
+
+        Raises:
+            AttributeError: If the value names another key than the object's.
+            FieldConversionError: If the value is not of the key's type, such
+                as a model object, a mapping, or ``"7"`` for an ``int`` key.
+        """
+        with _converting(type(obj), self.field):
+            named = _build_key(type(obj), value)
+        if named == obj._key:
+            return
+        name = type(obj).__name__
+        raise AttributeError(
+            f"The key of a {name} object cannot change, so "
+            f"{name}.{self.field} cannot be assigned another value. Name "
+            f"another object as {name}({self.field}=...)"
+        )
 
     def _encode_assigned(
         self, obj: JSONObject, value: Any, *, check_stored: bool = False
@@ -6365,7 +6489,8 @@ class JSONProperty:
             UsageError: If the model has no primary-key field, so that its
                 objects are read-only values.
             FieldConversionError: If ``check_stored`` finds an unsupported
-                stored relation carrier.
+                stored relation carrier, or the value is no key that the model
+                builds, as ``None`` is not.
         """
         _refuse_keyless_assignment(type(obj))
         if self.read_only:
@@ -6374,6 +6499,15 @@ class JSONProperty:
             )
         self._check_relation_apis(type(obj))
         with _converting(type(obj), self.field):
+            if self._is_key_of(obj):
+                if value is None:
+                    raise ValueError(
+                        "A new object's key cannot be None. Leave "
+                        "the key out to let the server assign it"
+                    )
+                # The key is sent as it is built, under its write key, and kept
+                # under its JSON key for the response merge.
+                return _build_key(type(obj), value)
             conversion = self.analyzed_type
             self._admit(type(obj))
             if count_depth:
@@ -6583,6 +6717,20 @@ class JSONObject:
 
     Subclasses usually define annotated attributes and are decorated with
     ``@json_object`` so each field is backed by a ``JSONProperty`` descriptor.
+
+    Every object of a model with a key field has its key from construction,
+    given to the constructor or read from its JSON, and a constructor without
+    one raises.
+
+    The key never changes. Another spelling of a ``UUID`` key, such as its
+    uppercase text, is the same key and is taken. A key of type ``int`` or
+    ``str`` refuses a value of another JSON type where it is given, so
+    ``User(id="1")`` raises ``FieldConversionError`` for an ``int`` key. Server
+    state that names another key, from a load, a write's response, or
+    ``update_from_json()``, is refused with ``ResponseShapeError``. Assigning
+    the key field or ``pk`` a value that names another key raises
+    ``AttributeError``, before anything is sent. A key is a ``str``, an
+    ``int``, or a ``UUID``, so it cannot be changed in place.
     """
 
     class_url: ClassVar[str]
@@ -6597,10 +6745,13 @@ class JSONObject:
     _pk: ClassVar[JSONProperty]
     """The JSONProperty that is the primary key."""
 
-    _pk_value: Any | None
-    """Value of the primary key.
+    _wire_key: Any
+    """The wire scalar of the object's primary key, which never changes.
 
-    If None, look in JSON
+    The constructor builds it, from the key that it is given or from the key
+    in its JSON, and nothing changes it afterward. It is ``None`` only for an
+    object of a model without a key field, and ``_BEFORE_CREATION`` for the
+    object that ``create()`` gives ``merge_response()``. ``_key`` reads it.
     """
 
     _pk_json_field: ClassVar[str]
@@ -6711,11 +6862,21 @@ class JSONObject:
                 objects created from this object use the same override.
             write_mode: Per-object override of the API's default write mode.
                 Without a registered API, the default is lazy.
-            **kwargs: Field values, typically including the primary key.
+            **kwargs: Field values. Without ``json``, they include the primary
+                key, by its field's name or as ``pk``. Every other field value
+                is an assignment, as after construction: it loads the object if
+                ``json`` is omitted, and in ``"eager"`` mode it sends a
+                ``PATCH``. A model without a primary-key field takes none.
 
         Raises:
-            FieldConversionError: If a keyword assignment would compare the
-                items of an unsupported relation iterable in ``json``.
+            TypeError: If the model has a key field, ``json`` is omitted, and
+                no key is given, or ``None`` is. The message names the key
+                field and points to ``create()``, which makes a new resource.
+            FieldConversionError: If the key that is given, or the key in
+                ``json``, is not of the key's type, or ``json`` lacks the key
+                or holds ``null`` for it. Also if a keyword assignment would
+                compare the items of an unsupported relation iterable in
+                ``json``.
             UsageError: If field values are given for a model without a
                 primary-key field. Its objects are read-only values, built with
                 ``json=``. Also if a field that is given is a relation to a
@@ -6725,6 +6886,7 @@ class JSONObject:
             _check_names_mapping(json, "json")
         _require_decorated(type(self))
         _check_api_attribute(type(self), UsageError)
+        self._wire_key = None
         if kwargs:
             _refuse_keyless_assignment(type(self))
         self._api_override = None if api is None else _as_client(api)
@@ -6755,8 +6917,11 @@ class JSONObject:
             # An object without a key has no URL, so nothing to load.
             self._json = {}
 
-        # Other assignments may load the object, so its key comes first.
+        # The key comes first, because assigning any other field loads the
+        # object from its URL, which the key names.
         primary = _pk_property_of(type(self))
+        if primary is not None:
+            self._wire_key = self._initial_key(primary, kwargs)
         keys = {"pk"} if primary is None else {"pk", primary.field}
         assignments: list[tuple[str, Any, JSONProperty | None, Any]] = []
         for name in sorted(kwargs, key=lambda name: name not in keys):
@@ -6768,8 +6933,8 @@ class JSONObject:
                 else inspect.getattr_static(type(self), name, None)
             )
             if isinstance(prop, JSONProperty):
-                if prop is primary and self._json is None:
-                    self._pk_value = value
+                if prop is primary:
+                    prop._set_key(self, value)
                     continue
                 kept, encoded = prop._encode_assigned(
                     self, value, check_stored=True
@@ -6783,6 +6948,61 @@ class JSONObject:
                 object.__setattr__(self, name, value)
             else:
                 prop._apply_assignment(self, value, encoded)
+
+    def _initial_key(
+        self, prop: JSONProperty, kwargs: Mapping[str, Any]
+    ) -> int | str:
+        """Build the key that a new object has from construction.
+
+        Args:
+            prop: The model's key field.
+            kwargs: The field values that the constructor was given.
+
+        Returns:
+            The key's wire scalar, from the JSON if the object has JSON, and
+            otherwise from the first key in ``kwargs``, by its field's name or
+            as ``pk``. Another key in ``kwargs`` is assigned afterward, as any
+            field is.
+
+        Raises:
+            TypeError: If the object has no JSON and ``kwargs`` gives no key.
+            FieldConversionError: If the key is not of the key's type, or the
+                JSON lacks the key or holds ``null`` for it.
+            Exception: If the key's type cannot be resolved yet, whatever
+                resolving it raises: a ``NameError`` for a class that is not
+                defined, an ``AttributeError`` for a module's attribute that is
+                not set, and a ``TypeError`` for a string in a type alias that
+                names nothing. A key's type that is refused once it resolves
+                raises its ``TypeError``.
+        """
+        cls = type(self)
+        if self._json is not None:
+            with _converting(cls, prop.field):
+                given = _required_key(self._json, prop, cls, "The JSON")
+        else:
+            given = next(
+                (
+                    value
+                    for name, value in kwargs.items()
+                    if name in ("pk", prop.field)
+                ),
+                None,
+            )
+            if given is None:
+                raise TypeError(
+                    f"A {cls.__name__} object names a resource by its key, "
+                    f"so it needs {cls.__name__}.{prop.field}, as in "
+                    f"{cls.__name__}({prop.field}=...), or JSON that holds "
+                    f"it. Call create() to make a new {cls.__name__}."
+                )
+        # Resolving the type raises what the name raises, which is no
+        # conversion of the key.
+        _resolve_key(cls)
+        with _converting(cls, prop.field):
+            key = _build_key(cls, given)
+        # The key was not None, and the builder gives a scalar for any other.
+        assert key is not None
+        return key
 
     def _refuse_copy(self) -> NoReturn:
         """Refuse a copy or a pickle of this object.
@@ -6851,6 +7071,87 @@ class JSONObject:
         """
         self._refuse_copy()
 
+    def __repr__(self) -> str:
+        """Return the class and primary key without sending a request.
+
+        The key is shown as its JSON value, whether or not the object has
+        loaded, as in ``<User id=1>``: the ``int`` or the text that is sent for
+        it, so a ``UUID`` key shows its lowercase hyphenated text. The object
+        that ``merge_response()`` reads during ``create()`` has no key yet and
+        shows ``...``.
+
+        Returns:
+            The class name and primary key in angle brackets, or the class name
+            alone, as in ``<User>``, if the class has no primary key.
+        """
+        name = type(self).__name__
+        pk_property: JSONProperty | None = getattr(type(self), "_pk", None)
+        if pk_property is None:
+            return f"<{name}>"
+        key = self._wire_key
+        if key is _BEFORE_CREATION:
+            return f"<{name} {pk_property.field}=...>"
+        return f"<{name} {pk_property.field}={key!r}>"
+
+    @property
+    def _key(self) -> Any:
+        """Return the wire scalar of the object's primary key.
+
+        Returns:
+            The key, or ``None`` for an object of a model without a key field.
+
+        Raises:
+            UsageError: For the object that ``merge_response()`` reads during
+                ``create()``, which has no key yet.
+        """
+        key = self._wire_key
+        cls = type(self)
+        if key is _BEFORE_CREATION:
+            raise UsageError(
+                f"The {cls.__name__} object that merge_response() reads "
+                "during create() has no key yet, so its pk, url, hash, and "
+                "comparison with another object of its model cannot be used. "
+                "Read what the hook needs from the response."
+            )
+        return key
+
+    def _check_embedded_key(
+        self, arg: dict[str, Any], ty: type[JSONObject], field: str
+    ) -> None:
+        """Refuse an embedded related object whose key is not a key.
+
+        The related model builds the key, as every key is built. A key that
+        cannot be built is an error of the relation's field, not an unknown
+        identity, since the server's JSON for a relation names the related
+        object. A key whose type is not defined yet is not refused now.
+
+        Args:
+            arg: JSON of the embedded related object.
+            ty: Related model.
+            field: Name of the relation's field, which the error names.
+
+        Raises:
+            FieldConversionError: If the embedded object lacks the key, holds
+                ``null`` for it, or holds a key that is not of the related
+                model's key type.
+        """
+        prop = _pk_property_of(ty)
+        if prop is None:
+            return
+        try:
+            _resolve_key(ty)
+        except Exception as err:
+            if getattr(err, _RAISED_AS_IS, False):
+                raise
+            return
+        with _converting(type(self), field):
+            _build_key(
+                ty,
+                _required_key(
+                    arg, prop, ty, f"The embedded {ty.__name__} object"
+                ),
+            )
+
     def create_related(self, arg: Any, ty: type[T]) -> T:
         """Create a related object from embedded JSON or a key.
 
@@ -6864,6 +7165,9 @@ class JSONObject:
         """
         # If the argument is a dict, we treat it as JSON
         if isinstance(arg, dict):
+            reading = _field_read.current
+            if reading is not None and reading[0] is self:
+                self._check_embedded_key(arg, ty, reading[1])
             return ty(
                 json=_OwnedJSON(arg),
                 api=self._api_override,
@@ -7174,8 +7478,8 @@ class JSONObject:
             case RelatedType(model_type):
                 if isinstance(value, JSONObject):
                     _check_related_class(value, model_type)
-                    return value.pk
-                return value
+                    return _related_wire_key(value, model_type)
+                return _bare_wire_key(value, model_type)
 
             case FixedTupleType(item_types):
                 items = _fixed_items(value, len(item_types), "write")
@@ -7558,7 +7862,7 @@ class JSONObject:
             Whether the assigned objects can be kept after the update.
         """
         if self.write_mode == "eager":
-            self._queue_in_place_changes(replacing=name)
+            self._queue_changes(self._changes_in_place(replacing=name))
             return self._patch_fields(
                 {**self._pending_updates, name: value},
                 assigned=None if assigned is None else (assigned, value),
@@ -7626,6 +7930,31 @@ class JSONObject:
             result, clear_pending=True, assigned=assigned
         )
 
+    def _refuse_other_key(self, key: Any) -> None:
+        """Refuse server state that names another key than the object's.
+
+        An object's key never changes. A spelling of the same key is the same
+        key.
+
+        Args:
+            key: The JSON that the server's state holds for the key field.
+
+        Raises:
+            ResponseShapeError: If the state names no key, as ``null`` does, or
+                a key that is not of the key's type, or another key. Nothing
+                has changed.
+        """
+        try:
+            named = _build_key(type(self), key)
+        except (TypeError, ValueError):
+            named = None
+        if named == self._key:
+            return
+        raise ResponseShapeError(
+            "Incoming JSON primary key does not match this "
+            f"{type(self).__name__} object, whose key cannot change"
+        )
+
     def _replace_json(
         self,
         result: dict[str, Any],
@@ -7643,8 +7972,16 @@ class JSONObject:
 
         Returns:
             Whether the assigned objects can be installed with the new JSON.
+
+        Raises:
+            ResponseShapeError: If the server's JSON names another key than the
+                object's. The object is unchanged.
         """
         result = self._readable_json(result)
+        if _pk_property_of(type(self)) is not None:
+            key: str = type(self)._pk.json_field
+            if key in result:
+                self._refuse_other_key(result[key])
         pending = {} if clear_pending else self._pending_updates
         default_reader = self._uses_default_reader()
         stale = []
@@ -7679,14 +8016,28 @@ class JSONObject:
         self._field_occurrences.pop(field, None)
         self._prefetched.pop(field, None)
 
-    def _queue_in_place_changes(self, *, replacing: str | None = None) -> None:
-        """Queue changed encodings only after every value can be prepared."""
-        changes = {}
-        snapshots = []
+    def _changes_in_place(
+        self, *, replacing: str | None = None
+    ) -> list[tuple[str, JSONProperty, Any]]:
+        """Find the cached values that were changed in place.
+
+        Every changed value is encoded, so a value that cannot be encoded fails
+        before anything is queued.
+
+        Args:
+            replacing: Backing JSON key of the field whose cached value an
+                eager assignment supersedes.
+
+        Returns:
+            Each changed field, its descriptor, and the value's new encoding.
+
+        Raises:
+            FieldConversionError: If a changed value cannot be encoded.
+        """
+        changed: list[tuple[str, JSONProperty, Any]] = []
         for field, snapshot in list(self._field_snapshots.items()):
             descriptor = getattr(type(self), field)
-            name = descriptor.json_field
-            if name == replacing:
+            if descriptor.json_field == replacing:
                 continue
             with _converting(type(self), field):
                 _refuse_bare_items(
@@ -7700,13 +8051,30 @@ class JSONObject:
                 # however deep it is, so only a change is counted.
                 if not _json_equal(snapshot, encoded):
                     _check_write_depth(encoded, "")
-                    changes[name] = _copy_json(encoded)
-                    snapshots.append((field, descriptor, encoded))
-        self._pending_updates.update(changes)
-        for field, descriptor, encoded in snapshots:
+                    changed.append((field, descriptor, encoded))
+        return changed
+
+    def _queue_changes(
+        self, changed: list[tuple[str, JSONProperty, Any]]
+    ) -> None:
+        """Queue the updates for values that were changed in place.
+
+        Args:
+            changed: The changes that ``_changes_in_place()`` found.
+        """
+        for field, descriptor, encoded in changed:
+            self._pending_updates[descriptor.json_field] = _copy_json(encoded)
             descriptor._record_snapshot(
                 self, self._field_cache[field], encoded
             )
+
+    def _queue_in_place_changes(self) -> None:
+        """Queue updates for cached values that were changed in place.
+
+        Raises:
+            FieldConversionError: If a changed value cannot be encoded.
+        """
+        self._queue_changes(self._changes_in_place())
 
     def save(
         self,
@@ -7819,22 +8187,10 @@ class JSONObject:
         prop = getattr(type(self), "_pk", None)
         if prop is not None:
             name = prop.json_field
-            if old is None and hasattr(self, "_pk_value"):
-                backing[name] = self._to_json(
-                    self._pk_value, prop.analyzed_type
-                )
-            if name in backing and name in payload:
-                current = self._from_json(
-                    self._pending_updates.get(name, backing[name]),
-                    prop.analyzed_type,
-                )
-                if (
-                    self._from_json(payload[name], prop.analyzed_type)
-                    != current
-                ):
-                    raise ValueError(
-                        "Incoming JSON primary key does not match this object"
-                    )
+            if old is None:
+                backing[name] = self._key
+            if name in payload:
+                self._refuse_other_key(payload[name])
 
         stale = []
         default_reader = self._uses_default_reader()
@@ -7900,19 +8256,22 @@ class JSONObject:
     def refresh(self) -> None:
         """Discard pending changes and reload on the next field read.
 
+        The key does not change, so the object keeps its ``url``.
+
         Raises:
             UsageError: If the model has no key field, so that the object has
                 nothing to reload.
             ValueError: If the object has no URL to reload from, because its
                 primary key is empty or a dot segment. Nothing is discarded
-                then.
+                then. Before 1.0.0, an object with an empty key was reset
+                without an error.
         """
         _refuse_keyless_request(type(self), "refresh")
         # An object without a URL cannot reload, so refuse before discarding
         # its state.
         _object_url(self)
-        # Store value of primary key
-        self._pk_value = self.pk
+        # The key stays, so the object still has its key without its JSON.
+        # Discard unsaved local changes
         self._pending_updates.clear()
         self._field_cache.clear()
         self._field_snapshots.clear()
@@ -7954,23 +8313,30 @@ class JSONObject:
     def pk(self) -> Any:
         """Return this object's primary key value.
 
-        A model without a key field has the key ``None``.
+        A model without a key field has the key ``None``. A ``UUID`` key is a
+        ``UUID``, and any other key is the ``int`` or ``str`` that is sent.
         """
         pk_property = _pk_property_of(type(self))
         if pk_property is None:
             return None
-        value = pk_property.__get__(self, type(self))
-        return value.pk if isinstance(value, JSONObject) else value
+        return pk_property.__get__(self, type(self))
 
     @pk.setter
     def pk(self, value: Any) -> None:
         """Set this object's primary key value.
 
+        An object has its key from construction, and it never changes, so the
+        assignment only checks the value.
+
         Args:
-            value: Primary-key value or nested ``JSONObject`` used as key.
+            value: Primary-key value. The assignment sends no request.
 
         Raises:
-            AttributeError: If the model has no key field.
+            AttributeError: If the model has no key field, or the value names
+                another key than the object's. Assigning the key that the
+                object has does nothing, in any spelling of it.
+            FieldConversionError: If the value is not of the key's type, as a
+                model object, a mapping, or ``"7"`` for an ``int`` key is not.
         """
         pk_property = _pk_property_of(type(self))
         if pk_property is None:
@@ -7980,16 +8346,29 @@ class JSONObject:
             )
         pk_property.__set__(self, value)
 
+    def _key_value(self) -> Any:
+        """Return the key that ``pk`` gives.
+
+        Returns:
+            The key, as ``_public_key()`` gives it, or ``None`` for an object
+            of a model without a key field.
+        """
+        return _public_key(type(self), self._key)
+
     @property
     def url(self) -> str:
         """Return the resource URL for this object.
+
+        The primary key is written as it is sent and percent-encoded, so it
+        always forms a single path segment.
 
         Returns:
             Resource URL, ending in ``/`` unless the API omits it.
 
         Raises:
             ValueError: If the primary key is empty or a dot segment, or the
-                class has no primary-key field.
+                class has no primary-key field. The URL would name another
+                resource, such as the collection.
 
         A subclass that overrides this property must return a ``str``. A
         request that reads it raises ``TypeError`` for any other result.
@@ -8000,7 +8379,7 @@ class JSONObject:
                 "no URL."
             )
         _check_api_attribute(type(self), UsageError)
-        pk = self.pk
+        pk = self._key
         text = str(pk)
         if pk is None or text in ("", ".", ".."):
             raise ValueError(
@@ -8068,23 +8447,20 @@ class JSONObject:
 
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
-        self._queue_in_place_changes()
+        # Reloading drops cached values, so queue their in-place changes first.
+        self._queue_changes(self._changes_in_place())
         resp = self._request_api().get(_object_url(self))
         result = self._object_from_response(self.api.json(resp), resp)
         prop = getattr(type(self), "_pk", None)
         if prop is not None and prop.json_field not in result:
             if self._json is not None and prop.json_field in self._json:
                 result[prop.json_field] = self._json[prop.json_field]
-            elif hasattr(self, "_pk_value"):
-                result[prop.json_field] = self._to_json(
-                    self._pk_value, prop.analyzed_type
-                )
+            else:
+                result[prop.json_field] = self._key
         # Keep the values of fields that the load left unchanged, such as a
         # related object with unsaved changes of its own.
         self._replace_json(result)
         self._json_is_partial = False
-        if hasattr(self, "_pk_value"):
-            del self._pk_value
 
     @classmethod
     def json_schema(
@@ -8287,6 +8663,18 @@ class JSONObject:
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Return the state to install after a successful write.
+
+        The body may change any field, but not the primary key. A body that
+        names another key makes the object raise ``ResponseShapeError`` when it
+        records the body.
+
+        For ``create()``, there is no object yet, because the response has not
+        named its key, so ``self`` is an object of the class with no key and no
+        JSON, which only this call sees. Its ``api`` and its class's hooks may
+        be used. Its ``pk``, its key field, and ``url`` must not be: they raise
+        ``UsageError``. ``create()`` then builds the object that it returns
+        from the result, which must hold the key, or ``create()`` raises
+        ``ResponseShapeError``.
 
         Each exact dict, list, tuple, deque, set, or frozenset value in
         ``current`` and ``sent`` is copied separately. Nested opaque values
@@ -8769,7 +9157,7 @@ class JSONObject:
                 return cls._to_json(item, conversion)
             if not isinstance(item, JSONObject):
                 return item
-            return cls._to_json(item, RelatedType(type(item)))
+            return item._key
 
         whole = cls._takes_whole_value(name, value)
         if (
@@ -8949,12 +9337,12 @@ class JSONObject:
 
         Raises:
             TypeError: If two members are written under one JSON key.
-            FieldConversionError: If a field's conversion refuses a value.
+            FieldConversionError: If a field's conversion refuses a value, as a
+                key that is not of the key's type does.
         """
         # Conversion and response merging use the model's instance hooks before
         # the server supplies an identity for the returned object.
-        reader = object.__new__(cls)
-        JSONObject.__init__(reader, json={}, api=query.api)
+        reader = cls._before_creation(query.api)
         payload: dict[str, Any] = {}
         for given, value in values.items():
             name = cls._created_field(given)
@@ -8996,10 +9384,22 @@ class JSONObject:
                 nothing to create. Post with the API and build the object with
                 ``json=`` instead. Also if a field that is given is a relation
                 to a model that is registered on another API than this model.
+            Exception: Whatever resolving a name in the key's type raises, such
+                as a ``NameError`` for a class that is not defined, before any
+                request.
+            ResponseShapeError: If the object's JSON after ``merge_response()``
+                lacks the key, holds ``null`` for it, or holds a key that is
+                not of the key's type. The resource may have been created, and
+                the error's ``response`` holds the response.
+            TypeError: If the model's key type is refused, which is checked
+                before any request.
         """
         _check_files(files)
         _require_decorated(cls)
         _refuse_keyless_request(cls, "create")
+        # The response is read for a key of this type, so a type that cannot be
+        # resolved or is refused must raise before the request.
+        _resolve_key(cls)
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
         values = _query_params(
@@ -9040,7 +9440,44 @@ class JSONObject:
             if err.response is None:
                 err.response = resp
             raise
+        except FieldConversionError as err:
+            if err.model is not cls or err.field != cls._pk.field:
+                raise
+            raise ResponseShapeError(
+                f"The response to the creation of a {cls.__name__} names no "
+                f"key that the {cls.__name__} has, although it may have been "
+                f"created: {err}",
+                response=resp,
+            ) from err
         obj._json_is_partial = not names.issubset(result)
+        return obj
+
+    @classmethod
+    def _before_creation(cls, api: Client | None) -> Self:
+        """Return the object whose ``merge_response()`` reads a creation.
+
+        The hook is a method of an object, and ``create()`` has none until the
+        response names its key, so the hook reads the response for one that has
+        no JSON and no key yet. Only the hook sees it, and ``create()`` builds
+        the object that it returns from the hook's result.
+
+        Args:
+            api: The API that ``create()`` was given, if any.
+
+        Returns:
+            An object of ``cls`` with empty JSON, which is never returned.
+        """
+        obj = object.__new__(cls)
+        obj._api_override = None if api is None else _as_client(api)
+        obj._write_mode = "lazy"
+        obj._pending_updates = {}
+        obj._field_cache = {}
+        obj._field_snapshots = {}
+        obj._field_occurrences = {}
+        obj._prefetched = {}
+        obj._json = {}
+        obj._json_is_partial = False
+        obj._wire_key = _BEFORE_CREATION
         return obj
 
     @classmethod
@@ -9152,15 +9589,28 @@ class JSONObject:
     ) -> Iterable[Self]:
         """Construct each result after validating it as a JSON object."""
         return (
-            cls._collection_object(index, item, api)
+            cls._from_item(item, index, api)
             for index, item in enumerate(items)
         )
 
     @classmethod
-    def _collection_object(
-        cls, index: int, item: object, api: Client | None
-    ) -> Self:
-        """Construct the model at a position in the collection."""
+    def _from_item(cls, item: Any, index: int, api: Client | None) -> Self:
+        """Build an object from an item of a collection response.
+
+        Args:
+            item: The item's JSON.
+            index: The item's position in the collection, or in its page.
+            api: The query's API, which the object keeps, if it was given.
+
+        Returns:
+            The object.
+
+        Raises:
+            ResponseShapeError: If the item is not a JSON object, has a name
+                that is no string, lacks the key, holds ``null`` for it, or
+                holds a key that is not of the key's type. The message names
+                the item's position.
+        """
         if not isinstance(item, Mapping) or not all(
             isinstance(name, str) for name in item
         ):
@@ -9168,8 +9618,16 @@ class JSONObject:
                 f"Item [{index}] of {cls.__name__} must be an object "
                 "whose names are all strings"
             )
-        payload = _OwnedJSON(item)
-        return cls(json=payload) if api is None else cls(json=payload, api=api)
+        try:
+            return cls(json=_OwnedJSON(item), api=api)
+        except FieldConversionError as err:
+            prop = _pk_property_of(cls)
+            if prop is None or err.model is not cls or err.field != prop.field:
+                raise
+            raise ResponseShapeError(
+                f"Item [{index}] of the {cls.__name__} collection names no "
+                f"key: {err}"
+            ) from err
 
     @classmethod
     def _overrides_hook(cls, name: str) -> bool:
@@ -9329,7 +9787,9 @@ class JSONObject:
         Raises:
             ValueError: If ``name`` is not a JSON-backed related-object field.
             PrefetchNotSupported: If the related model does not override
-                ``bulk_get_by_pks()`` or has no integer or text key.
+                ``bulk_get_by_pks()``.
+            Exception: Whatever resolving a name in the related model's key
+                type raises, as for a class that is not defined yet.
             UsageError: If the related model is registered on another API than
                 this model, or the query has no ``api=`` and no API is
                 registered for the related model.
@@ -9354,10 +9814,9 @@ class JSONObject:
                 f"{cls.__name__}.{name} cannot be prefetched because "
                 f"{model.__name__} does not implement bulk_get_by_pks()"
             )
-        if model._pk.ty not in (int, str):
-            raise PrefetchNotSupported(
-                f"{cls.__name__}.{name} needs an integer or text key"
-            )
+        # A key that the related model cannot resolve yet is the field's error,
+        # and comes before the API's and before any request.
+        _resolve_key(model)
         # The bulk request goes through the query's API, so the related model
         # is registered on it or on none. Without an ``api=``, the query's API
         # is the one that the related model is registered on, which must exist
@@ -9441,7 +9900,7 @@ class JSONObject:
                             f"object of {type(child).__name__} for "
                             f"{cls.__name__}.{prop.field}"
                         )
-                    by_key[_build_key(model, child.pk)] = child
+                    by_key[child._key] = child
                 # A hook builds its objects with the client that it was given,
                 # which carries the query's request options, and a relation
                 # that it reads gives the same client to the related object.
@@ -9763,11 +10222,17 @@ class JSONObject:
                 has a name that is not a string, or a creation payload value is
                 not made of JSON types, as a model under a name that is no
                 field.
+            Exception: Whatever resolving a name in the key's type raises, such
+                as a ``NameError`` for a class that is not defined, before the
+                lookup.
             PaginationError: If a next-page link of the lookup leads to another
                 origin, or to a page that was already read.
         """
         _require_decorated(cls)
         _refuse_keyless_request(cls, "create")
+        # The creation reads its response for a key of this type, so raise
+        # before the lookup if the type cannot be resolved or is refused.
+        _resolve_key(cls)
         if defaults is not None:
             _check_names_mapping(defaults, "defaults")
         query = _query_params(params, kwargs)

@@ -361,5 +361,17 @@ def test_same_keys_keep_stored_occurrences_without_a_write(
         assert http.last_request.json() == {"many": [7, 8]}
 
 
+@pytest.mark.parametrize("carrier", [tuple, deque])
+def test_merge_replaces_a_collection_with_an_invalid_key(
+    carrier: Callable[[list[dict[str, Any]]], Any],
+) -> None:
+    """An integer-key child cannot represent an updated float key."""
+    parent = parent_from(many=carrier([{"id": 7}]))
+    assert parent.many[0].pk == 7
+    parent.update_from_json({"many": carrier([{"id": 7.0}])})
+    with pytest.raises(FieldConversionError, match="many"):
+        _ = parent.many
+
+
 if __name__ == "__main__":
     save_cyclic_field()

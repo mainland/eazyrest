@@ -188,8 +188,8 @@ the hook. `cls.api` continues to return the registered API.
   model collection URLs. Byte URIs are decoded as UTF-8.
 - An object URL percent-encodes the primary key. An empty key or a dot segment
   has no URL, and `refresh()` raises `ValueError` for such an object, where
-  0.9.0 reset it without an error. Read `absolute_url` for the fully resolved
-  URL.
+  0.9.0 reset it without an error. The same check runs before `refresh()`
+  discards any state. Read `absolute_url` for the fully resolved URL.
 - `all()` and `filter()` return iterables of model instances.
 - `get_or_create()` applies `defaults` only when creating an object.
 - In `get_or_create()`, a key that contains `__` and is not a field, such as
@@ -216,6 +216,12 @@ the hook. `cls.api` continues to return the registered API.
 - The constructor checks keyword names and encodes the values before applying
   them. Constructor keyword assignments bypass model overrides of
   `__setattr__()`.
+- The constructor checks every name and converts every value of its keywords
+  before its first request, so a keyword that is refused after another, as a
+  name that is no field, a read-only field, a second key, or a value that
+  cannot convert, leaves no `GET` or `PATCH` behind. `v1.0.0a5` assigned the
+  keywords in order, so the caller had no object after requests that had
+  changed the server.
 - An invalid field value raises its conversion error before a lazy load.
 - Assignments now queue changes until `save()` by default. Select eager mode
   for immediate writes. An eager assignment also sends a matching pending
@@ -739,6 +745,70 @@ the hook. `cls.api` continues to return the registered API.
   refused the same way. `v1.0.0a5` decorated it, and a relation to the base
   refused its objects only when they were written. Redeclare the field with the
   base's type, or leave it out.
+- Assigning the key of an object that has its key raises `AttributeError` when
+  the value names another key, where 0.9.0 sent a `PATCH` of the new key to the
+  object's URL and, for an object that had not loaded, pointed the object at
+  the new key. That covers the key field and `pk`. Assigning the key that the
+  object has does nothing and sends nothing. An object of a keyed model must
+  have its key at construction. To rename a resource on a server that allows
+  it, send the write with the raw API, as `api.patch(obj.url, json={"id": 2})`,
+  and build the object again from the response. A known key is also kept when
+  the server names another one. A load, a write's response, and
+  `update_from_json()` raise `ResponseShapeError`, a `ValueError`, and change
+  nothing, where 0.9.0 replaced the object's JSON and so its key. A write's
+  response that is refused leaves the pending updates. A key whose type is
+  `int` or `str` refuses a value of another JSON type where it is given, as
+  `User(id="1")` does for an `int` key, with `FieldConversionError`. So does a
+  related object that a read builds from the server's JSON, and the error names
+  the relation field.
+- Every object of a model that declares a key field has its key from
+  construction. `User()`, `User(id=None)`, and `User(name="a")` raise
+  `TypeError` naming `User.id` and pointing to `create()`, and `json=` without
+  the key, with `null` for it, or with a key that is not of the key's type, as
+  `User(json={"id": "7"})`, raises `FieldConversionError` naming `User.id`.
+  `v1.0.0a5` built such objects, with the key `None` or a `pk` that raised. A
+  caller that built one to create a resource calls `create()` instead, and one
+  that built a resource at a fixed URL, such as `/me/`, reads it with the API
+  and builds the object from the response, as
+  `User(json=api.json(api.get("/me/")))`, whose `url` is the model's own. A
+  class that overrides `url` needs the key too. A query or a page whose item
+  names no key that the model reads raises `ResponseShapeError` naming the key
+  field and the item's position, and `create()` and `get_or_create()` raise
+  `ResponseShapeError` after the `POST` when the response names none, saying
+  that the resource may have been created, with the response as the error's
+  `response`. An embedded related object without its key, as
+  `"owner": {"name": "a"}`, raises `FieldConversionError` naming the relation
+  field when the field is read. An object therefore always equals the objects
+  of its model with its key and hashes, and the refusals of an object without a
+  key in relation writes, queries, and prefetch are gone with it.
+- A `UUID` key reads a string only in the hyphenated, compact, braced, or
+  `urn:uuid:` form, in ASCII hex of either case, from the program, from JSON,
+  in a query, and in a relation. Any other string raises `FieldConversionError`
+  naming the field, where `v1.0.0a5` read every string that `uuid.UUID` reads,
+  such as one with a `0x` prefix, a sign, surrounding whitespace, or digits
+  that are not ASCII, as the UUID that its digits name.
+- An object of a model whose key annotation names a class that is not defined
+  yet, as during a circular import, raises the error that resolving the name
+  raises when the object is built, a `NameError`, an `AttributeError` for a
+  module's attribute, or a `TypeError` for a type alias's string that names
+  nothing. `v1.0.0a5` built the object, whose `==` was `False` and whose `url`
+  and `hash()` raised until the name was defined. A key that is refused once
+  its name resolves raises its `TypeError` when an object is built, where `==`
+  and `hash()` raised it. A relation to such a model, or to a model that is not
+  defined yet, still lets its owner be built, and raises when it is read.
+- A key of another type than the key field's, such as `"7"` for an `int` key,
+  is refused before the `POST` under any of its names. The key is sent as it is
+  built, so a `UUID` key given in compact uppercase is posted in its lowercase
+  hyphenated form, as a full save puts it, where `v1.0.0a5` posted the spelling
+  that it was given.
+- A key is built from the value that the program or the server gives, before
+  any conversion of the field, so no conversion can change which resource it
+  names. `pk` and the key field read the key as it is built: an `int` or a
+  `str`, or a `UUID` for a `UUID` key. A key given as a subclass, such as an
+  `IntEnum` member for an `int` key or a `str` subclass for a `str` key, reads
+  as the plain value, where `v1.0.0a5` returned the value as it was given. A
+  `UUID` subclass whose `str()` prints other text names its UUID, where
+  `v1.0.0a5` refused it with `FieldConversionError`.
 
 ## New features
 
@@ -754,6 +824,7 @@ the hook. `cls.api` continues to return the registered API.
   `TypeError`, when the class is defined or, for a class defined later, when
   the field is first used. Declare nested JSON without a key as a `TypedDict`
   or a dataclass.
+- A `repr()` that shows the class and primary key without loading the object.
 - Named type aliases, including `typing_extensions.TypeAliasType` and the
   `type` statement.
 - `json_schema()`, the JSON schema of what a model reads or writes.

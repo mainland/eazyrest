@@ -156,8 +156,31 @@ class and `url` from the request that reads it, not an `AttributeError`, which
 Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
 service that expects an object path such as `/users/1`.
 
+The keys `""`, `"."`, and `".."` have no resource URL. Accessing `url` raises
+`ValueError` because those keys could address the collection or another
+resource, and so do `delete()` and `refresh()`.
+
+Reading `pk` never sends a request, because the object has its key from
+construction, whether or not it has loaded.
+
+A class may override `url`, as one whose detail route adds a suffix to the
+default does, and its objects still need their keys. A resource at a fixed URL,
+such as the current user at `/me/`, is read with the API and built as an object
+of its model, from the response, which names its key:
+
+```python
+me = User(json=api.json(api.get("/me/")))
+```
+
+Its `url` is the model's own, such as `/users/7/`, and it saves and reloads
+there.
+
 Reading a declared field on the model class returns its descriptor. Reading the
 field on an instance returns the value of that field.
+
+`repr()` shows an object's class and primary key, as in `<User id=1>`, without
+loading it. The key is shown as it is sent, so a `UUID` key shows its lowercase
+hyphenated text.
 
 An object constructed with `json=` copies the mapping's entries. Later edits to
 a nested dict or list stay with the caller. The copy preserves shared
@@ -537,10 +560,18 @@ its read name. Give the key once. A Python field name takes precedence. If a
 wire name identifies the primary key and another field, use their Python names
 instead.
 
+A new object's key cannot be `None`. `create(id=None)`, `create(pk=None)`, the
+key under its JSON or write key, in `fields=`, or in the `defaults` of
+`get_or_create()` raise `FieldConversionError` naming the key field, before any
+request, also for an optional key. To let the server assign the key, leave it
+out.
+
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
-the object partial. Reading a missing field loads the detail record.
+the object partial. Reading a missing field loads the detail record. The result
+must hold the new object's key, or `create()` raises `ResponseShapeError` after
+the `POST`, with the response as its `response`.
 
 Override `merge_response(self, resp, current, sent)` when a write returns a
 status or an envelope. Return a mapping with string keys. The hook can edit its
@@ -596,10 +627,11 @@ sent as its distinct keys, sorted.
 
 A related object that a field returns keeps your unsaved changes for as long as
 the field's JSON is unchanged. Loading missing fields and merging a payload
-with `update_from_json()` keep related objects whose JSON is unchanged. An
-embedded record must keep its raw values, including their types and shared
-references. An opaque Python value, such as an instance of a user-defined
-class, matches only the same instance.
+with `update_from_json()` keep related objects whose JSON is unchanged.
+Prefetch lookups and `update_from_json()` compare canonical keys. An embedded
+record must keep its raw values, including their types and shared references.
+An opaque Python value, such as an instance of a user-defined class, matches
+only the same instance.
 
 Assigning a related object or a collection of them keeps the objects you
 assigned. The keys an assignment writes and the objects it keeps come from the
@@ -1191,6 +1223,47 @@ JSON body, in a form field of a write with `files=`, in a value inside `Any`,
 `list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
 from `encode_json()`. The caller's value is not changed.
 
+### A key from construction
+
+Every object of a model that declares a key field has its key from construction
+to the end of its life. The key is given to the constructor, as `User(id=1)` or
+`User(pk=1)`, or read from the object's JSON, as
+`User(json={"id": 1, "name": "Ada"})` does. A constructor without a key raises,
+before any request:
+
+- `User()`, `User(id=None)`, and `User(name="Ada")` raise `TypeError`, naming
+  `User.id` and pointing to `create()`, which makes a new resource and returns
+  its object.
+- `User(json={})`, `User(json={"id": None})`, and a key that is not of the
+  key's type, such as `User(json={"id": "7"})`, raise `FieldConversionError`
+  naming `User.id`.
+- A query or a page whose item lacks the key, holds `null`, or holds a key that
+  is not of the key's type raises `ResponseShapeError`, naming the key field
+  and the item's position, as `Item [1]`.
+- `create()` and `get_or_create()` raise `ResponseShapeError` after the `POST`
+  when the object's JSON, after `merge_response()`, names no key that the model
+  reads. The server may have made the resource, so the message says so, and the
+  error's `response` holds the response, whose body or `Location` header may
+  name it.
+
+Server state may name only that key, and `refresh()` leaves it. The program
+cannot change it either, as Django's key field cannot be renamed through the
+object:
+
+- Assigning the key field or `pk` a value that names another key raises
+  `AttributeError`, as assigning a read-only field does, and sends nothing.
+  Assigning the key that the object has does nothing and sends nothing. To name
+  another object, build it, as `User(id=2)`.
+- A key is a `str`, an `int`, or a `UUID`, none of which can be changed in
+  place.
+
+The canonical key is built from the key that the program or the server gives,
+as it is, before any conversion of the field: the text of a `str` key, the
+integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
+subclass of `str`, `int`, or `UUID` gives the plain value. The canonical key is
+what `create()`, a relation, a query, and a full save send for the key, so it
+is the key as the server names the resource.
+
 ### What a key may be
 
 A key's type is the type of the identifier that the service sends for it: a
@@ -1200,10 +1273,17 @@ way:
 
 - A `str` key is the text as given, with its case and its leading zeros, so
   `"A"` and `"a"` are two keys.
-- An `int` key is an integer that is not a `bool`. A related key given as
-  `"7"`, `7.0`, or `True` raises `FieldConversionError`.
-- A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. It is
-  written in its lowercase hyphenated form.
+- An `int` key is an integer that is not a `bool`. A key given as `"7"`, `7.0`,
+  or `True` raises `FieldConversionError`.
+- A `UUID` key is the 128-bit value, given as a `uuid.UUID` or as a string in
+  one of four forms, in ASCII hex of either case: the hyphenated form, the
+  compact form without hyphens, the hyphenated form in braces, and the
+  hyphenated form after `urn:uuid:`. It is written in its lowercase hyphenated
+  form. Any other string raises `FieldConversionError`, though `uuid.UUID`
+  reads it, as a `0x` prefix, a sign, an underscore, hyphens in other places,
+  surrounding whitespace, and digits that are not ASCII are, so that two texts
+  never name one key by accident. Declare a `str` key for a service that tells
+  two spellings of one UUID apart.
 
 Any other key raises `TypeError` when the class is decorated, naming the field
 and the types that a key may be. That includes an enum, a `Literal`, a
@@ -1267,7 +1347,27 @@ class Profile(JSONObject):
 ```
 
 A name in the key's annotation may not be defined yet when the class is
-decorated. The class is then checked when its key is first used.
+decorated. The class is then checked when its key is first used, which is when
+an object of it is built, since every object has its key from construction. A
+name is not defined yet when a class is not, when a name is bound to another
+class later, as when a module finishes a circular import, or when a module does
+not have the attribute yet. Until it is defined, building an object of the
+model, from its key or from JSON, raises the error that resolving the name
+raised: a `NameError` for a class that is not defined, an `AttributeError` for
+an attribute of a module, and a `TypeError` that says so for a string in a type
+alias's value that cannot be resolved. A query raises it as it builds the
+objects, and a prefetch of a relation to such a model raises it before its bulk
+request. `create()` and `get_or_create()` raise it before the first request,
+the lookup of `get_or_create()` included, since they read the response for a
+key. Nothing of that is kept on the class, so once the name is defined, objects
+build with their keys, and a key that is refused then raises its `TypeError`
+when an object is built.
+
+Only the model's own key resolves when an object is built. A relation to a
+model that is not defined yet, or to a model whose key names a class that is
+not, does not stop its owner from being built. Reading the relation raises the
+error of the undefined name instead, and once the name is defined the relation
+reads.
 
 ## Custom field conversion
 

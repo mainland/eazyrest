@@ -15,7 +15,7 @@ import pytest
 import requests
 import requests_mock
 
-from eazyrest import API, Client, JSONObject, json_object
+from eazyrest import API, Client, FieldConversionError, JSONObject, json_object
 
 api = API("https://merge-keys.example/")
 
@@ -513,3 +513,47 @@ def test_keys_restore_membership_and_keep_matching_children(
 
     assert mocker.call_count == 1
     assert mocker.last_request.json() == {"name": "edited"}
+
+
+@pytest.mark.parametrize("source", ["direct", "load", "save"])
+@pytest.mark.parametrize("field", ["lead", "members", "guests"])
+def test_embedded_relation_with_a_float_key_invalidates_the_cache(
+    source: str, field: str
+) -> None:
+    """An embedded integer key and the equal float name different states."""
+    key = 9 if field == "guests" else 7
+    name = "c" if field == "guests" else "a"
+    obj = Team(id=1) if source == "load" else team()
+    if source == "load":
+        obj.update_from_json({field: BODY[field]})
+    cached = getattr(obj, field)
+    assert cached is not None
+    item = {"id": float(key), "name": name}
+    raw = item if field == "lead" else [item]
+    if field == "members":
+        raw = [item, BODY["members"][1]]
+    payload = {"id": 1, field: raw}
+
+    with requests_mock.Mocker() as mocker:
+        if source == "direct":
+            obj.update_from_json(payload)
+        elif source == "load":
+            full = {**BODY, **payload}
+            mocker.get(obj.url, json=full)
+            if field == "lead":
+                assert [member.id for member in obj.members] == [7, 8]
+            else:
+                assert obj.lead is not None
+            assert obj.json == full
+        else:
+            mocker.patch(obj.url, json=payload)
+            if field == "guests":
+                obj.lead = Member(id=8)
+            else:
+                obj.guests = {Member(id=8)}
+            obj.save()
+
+        with pytest.raises(
+            FieldConversionError, match="key must be a JSON int"
+        ):
+            getattr(obj, field)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import datetime
 import decimal
@@ -20,6 +21,7 @@ from collections.abc import (
     Collection,
     Iterable,
     Iterator,
+    Mapping,
     MutableSequence,
     Sequence,
 )
@@ -327,23 +329,11 @@ def test_absolute_url_keeps_absolute_class_url() -> None:
     assert item.absolute_url == item.url
 
 
-@pytest.mark.parametrize("key", ["a/b?c", "", ".", "..", None])
-def test_url_percent_encodes_primary_key(key: str | None) -> None:
-    """A key names one segment. An empty or dot segment cannot name an item."""
+def test_url_percent_encodes_primary_key() -> None:
+    """A primary key always forms a single URL path segment."""
+    org = Org(slug="a/b?c")
 
-    @json_object
-    class Org(JSONObject):
-        class_url = "/orgs/"
-        id: str
-
-    org = Org(id=key)
-    if key == "a/b?c":
-        assert org.url == "/orgs/a%2Fb%3Fc/"
-    else:
-        with pytest.raises(ValueError, match="no URL"):
-            _ = org.url
-        with pytest.raises(ValueError, match="no URL"):
-            org.refresh()
+    assert org.url == "/orgs/a%2Fb%3Fc/"
 
 
 def test_url_omits_trailing_slash_when_api_does(requests_mock: Any) -> None:
@@ -374,6 +364,21 @@ def test_url_without_api_keeps_trailing_slash() -> None:
     assert Unbound(id=1).url == "/unbound/1/"
 
 
+@pytest.mark.parametrize("slug", ["", ".", ".."])
+def test_invalid_primary_key_has_no_url(requests_mock: Any, slug: str) -> None:
+    """An invalid primary key cannot address another resource.
+
+    Args:
+        slug: Primary key that has no URL, such as ``".."``.
+    """
+    org = Org(slug=slug)
+
+    with pytest.raises(ValueError, match="no URL"):
+        org.delete()
+
+    assert requests_mock.call_count == 0
+
+
 def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
     """Class access finds the descriptor, including on an undecorated child."""
 
@@ -384,9 +389,7 @@ def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
     assert Child.name is User.name
     assert User.id is vars(User)["id"]
     assert Child.id is User.id
-    user = Child(id=1)
-    user.pk = 2
-    assert user.id == 2
+    assert Child(id=1).id == 1
     assert requests_mock.call_count == 0
 
 
@@ -407,6 +410,20 @@ def test_keyword_arguments_set_primary_key_first(
     assert patch.last_request.json() == {"name": "Grace"}
 
 
+def test_repr_shows_primary_key_without_a_request(
+    requests_mock: Any,
+) -> None:
+    """``repr()`` names the class and key and never loads the object."""
+    key = uuid.UUID(int=1)
+
+    assert repr(User(id=1)) == "<User id=1>"
+    assert repr(User(json={"id": 2, "name": "Ada"})) == "<User id=2>"
+    assert repr(UUIDUser(key=key)) == f"<UUIDUser key={str(key)!r}>"
+    assert repr(UUIDUser(json={"ID": str(key)})) == repr(UUIDUser(key=key))
+    assert repr(ModelBase()) == "<ModelBase>"
+    assert requests_mock.call_count == 0
+
+
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
     """A lazy object's primary key and URL are known without a ``GET``."""
     user = User(id=1)
@@ -414,6 +431,67 @@ def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
     assert user.id == 1
     assert user.pk == 1
     assert user.url == "/users/1/"
+    assert requests_mock.call_count == 0
+
+
+def test_a_resource_at_a_fixed_url_is_read_with_its_key(
+    requests_mock: Any,
+) -> None:
+    """A resource at a fixed URL is read as an object of its model.
+
+    The object has the key that the response names, and its own URL. A class
+    that overrides ``url`` still needs its key from construction.
+    """
+
+    @json_object
+    class CurrentUser(ModelBase):
+        """Resource addressed by a fixed URL."""
+
+        id: int
+        name: str
+
+        @property
+        def url(self) -> str:
+            """Return the fixed resource URL."""
+            return "/me/"
+
+    requests_mock.get(
+        "https://example.com/v1/me/", json={"id": 7, "name": "Ada"}
+    )
+
+    me = User(json=test_api.json(test_api.get("/me/")))
+
+    assert me.pk == 7
+    assert me.name == "Ada"
+    assert me.url == "/users/7/"
+    assert requests_mock.call_count == 1
+    with pytest.raises(TypeError, match=r"CurrentUser\.id"):
+        CurrentUser()
+
+
+def test_url_override_that_extends_default_reads_the_key_without_url(
+    requests_mock: Any,
+) -> None:
+    """A key read never calls ``url``, so an override cannot recurse."""
+
+    @json_object
+    class Extended(ModelBase):
+        """Resource whose ``url`` extends the default."""
+
+        class_url = "/extended/"
+
+        id: int
+        name: str
+
+        @property
+        def url(self) -> str:
+            """Return the default URL with a suffix."""
+            return super().url + "detail/"
+
+    obj = Extended(id=3)
+
+    assert obj.pk == 3
+    assert obj.url == "/extended/3/detail/"
     assert requests_mock.call_count == 0
 
 
@@ -5447,7 +5525,7 @@ def test_a_key_alias_of_a_string_naming_nothing_yet_is_checked_on_first_use(
 ) -> None:
     """A key alias whose string names nothing yet decorates, then resolves.
 
-    Until the name is defined, using the key raises the ``TypeError`` that
+    Until the name is defined, building an object raises the ``TypeError`` that
     says the alias cannot be resolved, which is no conversion error.
 
     Args:
@@ -5461,10 +5539,840 @@ def test_a_key_alias_of_a_string_naming_nothing_yet_is_checked_on_first_use(
     box = _box_keyed_by(PendingStringKey)
 
     with pytest.raises(TypeError, match="cannot be resolved") as error:
-        box(json={"id": 1}).url  # noqa: B018
+        box(json={"id": 1})
     assert not isinstance(error.value, FieldConversionError)
     assert "analyzed_type" not in vars(box._pk)
 
     monkeypatch.setitem(globals(), "LaterStringKey", int)
 
     assert box(json={"id": 1}).url == "/boxes/1/"
+
+
+def test_a_collection_item_without_its_key_is_refused(
+    requests_mock: Any,
+) -> None:
+    """An item whose JSON lacks the key field names no object.
+
+    The server's serializer may omit the key, such as one that names each
+    object by its URL, and then the query raises, naming the item.
+    """
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"url": "https://example.com/v1/todos/1/", "title": "t"}],
+    )
+
+    with pytest.raises(ResponseShapeError, match=r"Item \[0\].*Todo\.id"):
+        next(Todo.filter())
+    assert [r.method for r in requests_mock.request_history] == ["GET"]
+
+
+def test_refresh_refuses_before_it_discards_pending_changes(
+    requests_mock: Any,
+) -> None:
+    """An object that cannot reload keeps its pending changes."""
+    obj = TextKeyed(json={"id": ".", "name": "a"})
+    obj.name = "new"
+
+    with pytest.raises(ValueError, match="so it has no URL"):
+        obj.refresh()
+
+    assert obj._pending_updates == {"name": "new"}
+    assert obj.name == "new"
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("key", ["", ".", ".."])
+def test_refresh_refuses_an_object_that_has_no_url(
+    requests_mock: Any, key: str
+) -> None:
+    """An object whose key has no URL is refused.
+
+    Args:
+        key: Primary key that the object is built with.
+    """
+    obj = TextKeyed(id=key)
+
+    with pytest.raises(ValueError, match="so it has no URL"):
+        obj.refresh()
+    assert requests_mock.call_count == 0
+
+
+@json_object
+class TokenOwner(ModelBase):
+    """Model whose key is a ``UUID``, which JSON can spell wrongly."""
+
+    class_url = "/token-owners/"
+
+    id: uuid.UUID
+
+
+@pytest.mark.parametrize(
+    ("make", "payload"),
+    [
+        (lambda: User(json={"id": 5, "name": "a"}), {"id": None}),
+        (lambda: User(json={"id": 5, "name": "a"}), {"id": "5"}),
+        (
+            lambda: TokenOwner(
+                json={"id": "12345678-1234-5678-1234-567812345678"}
+            ),
+            {"id": "not-a-uuid"},
+        ),
+    ],
+    ids=["null", "another-json-type", "unreadable"],
+)
+def test_update_from_json_refuses_a_payload_whose_key_cannot_be_read(
+    make: Callable[[], JSONObject],
+    payload: dict[str, Any],
+    requests_mock: Any,
+) -> None:
+    """A payload whose key is ``null`` or not of the key's type is refused.
+
+    Such a payload names no resource, so it does not name this object, and the
+    object keeps its JSON.
+
+    Args:
+        make: Builds the object.
+        payload: The payload, which has the key field.
+    """
+    obj = make()
+    before = copy.deepcopy(obj._json)
+
+    with pytest.raises(ValueError, match="primary key does not match"):
+        obj.update_from_json(payload)
+
+    assert obj._json == before
+    assert requests_mock.call_count == 0
+
+
+@json_object
+class TextKeyed(ModelBase):
+    """Model whose key is a ``str``."""
+
+    class_url = "/text-keyed/"
+
+    id: str
+    name: str
+
+
+@json_object
+class Booking(ModelBase):
+    """Model with date and UUID fields."""
+
+    class_url = "/bookings/"
+
+    id: int
+    day: datetime.date
+    token: uuid.UUID
+
+
+@json_object(pk="key", field_map={"key": "ID"})
+class UUIDUser(ModelBase):
+    """Related model with a UUID primary key and a distinct JSON name."""
+
+    class_url = "/uuid-users/"
+
+    key: uuid.UUID
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, UUIDUser]:
+        """Load users and key the result by their decoded primary keys.
+
+        Args:
+            pks: Primary keys of the users to load.
+            api: Unused. The users load through the model's own API.
+
+        Returns:
+            The loaded users, keyed by decoded primary key.
+        """
+        del api
+        return {user.pk: user for user in cls.filter(key__in=sorted(pks))}
+
+
+def test_conversion_errors_name_the_field(requests_mock: Any) -> None:
+    """A conversion error names the model and field and keeps its cause."""
+    booking = Booking(json={"id": 1, "day": "2026-13-01", "token": "x"})
+    when = datetime.datetime(2026, 1, 3, tzinfo=datetime.UTC)
+
+    with pytest.raises(FieldConversionError, match=r"^Booking\.day: ") as info:
+        _ = booking.day
+    with pytest.raises(TypeError, match=r"^Booking\.day: "):
+        Booking.create(day=when)
+    with pytest.raises(ValueError, match=r"^UUIDUser\.key: "):
+        UUIDUser(key="not-a-uuid")
+
+    error = info.value
+    assert (error.model, error.field) == (Booking, "day")
+    assert isinstance(error, TypeError)
+    assert isinstance(error, ValueError)
+    assert isinstance(error, EazyrestError)
+    assert isinstance(error.__cause__, ValueError)
+    assert requests_mock.call_count == 0
+
+
+def test_a_key_that_is_not_a_relation_refuses_a_model_object() -> None:
+    """A model object is not a value of a plain key, as in JSON."""
+    with pytest.raises(FieldConversionError, match=r"Todo\.id: .*User"):
+        Todo(id=User(id=3))
+    todo = Todo(id=1)
+    with pytest.raises(FieldConversionError, match=r"Todo\.id: .*User"):
+        todo.pk = User(id=3)
+
+    assert todo.pk == 1
+
+
+def test_a_load_that_omits_the_key_keeps_the_key_the_object_was_saved_under(
+    requests_mock: Any,
+) -> None:
+    """The object keeps its identity when its detail response lacks the key."""
+    requests_mock.get(OPERATOR_URL, json={"name": "Ada"})
+    operator = Operator(id=4)
+
+    assert operator.name == "Ada"
+
+    assert operator.pk == 4
+    assert operator.url == "/operators/4/"
+    assert repr(operator) == "<Operator id=4>"
+
+
+BOOKING_TOKEN = uuid.UUID("6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40")
+
+
+@json_object
+class UUIDTeam(ModelBase):
+    """Model with scalar and collection relations to UUID-keyed users."""
+
+    class_url = "/uuid-teams/"
+
+    id: int
+    owner: UUIDUser
+    members: list[UUIDUser]
+
+
+@pytest.mark.parametrize(
+    "related",
+    [
+        BOOKING_TOKEN,
+        UUIDUser(key=BOOKING_TOKEN),
+        UUIDUser(json={"ID": str(BOOKING_TOKEN), "name": "Ada"}),
+    ],
+)
+def test_uuid_relations_encode_primary_keys(
+    requests_mock: Any, related: Any
+) -> None:
+    """Related UUID keys encode for creation and field assignments.
+
+    Args:
+        related: Related user, given as a UUID key or as a ``UUIDUser``.
+    """
+    payload = {
+        "id": 1,
+        "owner": str(BOOKING_TOKEN),
+        "members": [str(BOOKING_TOKEN)],
+    }
+    post = requests_mock.post(
+        "https://example.com/v1/uuid-teams/", json=payload
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/uuid-teams/1/", status_code=204
+    )
+
+    UUIDTeam.create(owner=related, members=[related])
+    team = UUIDTeam(json={"id": 1, "owner": None, "members": []})
+    team.owner = related
+    team.members = [related]
+    team.save()
+
+    expected = {"owner": str(BOOKING_TOKEN), "members": [str(BOOKING_TOKEN)]}
+    assert post.last_request.json() == expected
+    assert patch.last_request.json() == expected
+
+
+def test_lazy_related_uuid_primary_keys_are_decoded(
+    requests_mock: Any,
+) -> None:
+    """A related key read from JSON has the key field's type before loading."""
+    team = UUIDTeam(
+        json={
+            "id": 1,
+            "owner": str(BOOKING_TOKEN),
+            "members": [BOOKING_TOKEN.hex.upper()],
+        }
+    )
+
+    assert team.owner.key == BOOKING_TOKEN
+    assert team.owner.pk == BOOKING_TOKEN
+    assert [member.pk for member in team.members] == [BOOKING_TOKEN]
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "key", [BOOKING_TOKEN, str(BOOKING_TOKEN), BOOKING_TOKEN.hex]
+)
+def test_constructor_decodes_uuid_primary_key(
+    requests_mock: Any, key: Any
+) -> None:
+    """Any accepted spelling of a key reads back as the decoded value.
+
+    Args:
+        key: Primary key given to the constructor, as a UUID or one of its
+            string spellings.
+    """
+    user = UUIDUser(key=key)
+
+    assert isinstance(user.key, uuid.UUID)
+    assert user.pk == BOOKING_TOKEN
+    assert user.url == f"/uuid-users/{BOOKING_TOKEN}/"
+    assert requests_mock.call_count == 0
+
+
+def test_constructor_rejects_invalid_uuid_primary_key() -> None:
+    """A key that the field cannot decode fails when the object is made."""
+    with pytest.raises(ValueError, match="UUID is not valid"):
+        UUIDUser(key="not-a-uuid")
+
+
+def test_json_with_a_key_that_is_no_uuid_is_refused_by_the_constructor() -> (
+    None
+):
+    """The key's field is named, and no object is made."""
+    with pytest.raises(FieldConversionError, match=r"TokenOwner\.id"):
+        TokenOwner(json={"id": "not-a-uuid"})
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_update_from_json_matches_decoded_uuid_primary_keys(
+    requests_mock: Any, loaded: bool
+) -> None:
+    """Equivalent UUID spellings identify the same loaded or lazy object.
+
+    Args:
+        loaded: Whether the user starts from its JSON or from only its primary
+            key.
+    """
+    user = (
+        UUIDUser(json={"ID": str(BOOKING_TOKEN), "name": "Ada"})
+        if loaded
+        else UUIDUser(key=BOOKING_TOKEN)
+    )
+
+    user.update_from_json({"ID": BOOKING_TOKEN.hex.upper(), "name": "Grace"})
+
+    assert user.pk == BOOKING_TOKEN
+    assert user.name == "Grace"
+    assert requests_mock.call_count == 0
+
+
+def test_partial_update_seeds_uuid_primary_key_as_json(
+    requests_mock: Any,
+) -> None:
+    """A partial payload leaves a lazy object's UUID key readable."""
+    user = UUIDUser(key=BOOKING_TOKEN)
+
+    user.update_from_json({"name": "Grace"})
+
+    assert user.pk == BOOKING_TOKEN
+    assert user.json["ID"] == str(BOOKING_TOKEN)
+    assert user.name == "Grace"
+    assert requests_mock.call_count == 0
+
+
+def test_update_from_json_rejects_different_uuid_primary_key() -> None:
+    """Normalizing UUIDs must still reject updates for another object."""
+    user = UUIDUser(json={"ID": str(BOOKING_TOKEN), "name": "Ada"})
+
+    with pytest.raises(ValueError, match="primary key"):
+        user.update_from_json({"ID": str(uuid.UUID(int=0)), "name": "Grace"})
+
+    assert user.pk == BOOKING_TOKEN
+    assert user.name == "Ada"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"status_code": 204},
+        {"json": {}},
+        {"json": {"title": "a"}},
+        {"json": {"id": None}},
+        {"json": {"id": "5"}},
+    ],
+)
+def test_create_without_a_returned_key_is_refused_with_its_response(
+    requests_mock: Any, body: dict[str, Any]
+) -> None:
+    """A creation whose response names no readable key raises after the POST.
+
+    The server may have made the resource, which only the response names, so
+    the error holds the response. ``get_or_create()`` creates the same way.
+
+    Args:
+        body: Keyword arguments of the mocked ``POST`` response.
+    """
+    posted = requests_mock.post("https://example.com/v1/todos/", **body)
+    requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    for create in (
+        lambda: Todo.create(title="a"),
+        lambda: Todo.get_or_create(title="a"),
+    ):
+        with pytest.raises(
+            ResponseShapeError, match=r"created.*Todo\.id"
+        ) as e:
+            create()
+        assert e.value.response is not None
+        assert e.value.response.status_code == body.get("status_code", 200)
+        assert e.value.response.request.method == "POST"
+    assert posted.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        lambda obj: obj.pk,
+        lambda obj: obj.id,
+        lambda obj: obj.url,
+    ],
+    ids=["pk", "key-field", "url"],
+)
+def test_merge_response_cannot_use_the_key_during_create(
+    requests_mock: Any, use: Callable[[Any], Any]
+) -> None:
+    """The object that reads a creation has no key, and says so.
+
+    Args:
+        use: What the hook does with the object.
+    """
+
+    @json_object
+    class Probe(ModelBase):
+        """Model whose hook reads the object during a creation."""
+
+        class_url = "/probes/"
+
+        id: int
+
+        def merge_response(
+            self,
+            resp: Response,
+            current: Mapping[str, Any],
+            sent: Mapping[str, Any],
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            """Use the object before the creation has named its key.
+
+            Args:
+                resp: Response to the write.
+                current: JSON of the object before the write.
+                sent: Fields that the write sent.
+                **kwargs: Other arguments, which are ignored.
+
+            Returns:
+                The default merge.
+            """
+            use(self)
+            return super().merge_response(resp, current, sent, **kwargs)
+
+    requests_mock.post("https://example.com/v1/probes/", json={"id": 1})
+
+    with pytest.raises(UsageError, match=r"merge_response\(\) reads during"):
+        Probe.create()
+    assert requests_mock.call_count == 1
+
+
+def test_a_key_in_a_container_that_holds_a_model_is_refused_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key that names a class defined later is refused when it resolves.
+
+    The refusal is a plain ``TypeError``, from ``url``, for a mapping and for a
+    ``NamedTuple`` whose field names the later class.
+
+    Args:
+        monkeypatch: Defines the classes as globals, after the models that name
+            them are decorated.
+    """
+
+    @json_object
+    class Shelf(ModelBase):
+        class_url = "/shelves/"
+
+        id: dict[str, Item]
+
+    @json_object
+    class Rack(ModelBase):
+        class_url = "/racks/"
+
+        id: Slot
+
+    @json_object
+    class Item(ModelBase):
+        class_url = "/items/"
+
+        id: int
+
+    class Slot(typing.NamedTuple):
+        item: Item
+
+    monkeypatch.setitem(globals(), "Item", Item)
+    monkeypatch.setitem(globals(), "Slot", Slot)
+
+    with pytest.raises(TypeError, match=r"Shelf\.id is the primary key"):
+        Shelf(json={"id": {"a": 1}}).url  # noqa: B018
+    with pytest.raises(TypeError, match=r"Rack\.id is the primary key"):
+        Rack(json={"id": [1]}).url  # noqa: B018
+
+
+def test_an_object_whose_key_annotation_names_a_later_class_is_built_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key annotated by a class defined later is built once it is defined.
+
+    Until the class is defined, building an object raises the ``NameError`` of
+    the undefined name, and nothing is kept, so afterwards objects build with
+    their keys. A field that is not the key still raises a plain ``NameError``
+    when it is read.
+
+    Args:
+        monkeypatch: Defines the class as a global, after the objects fail.
+    """
+
+    @json_object
+    class Slot(ModelBase):
+        class_url = "/slots/"
+
+        id: LaterSlotKey
+
+    @json_object
+    class Note(ModelBase):
+        class_url = "/notes/"
+
+        id: int
+        body: LaterSlotKey
+
+    monkeypatch.setitem(globals(), "Slot", Slot)
+
+    builds: list[Callable[[], Any]] = [
+        lambda: Slot(json={"id": 1}),
+        lambda: Slot(id=1),
+    ]
+    for build in builds:
+        with pytest.raises(NameError, match="LaterSlotKey") as undefined:
+            build()
+        assert not isinstance(undefined.value, TypeError)
+    assert "analyzed_type" not in vars(Slot._pk)
+    # A field that is not the key raises a NameError alone, which no handler of
+    # a conversion's TypeError reads as a refusal.
+    note = Note(json={"id": 1, "body": 1})
+    with pytest.raises(NameError, match="LaterSlotKey") as undefined:
+        note.body  # noqa: B018
+    assert not isinstance(undefined.value, TypeError)
+
+    LaterSlotKey = NewType("LaterSlotKey", int)
+
+    monkeypatch.setitem(globals(), "LaterSlotKey", LaterSlotKey)
+
+    built = Slot(json={"id": 1})
+    assert built.url == "/slots/1/"
+    assert built.pk == Slot(id=1).pk
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(lambda model: model(json={"id": 1}), id="json"),
+        pytest.param(lambda model: model(id=1), id="key"),
+        pytest.param(lambda model: model(pk=1), id="pk"),
+    ],
+)
+def test_a_key_naming_a_later_class_raises_the_name_error_and_no_other_type(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    build: Callable[[Any], Any],
+) -> None:
+    """The error of an undefined key class is a ``NameError`` and nothing else.
+
+    A ``TypeError`` or a ``ValueError`` would be taken for bad data or a failed
+    conversion by the code that handles those. So building an object, from its
+    JSON or from its key, raises the ``NameError`` of the undefined name. It
+    sends nothing, and once the class is defined the object builds.
+
+    Args:
+        requests_mock: Fails the test if a request is sent.
+        monkeypatch: Defines the class as a global, after the build fails.
+        build: Builds an object of the model.
+    """
+
+    @json_object
+    class Stall(ModelBase):
+        class_url = "/stalls/"
+
+        id: LaterStallKey
+
+    monkeypatch.setitem(globals(), "Stall", Stall)
+
+    with pytest.raises(NameError, match="LaterStallKey") as undefined:
+        build(Stall)
+    assert not isinstance(undefined.value, (TypeError, ValueError))
+    assert requests_mock.call_count == 0
+    assert "analyzed_type" not in vars(Stall._pk)
+
+    LaterStallKey = NewType("LaterStallKey", int)
+
+    monkeypatch.setitem(globals(), "LaterStallKey", LaterStallKey)
+
+    assert build(Stall).pk == Stall(json={"id": 1}).pk
+    assert requests_mock.call_count == 0
+
+
+def test_an_owner_of_a_relation_to_a_later_model_is_built_before_it(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the model's own key resolves at construction, not its relations.
+
+    An owner whose relation names a model that is not defined yet, or a model
+    whose own key names a class not defined yet, as a circular import leaves
+    them, is built from its JSON. Reading the relation raises the undefined
+    name, and once it is defined the relation reads.
+
+    Args:
+        requests_mock: Fails the test if a request is sent.
+        monkeypatch: Defines the classes as globals, after the owners are
+            built.
+    """
+
+    @json_object
+    class Post(ModelBase):
+        class_url = "/posts/"
+
+        id: int
+        owner: LaterOwner
+
+    @json_object
+    class Reply(ModelBase):
+        class_url = "/replies/"
+
+        id: int
+        author: Author
+
+    @json_object
+    class Author(ModelBase):
+        class_url = "/authors/"
+
+        id: LaterAuthorKey
+
+    monkeypatch.setitem(globals(), "Author", Author)
+    post = Post(json={"id": 1, "owner": 7})
+    reply = Reply(json={"id": 1, "author": 7})
+
+    assert post.pk == 1
+    assert reply.pk == 1
+    with pytest.raises(NameError, match="LaterOwner"):
+        post.owner  # noqa: B018
+    with pytest.raises(NameError, match="LaterAuthorKey"):
+        reply.author  # noqa: B018
+
+    @json_object
+    class LaterOwner(ModelBase):
+        class_url = "/owners/"
+
+        id: int
+
+    LaterAuthorKey = NewType("LaterAuthorKey", int)
+
+    monkeypatch.setitem(globals(), "LaterOwner", LaterOwner)
+    monkeypatch.setitem(globals(), "LaterAuthorKey", LaterAuthorKey)
+
+    owner: Any = post.owner
+    author: Any = reply.author
+    assert owner.pk == LaterOwner(id=7).pk
+    assert author.pk == Author(id=7).pk
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="The type statement is new in 3.12."
+)
+def test_a_key_alias_of_a_later_class_is_built_after() -> None:
+    """An alias that names a class defined later is unresolved until then.
+
+    The alias is a ``type`` statement's, which evaluates its value on first
+    use. Until the class is defined, building an object raises the
+    ``NameError`` of the undefined name, and nothing is kept, so afterwards
+    objects build with their keys.
+    """
+    namespace: dict[str, Any] = {}
+    exec("type PendingKey = LaterKey", namespace)  # noqa: S102
+    box = _box_keyed_by(namespace["PendingKey"])
+
+    with pytest.raises(NameError, match="LaterKey"):
+        box(json={"id": 1})
+    assert "analyzed_type" not in vars(box._pk)
+
+    namespace["LaterKey"] = int
+
+    built = box(json={"id": 1})
+    assert built.url == "/boxes/1/"
+    assert built.pk == box(id=1).pk
+
+
+def test_an_object_keyed_by_a_module_attribute_is_built_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key named as an attribute of a module is unresolved until it is set.
+
+    Reading an attribute that the module does not have yet raises an
+    ``AttributeError``. Until the attribute is set, building an object raises
+    it, as for a class that is not defined yet, and nothing is kept, so
+    afterwards objects build with their keys.
+
+    Args:
+        monkeypatch: Defines the module as a global, and sets the attribute
+            after the build fails.
+    """
+    later = types.ModuleType("later_attribute_module")
+    monkeypatch.setitem(globals(), "later_attribute_module", later)
+    box = _box_keyed_by("later_attribute_module.LaterAttributeKey")
+
+    with pytest.raises(AttributeError, match="LaterAttributeKey"):
+        box(json={"id": 1})
+    assert "analyzed_type" not in vars(box._pk)
+
+    later.LaterAttributeKey = int  # type: ignore[attr-defined]
+
+    built = box(json={"id": 1})
+    assert built.url == "/boxes/1/"
+    assert built.pk == box(id=1).pk
+
+
+def test_building_raises_a_key_declaration_refused_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A declaration that is refused once it resolves refuses every object.
+
+    Building an object resolves its key, so it raises the refusal, whether the
+    object is built from its JSON or from its key.
+
+    Args:
+        monkeypatch: Defines the class as a global, after the model that names
+            it is decorated.
+    """
+
+    @json_object(pk="later")
+    class Anchor(ModelBase):
+        class_url = "/anchors/"
+
+        later: Later
+        x: str
+
+    @json_object
+    class Later(ModelBase):
+        class_url = "/laters/"
+
+        id: int
+
+    monkeypatch.setitem(globals(), "Later", Later)
+    message = r"Anchor\.later is the primary key and a relation to Later"
+
+    with pytest.raises(TypeError, match=message) as error:
+        Anchor(json={"later": 1, "x": "p"})
+    assert not isinstance(error.value, FieldConversionError)
+    with pytest.raises(TypeError, match=message):
+        Anchor(later=1)
+
+
+def test_a_key_cycle_through_a_class_defined_later_is_refused_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relation key that decoration cannot see is refused when it resolves.
+
+    Neither model's key names a class that is defined when the model is
+    decorated, so decoration refuses nothing. Each key is a relation, which a
+    key cannot be.
+
+    Args:
+        monkeypatch: Defines the classes as globals, after they are decorated.
+    """
+
+    @json_object(pk="later")
+    class Earlier(ModelBase):
+        class_url = "/earlier/"
+
+        later: Later
+
+    @json_object(pk="earlier")
+    class Later(ModelBase):
+        class_url = "/later/"
+
+        earlier: Earlier
+
+    monkeypatch.setitem(globals(), "Earlier", Earlier)
+    monkeypatch.setitem(globals(), "Later", Later)
+
+    with pytest.raises(TypeError, match=r"Earlier\.later is the primary key"):
+        Earlier(json={"later": 1}).url  # noqa: B018
+
+
+def test_a_key_of_a_later_class_that_is_not_one_value_is_refused_on_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key that names a class defined later is refused when it resolves.
+
+    Until the class is defined, the undefined name is raised as it is, and
+    afterwards the refusal is a plain ``TypeError``.
+
+    Args:
+        monkeypatch: Defines the classes as globals, after the models that name
+            them are decorated.
+    """
+
+    @json_object
+    class Roster(ModelBase):
+        class_url = "/rosters/"
+
+        id: LaterRosterKey
+
+    with pytest.raises(NameError, match="LaterRosterKey"):
+        Roster(json={"id": [1]}).url  # noqa: B018
+
+    LaterRosterKey = list[int]
+    monkeypatch.setitem(globals(), "LaterRosterKey", LaterRosterKey)
+
+    with pytest.raises(TypeError, match=r"Roster\.id is the primary key") as e:
+        Roster(json={"id": [1]}).url  # noqa: B018
+    assert not isinstance(e.value, FieldConversionError)
+
+
+def test_uuid_relations_reuse_prefetched_objects(requests_mock: Any) -> None:
+    """Scalar and collection UUID relations share bulk-loaded objects."""
+    requests_mock.get(
+        "https://example.com/v1/uuid-teams/",
+        json=[
+            {
+                "id": 1,
+                "owner": str(BOOKING_TOKEN),
+                "members": [str(BOOKING_TOKEN)],
+            },
+            {
+                "id": 2,
+                "owner": BOOKING_TOKEN.hex.upper(),
+                "members": [str(BOOKING_TOKEN)],
+            },
+        ],
+    )
+    requests_mock.get(
+        "https://example.com/v1/uuid-users/",
+        json=[{"ID": str(BOOKING_TOKEN), "name": "Ada"}],
+    )
+
+    first, second = UUIDTeam.filter(prefetch=["owner", "members"])
+    calls_after_prefetch = requests_mock.call_count
+
+    assert first.owner is second.owner
+    assert first.members[0] is second.members[0]
+    assert first.owner.name == first.members[0].name == "Ada"
+    # Each field has its own bulk lookup, but no individual user is fetched.
+    assert calls_after_prefetch == 3
+    assert requests_mock.call_count == calls_after_prefetch

@@ -51,6 +51,11 @@ from eazyrest._models import _copy_json
 if TYPE_CHECKING:
     from fractions import Fraction
 
+U = uuid.UUID("abcdef12-1234-5678-1234-567812345abc")
+UP = str(U).upper()
+UC = U.hex
+LOWER = str(U)
+
 
 class Base(JSONObject):
     """Models served by the mocked API."""
@@ -86,6 +91,14 @@ class Other(Base):
 
     class_url = "/others/"
     id: int
+
+
+@json_object
+class Doc(Base):
+    """A model with a UUID key."""
+
+    class_url = "/docs/"
+    id: uuid.UUID
 
 
 @json_object
@@ -135,6 +148,12 @@ class World:
         mocker.patch(requests_mock.ANY, json={})
         mocker.put(requests_mock.ANY, json={})
         mocker.post(requests_mock.ANY, json={"id": 1})
+        # A collection or a created object names a key of its model's type. A
+        # row that registers its own reply replaces these.
+        for path, item in (("docs", {"id": LOWER}), ("tags", {"slug": "a"})):
+            url = re.compile(rf"https://rows\.example/{path}/")
+            mocker.get(url, json=[item])
+            mocker.post(url, json=item)
 
     @property
     def requests(self) -> list[Any]:
@@ -1753,3 +1772,237 @@ def bulk_get_by_urls_is_not_a_hook(world: World) -> None:
     assert hook_calls == [{7}]
     assert not any(isinstance(call, tuple) for call in hook_calls)
     assert not hasattr(JSONObject, "bulk_get_by_urls")
+
+
+BUILD = "building-an-object"
+
+
+@row(BUILD)
+def key_given_builds_the_url(world: World) -> None:
+    user = User(id=7)
+    assert user.pk == 7
+    assert user.url == "/users/7/"
+    assert world.count == 0
+
+
+@row(BUILD)
+def key_of_the_wrong_json_type_refused(world: World) -> None:
+    for value in ("7", True, 7.0, [7], {"id": 7}):
+        raises(world, FieldConversionError, lambda: User(id=value), "User.id")
+
+
+@row(BUILD)
+def a_model_object_as_the_key_refused(world: World) -> None:
+    for value in (User(id=7), Admin(id=7), Other(id=7)):
+        raises(world, FieldConversionError, lambda: User(id=value), "User.id")
+
+
+@row(BUILD)
+def key_read_from_json(world: World) -> None:
+    assert User(json={"ID": 7}).pk == 7
+
+
+@row(BUILD)
+def a_wrong_key_in_json_is_refused(world: World) -> None:
+    raises(
+        world,
+        FieldConversionError,
+        lambda: User(json={"ID": "7"}),
+        "User.id",
+    )
+
+
+@row(BUILD)
+def a_missing_key_is_refused(world: World) -> None:
+    for build in (lambda: User(), lambda: User(id=None)):
+        raises(world, TypeError, build, "User.id", "create()")
+
+
+@row(BUILD)
+def fields_without_the_key_are_refused(world: World) -> None:
+    raises(world, TypeError, lambda: User(name="a"), "User.id", "create()")
+
+
+@row(BUILD)
+def json_without_the_key_is_refused(world: World) -> None:
+    for body in ({}, {"ID": None}):
+        raises(
+            world,
+            FieldConversionError,
+            lambda: User(json=body),
+            "User.id",
+        )
+
+
+@row(BUILD)
+def a_slug_key_is_quoted_in_the_url(world: World) -> None:
+    assert Tag(slug="a/b").url == "/tags/a%2Fb/"
+
+
+@row(BUILD)
+def a_slug_that_makes_no_path_has_no_url(world: World) -> None:
+    for slug in ("", ".", ".."):
+        raises(world, ValueError, lambda: Tag(slug=slug).url)
+
+
+@row(BUILD)
+def a_slug_key_of_the_wrong_type_refused(world: World) -> None:
+    raises(world, FieldConversionError, lambda: Tag(slug=7), "Tag.slug")
+
+
+@row(BUILD)
+def a_uuid_key_is_read_from_any_spelling(world: World) -> None:
+    for doc in (
+        Doc(id=U),
+        Doc(id=LOWER),
+        Doc(id=UP),
+        Doc(id=UC),
+        Doc(json={"id": UP}),
+    ):
+        assert doc.pk == U
+        assert doc.url == f"/docs/{LOWER}/"
+
+
+@row(BUILD)
+def a_uuid_key_is_read_from_the_braced_and_urn_forms(world: World) -> None:
+    for text in (f"{{{LOWER}}}", f"urn:uuid:{LOWER}"):
+        # Uppercase hex digits, with the "urn:uuid:" prefix as it is.
+        for spelling in (text, text.replace(LOWER, UP)):
+            doc = Doc(id=spelling)
+            assert doc.pk == U
+            assert doc.url == f"/docs/{LOWER}/"
+
+
+@row(BUILD)
+def a_uuid_key_refuses_a_spelling_outside_the_four_forms(
+    world: World,
+) -> None:
+    digits = U.hex
+    for text in (
+        "0x" + digits[2:],
+        "+" + digits[1:],
+        digits[:15] + "_" + digits[16:],
+        "-".join(digits[i : i + 4] for i in range(0, 32, 4)),
+        " " + digits[1:],
+        digits[:-1] + "\n",
+        digits[:-1] + chr(0xFF17),
+    ):
+        raises(world, FieldConversionError, lambda: Doc(id=text), "Doc.id")
+        raises(
+            world,
+            FieldConversionError,
+            lambda: Doc(json={"id": text}),
+            "Doc.id",
+        )
+        for call in queries(Doc, id=text):
+            raises(world, FieldConversionError, call, "Doc.id")
+
+
+@row(BUILD)
+def a_bad_uuid_refused(world: World) -> None:
+    for value in ("not-a-uuid", 7):
+        raises(world, FieldConversionError, lambda: Doc(id=value), "Doc.id")
+
+
+ASSIGN = "assigning-the-key"
+
+
+@row(ASSIGN)
+def another_key_is_refused_for_a_keyed_object(world: World) -> None:
+    for attribute in ("id", "pk"):
+        user = User(json={"ID": 7, "name": "a"})
+        refuses_assignment(world, user, attribute, 8, exc=AttributeError)
+        assert user.pk == 7
+
+
+@row(ASSIGN)
+def the_same_key_does_nothing(world: World) -> None:
+    user = User(id=7)
+    user.id = 7
+    assert user.pk == 7
+    user.save()
+    assert world.count == 0
+
+
+CREATE = "creating"
+
+
+def creating(model: type[JSONObject], **kw: Any) -> list[Callable[[], Any]]:
+    """Return the calls that create an object: create and get_or_create."""
+    return [
+        lambda: model.create(**kw),
+        lambda: model.get_or_create(**kw),
+    ]
+
+
+def posted(world: World, model: type[JSONObject], **kw: Any) -> list[Any]:
+    """Return the body that each way of creating an object posts.
+
+    ``get_or_create()`` finds nothing, so it creates the object, and its
+    ``POST`` is the last request.
+    """
+    world.mocker.get(requests_mock.ANY, json=[])
+    bodies = []
+    for call in creating(model, **kw):
+        sent = world.bodies(call)
+        assert sent[-1][0] == "POST", sent
+        bodies.append(sent[-1][1])
+    return bodies
+
+
+def refuses_creation(
+    world: World,
+    model: type[JSONObject],
+    exc: type[Exception],
+    *named: str,
+    **kw: Any,
+) -> None:
+    """Assert that both ways of creating an object raise before a request."""
+    for call in creating(model, **kw):
+        raises(world, exc, call, *named)
+
+
+@row(CREATE)
+def a_key_and_a_field_are_posted(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"ID": 7, "name": "a"})
+    for body in posted(world, User, id=7, name="a"):
+        assert body == {"ID": 7, "name": "a"}
+    assert world.requests[-1].path == "/users/"
+
+
+@row(CREATE)
+def pk_is_posted_as_the_key(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"ID": 7})
+    for body in posted(world, User, pk=7):
+        assert body == {"ID": 7}
+    assert world.requests[-1].path == "/users/"
+
+
+@row(CREATE)
+def a_key_of_the_wrong_type_is_refused_on_create(world: World) -> None:
+    refuses_creation(world, User, FieldConversionError, "User.id", id="7")
+
+
+@row(CREATE)
+def a_uuid_key_is_posted_in_its_canonical_form(world: World) -> None:
+    for body in posted(world, Doc, id=UP):
+        assert body == {"id": LOWER}
+
+
+OVERRIDE = "a-class-that-overrides-url"
+
+
+@json_object
+class Slot(Base):
+    class_url = "/slots/"
+    id: int
+    name: str
+
+    @property
+    def url(self) -> str:
+        return f"/slots/{self.pk}/x/"
+
+
+@row(OVERRIDE)
+def a_url_may_use_the_key(world: World) -> None:
+    assert Slot(id=3).url == "/slots/3/x/"
