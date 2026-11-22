@@ -867,6 +867,16 @@ the hook. `cls.api` continues to return the registered API.
   its name resolves raises its `TypeError` when an object is built, where `==`
   and `hash()` raised it. A relation to such a model, or to a model that is not
   defined yet, still lets its owner be built, and raises when it is read.
+- `json_schema()` gives a primary key the type that its builder sends, in read
+  and write schemas alike, without `null` for a key whose annotation is
+  optional, and a single relation's read schema requires the related model's
+  key in its embedded object form, as a collection of relations already did.
+  `v1.0.0a5` allowed `null` for an optional key and any object for an embedded
+  related object.
+- The read schema from `json_schema()` requires the primary key's JSON name,
+  where `v1.0.0a5` listed no required property, and the write schema requires
+  nothing. A validator that checks a payload with the schema then refuses an
+  object that lacks its key, as reading it does.
 - `create()` and `get_or_create()` refuse a response that cannot be the created
   object with a `ResponseShapeError` that holds the response, because the
   resource may exist. A body that is not one JSON object, an empty list or a

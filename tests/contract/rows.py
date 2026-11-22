@@ -1077,6 +1077,18 @@ def schema_property(model: type[Any], mode: str, name: str) -> Any:
     return model.json_schema(mode)["properties"][name]
 
 
+@row(SCHEMA)
+def key_types_have_their_schema(world: World) -> None:
+    for mode in ("read", "write"):
+        assert schema_property(User, mode, "ID") == {"type": "integer"}
+        assert schema_property(Post, mode, "id") == {"type": "integer"}
+        assert schema_property(Tag, mode, "slug") == {"type": "string"}
+        assert schema_property(Doc, mode, "id") == {
+            "type": "string",
+            "format": "uuid",
+        }
+
+
 def alternatives(schema: Any) -> list[Any]:
     """Return the schemas that a schema allows, through nested ``anyOf``."""
     if not isinstance(schema, dict) or "anyOf" not in schema:
@@ -1128,6 +1140,17 @@ def a_collection_is_written_as_keys(world: World) -> None:
         "type": "array",
         "items": {"type": "string"},
     }
+
+
+@row(SCHEMA)
+def the_read_schema_requires_the_key(world: World) -> None:
+    for model, required in (
+        (User, ["ID"]),
+        (Tag, ["slug"]),
+        (Doc, ["id"]),
+        (Post, ["id"]),
+    ):
+        assert model.json_schema("read")["required"] == required
 
 
 @row(SCHEMA)
