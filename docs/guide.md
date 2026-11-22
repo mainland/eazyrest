@@ -65,6 +65,9 @@ the type cannot be resolved, earlier pending writes remain available to
 `save()`. Saving a change to another field does not require resolving an
 untouched field in the stored JSON or in the response.
 
+A primary key is a `str`, an `int`, or a `UUID`, as
+[What a key may be](#what-a-key-may-be) says.
+
 A field must not replace a `JSONObject` attribute such as `url`, `json`, `pk`,
 or `save`, and `@json_object` raises `ValueError` for such a field. Use
 `field_map=` to give the JSON key another attribute name:
@@ -148,6 +151,87 @@ raises `AttributeError`. A change made in place to a read-only value, such as
 appending to a list, is not tracked or sent. A read-only primary key can still
 identify a lazy object, as in `User(id=1)`. Explicit `files=` uploads are
 separate from the returned value and may name a read-only file field.
+
+### What a key may be
+
+A key's type is the type of the identifier that the service sends for it: a
+`str`, an `int`, or a `UUID`, alone or inside `T | None`, `Annotated`, or a
+`NewType`, such as `UserId = NewType("UserId", int)`. Each names a resource one
+way:
+
+- A `str` key is the text as given, with its case and its leading zeros, so
+  `"A"` and `"a"` are two keys.
+- An `int` key is an integer that is not a `bool`. A related key that the
+  server sends as `"7"`, `7.0`, or `True` raises `FieldConversionError` when
+  the field is read.
+- A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. `url` and
+  a full save write a key that the server sends in its lowercase hyphenated
+  form, and a key that the program gives to the constructor, a relation, or
+  `create()` is written as it was given.
+
+Any other key raises `TypeError` when the class is decorated, naming the field
+and the types that a key may be. That includes an enum, a `Literal`, a
+`Decimal`, a `datetime`, a `date`, a `time`, and a `timedelta`, a `bool` or a
+`float`, a subclass of `str` or `int`, a collection, a mapping, a fixed-length
+tuple, a `TypedDict`, a `NamedTuple`, a dataclass, a union of more than one
+type besides `None`, `Any`, and a class that Pydantic configures. It also
+includes any type that a conversion in the model's `conversions` converts, even
+a `NewType` of `str`, `int`, or `UUID`, and a `UUID` when the model replaces
+eazyrest's conversion of it. A conversion may map two of the service's
+identifiers to one value, as an enum's `_missing_()` does for a value that it
+does not list, or a `datetime` does for two timestamps that differ past the
+microsecond. The two resources would then be one object, with one URL, and a
+write to one would change the other. eazyrest's own conversion of `UUID` maps
+each spelling of one UUID to one value, and a key of that type is built without
+it.
+
+A model whose service identifies resources by a richer value declares the type
+that the service sends, and exposes the richer value as a property:
+
+```python
+import enum
+
+from eazyrest import JSONObject, json_object
+
+
+class Code(enum.Enum):
+    NORTH = "north"
+    SOUTH = "south"
+
+
+@json_object
+class Region(JSONObject):
+    class_url = "/regions/"
+
+    id: str
+    label: str
+
+    @property
+    def code(self) -> Code:
+        return Code(self.id)
+```
+
+A key cannot be a relation either. `pk="user"` with `user: User` raises
+`TypeError` when the class is decorated, naming the field and the related
+model's key type. Declare the key as that type, under another attribute name if
+the relation's name is wanted for the related object, and expose the related
+object as a property:
+
+```python
+@json_object(pk="user_id", field_map={"user_id": "user"})
+class Profile(JSONObject):
+    class_url = "/profiles/"
+
+    user_id: int
+    bio: str
+
+    @property
+    def user(self) -> User:
+        return User(id=self.user_id)
+```
+
+A name in the key's annotation may not be defined yet when the class is
+decorated. The class is then checked when its key is first used.
 
 Reading a field resolves its own annotation. A type imported only for type
 checking can remain undefined until a field annotated with it is read or
@@ -1019,13 +1103,14 @@ members' JSON values. A read schema also allows a number for
 `datetime.datetime` and `datetime.timedelta`, which read a Unix timestamp and a
 number of seconds, and for `decimal.Decimal`. `T | None` also allows `null`,
 and a collection is an array, whose items are unique for a set. A primary key
-has the schema of its declared type, never `null`, even when its annotation is
-optional. A relation is the related model's primary key, and a read also
-accepts the related object embedded as JSON, which must hold the related
-model's key. The definitions of a conversion's schema move into the schema's
-`$defs`, renamed with the references to them when two share a name. A plain
-`TypedDict` is an object with a property for each declared key that allows
-other properties, and one inside itself is any object. A `NamedTuple` or
+has the type in which it is sent, in reads and writes alike: an integer, a
+string, or a string with `format` `uuid`, never `null`, even when its
+annotation is optional. A relation is the related model's primary key, and a
+read also accepts the related object embedded as JSON, which must hold the
+related model's key. The definitions of a conversion's schema move into the
+schema's `$defs`, renamed with the references to them when two share a name. A
+plain `TypedDict` is an object with a property for each declared key that
+allows other properties, and one inside itself is any object. A `NamedTuple` or
 dataclass inside itself is likewise any array or object. `dict[str, T]` is an
 object whose properties all have `T`'s schema. A type whose JSON form
 `eazyrest` does not check, such as `Any`, allows any value.
