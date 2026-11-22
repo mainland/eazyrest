@@ -2480,6 +2480,26 @@ def _related_key_type(analyzed_type: AnalyzedType) -> RelatedType | None:
     return relation.related
 
 
+def _resolve_key(cls: type[JSONObject]) -> None:
+    """Resolve a model's whole key type, before any use of the key.
+
+    Every use of a key resolves its type through this, before it builds
+    anything. Resolving the type is everything that building a key would
+    resolve: the key's annotation and the value of each type alias in it.
+    Building a key then resolves no name. The result is cached on the key's
+    property, and only once it is complete.
+
+    Args:
+        cls: Model class that has a primary key.
+
+    Raises:
+        TypeError: If the model's key declaration is refused.
+        Exception: Whatever resolving a name in the key's type raises, such as
+            a ``NameError`` or an ``AttributeError``.
+    """
+    _ = cls._pk.analyzed_type
+
+
 def _key_kind_of(cls: type[JSONObject]) -> str:
     """Return the key type of a model that has a key field.
 
@@ -2751,6 +2771,17 @@ def _same_representation(roots: Iterable[tuple[Any, Any]]) -> bool:
         elif left is not right:
             return False
     return True
+
+
+class _BeforeCreation:
+    """The key of the object that ``merge_response()`` reads in ``create()``.
+
+    The response has not been read yet, so the object has no key.
+    """
+
+
+_BEFORE_CREATION = _BeforeCreation()
+"""The one key of every object that reads a creation's response."""
 
 
 @dataclass(frozen=True)
@@ -7041,7 +7072,7 @@ class JSONProperty:
         )
         for child in cached:
             if isinstance(child, model) and _has_key_of(type(child), model):
-                key = _relation_item_key(child.pk, model)
+                key = _relation_item_key(child._key, model)
                 if isinstance(key, (int, str)):
                     if key in repeated:
                         survivors[key, id(child)] += 1
@@ -7190,10 +7221,7 @@ class JSONObject:
     """The JSONProperty that is the primary key."""
 
     _pk_value: Any | None
-    """Value of the primary key.
-
-    If None, look in JSON
-    """
+    """Value of the primary key, as it was given."""
 
     _pk_json_field: ClassVar[str]
     """The field of the object's JSON representation that holds the primary
@@ -7225,6 +7253,15 @@ class JSONObject:
     ``object``, ``bool``, ``int``, ``float``, ``str``, ``None``'s type, or a
     collection type such as ``list`` or ``dict``. Declare the mapping in the
     class body: the class merges and checks its table when it is defined.
+    """
+
+    _wire_key: Any
+    """The wire scalar of the object's primary key, which never changes.
+
+    The constructor builds it, from the key that it is given or from the key
+    in its JSON, and nothing changes it afterward. It is ``None`` only for an
+    object of a model without a key field, and ``_BEFORE_CREATION`` for the
+    object that ``create()`` gives ``merge_response()``. ``_key`` reads it.
     """
 
     _api_override: _AnyAPI | None
@@ -7365,6 +7402,7 @@ class JSONObject:
         # A class's api can be assigned after the class is defined.
         _require_decorated(type(self))
         _check_api_attribute(type(self), UsageError)
+        self._wire_key = None
         if kwargs:
             _refuse_keyless_assignment(type(self))
         self._api_override = None if api is None else _as_client(api)
@@ -7397,23 +7435,26 @@ class JSONObject:
             self._json = {}
         self._json_is_partial = False
 
-        # Other assignments may load the object, so its key comes first.
-        primary = _pk_property_of(type(self))
-        keys = {"pk"} if primary is None else {"pk", primary.field}
+        # The key comes first, because assigning any other field loads the
+        # object from its URL, which the key names.
+        pk_property = _pk_property_of(type(self))
+        if pk_property is not None:
+            self._wire_key = self._initial_key(pk_property, kwargs)
         # Check every name and convert every value before the first request,
         # as an assignment converts a value before it loads the object, so that
         # a keyword that is refused leaves no request behind it. Each value is
         # converted once, since a one-shot iterable is used up by its
         # conversion, and the assignments then apply what the checks returned.
         assignments: list[tuple[str, Any, JSONProperty | None, Any]] = []
-        for name in sorted(kwargs, key=lambda name: name not in keys):
+        for name, value in kwargs.items():
             _refuse_unassignable_name(self, name)
-            value = kwargs[name]
             descriptor = (
-                primary if name == "pk" else getattr(type(self), name, None)
+                pk_property
+                if name == "pk"
+                else getattr(type(self), name, None)
             )
             if isinstance(descriptor, JSONProperty):
-                if descriptor is primary and self._json is None:
+                if descriptor is pk_property and self._json is None:
                     self._pk_value = value
                     continue
                 assignments.append(
@@ -7433,6 +7474,61 @@ class JSONObject:
                 setattr(self, name, value)
             else:
                 descriptor._apply_assignment(self, *checked)
+
+    def _initial_key(
+        self, prop: JSONProperty, kwargs: Mapping[str, Any]
+    ) -> int | str:
+        """Build the key that a new object has from construction.
+
+        Args:
+            prop: The model's key field.
+            kwargs: The field values that the constructor was given.
+
+        Returns:
+            The key's wire scalar, from the JSON if the object has JSON, and
+            otherwise from the first key in ``kwargs``, by its field's name or
+            as ``pk``. Another key in ``kwargs`` is assigned afterward, as any
+            field is.
+
+        Raises:
+            TypeError: If the object has no JSON and ``kwargs`` gives no key.
+            FieldConversionError: If the key is not of the key's type, or the
+                JSON lacks the key or holds ``null`` for it.
+            Exception: If the key's type cannot be resolved yet, whatever
+                resolving it raises: a ``NameError`` for a class that is not
+                defined, an ``AttributeError`` for a module's attribute that is
+                not set, and a ``TypeError`` for a string in a type alias that
+                names nothing. A key's type that is refused once it resolves
+                raises its ``TypeError``.
+        """
+        cls = type(self)
+        if self._json is not None:
+            with _converting(cls, prop.field):
+                given = _required_key(self._json, prop, cls, "The JSON")
+        else:
+            given = next(
+                (
+                    value
+                    for name, value in kwargs.items()
+                    if name in ("pk", prop.field)
+                ),
+                None,
+            )
+            if given is None:
+                raise TypeError(
+                    f"A {cls.__name__} object names a resource by its key, "
+                    f"so it needs {cls.__name__}.{prop.field}, as in "
+                    f"{cls.__name__}({prop.field}=...), or JSON that holds "
+                    f"it. Call create() to make a new {cls.__name__}."
+                )
+        # Resolving the type raises what the name raises, which is no
+        # conversion of the key.
+        _resolve_key(cls)
+        with _converting(cls, prop.field):
+            key = _build_key(cls, given)
+        # The key was not None, and the builder gives a scalar for any other.
+        assert key is not None
+        return key
 
     def _refuse_copy(self) -> NoReturn:
         """Refuse a copy or a pickle of this object.
@@ -7500,6 +7596,28 @@ class JSONObject:
                 container that holds one, is refused.
         """
         self._refuse_copy()
+
+    @property
+    def _key(self) -> Any:
+        """Return the wire scalar of the object's primary key.
+
+        Returns:
+            The key, or ``None`` for an object of a model without a key field.
+
+        Raises:
+            UsageError: For the object that ``merge_response()`` reads during
+                ``create()``, which has no key yet.
+        """
+        key = self._wire_key
+        cls = type(self)
+        if key is _BEFORE_CREATION:
+            raise UsageError(
+                f"The {cls.__name__} object that merge_response() reads "
+                "during create() has no key yet, so its pk, url, hash, and "
+                "comparison with another object of its model cannot be used. "
+                "Read what the hook needs from the response."
+            )
+        return key
 
     def _set_prefetched_related(
         self,
@@ -7571,6 +7689,12 @@ class JSONObject:
         api = self._api_override
         # If the argument is a dict, we treat it as JSON.
         if isinstance(arg, dict):
+            prop = _pk_property_of(ty)
+            if prop is not None and field is not None:
+                with _converting(type(self), field):
+                    _required_key(
+                        arg, prop, ty, f"The embedded {ty.__name__} object"
+                    )
             return ty(
                 json=_OwnedJSON(arg), api=api, write_mode=self.write_mode
             )
@@ -8761,6 +8885,10 @@ class JSONObject:
                 or descriptor.json_field not in json
             ):
                 continue
+            if descriptor._is_key_of(self):
+                # The key is sent as it was built, as every write sends it.
+                payload[descriptor.json_field] = self._key
+                continue
             conversion = descriptor.analyzed_type
             with _reading(type(self), field, conversion):
                 payload[descriptor.json_field] = self._to_json(
@@ -8808,10 +8936,8 @@ class JSONObject:
         prop = getattr(type(self), "_pk", None)
         if prop is not None:
             name = prop.json_field
-            if old is None and hasattr(self, "_pk_value"):
-                backing[name] = self._to_json(
-                    self._pk_value, prop.analyzed_type
-                )
+            if old is None:
+                backing[name] = self._key
             if name in backing and name in payload:
                 current = self._from_json(
                     self._pending_updates.get(name, backing[name]),
@@ -8976,7 +9102,7 @@ class JSONObject:
                 f"{type(self).__name__} has no primary-key field, so it has "
                 "no URL."
             )
-        pk = self.pk
+        pk = self._key
         pk_text = str(pk)
         if pk is None or pk_text in ("", ".", ".."):
             raise ValueError(
@@ -9109,15 +9235,12 @@ class JSONObject:
         if prop is not None and prop.json_field not in result:
             if self._json is not None and prop.json_field in self._json:
                 result[prop.json_field] = self._json[prop.json_field]
-            elif hasattr(self, "_pk_value"):
-                result[prop.json_field] = self._to_json(
-                    self._pk_value, prop.analyzed_type
-                )
+            else:
+                result[prop.json_field] = self._key
+
         # Keep the values of fields that the load left unchanged, such as a
         # related object with unsaved changes of its own.
         self._replace_json(result, partial=False)
-        if hasattr(self, "_pk_value"):
-            del self._pk_value
 
     def _json_having(self, json_field: str) -> Any:
         """Return a field's working value, loading when it may be missing.
@@ -9769,8 +9892,7 @@ class JSONObject:
         """
         # Conversion and response merging use the model's instance hooks before
         # the server supplies an identity for the returned object.
-        reader = object.__new__(cls)
-        JSONObject.__init__(reader, json={}, api=query.api)
+        reader = cls._before_creation(query.api)
         payload: dict[str, Any] = {}
         for given, value in values.items():
             name = cls._created_field(given)
@@ -9868,6 +9990,34 @@ class JSONObject:
                 err.response = resp
             raise
         obj._json_is_partial = not json_keys.issubset(result)
+        return obj
+
+    @classmethod
+    def _before_creation(cls, api: _AnyAPI | None) -> Self:
+        """Return the object whose ``merge_response()`` reads a creation.
+
+        The hook is a method of an object, and ``create()`` has none until the
+        response names its key, so the hook reads the response for one that has
+        no JSON and no key yet. Only the hook sees it, and ``create()`` builds
+        the object that it returns from the hook's result.
+
+        Args:
+            api: The API that ``create()`` was given, if any.
+
+        Returns:
+            An object of ``cls`` with empty JSON, which is never returned.
+        """
+        obj = object.__new__(cls)
+        obj._api_override = api
+        obj._write_mode = "lazy"
+        obj._pending_updates = {}
+        obj._field_cache = {}
+        obj._field_snapshots = {}
+        obj._field_occurrences = {}
+        obj._prefetched_related = {}
+        obj._json = {}
+        obj._json_is_partial = False
+        obj._wire_key = _BEFORE_CREATION
         return obj
 
     @classmethod
@@ -10490,6 +10640,8 @@ class JSONObject:
                     api=query.client,
                 ),
             )
+            # A hook keys its result as it likes, by the key as the parents
+            # spell it or as it decodes, so each object gives its own key.
             for obj in related_objects.values():
                 _check_prefetched_class(
                     obj, model_type, "bulk_get_by_pks", cls, field
@@ -10501,8 +10653,7 @@ class JSONObject:
             # above come first, so a refused result changes no object.
             _adopt_hook_results(query, related_objects.values())
             prefetched_related[field] = {
-                _build_key(model_type, obj.pk): obj
-                for obj in related_objects.values()
+                obj._key: obj for obj in related_objects.values()
             }
 
         return prefetched_related

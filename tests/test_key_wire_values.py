@@ -10,6 +10,7 @@ import pytest
 
 from eazyrest import (
     API,
+    FieldConversionError,
     JSONObject,
     json_object,
 )
@@ -179,3 +180,10 @@ def test_url_refuses_an_empty_or_dot_segment(key: str) -> None:
     """Such a key would name the collection or its parent."""
     with pytest.raises(ValueError, match="no URL"):
         _ = Label(id=key).url
+
+
+@pytest.mark.parametrize("key", ["7", 7.0, True, {"a": 1}, [1]])
+def test_top_level_key_of_another_json_type_is_refused(key: Any) -> None:
+    """Such a key names no resource, so no object is built."""
+    with pytest.raises(FieldConversionError, match=r"Item\.id"):
+        Item(json={"id": key})

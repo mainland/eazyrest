@@ -710,8 +710,52 @@ def key_given_builds_the_url(world: World) -> None:
 
 
 @row(BUILD)
+def key_of_the_wrong_json_type_refused(world: World) -> None:
+    for value in ("7", True, 7.0, [7], {"id": 7}):
+        raises(world, FieldConversionError, lambda: User(id=value), "User.id")
+
+
+@row(BUILD)
+def a_model_object_as_the_key_refused(world: World) -> None:
+    for value in (User(id=7), Admin(id=7), Other(id=7)):
+        raises(world, FieldConversionError, lambda: User(id=value), "User.id")
+
+
+@row(BUILD)
 def key_read_from_json(world: World) -> None:
     assert User(json={"id": 7}).pk == 7
+
+
+@row(BUILD)
+def a_wrong_key_in_json_is_refused(world: World) -> None:
+    raises(
+        world,
+        FieldConversionError,
+        lambda: User(json={"id": "7"}),
+        "User.id",
+    )
+
+
+@row(BUILD)
+def a_missing_key_is_refused(world: World) -> None:
+    for build in (lambda: User(), lambda: User(id=None)):
+        raises(world, TypeError, build, "User.id", "create()")
+
+
+@row(BUILD)
+def fields_without_the_key_are_refused(world: World) -> None:
+    raises(world, TypeError, lambda: User(name="a"), "User.id", "create()")
+
+
+@row(BUILD)
+def json_without_the_key_is_refused(world: World) -> None:
+    for body in ({}, {"id": None}):
+        raises(
+            world,
+            FieldConversionError,
+            lambda: User(json=body),
+            "User.id",
+        )
 
 
 @row(BUILD)
@@ -723,6 +767,11 @@ def a_slug_key_is_quoted_in_the_url(world: World) -> None:
 def a_slug_that_makes_no_path_has_no_url(world: World) -> None:
     for slug in ("", ".", ".."):
         raises(world, ValueError, lambda: Tag(slug=slug).url)
+
+
+@row(BUILD)
+def a_slug_key_of_the_wrong_type_refused(world: World) -> None:
+    raises(world, FieldConversionError, lambda: Tag(slug=7), "Tag.slug")
 
 
 EQ = "equality-hashing-and-copies"

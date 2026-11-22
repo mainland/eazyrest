@@ -173,10 +173,9 @@ way:
 - An `int` key is an integer that is not a `bool`. A related key that the
   server sends as `"7"`, `7.0`, or `True` raises `FieldConversionError` when
   the field is read.
-- A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. `url` and
-  a full save write a key that the server sends in its lowercase hyphenated
-  form, and a key that the program gives to the constructor, a relation, or
-  `create()` is written as it was given.
+- A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. `url`
+  writes it in its lowercase hyphenated form, and a bare key that the program
+  gives to a relation or to `create()` is sent as it was given.
 
 Any other key raises `TypeError` when the class is decorated, naming the field
 and the types that a key may be. That includes an enum, a `Literal`, a
@@ -273,8 +272,7 @@ conversion error leaves the object unloaded. A valid value assigned to a field
 that the loaded record omits raises `AttributeError` naming the field.
 
 Constructor keywords follow the same assignment rules. The constructor checks
-their names and encodes their values before applying them, except the key of an
-object built without `json=`, which it keeps as given. Constructor keywords
+their names and encodes their values before applying them. Constructor keywords
 that name a field or `pk` bypass a model's `__setattr__()` override.
 
 The keywords are then assigned in the order that they are given, and in eager
@@ -1124,10 +1122,10 @@ dataclass inside itself is likewise any array or object. `dict[str, T]` is an
 object whose properties all have `T`'s schema. A type whose JSON form
 `eazyrest` does not check, such as `Any`, allows any value.
 
-A read schema requires the primary key's JSON name, and the key of a related
-object that a read embeds, although eazyrest also reads an object without its
-key. A write schema requires nothing, because the server may assign the key. No
-other field is required, and every field reads `null` as `None`, but the schema
+A read schema requires the primary key's JSON name, because every object that
+is read holds its key, and the key of a related object that a read embeds. A
+write schema requires nothing, because the server may assign the key. No other
+field is required, and every field reads `null` as `None`, but the schema
 allows `null` only where the annotation does, so that it describes the declared
 types, as a server's schema does. It allows properties that the class does not
 declare, which a server may send. Validating a payload with the schema is

@@ -164,6 +164,41 @@ def test_detail_response_without_primary_key_keeps_identity(
     assert patch.last_request.json() == {"name": "Grace"}
 
 
+def test_a_resource_at_a_fixed_url_is_read_with_its_key(
+    requests_mock: Any,
+) -> None:
+    """A resource at a fixed URL is read as an object of its model.
+
+    The object has the key that the response names, and its own URL. A class
+    that overrides ``url`` still needs its key from construction.
+    """
+
+    @json_object
+    class CurrentUser(ModelBase):
+        """Resource addressed by a fixed URL."""
+
+        id: int
+        name: str
+
+        @property
+        def url(self) -> str:
+            """Return the fixed resource URL."""
+            return "/me/"
+
+    requests_mock.get(
+        "https://example.com/v1/me/", json={"id": 7, "name": "Ada"}
+    )
+
+    me = User(json=test_api.json(test_api.get("/me/")))
+
+    assert me.pk == 7
+    assert me.name == "Ada"
+    assert me.url == "/users/7/"
+    assert requests_mock.call_count == 1
+    with pytest.raises(TypeError, match=r"CurrentUser\.id"):
+        CurrentUser()
+
+
 def test_url_override_that_extends_default_reads_the_key_without_url(
     requests_mock: Any,
 ) -> None:
@@ -1432,6 +1467,32 @@ def test_sequence_field_reads_as_tuple_of_converted_items(
 BOOKING_TOKEN = uuid.UUID("6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40")
 
 
+@json_object(pk="key", field_map={"key": "ID"})
+class UUIDUser(ModelBase):
+    """Related model with a UUID primary key and a distinct JSON name."""
+
+    class_url = "/uuid-users/"
+
+    key: uuid.UUID
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, UUIDUser]:
+        """Load users and key the result by their decoded primary keys.
+
+        Args:
+            pks: Primary keys of the users to load.
+            api: Unused. The users load through the model's own API.
+
+        Returns:
+            The loaded users, keyed by decoded primary key.
+        """
+        del api
+        return {user.pk: user for user in cls.filter(key__in=sorted(pks))}
+
+
 def test_date_and_uuid_fields_decode() -> None:
     """Date and UUID strings decode to ``date`` and ``UUID`` values."""
     booking = Booking(
@@ -1472,6 +1533,27 @@ def test_enum_fallback_keeps_the_server_value(requests_mock: Any) -> None:
 
     assert patch.last_request.json() == {"title": "b"}
     assert task.json["priority"] == "urgent"
+
+
+def test_conversion_errors_name_the_field(requests_mock: Any) -> None:
+    """A conversion error names the model and field and keeps its cause."""
+    booking = Booking(json={"id": 1, "day": "2026-13-01", "token": "x"})
+    when = datetime.datetime(2026, 1, 3, tzinfo=datetime.UTC)
+
+    with pytest.raises(FieldConversionError, match=r"^Booking\.day: ") as info:
+        _ = booking.day
+    with pytest.raises(TypeError, match=r"^Booking\.day: "):
+        Booking.create(day=when)
+    with pytest.raises(ValueError, match=r"^UUIDUser\.key: "):
+        UUIDUser(key="not-a-uuid")
+
+    error = info.value
+    assert (error.model, error.field) == (Booking, "day")
+    assert isinstance(error, TypeError)
+    assert isinstance(error, ValueError)
+    assert isinstance(error, EazyrestError)
+    assert isinstance(error.__cause__, ValueError)
+    assert requests_mock.call_count == 0
 
 
 def test_date_field_rejects_datetime() -> None:
@@ -8529,7 +8611,7 @@ def test_a_key_alias_of_a_string_naming_nothing_yet_is_checked_on_first_use(
 ) -> None:
     """A key alias whose string names nothing yet decorates, then resolves.
 
-    Until the name is defined, using the key raises the ``TypeError`` that
+    Until the name is defined, building an object raises the ``TypeError`` that
     says the alias cannot be resolved, which is no conversion error.
 
     Args:
@@ -8543,7 +8625,7 @@ def test_a_key_alias_of_a_string_naming_nothing_yet_is_checked_on_first_use(
     box = _box_keyed_by(PendingStringKey)
 
     with pytest.raises(TypeError, match="cannot be resolved") as error:
-        box(json={"id": 1}).url  # noqa: B018
+        box(json={"id": 1})
     assert not isinstance(error.value, FieldConversionError)
     assert "analyzed_type" not in vars(box._pk)
 

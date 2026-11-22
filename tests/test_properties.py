@@ -1284,8 +1284,10 @@ def test_failed_read_leaves_no_cached_value(field: str, value: Any) -> None:
 
     assert field not in obj._field_cache
     assert field not in obj._field_snapshots
+    # The key of an embedded object is read as that object's own field.
+    names = [f"Fragile.{field}", *(["Owner.id"] if field == "owner" else [])]
     with pytest.raises(
-        FieldConversionError, match=re.escape(f"Fragile.{field}")
+        FieldConversionError, match="|".join(map(re.escape, names))
     ):
         getattr(obj, field)
     assert obj.name == "n"
