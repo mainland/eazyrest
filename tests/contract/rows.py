@@ -653,6 +653,16 @@ def related_objects_are_posted_as_keys(world: World) -> None:
     assert body == {"members": [7]}
 
 
+@row("creation")
+def get_or_create_posts_the_key_when_nothing_is_found(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"ID": 7})
+    sent = world.bodies(lambda: User.get_or_create(id=7))
+    assert sent == [("GET", None), ("POST", {"ID": 7})]
+    assert [r.path for r in world.requests] == ["/users/", "/users/"]
+    assert unquote(urlsplit(world.requests[-2].url).query) == "ID=7"
+
+
 @row(OWNER)
 def a_full_save_sends_an_embedded_owner_as_its_key(world: World) -> None:
     obj = post(owner={"ID": 7})
@@ -1509,6 +1519,39 @@ def a_full_save_answered_with_204_replaces_an_embedded_owner_by_its_key(
     sent = world.count
     obj.owner.save()
     assert world.count == sent
+
+
+@row("creation")
+def an_extra_that_json_would_change_is_refused_by_create(
+    world: World,
+) -> None:
+    for value in ((1, 2), {1: "a"}):
+        for call in (
+            lambda: User.create(id=7, x=value),
+            lambda: User.create(fields={"id": 7, "x": value}),
+            lambda: User.create(id=7, x=value, files={}),
+            lambda: User.get_or_create(id=7, defaults={"x": value}),
+        ):
+            raises(world, TypeError, call)
+    # A generator is not JSON, whether it is read once for a lookup or not.
+    for call in (
+        lambda: User.create(id=7, x=(i for i in range(2))),
+        lambda: User.get_or_create(id=7, x=(i for i in range(2))),
+        lambda: User.get_or_create(
+            id=7, defaults={"x": (i for i in range(2))}
+        ),
+    ):
+        raises(world, TypeError, call)
+
+
+@row("creation")
+def an_extra_given_as_a_lookup_is_refused_as_a_query_value(
+    world: World,
+) -> None:
+    raises(world, TypeError, lambda: User.get_or_create(id=7, x=(1, 2)))
+    raises(
+        world, ValueError, lambda: User.get_or_create(id=7, x={1: "a"}), "x"
+    )
 
 
 @row(FULL)
