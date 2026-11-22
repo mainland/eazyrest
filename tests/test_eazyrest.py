@@ -21,6 +21,7 @@ from collections.abc import (
     Collection,
     Iterable,
     Iterator,
+    Mapping,
     MutableSequence,
     Sequence,
 )
@@ -5887,3 +5888,95 @@ def test_update_from_json_rejects_different_uuid_primary_key() -> None:
 
     assert user.pk == BOOKING_TOKEN
     assert user.name == "Ada"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"status_code": 204},
+        {"json": {}},
+        {"json": {"title": "a"}},
+        {"json": {"id": None}},
+        {"json": {"id": "5"}},
+    ],
+)
+def test_create_without_a_returned_key_is_refused_with_its_response(
+    requests_mock: Any, body: dict[str, Any]
+) -> None:
+    """A creation whose response names no readable key raises after the POST.
+
+    The server may have made the resource, which only the response names, so
+    the error holds the response. ``get_or_create()`` creates the same way.
+
+    Args:
+        body: Keyword arguments of the mocked ``POST`` response.
+    """
+    posted = requests_mock.post("https://example.com/v1/todos/", **body)
+    requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    for create in (
+        lambda: Todo.create(title="a"),
+        lambda: Todo.get_or_create(title="a"),
+    ):
+        with pytest.raises(
+            ResponseShapeError, match=r"created.*Todo\.id"
+        ) as e:
+            create()
+        assert e.value.response is not None
+        assert e.value.response.status_code == body.get("status_code", 200)
+        assert e.value.response.request.method == "POST"
+    assert posted.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        lambda obj: obj.pk,
+        lambda obj: obj.id,
+        lambda obj: obj.url,
+    ],
+    ids=["pk", "key-field", "url"],
+)
+def test_merge_response_cannot_use_the_key_during_create(
+    requests_mock: Any, use: Callable[[Any], Any]
+) -> None:
+    """The object that reads a creation has no key, and says so.
+
+    Args:
+        use: What the hook does with the object.
+    """
+
+    @json_object
+    class Probe(ModelBase):
+        """Model whose hook reads the object during a creation."""
+
+        class_url = "/probes/"
+
+        id: int
+
+        def merge_response(
+            self,
+            resp: Response,
+            current: Mapping[str, Any],
+            sent: Mapping[str, Any],
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            """Use the object before the creation has named its key.
+
+            Args:
+                resp: Response to the write.
+                current: JSON of the object before the write.
+                sent: Fields that the write sent.
+                **kwargs: Other arguments, which are ignored.
+
+            Returns:
+                The default merge.
+            """
+            use(self)
+            return super().merge_response(resp, current, sent, **kwargs)
+
+    requests_mock.post("https://example.com/v1/probes/", json={"id": 1})
+
+    with pytest.raises(UsageError, match=r"merge_response\(\) reads during"):
+        Probe.create()
+    assert requests_mock.call_count == 1

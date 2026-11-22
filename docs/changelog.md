@@ -780,6 +780,11 @@ the hook. `cls.api` continues to return the registered API.
   its name resolves raises its `TypeError` when an object is built, where `==`
   and `hash()` raised it. A relation to such a model, or to a model that is not
   defined yet, still lets its owner be built, and raises when it is read.
+- A key of another type than the key field's, such as `"7"` for an `int` key,
+  is refused before the `POST` under any of its names. The key is sent as it is
+  built, so a `UUID` key given in compact uppercase is posted in its lowercase
+  hyphenated form, as a full save puts it, where `v1.0.0a5` posted the spelling
+  that it was given.
 - A key is built from the value that the program or the server gives, before
   any conversion of the field, so no conversion can change which resource it
   names. `pk` and the key field read the key as it is built: an `int` or a

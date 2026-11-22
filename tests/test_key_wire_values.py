@@ -333,3 +333,135 @@ def test_the_write_schema_of_a_relation_takes_the_key_that_it_sends(
         "type": "string",
         "format": "uuid",
     }
+
+
+@json_object(field_map={"id": "recordId"}, write_map={"id": "inputId"})
+class Record(WireBase):
+    """Model whose key is read and written under other JSON keys."""
+
+    class_url = "/records/"
+
+    id: int
+    name: str
+
+
+@json_object
+class MaybeKeyed(WireBase):
+    """Model whose key is annotated as optional."""
+
+    class_url = "/maybe/"
+
+    id: int | None
+
+
+def test_create_refuses_a_key_of_another_json_type_before_the_request(
+    requests_mock: Any,
+) -> None:
+    """A key that the constructor refuses is not sent."""
+    posted = requests_mock.post("https://wire.example/items/", json={})
+
+    with pytest.raises(FieldConversionError, match=r"Item\.id"):
+        Item.create(id="1")
+
+    assert not posted.called
+
+
+def test_create_refuses_a_key_that_does_not_convert_before_the_request(
+    requests_mock: Any,
+) -> None:
+    """A key that cannot decode is not sent."""
+    posted = requests_mock.post("https://wire.example/docs/", json={})
+
+    with pytest.raises(FieldConversionError, match=r"Doc\.id"):
+        Doc.create(id="not-a-uuid")
+
+    assert not posted.called
+
+
+def test_create_sends_a_key_of_the_right_type(requests_mock: Any) -> None:
+    """A key of the field's type is sent, and the object holds it."""
+    posted = requests_mock.post("https://wire.example/items/", json={})
+
+    item = Item.create(id=1)
+
+    assert posted.last_request.json() == {"id": 1}
+    assert item.pk == 1
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        pytest.param({"id": "7"}, id="field"),
+        pytest.param({"pk": "7"}, id="pk"),
+        pytest.param({"fields": {"recordId": "7"}}, id="json-key"),
+        pytest.param({"fields": {"inputId": "7"}}, id="write-key"),
+    ],
+)
+def test_create_builds_the_key_under_any_name_before_the_request(
+    requests_mock: Any, given: dict[str, Any]
+) -> None:
+    """A key of another type is refused, whichever name gives it.
+
+    Args:
+        given: The keyword arguments of ``create()``.
+    """
+    posted = requests_mock.post("https://wire.example/records/", json={})
+
+    with pytest.raises(FieldConversionError, match=r"Record\.id"):
+        Record.create(**given)
+
+    assert not posted.called
+
+
+def test_create_and_a_full_save_send_one_spelling_of_a_uuid_key(
+    requests_mock: Any,
+) -> None:
+    """A key given in compact uppercase is posted and put in one spelling."""
+    canonical = str(U)
+    posted = requests_mock.post("https://wire.example/docs/", json={})
+    put = requests_mock.put(f"https://wire.example/docs/{canonical}/", json={})
+
+    doc = Doc.create(id=U.hex.upper())
+    doc.save(full=True)
+
+    assert posted.last_request.json() == {"id": canonical}
+    assert put.last_request.json() == {"id": canonical}
+    assert doc.url == f"/docs/{canonical}/"
+
+
+@pytest.mark.parametrize(
+    ("model", "key", "schema"),
+    [
+        pytest.param(Item, 7, {"type": "integer"}, id="int"),
+        pytest.param(Label, "a", {"type": "string"}, id="str"),
+        pytest.param(
+            Doc, U.hex.upper(), {"type": "string", "format": "uuid"}, id="uuid"
+        ),
+        pytest.param(MaybeKeyed, 7, {"type": "integer"}, id="optional"),
+    ],
+)
+def test_the_write_schema_takes_what_create_and_a_full_save_send(
+    requests_mock: Any, model: Any, key: Any, schema: dict[str, Any]
+) -> None:
+    """The key's schema is the type that its builder sends, never null.
+
+    Args:
+        model: Model whose key is created and saved.
+        key: The key, as the caller gives it.
+        schema: The key's schema, in reads and writes alike.
+    """
+    posted = requests_mock.post(re.compile(r"https://wire\.example/"), json={})
+    put = requests_mock.put(re.compile(r"https://wire\.example/"), json={})
+    validator = jsonschema.Draft202012Validator(
+        model.json_schema("write"),
+        format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER,
+    )
+
+    obj = model.create(id=key)
+    obj.save(full=True)
+
+    for mode in ("read", "write"):
+        assert model.json_schema(mode)["properties"]["id"] == schema
+    for sent in (posted.last_request.json(), put.last_request.json()):
+        validator.validate(sent)
+    assert not validator.is_valid({"id": None})

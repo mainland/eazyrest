@@ -1950,6 +1950,18 @@ def posted(world: World, model: type[JSONObject], **kw: Any) -> list[Any]:
     return bodies
 
 
+def refuses_creation(
+    world: World,
+    model: type[JSONObject],
+    exc: type[Exception],
+    *named: str,
+    **kw: Any,
+) -> None:
+    """Assert that both ways of creating an object raise before a request."""
+    for call in creating(model, **kw):
+        raises(world, exc, call, *named)
+
+
 @row(CREATE)
 def a_key_and_a_field_are_posted(world: World) -> None:
     world.mocker.post(requests_mock.ANY, json={"ID": 7, "name": "a"})
@@ -1964,6 +1976,17 @@ def pk_is_posted_as_the_key(world: World) -> None:
     for body in posted(world, User, pk=7):
         assert body == {"ID": 7}
     assert world.requests[-1].path == "/users/"
+
+
+@row(CREATE)
+def a_key_of_the_wrong_type_is_refused_on_create(world: World) -> None:
+    refuses_creation(world, User, FieldConversionError, "User.id", id="7")
+
+
+@row(CREATE)
+def a_uuid_key_is_posted_in_its_canonical_form(world: World) -> None:
+    for body in posted(world, Doc, id=UP):
+        assert body == {"id": LOWER}
 
 
 OVERRIDE = "a-class-that-overrides-url"

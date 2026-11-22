@@ -6497,6 +6497,10 @@ class JSONProperty:
             )
         self._check_relation_apis(type(obj))
         with _converting(type(obj), self.field):
+            if self._is_key_of(obj):
+                # The key is sent as it is built, under its write key, and kept
+                # under its JSON key for the response merge.
+                return _build_key(type(obj), value)
             conversion = self.analyzed_type
             self._admit(type(obj))
             if count_depth:
@@ -9294,7 +9298,8 @@ class JSONObject:
 
         Raises:
             TypeError: If two members are written under one JSON key.
-            FieldConversionError: If a field's conversion refuses a value.
+            FieldConversionError: If a field's conversion refuses a value, as a
+                key that is not of the key's type does.
         """
         # Conversion and response merging use the model's instance hooks before
         # the server supplies an identity for the returned object.
@@ -9340,14 +9345,22 @@ class JSONObject:
                 nothing to create. Post with the API and build the object with
                 ``json=`` instead. Also if a field that is given is a relation
                 to a model that is registered on another API than this model.
+            Exception: Whatever resolving a name in the key's type raises, such
+                as a ``NameError`` for a class that is not defined, before any
+                request.
             ResponseShapeError: If the object's JSON after ``merge_response()``
                 lacks the key, holds ``null`` for it, or holds a key that is
                 not of the key's type. The resource may have been created, and
                 the error's ``response`` holds the response.
+            TypeError: If the model's key type is refused, which is checked
+                before any request.
         """
         _check_files(files)
         _require_decorated(cls)
         _refuse_keyless_request(cls, "create")
+        # The response is read for a key of this type, so a type that cannot be
+        # resolved or is refused must raise before the request.
+        _resolve_key(cls)
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
         values = _query_params(
@@ -10169,11 +10182,17 @@ class JSONObject:
                 has a name that is not a string, or a creation payload value is
                 not made of JSON types, as a model under a name that is no
                 field.
+            Exception: Whatever resolving a name in the key's type raises, such
+                as a ``NameError`` for a class that is not defined, before the
+                lookup.
             PaginationError: If a next-page link of the lookup leads to another
                 origin, or to a page that was already read.
         """
         _require_decorated(cls)
         _refuse_keyless_request(cls, "create")
+        # The creation reads its response for a key of this type, so raise
+        # before the lookup if the type cannot be resolved or is refused.
+        _resolve_key(cls)
         if defaults is not None:
             _check_names_mapping(defaults, "defaults")
         query = _query_params(params, kwargs)

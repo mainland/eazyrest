@@ -1254,7 +1254,9 @@ object:
 The canonical key is built from the key that the program or the server gives,
 as it is, before any conversion of the field: the text of a `str` key, the
 integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
-subclass of `str`, `int`, or `UUID` gives the plain value.
+subclass of `str`, `int`, or `UUID` gives the plain value. The canonical key is
+what `create()`, a relation, a query, and a full save send for the key, so it
+is the key as the server names the resource.
 
 ### What a key may be
 
@@ -1339,7 +1341,12 @@ class Profile(JSONObject):
 ```
 
 A name in the key's annotation may not be defined yet when the class is
-decorated. The class is then checked when its key is first used.
+decorated. The class is then checked when its key is first used. `create()` and
+`get_or_create()` raise the error of resolving the name before the first
+request, the lookup of `get_or_create()` included, since they read the response
+for a key. Nothing of that is kept on the class, so once the name is defined,
+objects build with their keys, and a key that is refused then raises its
+`TypeError` when an object is built.
 
 ## Custom field conversion
 
