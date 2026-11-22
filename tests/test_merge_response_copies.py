@@ -17,7 +17,7 @@ from typing import Any, Literal
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, JSONObject, ResponseShapeError, json_object
 from eazyrest._models import _copy_json
 
 BASE = "https://merge-copies.example/"
@@ -284,6 +284,44 @@ def test_a_refused_response_preserves_members_for_the_next_put(
             obj.save()
         assert obj.members is members
         assert obj.members[0].name == "before"
+        put = mocker.put(BASE + "teams/1/", status_code=204)
+        obj.save(full=True)
+        assert put.last_request.json() == {
+            "id": 1,
+            "name": "new",
+            "members": [7, 8],
+        }
+
+
+@pytest.mark.parametrize("carrier", [list, tuple, deque])
+def test_a_refused_hook_result_preserves_members_for_the_next_put(
+    carrier: Callable[[list[Any]], Any],
+) -> None:
+    """Refusal leaves the backing JSON and the decoded field in agreement."""
+    obj = Team(
+        json={
+            "id": 1,
+            "name": "old",
+            "members": carrier([{"id": 7, "name": "before"}, 8]),
+        }
+    )
+    original = obj.members
+    obj.name = "new"
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(
+            BASE + "teams/1/",
+            json={"id": 2},
+            headers={"Member-Name": "after"},
+        )
+        with pytest.raises(
+            ResponseShapeError, match="primary key does not match"
+        ):
+            obj.save()
+
+        assert obj.json["members"] == carrier([{"id": 7, "name": "before"}, 8])
+        assert obj.members is original
+        assert obj.members[0].name == "before"
+
         put = mocker.put(BASE + "teams/1/", status_code=204)
         obj.save(full=True)
         assert put.last_request.json() == {

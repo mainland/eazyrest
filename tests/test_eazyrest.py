@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import datetime
 import decimal
@@ -327,23 +328,11 @@ def test_absolute_url_keeps_absolute_class_url() -> None:
     assert item.absolute_url == item.url
 
 
-@pytest.mark.parametrize("key", ["a/b?c", "", ".", "..", None])
-def test_url_percent_encodes_primary_key(key: str | None) -> None:
-    """A key names one segment. An empty or dot segment cannot name an item."""
+def test_url_percent_encodes_primary_key() -> None:
+    """A primary key always forms a single URL path segment."""
+    org = Org(slug="a/b?c")
 
-    @json_object
-    class Org(JSONObject):
-        class_url = "/orgs/"
-        id: str
-
-    org = Org(id=key)
-    if key == "a/b?c":
-        assert org.url == "/orgs/a%2Fb%3Fc/"
-    else:
-        with pytest.raises(ValueError, match="no URL"):
-            _ = org.url
-        with pytest.raises(ValueError, match="no URL"):
-            org.refresh()
+    assert org.url == "/orgs/a%2Fb%3Fc/"
 
 
 def test_url_omits_trailing_slash_when_api_does(requests_mock: Any) -> None:
@@ -374,6 +363,21 @@ def test_url_without_api_keeps_trailing_slash() -> None:
     assert Unbound(id=1).url == "/unbound/1/"
 
 
+@pytest.mark.parametrize("slug", ["", ".", ".."])
+def test_invalid_primary_key_has_no_url(requests_mock: Any, slug: str) -> None:
+    """An invalid primary key cannot address another resource.
+
+    Args:
+        slug: Primary key that has no URL, such as ``".."``.
+    """
+    org = Org(slug=slug)
+
+    with pytest.raises(ValueError, match="no URL"):
+        org.delete()
+
+    assert requests_mock.call_count == 0
+
+
 def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
     """Class access finds the descriptor, including on an undecorated child."""
 
@@ -384,9 +388,7 @@ def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
     assert Child.name is User.name
     assert User.id is vars(User)["id"]
     assert Child.id is User.id
-    user = Child(id=1)
-    user.pk = 2
-    assert user.id == 2
+    assert Child(id=1).id == 1
     assert requests_mock.call_count == 0
 
 
@@ -414,6 +416,67 @@ def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
     assert user.id == 1
     assert user.pk == 1
     assert user.url == "/users/1/"
+    assert requests_mock.call_count == 0
+
+
+def test_a_resource_at_a_fixed_url_is_read_with_its_key(
+    requests_mock: Any,
+) -> None:
+    """A resource at a fixed URL is read as an object of its model.
+
+    The object has the key that the response names, and its own URL. A class
+    that overrides ``url`` still needs its key from construction.
+    """
+
+    @json_object
+    class CurrentUser(ModelBase):
+        """Resource addressed by a fixed URL."""
+
+        id: int
+        name: str
+
+        @property
+        def url(self) -> str:
+            """Return the fixed resource URL."""
+            return "/me/"
+
+    requests_mock.get(
+        "https://example.com/v1/me/", json={"id": 7, "name": "Ada"}
+    )
+
+    me = User(json=test_api.json(test_api.get("/me/")))
+
+    assert me.pk == 7
+    assert me.name == "Ada"
+    assert me.url == "/users/7/"
+    assert requests_mock.call_count == 1
+    with pytest.raises(TypeError, match=r"CurrentUser\.id"):
+        CurrentUser()
+
+
+def test_url_override_that_extends_default_reads_the_key_without_url(
+    requests_mock: Any,
+) -> None:
+    """A key read never calls ``url``, so an override cannot recurse."""
+
+    @json_object
+    class Extended(ModelBase):
+        """Resource whose ``url`` extends the default."""
+
+        class_url = "/extended/"
+
+        id: int
+        name: str
+
+        @property
+        def url(self) -> str:
+            """Return the default URL with a suffix."""
+            return super().url + "detail/"
+
+    obj = Extended(id=3)
+
+    assert obj.pk == 3
+    assert obj.url == "/extended/3/detail/"
     assert requests_mock.call_count == 0
 
 
@@ -5447,7 +5510,7 @@ def test_a_key_alias_of_a_string_naming_nothing_yet_is_checked_on_first_use(
 ) -> None:
     """A key alias whose string names nothing yet decorates, then resolves.
 
-    Until the name is defined, using the key raises the ``TypeError`` that
+    Until the name is defined, building an object raises the ``TypeError`` that
     says the alias cannot be resolved, which is no conversion error.
 
     Args:
@@ -5461,10 +5524,185 @@ def test_a_key_alias_of_a_string_naming_nothing_yet_is_checked_on_first_use(
     box = _box_keyed_by(PendingStringKey)
 
     with pytest.raises(TypeError, match="cannot be resolved") as error:
-        box(json={"id": 1}).url  # noqa: B018
+        box(json={"id": 1})
     assert not isinstance(error.value, FieldConversionError)
     assert "analyzed_type" not in vars(box._pk)
 
     monkeypatch.setitem(globals(), "LaterStringKey", int)
 
     assert box(json={"id": 1}).url == "/boxes/1/"
+
+
+def test_a_collection_item_without_its_key_is_refused(
+    requests_mock: Any,
+) -> None:
+    """An item whose JSON lacks the key field names no object.
+
+    The server's serializer may omit the key, such as one that names each
+    object by its URL, and then the query raises, naming the item.
+    """
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"url": "https://example.com/v1/todos/1/", "title": "t"}],
+    )
+
+    with pytest.raises(ResponseShapeError, match=r"Item \[0\].*Todo\.id"):
+        next(Todo.filter())
+    assert [r.method for r in requests_mock.request_history] == ["GET"]
+
+
+def test_refresh_refuses_before_it_discards_pending_changes(
+    requests_mock: Any,
+) -> None:
+    """An object that cannot reload keeps its pending changes."""
+    obj = TextKeyed(json={"id": ".", "name": "a"})
+    obj.name = "new"
+
+    with pytest.raises(ValueError, match="so it has no URL"):
+        obj.refresh()
+
+    assert obj._pending_updates == {"name": "new"}
+    assert obj.name == "new"
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("key", ["", ".", ".."])
+def test_refresh_refuses_an_object_that_has_no_url(
+    requests_mock: Any, key: str
+) -> None:
+    """An object whose key has no URL is refused.
+
+    Args:
+        key: Primary key that the object is built with.
+    """
+    obj = TextKeyed(id=key)
+
+    with pytest.raises(ValueError, match="so it has no URL"):
+        obj.refresh()
+    assert requests_mock.call_count == 0
+
+
+@json_object
+class TokenOwner(ModelBase):
+    """Model whose key is a ``UUID``, which JSON can spell wrongly."""
+
+    class_url = "/token-owners/"
+
+    id: uuid.UUID
+
+
+@pytest.mark.parametrize(
+    ("make", "payload"),
+    [
+        (lambda: User(json={"id": 5, "name": "a"}), {"id": None}),
+        (lambda: User(json={"id": 5, "name": "a"}), {"id": "5"}),
+        (
+            lambda: TokenOwner(
+                json={"id": "12345678-1234-5678-1234-567812345678"}
+            ),
+            {"id": "not-a-uuid"},
+        ),
+    ],
+    ids=["null", "another-json-type", "unreadable"],
+)
+def test_update_from_json_refuses_a_payload_whose_key_cannot_be_read(
+    make: Callable[[], JSONObject],
+    payload: dict[str, Any],
+    requests_mock: Any,
+) -> None:
+    """A payload whose key is ``null`` or not of the key's type is refused.
+
+    Such a payload names no resource, so it does not name this object, and the
+    object keeps its JSON.
+
+    Args:
+        make: Builds the object.
+        payload: The payload, which has the key field.
+    """
+    obj = make()
+    before = copy.deepcopy(obj._json)
+
+    with pytest.raises(ValueError, match="primary key does not match"):
+        obj.update_from_json(payload)
+
+    assert obj._json == before
+    assert requests_mock.call_count == 0
+
+
+@json_object
+class TextKeyed(ModelBase):
+    """Model whose key is a ``str``."""
+
+    class_url = "/text-keyed/"
+
+    id: str
+    name: str
+
+
+@json_object
+class Booking(ModelBase):
+    """Model with date and UUID fields."""
+
+    class_url = "/bookings/"
+
+    id: int
+    day: datetime.date
+    token: uuid.UUID
+
+
+@json_object(pk="key", field_map={"key": "ID"})
+class UUIDUser(ModelBase):
+    """Related model with a UUID primary key and a distinct JSON name."""
+
+    class_url = "/uuid-users/"
+
+    key: uuid.UUID
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, UUIDUser]:
+        """Load users and key the result by their decoded primary keys.
+
+        Args:
+            pks: Primary keys of the users to load.
+            api: Unused. The users load through the model's own API.
+
+        Returns:
+            The loaded users, keyed by decoded primary key.
+        """
+        del api
+        return {user.pk: user for user in cls.filter(key__in=sorted(pks))}
+
+
+def test_conversion_errors_name_the_field(requests_mock: Any) -> None:
+    """A conversion error names the model and field and keeps its cause."""
+    booking = Booking(json={"id": 1, "day": "2026-13-01", "token": "x"})
+    when = datetime.datetime(2026, 1, 3, tzinfo=datetime.UTC)
+
+    with pytest.raises(FieldConversionError, match=r"^Booking\.day: ") as info:
+        _ = booking.day
+    with pytest.raises(TypeError, match=r"^Booking\.day: "):
+        Booking.create(day=when)
+    with pytest.raises(ValueError, match=r"^UUIDUser\.key: "):
+        UUIDUser(key="not-a-uuid")
+
+    error = info.value
+    assert (error.model, error.field) == (Booking, "day")
+    assert isinstance(error, TypeError)
+    assert isinstance(error, ValueError)
+    assert isinstance(error, EazyrestError)
+    assert isinstance(error.__cause__, ValueError)
+    assert requests_mock.call_count == 0
+
+
+def test_a_key_that_is_not_a_relation_refuses_a_model_object() -> None:
+    """A model object is not a value of a plain key, as in JSON."""
+    with pytest.raises(FieldConversionError, match=r"Todo\.id: .*User"):
+        Todo(id=User(id=3))
+    todo = Todo(id=1)
+    with pytest.raises(FieldConversionError, match=r"Todo\.id: .*User"):
+        todo.pk = User(id=3)
+
+    assert todo.pk == 1

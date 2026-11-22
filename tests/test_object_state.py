@@ -99,6 +99,7 @@ FIELDS = ("title", "count", "tags", "meta", "extra", "days", "hosts")
 """Fields that the machine reads and writes."""
 
 WORDS = st.text(alphabet="abc", max_size=3)
+KEYS = st.integers(min_value=1, max_value=4)
 VALUES = {
     "days": st.lists(
         st.dates(datetime.date(2024, 1, 1), datetime.date(2024, 1, 9)).map(
@@ -559,6 +560,26 @@ class ObjectStateMachine(RuleBasedStateMachine):
             self.server_secret = secret
             self.pending_secret = None
 
+    @rule(key=KEYS)
+    def change_key(self, key: int) -> None:
+        """Assign a primary key, which is refused unless it is the object's.
+
+        Nothing is sent, and the object is as it was. The object does not load
+        or detect changes made in place either.
+
+        Args:
+            key: Primary key to assign.
+        """
+        before = len(self.mocker.request_history)
+        state = copy.deepcopy(vars(self.obj)["_pending_updates"])
+        if key == 1:
+            self.obj.id = key
+        else:
+            with pytest.raises(AttributeError, match="cannot change"):
+                self.obj.id = key
+        assert len(self.mocker.request_history) == before
+        assert vars(self.obj)["_pending_updates"] == state
+
     @precondition(lambda self: "tags" in self.cached)
     @rule(word=WORDS)
     def append_tag(self, word: str) -> None:
@@ -794,6 +815,16 @@ class ObjectStateMachine(RuleBasedStateMachine):
         if hasattr(self, "fake"):
             assert self.fake == self.server
             assert self.fake_secret == self.server_secret
+
+    @invariant()
+    def key_matches_model(self) -> None:
+        """The object has its key and its URL, which read without a load."""
+        if not hasattr(self, "obj"):
+            return
+        before = len(self.mocker.request_history)
+        assert self.obj.pk == 1
+        assert self.obj.url == "/docs/1/"
+        assert len(self.mocker.request_history) == before
 
     @invariant()
     def json_matches_model(self) -> None:

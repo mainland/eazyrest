@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, FieldConversionError, JSONObject, json_object
 
 BASE = "https://placeholder.example/"
 api = API(BASE)
@@ -57,3 +57,10 @@ def test_none_over_an_embedded_object_is_sent(owner: str, mode: Any) -> None:
         card.save()
     assert [r.json() for r in mocker.request_history] == [{"owner": None}]
     assert card.owner is None
+
+
+def test_a_placeholder_that_was_not_replaced_is_still_refused() -> None:
+    """Reading the field raises while the placeholder stays."""
+    card = Card(json={"id": 1, "owner": PLACEHOLDERS["null key"]})
+    with pytest.raises(FieldConversionError):
+        _ = card.owner

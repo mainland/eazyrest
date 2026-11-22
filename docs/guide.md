@@ -156,6 +156,25 @@ class and `url` from the request that reads it, not an `AttributeError`, which
 Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
 service that expects an object path such as `/users/1`.
 
+The keys `""`, `"."`, and `".."` have no resource URL. Accessing `url` raises
+`ValueError` because those keys could address the collection or another
+resource, and so do `delete()` and `refresh()`.
+
+Reading `pk` never sends a request, because the object has its key from
+construction, whether or not it has loaded.
+
+A class may override `url`, as one whose detail route adds a suffix to the
+default does, and its objects still need their keys. A resource at a fixed URL,
+such as the current user at `/me/`, is read with the API and built as an object
+of its model, from the response, which names its key:
+
+```python
+me = User(json=api.json(api.get("/me/")))
+```
+
+Its `url` is the model's own, such as `/users/7/`, and it saves and reloads
+there.
+
 Reading a declared field on the model class returns its descriptor. Reading the
 field on an instance returns the value of that field.
 
@@ -540,7 +559,9 @@ instead.
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
-the object partial. Reading a missing field loads the detail record.
+the object partial. Reading a missing field loads the detail record. The result
+must hold the new object's key, or `create()` raises `ResponseShapeError` after
+the `POST`, with the response as its `response`.
 
 Override `merge_response(self, resp, current, sent)` when a write returns a
 status or an envelope. Return a mapping with string keys. The hook can edit its
@@ -596,10 +617,11 @@ sent as its distinct keys, sorted.
 
 A related object that a field returns keeps your unsaved changes for as long as
 the field's JSON is unchanged. Loading missing fields and merging a payload
-with `update_from_json()` keep related objects whose JSON is unchanged. An
-embedded record must keep its raw values, including their types and shared
-references. An opaque Python value, such as an instance of a user-defined
-class, matches only the same instance.
+with `update_from_json()` keep related objects whose JSON is unchanged.
+Prefetch lookups and `update_from_json()` compare canonical keys. An embedded
+record must keep its raw values, including their types and shared references.
+An opaque Python value, such as an instance of a user-defined class, matches
+only the same instance.
 
 Assigning a related object or a collection of them keeps the objects you
 assigned. The keys an assignment writes and the objects it keeps come from the
@@ -1191,6 +1213,45 @@ JSON body, in a form field of a write with `files=`, in a value inside `Any`,
 `list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
 from `encode_json()`. The caller's value is not changed.
 
+### A key from construction
+
+Every object of a model that declares a key field has its key from construction
+to the end of its life. The key is given to the constructor, as `User(id=1)` or
+`User(pk=1)`, or read from the object's JSON, as
+`User(json={"id": 1, "name": "Ada"})` does. A constructor without a key raises,
+before any request:
+
+- `User()`, `User(id=None)`, and `User(name="Ada")` raise `TypeError`, naming
+  `User.id` and pointing to `create()`, which makes a new resource and returns
+  its object.
+- `User(json={})`, `User(json={"id": None})`, and a key that is not of the
+  key's type, such as `User(json={"id": "7"})`, raise `FieldConversionError`
+  naming `User.id`.
+- A query or a page whose item lacks the key, holds `null`, or holds a key that
+  is not of the key's type raises `ResponseShapeError`, naming the key field
+  and the item's position, as `Item [1]`.
+- `create()` and `get_or_create()` raise `ResponseShapeError` after the `POST`
+  when the object's JSON, after `merge_response()`, names no key that the model
+  reads. The server may have made the resource, so the message says so, and the
+  error's `response` holds the response, whose body or `Location` header may
+  name it.
+
+Server state may name only that key, and `refresh()` leaves it. The program
+cannot change it either, as Django's key field cannot be renamed through the
+object:
+
+- Assigning the key field or `pk` a value that names another key raises
+  `AttributeError`, as assigning a read-only field does, and sends nothing.
+  Assigning the key that the object has does nothing and sends nothing. To name
+  another object, build it, as `User(id=2)`.
+- A key is a `str`, an `int`, or a `UUID`, none of which can be changed in
+  place.
+
+The canonical key is built from the key that the program or the server gives,
+as it is, before any conversion of the field: the text of a `str` key, the
+integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
+subclass of `str`, `int`, or `UUID` gives the plain value.
+
 ### What a key may be
 
 A key's type is the type of the identifier that the service sends for it: a
@@ -1200,8 +1261,8 @@ way:
 
 - A `str` key is the text as given, with its case and its leading zeros, so
   `"A"` and `"a"` are two keys.
-- An `int` key is an integer that is not a `bool`. A related key given as
-  `"7"`, `7.0`, or `True` raises `FieldConversionError`.
+- An `int` key is an integer that is not a `bool`. A key given as `"7"`, `7.0`,
+  or `True` raises `FieldConversionError`.
 - A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. It is
   written in its lowercase hyphenated form.
 

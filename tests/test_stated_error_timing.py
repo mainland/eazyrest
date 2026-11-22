@@ -5,9 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import requests_mock
 from typing_extensions import TypedDict
 
-from eazyrest import FieldConversionError, JSONObject, json_object
+from eazyrest import API, FieldConversionError, JSONObject, json_object
 
 if TYPE_CHECKING:
     from nowhere import NotDefined  # type: ignore[import-not-found]
@@ -60,3 +61,41 @@ def test_another_member_is_refused_at_first_use(annotation: Any) -> None:
     holder = declare(annotation)(json={"id": 1, "value": {"member": {}}})
     with pytest.raises(FieldConversionError, match=r"Holder\.value"):
         _ = holder.value
+
+
+api = API("https://timing.example/")
+
+
+@json_object
+class Late(JSONObject):
+    """A model whose key type is defined after the class."""
+
+    class_url = "/late/"
+    id: LateKey
+    name: str
+
+
+Late.register_api(api)
+LateKey = float
+
+
+def test_a_refused_key_type_raises_as_the_first_item_is_built() -> None:
+    """An empty collection raises nothing, and a lookup of the key raises."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get("https://timing.example/late/", json=[])
+        assert list(Late.filter(name="a")) == []
+        assert Late.get_page().items == []
+        with pytest.raises(TypeError, match="primary key"):
+            list(Late.filter(id=1))
+        assert mocker.call_count == 2
+        mocker.get(
+            "https://timing.example/late/", json=[{"id": 1.5, "name": "a"}]
+        )
+        for call in (
+            lambda: list(Late.filter()),
+            lambda: list(Late.all()),
+            lambda: Late.get(name="a"),
+            lambda: Late.get_page(),
+        ):
+            with pytest.raises(TypeError, match="primary key"):
+                call()
