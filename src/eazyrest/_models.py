@@ -2289,6 +2289,30 @@ def _has_key_of(cls: type[Any], model_type: type[Any]) -> bool:
     )
 
 
+def _check_related_key(value: JSONObject, model_type: type[Any]) -> None:
+    """Refuse a related object whose class is keyed by another field.
+
+    Writing the key of such an object would name a resource of the related
+    model by a key that it does not have.
+
+    Args:
+        value: Object written as a relation whose class is ``model_type`` or a
+            subclass.
+        model_type: Model that the relation's field names.
+
+    Raises:
+        TypeError: If the key of ``value``'s class is not the key of
+            ``model_type``. The field's name is added where the conversion
+            runs.
+    """
+    if not _has_key_of(type(value), model_type):
+        raise TypeError(
+            f"A relation to {model_type.__name__} cannot take an object of "
+            f"{type(value).__name__}, which chose another primary key than "
+            f"{model_type.__name__}'s"
+        )
+
+
 def _check_prefetched_class(
     obj: Any,
     model_type: type[Any],
@@ -2502,6 +2526,32 @@ def _resolve_key(cls: type[JSONObject]) -> None:
     _ = cls._pk.analyzed_type
 
 
+def _resolve_items_key(cls: type[JSONObject]) -> None:
+    """Refuse, before a query's request, a key whose annotation cannot be read.
+
+    Every item of a collection is built with its key, so an annotation that
+    cannot be read is the declaration's fault and not the response's, as it is
+    for an object built with a key. A key type that is refused, or a name that
+    is not defined yet, raises when the first item is built, as it does for an
+    empty collection, so those wait.
+
+    Args:
+        cls: Model class that a query reads.
+
+    Raises:
+        FieldConversionError: If the key's annotation cannot be read, naming
+            the model and the key field.
+    """
+    if _pk_property_of(cls) is None:
+        return
+    try:
+        _resolve_key(cls)
+    except FieldConversionError:
+        raise
+    except (TypeError, NameError, AttributeError):
+        return
+
+
 def _key_kind_of(cls: type[JSONObject]) -> str:
     """Return the key type of a model that has a key field.
 
@@ -2693,7 +2743,8 @@ def _bare_wire_key(value: Any, model_type: type[Any]) -> Any:
 
     The relation's model builds the key from the value itself, as it builds the
     key of a related object, so a value that model would not read is refused
-    here and not written.
+    here and not written. A mapping is refused, because reading it would take
+    it for an embedded object.
 
     Args:
         value: The key, as ``pk`` of the related model returns it.
@@ -2703,10 +2754,15 @@ def _bare_wire_key(value: Any, model_type: type[Any]) -> Any:
         The key's wire value, a string or an integer.
 
     Raises:
-        TypeError: If ``model_type`` cannot build the key from the value.
+        TypeError: If the value is a mapping, or ``model_type`` cannot build
+            the key from it.
         ValueError: If ``model_type`` cannot build the key from it, as from a
             string that is not a UUID for a ``UUID`` key.
     """
+    if isinstance(value, Mapping):
+        raise TypeError(
+            "A relation takes a related object or its key, not a mapping"
+        )
     return _build_key(model_type, value)
 
 
@@ -6975,7 +7031,13 @@ class JSONProperty:
             UsageError: If the model has no primary-key field, so its objects
                 are read-only values. Also if the field is a relation to a
                 model that is registered on another API than ``obj``'s model.
-            AttributeError: If the backing JSON does not contain this field.
+            AttributeError: If the backing JSON does not contain this field, or
+                the field is the key of an object that already names a resource
+                and the value names another key. Assigning the same key does
+                nothing.
+            FieldConversionError: If the value cannot be converted to the
+                field's JSON value, or a primary key that an object takes is
+                not a valid value of the field's type.
         """
         checked = self._check_assignment(obj, value)
         if checked is None:
@@ -7883,8 +7945,9 @@ class JSONObject:
         api = self._api_override
         # If the argument is a dict, we treat it as JSON.
         if isinstance(arg, dict):
-            if field is not None:
-                self._check_embedded_key(arg, ty, field)
+            # An embedded object is read as the value of a field.
+            assert field is not None
+            self._check_embedded_key(arg, ty, field)
             return ty(
                 json=_OwnedJSON(arg), api=api, write_mode=self.write_mode
             )
@@ -8268,6 +8331,7 @@ class JSONObject:
             case RelatedType(model_type):
                 if isinstance(value, JSONObject):
                     _check_related_class(value, model_type)
+                    _check_related_key(value, model_type)
                     return _related_wire_key(value, model_type)
 
                 return _bare_wire_key(value, model_type)
@@ -8414,7 +8478,17 @@ class JSONObject:
                 block.
 
         Raises:
-            UsageError: If the model has no primary-key field.
+            UsageError: If the model has no primary-key field, or a class had
+                ``api`` assigned. Also if the model declares no ``class_url``,
+                or no API is registered for it.
+            ValueError: If the object has no URL, because its primary key is
+                empty or a dot segment.
+            TypeError: If ``request_options`` is not a mapping, sets the body,
+                or streams the response, or its ``headers`` or ``hooks`` are
+                not mappings of names to values that can be merged.
+            APIError: If the server returns an HTTP error status.
+            RedirectError: If the server answers the write with a redirect.
+            LimitExceeded: If a request or its JSON exceeds the API's limits.
         """
         _refuse_keyless_request(type(self), "delete")
         options = self._write_request_options(request_options)
@@ -9090,10 +9164,19 @@ class JSONObject:
 
         Raises:
             UsageError: If the model has no primary-key field, even when
-                nothing is pending. Also, if ``full`` is true, if a field that
-                the object sends is a relation to a model that is registered on
-                another API than this model. Nothing is sent, and the pending
-                updates stay.
+                nothing is pending, or a class had ``api`` assigned. Also, when
+                there is something to send, if the model declares no
+                ``class_url``, or no API is registered for it. Also, if
+                ``full`` is true, if a field that the object sends is a
+                relation to a model that is registered on another API than this
+                model. Nothing is sent, and the pending updates stay.
+
+            ValueError: If the object has no URL, because its primary key is
+                empty or a dot segment.
+            ResponseShapeError: If the response body does not hold a JSON
+                object, as when it is an empty list or a list of several
+                objects, or names another primary key than the object has. The
+                server may have applied the updates, but they remain pending.
             TypeError: If ``files`` is not a mapping of string names, or
                 ``request_options`` is not a mapping, sets the body, or streams
                 the response, its ``headers`` or ``hooks`` are not mappings of
@@ -9166,7 +9249,11 @@ class JSONObject:
             conversion = descriptor.analyzed_type
             with _reading(type(self), field, conversion):
                 payload[descriptor.json_field] = self._to_json(
-                    self._from_json(json[descriptor.json_field], conversion),
+                    self._from_json(
+                        json[descriptor.json_field],
+                        conversion,
+                        field=field,
+                    ),
                     conversion,
                     reading=True,
                 )
@@ -9179,12 +9266,19 @@ class JSONObject:
         return payload
 
     def update_from_json(self, json: Mapping[str, Any]) -> None:
-        """Merge a full or partial server payload without making a request.
+        """Merge server-provided JSON into this object without a refetch.
 
-        Incoming members replace pending writes to those fields. A relation
-        field whose JSON the payload leaves unchanged keeps its related
-        objects, with their unsaved changes, as a load does. On an unloaded
-        object, reading a missing field loads the full record.
+        This is useful for out-of-band updates such as websocket messages that
+        carry a full or partial object payload. Incoming fields are treated as
+        authoritative server state, so any pending local updates for the same
+        JSON fields are discarded. A payload may lack the key field, but one
+        that has it must name the object's own key. A relation field whose JSON
+        the payload leaves unchanged keeps its related objects, with their
+        unsaved changes, as a load does.
+
+        If this object has not been loaded, the payload becomes its JSON
+        without a request. Reading a field that the payload lacks then loads
+        the full object.
 
         Args:
             json: Full or partial JSON object for this instance. The object
@@ -9192,10 +9286,13 @@ class JSONObject:
                 inside the payload follow their own copy protocol.
 
         Raises:
+            ResponseShapeError: If the payload has the key field and names
+                another key than the object's, or ``null``, or a key that is
+                not of the key's type, so that the payload does not name this
+                object. It is a ``ValueError``, and nothing is merged.
             TypeError: If ``json`` is not a mapping of string names, or this
                 object's class is not decorated with ``@json_object``, so that
                 it has no fields to merge.
-            ValueError: If the payload names a different primary key.
         """
         _check_names_mapping(json, "json")
         if not hasattr(type(self), "_json_fields"):
@@ -9390,6 +9487,8 @@ class JSONObject:
             ValueError: If the primary key is empty or a dot segment, or the
                 class has no primary-key field. The URL would name another
                 resource, such as the collection.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has nothing to build the URL from.
 
         A subclass that overrides this property must return a ``str``. A
         request that reads it raises ``TypeError`` for any other result.
@@ -9407,7 +9506,8 @@ class JSONObject:
                 "so it has no URL"
             )
 
-        url = f"{self.class_url.rstrip('/')}/{quote(pk_text, safe='')}"
+        collection = _class_url_of(type(self)).rstrip("/")
+        url = f"{collection}/{quote(pk_text, safe='')}"
 
         # An assigned ``api`` is refused, as it is for a request. A model that
         # has no API is not.
@@ -9455,9 +9555,9 @@ class JSONObject:
             JSON payload representing this object.
 
         Raises:
-            DoesNotExist: If the response is an empty list.
-            MultipleObjectsReturned: If it has more than one object.
-            TypeError: If the extracted value is not a JSON object.
+            UsageError: If the object has not loaded, and the model has a key
+                field and declares no ``class_url``, or no API is registered
+                for it, so that it cannot load.
         """
         if self._json is None:
             self._load_json()
@@ -9524,7 +9624,16 @@ class JSONObject:
         return self._json.get(json_field, _MISSING)
 
     def _load_json(self) -> None:
-        """Load the detail record, keeping its key and pending writes."""
+        """Load the server's JSON for this object, keeping pending updates.
+
+        The pending updates stay where they are, and the working JSON still
+        shows them over the loaded JSON.
+
+        Raises:
+            ResponseShapeError: If the response does not hold a JSON object, as
+                when it is an empty list or a list of several objects, or names
+                another primary key than the object has.
+        """
         # Reloading drops cached values, so queue their in-place changes first.
         self._queue_changes(self._changes_in_place())
         resp = self._request_api().get(_object_url(self))
@@ -10251,15 +10360,25 @@ class JSONObject:
         Raises:
             UsageError: If the model has no primary-key field, so there is
                 nothing to create. Post with the API and build the object with
-                ``json=`` instead. Also if a field that is given is a relation
-                to a model that is registered on another API than this model.
+                ``json=`` instead. Also if the model declares no ``class_url``,
+                or no API is registered for it and no ``api=`` is given. Also
+                if a field that is given is a relation to a model that is
+                registered on another API than this model.
+
             Exception: Whatever resolving a name in the key's type raises, such
                 as a ``NameError`` for a class that is not defined, before any
                 request.
-            ResponseShapeError: If the object's JSON after ``merge_response()``
-                lacks the key, holds ``null`` for it, or holds a key that is
-                not of the key's type. The resource may have been created, and
-                the error's ``response`` holds the response.
+            ResponseShapeError: If the response does not hold a JSON object, as
+                when it is an empty list or a list of several objects, or the
+                object's JSON after ``merge_response()`` lacks the key, holds
+                ``null`` for it, holds a key that is not of the key's type, or
+                names another key than the one that the request sent. The
+                resource may have been created, and the error's ``response``
+                holds the response.
+            ValueError: If an extra, a value under a name that is no field, is
+                a float that is not finite, or holds itself or nests too deeply
+                to be JSON. The error names the extra as ``[key]``, and nothing
+                is sent.
             TypeError: If the model's key type is refused, which is checked
                 before any request. Also raised if ``files`` is not a mapping
                 of string names, if a field is given both as a keyword argument
@@ -10308,10 +10427,14 @@ class JSONObject:
             if key in json_keys
         }
         resp = query.client.post(
-            cls.class_url, **cls._write_body(payload, files), **options
+            _class_url_of(cls), **cls._write_body(payload, files), **options
         )
+
+        # The server may have made the resource, which only the response names,
+        # so every refusal of the response holds it.
         try:
             result = reader._merged_response(resp, {}, sent)
+            cls._refuse_other_created_key(payload, result, resp)
             obj = (
                 cls(json=result)
                 if query.api is None
@@ -10332,6 +10455,48 @@ class JSONObject:
             ) from err
         obj._json_is_partial = not json_keys.issubset(result)
         return obj
+
+    @classmethod
+    def _refuse_other_created_key(
+        cls,
+        payload: Mapping[str, Any],
+        merged: Mapping[str, Any],
+        resp: Response,
+    ) -> None:
+        """Refuse a creation's response that names another key than was sent.
+
+        A request that sent a key creates the resource that the key names, so a
+        response that names another key contradicts it, as the response to a
+        ``save()`` that names another key does. A response that names no key
+        takes the one that was sent, and one whose key cannot be built is left
+        to the construction of the object, which refuses it.
+
+        Args:
+            payload: The fields that the request sent, by read key.
+            merged: The JSON that ``merge_response()`` returned.
+            resp: The response to the creation.
+
+        Raises:
+            ResponseShapeError: If the request sent a key and the JSON names
+                another. The error holds the response.
+        """
+        field: str = cls._pk.json_field
+        if field not in payload or field not in merged:
+            return
+        sent = _build_key(cls, payload[field])
+        try:
+            named = _build_key(cls, merged[field])
+        except (TypeError, ValueError):
+            return
+        if named != sent:
+            # The keys can be secrets, and the error holds the response, so the
+            # message quotes neither.
+            raise ResponseShapeError(
+                f"The response to the creation of a {cls.__name__} names "
+                "another key than the request sent, so it contradicts the "
+                "request, although the resource may have been created",
+                response=resp,
+            )
 
     @classmethod
     def _before_creation(cls, api: _AnyAPI | None) -> Self:
@@ -10736,47 +10901,70 @@ class JSONObject:
 
         return payload
 
-    @classmethod
     def _object_from_response(
-        cls, payload: Any, resp: Response
+        self, payload: Any, resp: Response
     ) -> dict[str, Any]:
-        """Return the mapping extracted by the model's single-object hook.
+        """Return the JSON object that a single-object response holds.
 
         Args:
             payload: Decoded JSON payload of the response.
             resp: The response that the payload was decoded from.
 
         Returns:
-            The mapping that ``object_json()`` extracts.
+            A copy of the mapping that ``object_json()`` extracts.
+
+        Raises:
+            ResponseShapeError: If ``object_json()`` raises ``DoesNotExist`` or
+                ``MultipleObjectsReturned`` for a payload that is a list, or
+                does not return a mapping, or if the payload is no object and
+                ``object_json()`` is the default hook. The error holds the
+                response. Any other error of ``object_json()``, those two for
+                another payload included, reaches the caller unchanged.
         """
+        cls = type(self)
         try:
-            value = cls.object_json(payload)
+            json = cls.object_json(payload)
         except (DoesNotExist, MultipleObjectsReturned) as err:
+            # A list is not the object that a write, a load, or a creation
+            # returns. These errors describe a query, which none of them is.
+            # The default hook raises them for a list only, so one that an
+            # override raises for another payload is its own error.
             if not isinstance(payload, list):
                 raise
+            if self._wire_key is _BEFORE_CREATION:
+                where = (
+                    f"creation of a {cls.__name__} is not one object, "
+                    "although the resource may have been created"
+                )
+            else:
+                where = f"write or load of a {cls.__name__} is not one object"
             raise ResponseShapeError(
-                f"The response for {cls.__name__} is not one object: {err}",
-                response=resp,
+                f"The response to the {where}: {err}", response=resp
             ) from err
         if not cls._overrides_hook("object_json") and not isinstance(
-            value, Mapping
+            json, Mapping
         ):
             # The default hook returns any payload that is no list, so the
             # server's answer is what is wrong, and the program wrote no hook
             # to blame.
             raise ResponseShapeError(
-                f"{cls.__name__} response is not a JSON object, "
-                f"but a {type(value).__name__}",
+                "The response to the "
+                + (
+                    f"creation of a {cls.__name__}"
+                    if self._wire_key is _BEFORE_CREATION
+                    else f"write or load of a {cls.__name__}"
+                )
+                + f" is not a JSON object, but a {type(json).__name__}",
                 response=resp,
             )
-        value = _hook_result(cls, "object_json", value, resp=resp)
+        json = _hook_result(cls, "object_json", json, resp=resp)
         if cls._overrides_hook("object_json"):
             # An override may keep what it returns and change it for a later
             # response, which would change this object's JSON under its cached
             # fields. The default returns part of a payload that nothing else
             # holds.
-            return _copy_json_members(value)
-        return dict(value)
+            return _copy_json_members(json)
+        return dict(json)
 
     @classmethod
     def _open_query(
@@ -10812,6 +11000,7 @@ class JSONObject:
             PaginationError: If ``url`` has another origin.
         """
         _require_decorated(cls)
+        _resolve_items_key(cls)
         options = _checked_request_options(request_options, "query")
         query = _query_params(params, kwargs)
         if url is not None and query:
@@ -11014,6 +11203,13 @@ class JSONObject:
                 _check_prefetched_class(
                     obj, model_type, "bulk_get_by_pks", cls, field
                 )
+                if not _has_key_of(type(obj), model_type):
+                    raise TypeError(
+                        f"{model_type.__name__}.bulk_get_by_pks() returned an "
+                        f"object of {type(obj).__name__} for "
+                        f"{cls.__name__}.{field}, which is not keyed as "
+                        f"{model_type.__name__} is"
+                    )
             # A hook builds its objects with the client that it was given,
             # which carries the query's request options, and a relation that it
             # reads gives the same client to the related object. Each object
@@ -11182,6 +11378,38 @@ class JSONObject:
             ``None`` otherwise.
 
         Raises:
+            ValueError: If a ``prefetch`` field is not a JSON-backed
+                related-object field or is named twice, if a parameter has a
+                value that requests would not send intact, or if
+                ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
+            FieldConversionError: If a parameter's value is of the wrong type
+                for its field, as a text for an ``int`` key, or a related key
+                that ``prefetch`` reads from an item is.
+            ResponseShapeError: If an item of the response is not a JSON
+                object, or holds no key, or a key that is not of the key's
+                type. The message names the item's position, and the error is
+                raised when iteration reaches the item.
+            TypeError: If the model's key type is refused once it resolves. The
+                error is raised before the request only if a parameter names
+                the key, and otherwise as the first item is built, so an empty
+                collection raises nothing. Also raised if a parameter is given
+                both as a keyword argument and in ``params``,
+                ``request_options`` is not valid for a query, including
+                ``headers`` or ``hooks`` that cannot be merged, ``prefetch`` is
+                neither a ``str`` nor a sequence of ``str``, or
+                ``prefetch_batch_size`` is neither an ``int`` nor ``None`` and
+                ``prefetch`` is given.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
+            PrefetchNotSupported: If the related model of a ``prefetch`` field
+                does not implement ``bulk_get_by_pks()``.
+            RedirectError: If the response is a redirect that was not
+                followed, such as a 304.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
             LimitExceeded: If a request or the traversal exceeds a limit of the
                 API.
             PaginationError: If a next-page link leads to another origin, or to
@@ -11239,6 +11467,29 @@ class JSONObject:
             Iterator over all objects, with ``count`` as for ``filter()``.
 
         Raises:
+            ValueError: If a ``prefetch`` field is not a JSON-backed
+                related-object field or is named twice, or ``prefetch`` is
+                given and ``prefetch_batch_size`` is below 1.
+            FieldConversionError: If a related key that ``prefetch`` reads from
+                an item is of the wrong type for its field.
+            ResponseShapeError: If an item of the response is not a JSON
+                object, or holds no key, or a key that is not of the key's
+                type. The message names the item's position, and the error is
+                raised when iteration reaches the item.
+            TypeError: If ``request_options`` or ``prefetch`` is not valid for
+                a query, as for ``filter()``, or the model's key type is
+                refused.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
+            PrefetchNotSupported: If the related model of a ``prefetch`` field
+                does not implement ``bulk_get_by_pks()``.
+            RedirectError: If the response is a redirect that was not
+                followed, such as a 304.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
             LimitExceeded: If a request or the traversal exceeds a limit of the
                 API.
             PaginationError: If a next-page link leads to another origin, or to
@@ -11292,6 +11543,9 @@ class JSONObject:
                 related-object field or is named twice, if a parameter has a
                 value that requests would not send intact, or if
                 ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
+            FieldConversionError: If a parameter's value is of the wrong type
+                for its field, as a text for an ``int`` key, or a related key
+                that ``prefetch`` reads from an item is.
             ResponseShapeError: If an item of the page is not a JSON object, or
                 holds no key, or a key that is not of the key's type. The
                 message names the item's position.
@@ -11300,14 +11554,15 @@ class JSONObject:
                 ``request_options`` is not valid for a query, including
                 ``headers`` or ``hooks`` that cannot be merged, ``prefetch`` is
                 neither a ``str`` nor a sequence of ``str``, or
-                ``collection_page()`` does not return a ``Page``. Also if
+                ``collection_page()`` does not return a ``Page``. Also if the
+                model's key type is refused, as for ``filter()``, or
                 ``prefetch_batch_size`` is neither an ``int`` nor ``None`` and
                 ``prefetch`` is given.
-            UsageError: If the model declares no ``class_url``, so it has no
-                collection to read, or no API is registered for it and no
-                ``api=`` is given, or a ``prefetch`` field's related model has
-                none or is registered on another API, or a class had ``api``
-                assigned. No request is sent.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
             PrefetchNotSupported: If the related model of a ``prefetch`` field
                 does not implement its bulk lookup.
             PaginationError: If ``url`` has another origin, or is a URL that
@@ -11365,6 +11620,36 @@ class JSONObject:
         Raises:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
+            ValueError: If a ``prefetch`` field is not a JSON-backed
+                related-object field or is named twice, if a parameter has a
+                value that requests would not send intact, or if
+                ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
+            FieldConversionError: If a parameter's value is of the wrong type
+                for its field, as a text for an ``int`` key, or a related key
+                that ``prefetch`` reads from an item is.
+            ResponseShapeError: If an item of the response is not a JSON
+                object, or holds no key, or a key that is not of the key's
+                type. The message names the item's position.
+            TypeError: If a parameter is given both as a keyword argument and
+                in ``params``, or ``request_options`` is not valid for a query,
+                including ``headers`` or ``hooks`` that cannot be merged, or
+                ``prefetch`` is neither a ``str`` nor a sequence of ``str``.
+                Also if the model's key type is refused, as for ``filter()``,
+                or ``prefetch_batch_size`` is neither an ``int`` nor ``None``
+                and ``prefetch`` is given.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
+            PrefetchNotSupported: If the related model of a ``prefetch`` field
+                does not implement ``bulk_get_by_pks()``.
+            RedirectError: If the response is a redirect that was not
+                followed, such as a 304.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
+            LimitExceeded: If a request or the traversal exceeds a limit of the
+                API.
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """
@@ -11456,10 +11741,17 @@ class JSONObject:
                 registered on another API than this model. No request is sent.
 
             MultipleObjectsReturned: If lookup matches multiple objects.
-            FieldConversionError: If the creation could not send a value, such
-                as a model for a field of another type. No request is sent.
             ValueError: If a lookup parameter has a value that requests would
                 not send intact.
+            FieldConversionError: If a field's value cannot be converted, as
+                when a field that holds a collection is given a single item, or
+                if the creation's key is ``None``. Also if a lookup value is of
+                the wrong type for its field.
+            ResponseShapeError: If an item of the lookup's response is not a
+                JSON object, or holds no key, or a key that is not of the key's
+                type. The creation raises what ``create()`` raises, as
+                ``APIError`` for an HTTP error status and
+                ``ResponseShapeError`` for a response that names no key.
             TypeError: If a parameter is given both as a keyword argument and
                 in ``params``, ``params`` or ``defaults`` is not a mapping or
                 has a name that is not a string, ``request_options`` is not

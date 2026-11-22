@@ -36,23 +36,22 @@ class User(JSONObject):
 Use `pk=` when the primary-key attribute is not named `id`. A decorated
 subclass keeps the primary key it inherits, unless it passes `pk=`. It may
 redeclare that field only with the base's type, because its objects are the
-base's resources too: a relation to the base writes them by the base's key,
-except an object of a subclass that chooses another key, which it writes by
-that key. Another annotation, such as a `NewType` or an optional of the base's
-type, raises `TypeError` when the subclass is decorated, naming the subclass,
-the field, and the base's annotation as the base wrote it. That holds when a
-base between them chose another key field and the subclass chooses the field
-again. Use `field_map=` when the Python attribute name should differ from the
-JSON key. Use `exclude=` for annotated attributes that should not become
-JSON-backed fields. An attribute annotated with `ClassVar`, such as
-`class_url: ClassVar[str]`, is a class attribute and never becomes a field.
-`@json_object` raises `ValueError` if `pk=` names neither a field declared on
-the class nor the primary key that it inherits, if a `field_map=` key names no
-field declared on the class, or if `exclude=` names an attribute that the class
-does not annotate, so a misspelled option does not go unnoticed. It also raises
-`ValueError` if two fields, including inherited ones, map to the same JSON key,
-because each field caches its own value and assigning one would leave the other
-stale.
+base's resources too: a relation to the base writes them by the base's key, and
+refuses an object of a subclass that chooses another key. Another annotation,
+such as a `NewType` or an optional of the base's type, raises `TypeError` when
+the subclass is decorated, naming the subclass, the field, and the base's
+annotation as the base wrote it. That holds when a base between them chose
+another key field and the subclass chooses the field again. Use `field_map=`
+when the Python attribute name should differ from the JSON key. Use `exclude=`
+for annotated attributes that should not become JSON-backed fields. An
+attribute annotated with `ClassVar`, such as `class_url: ClassVar[str]`, is a
+class attribute and never becomes a field. `@json_object` raises `ValueError`
+if `pk=` names neither a field declared on the class nor the primary key that
+it inherits, if a `field_map=` key names no field declared on the class, or if
+`exclude=` names an attribute that the class does not annotate, so a misspelled
+option does not go unnoticed. It also raises `ValueError` if two fields,
+including inherited ones, map to the same JSON key, because each field caches
+its own value and assigning one would leave the other stale.
 
 A primary key is a `str`, an `int`, or a `UUID`, as
 [What a key may be](#what-a-key-may-be) says.
@@ -200,6 +199,14 @@ object:
   another object, build it, as `User(id=2)`.
 - A key is a `str`, an `int`, or a `UUID`, none of which can be changed in
   place.
+
+A program that must rename a resource, on a server that allows it, sends the
+write with the raw API and builds the object again from the response:
+
+```python
+response = user.api.patch(user.url, json={"id": 2})
+user = User(json=user.api.json(response))
+```
 
 The canonical key is built from the key that the program or the server gives,
 as it is, before any conversion of the field: the text of a `str` key, the
@@ -496,7 +503,12 @@ parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
 the object partial. Reading a missing field loads the detail record. The result
 must hold the new object's key, or `create()` raises `ResponseShapeError` after
-the `POST`, with the response as its `response`.
+the `POST`, with the response as its `response`. It raises the same error, with
+the response, for a body that is not one JSON object, an empty list or a list
+of several objects among them, and for a response that names another key than
+the one that the request sent, as `save()` does. A response that names no key
+takes the key that was sent. The resource may exist in each case, so the
+response is the only record of it.
 
 The name `pk` and the primary key's read and write names also supply the key on
 creation. The POST uses its write name, and the returned object keeps it under
@@ -522,6 +534,14 @@ print(user.absolute_url)
 
 If `class_url` is already absolute, `absolute_url` leaves it absolute.
 
+A keyed model that declares no `class_url`, or a `class_url` that is not a
+string, as `None` is in a base class that leaves it to its subclasses, has no
+URL, unless it overrides `url`. `url`, a read that loads the object,
+`refresh()`, `delete()`, `save()` when it has something to send,
+`save(full=True)`, an eager assignment, `create()`, and the query methods raise
+`UsageError` naming the class and `class_url`, before any request. Unlike an
+`AttributeError`, it is not swallowed by `hasattr()`.
+
 `url` ends with a slash, as Django REST Framework's routers expect. For an API
 whose object URLs have no trailing slash, set the API's `trailing_slash`
 attribute to `False`, and `url` becomes `/users/1`:
@@ -538,7 +558,9 @@ example, the key `a/b` becomes `a%2Fb`.
 
 The keys `""`, `"."`, and `".."` have no resource URL. Accessing `url` raises
 `ValueError` because those keys could address the collection or another
-resource, and so do `delete()` and `refresh()`.
+resource, and so do `delete()` and `refresh()`, and `save()` when it has
+something to send. A `save()` with no pending update and no `files=` sends
+nothing and returns.
 
 Reading `pk` never sends a request, because the object has its key from
 construction, whether or not it has loaded.
@@ -712,6 +734,14 @@ reads any other integer, a negative one included, as it is, so a response
 cannot grow the enum. A flag with a `_missing_()` of its own is asked, since
 the enum's rule decides what that method maps.
 
+Related-object writes send the key that the related model builds, as every key
+is built. An object whose class is neither the field's model nor a subclass of
+it raises `FieldConversionError`, naming the field, the expected model, and the
+given class, when it is assigned, given to `create()` or to a query by the
+field's Python name, or is an item of a collection of relations. Prefetch
+lookups and `update_from_json()` compare canonical keys, so equivalent UUID
+spellings identify the same object.
+
 Collection annotations are converted recursively, so item annotations are
 honored inside `list`, `tuple`, `set`, `frozenset`, and `deque` fields, and
 inside the abstract `Iterable`, `Collection`, `Sequence`, `MutableSequence`,
@@ -803,9 +833,9 @@ have no key as a `TypedDict` or a dataclass, which need none.
 
 A related object that a field returns keeps your unsaved changes for as long as
 the field's JSON is unchanged. Loading missing fields and merging a payload
-with `update_from_json()` keep related objects whose JSON is unchanged.
-Prefetch lookups and `update_from_json()` compare canonical keys. An embedded
-record must keep its raw values, including their types and shared references.
+with `update_from_json()` keep related objects whose JSON is unchanged. An
+embedded record must keep its raw values, including their types and shared
+references. A bare key may change spelling if it still builds to the same key.
 An opaque Python value, such as an instance of a user-defined class, matches
 only the same instance.
 
@@ -1503,6 +1533,40 @@ for todo in todos:
     print(todo.title, todo.user.name)
 ```
 
+Explicit prefetch requires the related model to implement `bulk_get_by_pks()`.
+The method receives the primary keys found in the parent payloads, each once
+and as the related model writes it, and as `api` the client to request them
+with, which is the query's own client: its `api=` or else the API registered
+for the parent's class, with the query's `request_options=` if it has any. The
+related model builds each key, as it does when a parent reads the field, so a
+payload that holds a value that the model cannot build as a key, such as `"7"`
+or `true` for an `int` key, or a list, raises `FieldConversionError` naming the
+relation field before the method is called. It must return related objects
+keyed by primary key:
+
+```python
+@json_object
+class User(JSONObject):
+    class_url = "/users/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(cls, pks, *, api, **kwargs):
+        resp = api.get(cls.class_url, params={"id": sorted(pks)})
+        return {
+            user.pk: user
+            for user in (cls(json=item, api=api) for item in api.json(resp))
+        }
+```
+
+The exact implementation depends on the API. Some APIs accept repeated
+parameters such as `?id=1&id=2`, which `filter()` does not send for `id`, and
+others use a comma-separated parameter such as `?id__in=1,2`, which
+`cls.filter(id__in=pks, api=api)` sends, or a dedicated bulk endpoint. Put that
+API-specific shape in `bulk_get_by_pks()`.
+
 Related objects inherit their parent's write mode, including when they are
 prefetched. A prefetched object is shared by the parents in its batch, so it
 takes the write mode that they have when the batch is loaded. Changing one
@@ -1530,29 +1594,8 @@ request. A query without `api=` whose prefetch names a related model with no
 registered API raises `UsageError`, also before sending a request, since the
 bulk lookup goes through that model's API.
 
-Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
-`all()` to load their keys together. Implement
-`bulk_get_by_pks(pks, *, api, **kwargs)` on the related model and return a
-mapping of the loaded objects. Its `api` is the query's own client: its `api=`
-or else the API registered for the parent's class, with the query's
-`request_options=` if it has any. Its values are matched by their own primary
-keys. Parents in the same batch share the loaded object for a common key.
-Embedded objects already have their data.
-
-For example, a service that accepts one query parameter for each key can
-implement the related model's hook as follows.
-
-```python
-@classmethod
-def bulk_get_by_pks(cls, pks, *, api, **kwargs):
-    response = api.get(cls.class_url, params={"slug": sorted(pks)})
-    return {item["slug"]: cls(json=item, api=api) for item in response.json()}
-```
-
-`bulk_get_by_pks()` receives distinct keys from the parent response. A value of
-the wrong JSON type for an integer or text key raises before the call. Reading
-an embedded related object sends no bulk request for it. If `bulk_get_by_pks()`
-omits a key, that object loads on demand.
+Reading an embedded related object sends no bulk request for it. If
+`bulk_get_by_pks()` omits a key, that object loads on demand.
 
 ## Response-shape hooks
 
@@ -1986,8 +2029,20 @@ class StatusObject(JSONObject):
         return {**current, **sent}
 ```
 
-An empty list or a list containing several objects raises `ResponseShapeError`
-with the response attached.
+For `create()`, `sent` holds the key only if the request sent one, so this hook
+raises `ResponseShapeError` after the `POST` when the server assigns the key.
+Read the key from the response in such a hook, as from the `Location` header.
+The hook also gets the response to `save()`, which has no such header:
+
+```python
+class LocatedObject(JSONObject):
+    def merge_response(self, resp, current, sent, **kwargs):
+        merged = {**current, **sent}
+        if "id" not in merged:
+            key = resp.headers["Location"].rstrip("/").rsplit("/", 1)[-1]
+            merged["id"] = int(key)
+        return merged
+```
 
 For out-of-band updates, such as a websocket message carrying a full or partial
 object payload, call `update_from_json()` to merge server state into an
@@ -2378,6 +2433,9 @@ too:
   message does not quote the body. Its `response` is the response that is
   refused, and it may be `None`, as for an error that is raised from decoded
   JSON in a hook such as `object_json()`, so test it before use.
+- `UsageError`, a `RuntimeError`, for a model without a registered API, and for
+  other uses that eazyrest does not support, such as a model that declares no
+  `class_url`, or a `write_options()` block that ends out of order.
 - `LimitExceeded`, for a response or traversal that exceeds one of the API's
   [limits](#limits).
 
