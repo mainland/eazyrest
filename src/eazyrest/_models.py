@@ -3733,6 +3733,12 @@ def _refuse_unassignable_name(obj: JSONObject, name: str) -> None:
         )
 
 
+_NULL_ITEM = (
+    "A collection of relations holds relations, so no item is null. Leave "
+    "the item out"
+)
+
+
 def _declaration_error(message: str) -> TypeError:
     """Return the error for a field's declaration that is refused.
 
@@ -6199,17 +6205,15 @@ class JSONObject:
 
                 def read_item(item: Any) -> Any:
                     if relation is not None:
+                        if item is None:
+                            raise ValueError(_NULL_ITEM)
                         return self._create_related(
                             item, relation.related.model_type, field=field
                         )
                     return self._from_json(item, item_type, field=field)
 
-                kind = _READ_AS[collection_type]
-                if kind in (set, frozenset):
-                    return _read_collection(
-                        kind, [read_item(item) for item in value]
-                    )
-                return kind(_ordered_items(value, read_item))
+                items = _ordered_items(value, read_item)
+                return _read_collection(_READ_AS[collection_type], items)
 
             case _:
                 raise TypeError(
@@ -6435,18 +6439,20 @@ class JSONObject:
                         "Collection field values must be collections, "
                         f"got {type(value).__name__}"
                     )
+
+                def write_item(item: Any) -> Any:
+                    if relation is not None and item is None:
+                        raise ValueError(_NULL_ITEM)
+                    return cls._encode_value(item, item_type)
+
                 if _READ_AS[collection_type] in (set, frozenset):
-                    return _distinct_sorted(
-                        cls._encode_value(arg, item_type) for arg in value
-                    )
+                    return _distinct_sorted(write_item(arg) for arg in value)
                 if isinstance(value, AbstractSet):
                     raise TypeError(
                         "A set has no order to write as a sequence. Give a "
                         "list or a tuple, or declare the field as a set"
                     )
-                return _ordered_items(
-                    value, lambda arg: cls._encode_value(arg, item_type)
-                )
+                return _ordered_items(value, write_item)
             case _:
                 raise TypeError(
                     f"Unsupported analyzed type {type(conversion).__name__}"
