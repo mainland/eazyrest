@@ -823,6 +823,14 @@ the hook. `cls.api` continues to return the registered API.
   its name resolves raises its `TypeError` when an object is built, where `==`
   and `hash()` raised it. A relation to such a model, or to a model that is not
   defined yet, still lets its owner be built, and raises when it is read.
+- `create()` and `get_or_create()` refuse a response that cannot be the created
+  object with a `ResponseShapeError` that holds the response, because the
+  resource may exist. A body that is not one JSON object, an empty list or a
+  list of several objects among them, raises it, where `v1.0.0a5` raised
+  `DoesNotExist` or `MultipleObjectsReturned` for a list. So does a response
+  that names another key than the request sent, where `v1.0.0a5` returned the
+  object of the key that the response named, and a `save()` already raised for
+  it. A response that names no key takes the key that the request sent.
 - A key of another type than the key field's, such as `"7"` for an `int` key,
   is refused before the `POST` under any of its names. The key is sent as it is
   built, so a `UUID` key given in compact uppercase is posted in its lowercase

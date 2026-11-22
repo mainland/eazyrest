@@ -504,7 +504,12 @@ parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
 the object partial. Reading a missing field loads the detail record. The result
 must hold the new object's key, or `create()` raises `ResponseShapeError` after
-the `POST`, with the response as its `response`.
+the `POST`, with the response as its `response`. It raises the same error, with
+the response, for a body that is not one JSON object, an empty list or a list
+of several objects among them, and for a response that names another key than
+the one that the request sent, as `save()` does. A response that names no key
+takes the key that was sent. The resource may exist in each case, so the
+response is the only record of it.
 
 The name `pk` and the primary key's read and write names also supply the key on
 creation. The POST uses its write name, and the returned object keeps it under
@@ -2002,8 +2007,20 @@ class StatusObject(JSONObject):
         return {**current, **sent}
 ```
 
-An empty list or a list containing several objects raises `ResponseShapeError`
-with the response attached.
+For `create()`, `sent` holds the key only if the request sent one, so this hook
+raises `ResponseShapeError` after the `POST` when the server assigns the key.
+Read the key from the response in such a hook, as from the `Location` header.
+The hook also gets the response to `save()`, which has no such header:
+
+```python
+class LocatedObject(JSONObject):
+    def merge_response(self, resp, current, sent, **kwargs):
+        merged = {**current, **sent}
+        if "id" not in merged:
+            key = resp.headers["Location"].rstrip("/").rsplit("/", 1)[-1]
+            merged["id"] = int(key)
+        return merged
+```
 
 For out-of-band updates, such as a websocket message carrying a full or partial
 object payload, call `update_from_json()` to merge server state into an

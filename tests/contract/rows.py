@@ -2089,6 +2089,29 @@ def get_or_create_posts_the_key_when_nothing_is_found(world: World) -> None:
     assert unquote(urlsplit(world.requests[-2].url).query) == "id=7"
 
 
+@row(CREATE)
+def a_response_that_names_another_key_is_refused(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"id": 8, "name": "a"})
+    for call, requests in (
+        (lambda: User.create(id=7, name="a"), 1),
+        (lambda: User.get_or_create(id=7, name="a"), 2),
+    ):
+        error = raises(
+            world,
+            ResponseShapeError,
+            call,
+            "another",
+            "key",
+            requests=requests,
+        )
+        assert isinstance(error, ResponseShapeError)
+        # The keys can be secrets, so the message quotes neither.
+        assert not re.search(r"[78]", str(error))
+        assert error.response is not None
+        assert error.response.json() == {"id": 8, "name": "a"}
+
+
 RESPONSES_WITHOUT_THE_KEY: list[dict[str, Any]] = [
     {},
     {"id": None, "name": "a"},

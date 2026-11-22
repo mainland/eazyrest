@@ -10337,10 +10337,17 @@ class JSONObject:
             Exception: Whatever resolving a name in the key's type raises, such
                 as a ``NameError`` for a class that is not defined, before any
                 request.
-            ResponseShapeError: If the object's JSON after ``merge_response()``
-                lacks the key, holds ``null`` for it, or holds a key that is
-                not of the key's type. The resource may have been created, and
-                the error's ``response`` holds the response.
+            ResponseShapeError: If the response does not hold a JSON object, as
+                when it is an empty list or a list of several objects, or the
+                object's JSON after ``merge_response()`` lacks the key, holds
+                ``null`` for it, holds a key that is not of the key's type, or
+                names another key than the one that the request sent. The
+                resource may have been created, and the error's ``response``
+                holds the response.
+            ValueError: If an extra, a value under a name that is no field, is
+                a float that is not finite, or holds itself or nests too deeply
+                to be JSON. The error names the extra as ``[key]``, and nothing
+                is sent.
             TypeError: If the model's key type is refused, which is checked
                 before any request. Also raised if ``files`` is not a mapping
                 of string names, if a field is given both as a keyword argument
@@ -10391,8 +10398,12 @@ class JSONObject:
         resp = query.client.post(
             _class_url_of(cls), **cls._write_body(payload, files), **options
         )
+
+        # The server may have made the resource, which only the response names,
+        # so every refusal of the response holds it.
         try:
             result = reader._merged_response(resp, {}, sent)
+            cls._refuse_other_created_key(payload, result, resp)
             obj = (
                 cls(json=result)
                 if query.api is None
@@ -10413,6 +10424,48 @@ class JSONObject:
             ) from err
         obj._json_is_partial = not json_keys.issubset(result)
         return obj
+
+    @classmethod
+    def _refuse_other_created_key(
+        cls,
+        payload: Mapping[str, Any],
+        merged: Mapping[str, Any],
+        resp: Response,
+    ) -> None:
+        """Refuse a creation's response that names another key than was sent.
+
+        A request that sent a key creates the resource that the key names, so a
+        response that names another key contradicts it, as the response to a
+        ``save()`` that names another key does. A response that names no key
+        takes the one that was sent, and one whose key cannot be built is left
+        to the construction of the object, which refuses it.
+
+        Args:
+            payload: The fields that the request sent, by read key.
+            merged: The JSON that ``merge_response()`` returned.
+            resp: The response to the creation.
+
+        Raises:
+            ResponseShapeError: If the request sent a key and the JSON names
+                another. The error holds the response.
+        """
+        field: str = cls._pk.json_field
+        if field not in payload or field not in merged:
+            return
+        sent = _build_key(cls, payload[field])
+        try:
+            named = _build_key(cls, merged[field])
+        except (TypeError, ValueError):
+            return
+        if named != sent:
+            # The keys can be secrets, and the error holds the response, so the
+            # message quotes neither.
+            raise ResponseShapeError(
+                f"The response to the creation of a {cls.__name__} names "
+                "another key than the request sent, so it contradicts the "
+                "request, although the resource may have been created",
+                response=resp,
+            )
 
     @classmethod
     def _before_creation(cls, api: _AnyAPI | None) -> Self:
