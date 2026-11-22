@@ -579,7 +579,12 @@ parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
 the object partial. Reading a missing field loads the detail record. The result
 must hold the new object's key, or `create()` raises `ResponseShapeError` after
-the `POST`, with the response as its `response`.
+the `POST`, with the response as its `response`. It raises the same error, with
+the response, for a body that is not one JSON object, an empty list or a list
+of several objects among them, and for a response that names another key than
+the one that the request sent, as `save()` does. A response that names no key
+takes the key that was sent. The resource may exist in each case, so the
+response is the only record of it.
 
 Override `merge_response(self, resp, current, sent)` when a write returns a
 status or an envelope. Return a mapping with string keys. The hook can edit its

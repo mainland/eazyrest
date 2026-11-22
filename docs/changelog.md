@@ -686,6 +686,17 @@ the hook. `cls.api` continues to return the registered API.
   read, and before any request when a `None` item is assigned, added in place
   and saved, or given to `create()`. `v1.0.0a5` read it as `None`, kept it in a
   set, and sent it as `null`.
+- `create()` checks the key that it is given as the constructor does, before
+  the `POST`. A key of another JSON type, such as `"1"` for an `int` key, or
+  one that does not convert, such as `"not-a-uuid"` for a `UUID` key, raises
+  `FieldConversionError` and sends nothing. It used to send the key and keep it
+  as given.
+- `create()` and the creation of `get_or_create()` refuse `None` for the key,
+  under any of its names and in `fields=` or `defaults`, with
+  `FieldConversionError` naming the key field and saying to leave the key out,
+  before any request. `v1.0.0a5` posted `null`, and the creation then raised
+  `ResponseShapeError` whatever the server answered, after the resource might
+  exist.
 - `save()` and `save(full=True)` raise `FieldConversionError` before any
   request, naming the field and, for a sequence, the item's position, when a
   bare key was added in place to a collection of related objects, as in
@@ -815,6 +826,14 @@ the hook. `cls.api` continues to return the registered API.
   its name resolves raises its `TypeError` when an object is built, where `==`
   and `hash()` raised it. A relation to such a model, or to a model that is not
   defined yet, still lets its owner be built, and raises when it is read.
+- `create()` and `get_or_create()` refuse a response that cannot be the created
+  object with a `ResponseShapeError` that holds the response, because the
+  resource may exist. A body that is not one JSON object, an empty list or a
+  list of several objects among them, raises it, where `v1.0.0a5` raised
+  `DoesNotExist` or `MultipleObjectsReturned` for a list. So does a response
+  that names another key than the request sent, where `v1.0.0a5` returned the
+  object of the key that the response named, and a `save()` already raised for
+  it. A response that names no key takes the key that the request sent.
 - A key of another type than the key field's, such as `"7"` for an `int` key,
   is refused before the `POST` under any of its names. The key is sent as it is
   built, so a `UUID` key given in compact uppercase is posted in its lowercase

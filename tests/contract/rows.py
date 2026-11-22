@@ -489,6 +489,20 @@ def the_hook_receives_the_keys(world: World) -> None:
 
 
 @row("prefetch")
+def a_key_of_the_wrong_type_is_refused_before_the_hook(world: World) -> None:
+    hook_calls.clear()
+    world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": "7"}])
+    raises(
+        world,
+        FieldConversionError,
+        lambda: list(PPost.filter(prefetch=["owner"])),
+        "PPost.owner",
+        requests=1,
+    )
+    assert hook_calls == []
+
+
+@row("prefetch")
 def parents_share_the_object_of_a_subclass(world: World) -> None:
     hook_calls.clear()
     world.mocker.get(
@@ -1079,6 +1093,53 @@ def a_collection_is_written_as_keys(world: World) -> None:
 def the_write_schema_requires_nothing(world: World) -> None:
     for model in (User, Tag, Post):
         assert "required" not in model.json_schema("write")
+
+
+@row("prefetch")
+def a_parent_without_its_key_is_refused_before_the_hook(
+    world: World,
+) -> None:
+    hook_calls.clear()
+    world.mocker.get(
+        requests_mock.ANY, json=[{"id": 1, "owner": 7}, {"owner": 7}]
+    )
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: list(PPost.filter(prefetch=["owner"])),
+        "[1]",
+        "PPost.id",
+        requests=1,
+    )
+    assert hook_calls == []
+    world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}, None])
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: list(PPost.filter(prefetch=["owner"])),
+        "[1]",
+        requests=1,
+    )
+    assert hook_calls == []
+    # An item of a later batch is named by its place in the whole collection.
+    world.mocker.get(
+        requests_mock.ANY,
+        json=[{"id": 1, "owner": 7}, {"id": 2, "owner": 8}, {"owner": 9}],
+    )
+    saved = PPost.prefetch_batch_size
+    PPost.prefetch_batch_size = 2
+    try:
+        raises(
+            world,
+            ResponseShapeError,
+            lambda: list(PPost.filter(prefetch=["owner"])),
+            "[2]",
+            "PPost.id",
+            requests=1,
+        )
+    finally:
+        PPost.prefetch_batch_size = saved
+    assert hook_calls == [{7, 8}]
 
 
 KEY = "declaring-a-key"
@@ -2243,6 +2304,91 @@ def a_key_of_the_wrong_type_is_refused_on_create(world: World) -> None:
 def a_uuid_key_is_posted_in_its_canonical_form(world: World) -> None:
     for body in posted(world, Doc, id=UP):
         assert body == {"id": LOWER}
+
+
+@row(CREATE)
+def a_response_that_names_another_key_is_refused(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"ID": 8, "name": "a"})
+    for call, requests in (
+        (lambda: User.create(id=7, name="a"), 1),
+        (lambda: User.get_or_create(id=7, name="a"), 2),
+    ):
+        error = raises(
+            world,
+            ResponseShapeError,
+            call,
+            "another",
+            "key",
+            requests=requests,
+        )
+        assert isinstance(error, ResponseShapeError)
+        # The keys can be secrets, so the message quotes neither.
+        assert not re.search(r"[78]", str(error))
+        assert error.response is not None
+        assert error.response.json() == {"ID": 8, "name": "a"}
+
+
+RESPONSES_WITHOUT_THE_KEY: list[dict[str, Any]] = [
+    {},
+    {"ID": None, "name": "a"},
+]
+
+
+@row(CREATE)
+def a_response_without_the_key_is_refused_after_create(
+    world: World,
+) -> None:
+    for body in RESPONSES_WITHOUT_THE_KEY:
+        world.mocker.post(requests_mock.ANY, json=body)
+        error = raises(
+            world,
+            ResponseShapeError,
+            lambda: User.create(name="a"),
+            "created",
+            requests=1,
+        )
+        names(str(error), "User.id")
+        assert isinstance(error, ResponseShapeError)
+        assert error.response is not None
+        assert error.response.json() == body
+
+
+@row(CREATE)
+def a_response_without_the_key_is_refused_after_get_or_create(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    for body in RESPONSES_WITHOUT_THE_KEY:
+        world.mocker.post(requests_mock.ANY, json=body)
+        error = raises(
+            world,
+            ResponseShapeError,
+            lambda: User.get_or_create(name="a"),
+            "created",
+            "User.id",
+            requests=2,
+        )
+        assert isinstance(error, ResponseShapeError)
+        assert error.response is not None
+        assert error.response.json() == body
+
+
+@row(CREATE)
+def a_none_key_is_refused_on_create(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    for call, name in (
+        (lambda: User.create(id=None, name="a"), "User.id"),
+        (lambda: User.create(pk=None), "User.id"),
+        (lambda: User.create(fields={"id": None}), "User.id"),
+        (lambda: Post.create(id=None), "Post.id"),
+        (
+            lambda: User.get_or_create(name="a", defaults={"id": None}),
+            "User.id",
+        ),
+    ):
+        error = raises(world, FieldConversionError, call, name, "out")
+        assert "leave the key out" in str(error).lower()
 
 
 @row(CREATE)

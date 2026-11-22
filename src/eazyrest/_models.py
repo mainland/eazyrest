@@ -8665,47 +8665,70 @@ class JSONObject:
             return payload[0]
         return payload
 
-    @classmethod
     def _object_from_response(
-        cls, payload: Any, resp: Response
+        self, payload: Any, resp: Response
     ) -> dict[str, Any]:
-        """Return the mapping extracted by the model's single-object hook.
+        """Return the JSON object that a single-object response holds.
 
         Args:
             payload: Decoded JSON payload of the response.
             resp: The response that the payload was decoded from.
 
         Returns:
-            The mapping that ``object_json()`` extracts.
+            A copy of the mapping that ``object_json()`` extracts.
+
+        Raises:
+            ResponseShapeError: If ``object_json()`` raises ``DoesNotExist`` or
+                ``MultipleObjectsReturned`` for a payload that is a list, or
+                does not return a mapping, or if the payload is no object and
+                ``object_json()`` is the default hook. The error holds the
+                response. Any other error of ``object_json()``, those two for
+                another payload included, reaches the caller unchanged.
         """
+        cls = type(self)
         try:
-            value = cls.object_json(payload)
+            json = cls.object_json(payload)
         except (DoesNotExist, MultipleObjectsReturned) as err:
+            # A list is not the object that a write, a load, or a creation
+            # returns. These errors describe a query, which none of them is.
+            # The default hook raises them for a list only, so one that an
+            # override raises for another payload is its own error.
             if not isinstance(payload, list):
                 raise
+            if self._wire_key is _BEFORE_CREATION:
+                where = (
+                    f"creation of a {cls.__name__} is not one object, "
+                    "although the resource may have been created"
+                )
+            else:
+                where = f"write or load of a {cls.__name__} is not one object"
             raise ResponseShapeError(
-                f"The response for {cls.__name__} is not one object: {err}",
-                response=resp,
+                f"The response to the {where}: {err}", response=resp
             ) from err
         if not cls._overrides_hook("object_json") and not isinstance(
-            value, Mapping
+            json, Mapping
         ):
             # The default hook returns any payload that is no list, so the
             # server's answer is what is wrong, and the program wrote no hook
             # to blame.
             raise ResponseShapeError(
-                f"{cls.__name__} response is not a JSON object, "
-                f"but a {type(value).__name__}",
+                "The response to the "
+                + (
+                    f"creation of a {cls.__name__}"
+                    if self._wire_key is _BEFORE_CREATION
+                    else f"write or load of a {cls.__name__}"
+                )
+                + f" is not a JSON object, but a {type(json).__name__}",
                 response=resp,
             )
-        value = _hook_result(cls, "object_json", value, resp=resp)
+        json = _hook_result(cls, "object_json", json, resp=resp)
         if cls._overrides_hook("object_json"):
             # An override may keep what it returns and change it for a later
             # response, which would change this object's JSON under its cached
             # fields. The default returns part of a payload that nothing else
             # holds.
-            return _copy_json_members(value)
-        return dict(value)
+            return _copy_json_members(json)
+        return dict(json)
 
     def merge_response(
         self,
@@ -9481,8 +9504,11 @@ class JSONObject:
         resp = query.client.post(
             _class_url_of(cls), **cls._write_body(payload, files), **options
         )
+        # The server may have made the resource, which only the response names,
+        # so every refusal of the response holds it.
         try:
             result = reader._merged_response(resp, {}, sent)
+            cls._refuse_other_created_key(payload, result, resp)
             obj = (
                 cls(json=result)
                 if query.api is None
@@ -9503,6 +9529,48 @@ class JSONObject:
             ) from err
         obj._json_is_partial = not names.issubset(result)
         return obj
+
+    @classmethod
+    def _refuse_other_created_key(
+        cls,
+        payload: Mapping[str, Any],
+        merged: Mapping[str, Any],
+        resp: Response,
+    ) -> None:
+        """Refuse a creation's response that names another key than was sent.
+
+        A request that sent a key creates the resource that the key names, so a
+        response that names another key contradicts it, as the response to a
+        ``save()`` that names another key does. A response that names no key
+        takes the one that was sent, and one whose key cannot be built is left
+        to the construction of the object, which refuses it.
+
+        Args:
+            payload: The fields that the request sent, by read key.
+            merged: The JSON that ``merge_response()`` returned.
+            resp: The response to the creation.
+
+        Raises:
+            ResponseShapeError: If the request sent a key and the JSON names
+                another. The error holds the response.
+        """
+        field: str = cls._pk.json_field
+        if field not in payload or field not in merged:
+            return
+        sent = _build_key(cls, payload[field])
+        try:
+            named = _build_key(cls, merged[field])
+        except (TypeError, ValueError):
+            return
+        if named != sent:
+            # The keys can be secrets, and the error holds the response, so the
+            # message quotes neither.
+            raise ResponseShapeError(
+                f"The response to the creation of a {cls.__name__} names "
+                "another key than the request sent, so it contradicts the "
+                "request, although the resource may have been created",
+                response=resp,
+            )
 
     @classmethod
     def _before_creation(cls, api: Client | None) -> Self:
@@ -9937,7 +10005,8 @@ class JSONObject:
                         if value is not None and not isinstance(
                             value, Mapping
                         ):
-                            keys.add(_build_key(model, value))
+                            with _converting(cls, prop.field):
+                                keys.add(_build_key(model, value))
                 if not keys:
                     continue
                 children = _hook_result(

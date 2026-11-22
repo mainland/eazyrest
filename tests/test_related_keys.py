@@ -184,6 +184,21 @@ BAD_BARE_KEYS = [
 
 
 @pytest.mark.parametrize("key", BAD_BARE_KEYS)
+def test_create_refuses_a_bare_key_that_cannot_be_built(
+    key: Any, requests_mock: Any
+) -> None:
+    """The body holds no key that reading the field would refuse."""
+    posted = requests_mock.post("https://related.example/posts/", json={})
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        Post.create(id=2, owner=key, readers=[])
+    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
+        Post.create(id=2, owner=1, readers=[3, key])
+
+    assert not posted.called
+
+
+@pytest.mark.parametrize("key", BAD_BARE_KEYS)
 def test_save_refuses_a_bare_key_that_cannot_be_built(
     key: Any, requests_mock: Any
 ) -> None:
