@@ -889,6 +889,14 @@ ASSIGN = "assigning-the-key"
 
 
 @row(ASSIGN)
+def another_key_is_refused_for_a_keyed_object(world: World) -> None:
+    for attribute in ("id", "pk"):
+        user = User(json={"id": 7, "name": "a"})
+        refuses_assignment(world, user, attribute, 8, exc=AttributeError)
+        assert user.pk == 7
+
+
+@row(ASSIGN)
 def the_same_key_does_nothing(world: World) -> None:
     user = User(id=7)
     user.id = 7

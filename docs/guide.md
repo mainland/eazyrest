@@ -578,8 +578,8 @@ model and field, as in
 the same on every Python version, and the conversion's own error is its
 `__cause__`. It is both a `TypeError` and a `ValueError`, so code that catches
 either one keeps working. Assigning a string or a number to a field of another
-scalar type, such as `"x"` to a `datetime.date` field, does not raise. The
-value is sent as it is.
+scalar type, such as `"x"` to a `datetime.date` field, does not raise, unless
+the field is the primary key. The value is sent as it is.
 
 A JSON value that an enum lacks, such as a status that the server added after
 the client was written, raises `FieldConversionError`. Python calls an enum's

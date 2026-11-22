@@ -6747,6 +6747,17 @@ def test_a_relation_takes_an_object_of_a_subclass(requests_mock: Any) -> None:
     assert requests_mock.last_request.json()["userId"] == 3
 
 
+def test_a_key_that_is_not_a_relation_refuses_a_model_object() -> None:
+    """A model object is not a value of a plain key, as in JSON."""
+    with pytest.raises(FieldConversionError, match=r"Todo\.id: .*User"):
+        Todo(id=User(id=3))
+    todo = Todo(id=1)
+    with pytest.raises(FieldConversionError, match=r"Todo\.id: .*User"):
+        todo.pk = User(id=3)
+
+    assert todo.pk == 1
+
+
 class _UserPair(typing.NamedTuple):
     """A ``NamedTuple`` that holds a related model."""
 

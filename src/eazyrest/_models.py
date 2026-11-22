@@ -6950,10 +6950,9 @@ class JSONProperty:
                 model that is registered on another API than ``obj``'s model.
             AttributeError: If the backing JSON does not contain this field.
         """
-        if self._is_key_of(obj) and obj._json is None:
-            obj._pk_value = value
-            return
         checked = self._check_assignment(obj, value)
+        if checked is None:
+            return
         self._apply_assignment(obj, *checked)
 
     def _encode_value(
@@ -7155,7 +7154,7 @@ class JSONProperty:
 
     def _check_assignment(
         self, obj: JSONObject, value: Any, *, check_stored: bool = False
-    ) -> tuple[Any, Any]:
+    ) -> tuple[Any, Any] | None:
         """Refuse the value that assigning to this field would refuse.
 
         This is the one place that decides what an assignment refuses, and it
@@ -7171,9 +7170,20 @@ class JSONProperty:
                 before the constructor applies any assignments.
 
         Returns:
-            The value that the field keeps its related objects from, which is
-            the items that were encoded for a collection of relations, and the
-            encoding.
+            ``None`` if there is nothing to assign, because the value names the
+            key that the object already has. Otherwise the JSON value to store
+            and the collection of related objects that the field keeps, which
+            is ``_MISSING`` if the field reads its value from its JSON.
+
+        Raises:
+            UsageError: If the model has no primary-key field, or the field is
+                a relation to a model that is registered on another API than
+                ``obj``'s model.
+            AttributeError: If the field is read-only, or is the key and the
+                value names another key.
+            FieldConversionError: If the value cannot be converted to the
+                field's JSON value, a key is not of the key's type, or
+                ``check_stored`` finds an unsupported stored relation carrier.
         """
         _refuse_keyless_assignment(type(obj))
         if self.write_only:
@@ -7182,6 +7192,9 @@ class JSONProperty:
                 return obj._to_written_json(
                     value, self.analyzed_type
                 ), _MISSING
+        if self._is_key_of(obj):
+            self._set_key(obj, value)
+            return None
         relation = _relation_of(self.analyzed_type)
         captured: list[Any] | None = None
         if (
@@ -7198,6 +7211,32 @@ class JSONProperty:
         # hash for a set, writes nothing.
         kept = self._assigned_related(value if captured is None else captured)
         return encoded, kept
+
+    def _set_key(self, obj: JSONObject, value: Any) -> None:
+        """Check that an assignment to an object's key keeps its key.
+
+        An object has its key from construction, and it cannot change, so
+        assigning the same key does nothing, and any other key is refused.
+
+        Args:
+            obj: Object whose key is assigned.
+            value: The key, as a value of the key's type or its JSON.
+
+        Raises:
+            AttributeError: If the value names another key than the object's.
+            FieldConversionError: If the value is not of the key's type, such
+                as a model object, a mapping, or ``"7"`` for an ``int`` key.
+        """
+        with _converting(type(obj), self.field):
+            named = _build_key(type(obj), value)
+        if named == obj._key:
+            return
+        name = type(obj).__name__
+        raise AttributeError(
+            f"The key of a {name} object cannot change, so "
+            f"{name}.{self.field} cannot be assigned another value. Name "
+            f"another object as {name}({self.field}=...)"
+        )
 
     def _assigned_related(self, value: Any) -> Any:
         """Return the field value that keeps assigned related objects.
@@ -7244,6 +7283,14 @@ class JSONObject:
     Every object of a model with a key field has its key from construction,
     given to the constructor or read from its JSON, and a constructor without
     one raises.
+
+    The key never changes. Another spelling of a ``UUID`` key, such as its
+    uppercase text, is the same key and is taken. A key of type ``int`` or
+    ``str`` refuses a value of another JSON type where it is given, so
+    ``User(id="1")`` raises ``FieldConversionError`` for an ``int`` key.
+    Assigning the key field or ``pk`` a value that names another key raises
+    ``AttributeError``, before anything is sent. A key is a ``str``, an
+    ``int``, or a ``UUID``, so it cannot be changed in place.
     """
 
     class_url: ClassVar[str]
@@ -7263,9 +7310,6 @@ class JSONObject:
 
     _pk: ClassVar[JSONProperty]
     """The JSONProperty that is the primary key."""
-
-    _pk_value: Any | None
-    """Value of the primary key, as it was given."""
 
     _pk_json_field: ClassVar[str]
     """The field of the object's JSON representation that holds the primary
@@ -7509,9 +7553,6 @@ class JSONObject:
                 else getattr(type(self), name, None)
             )
             if isinstance(descriptor, JSONProperty):
-                if descriptor is pk_property and self._json is None:
-                    self._pk_value = value
-                    continue
                 assignments.append(
                     (
                         name,
@@ -7527,7 +7568,7 @@ class JSONObject:
         for name, value, descriptor, checked in assignments:
             if descriptor is None:
                 setattr(self, name, value)
-            else:
+            elif checked is not None:
                 descriptor._apply_assignment(self, *checked)
 
     def _initial_key(
@@ -9134,11 +9175,18 @@ class JSONObject:
     def pk(self, value: Any) -> None:
         """Set this object's primary key value.
 
+        An object has its key from construction, and it never changes, so the
+        assignment only checks the value.
+
         Args:
-            value: Primary-key value or nested ``JSONObject`` used as key.
+            value: Primary-key value. The assignment sends no request.
 
         Raises:
-            AttributeError: If the model has no key field.
+            AttributeError: If the model has no key field, or the value names
+                another key than the object's. Assigning the key that the
+                object has does nothing, in any spelling of it.
+            FieldConversionError: If the value is not of the key's type, as a
+                model object, a mapping, or ``"7"`` for an ``int`` key is not.
         """
         pk_property: JSONProperty | None = getattr(type(self), "_pk", None)
         if pk_property is None:
