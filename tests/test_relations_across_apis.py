@@ -277,6 +277,10 @@ USES: dict[str, Use] = {
     "create() with null": lambda: lambda: Thing.create(owner=None),
     "create(fields=)": lambda: lambda: Thing.create(fields={"owners": []}),
     "create(), write-only": lambda: lambda: Thing.create(boss=7),
+    "get_or_create() defaults": lambda: (
+        lambda: Thing.get_or_create(name="zzz", defaults={"owner": 7})
+    ),
+    "get_or_create() lookup": lambda: lambda: Thing.get_or_create(owner=7),
     "save(full=True), not loaded": lambda: lambda: Thing(id=1).save(full=True),
     "save(full=True), loaded": lambda: lambda: loaded(THING).save(full=True),
     "save(full=True), null": lambda: lambda: loaded(EMPTY).save(full=True),

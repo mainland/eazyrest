@@ -1444,13 +1444,22 @@ before any request, as do two names of one field, such as
 `create(id=7, postId=8)`. The JSON key of another field sets that field without
 a conversion, so the value is sent under the field's write key and kept as the
 field's JSON is. Any other name that is no field is sent as it is, and `_pk`,
-another name of the key's property, is such a name. A JSON key or write key
-that holds `__`, as `doc__id` for a field `id` or `the__title` for a field
-`title`, is no lookup of `get_or_create()`, which would read it as a field and
-a suffix, so the call raises `ValueError` naming the parameter before any
-request. Look the field up by its name, as `title`, and the key as `id` or
-`pk`. A key whose field name holds `__`, as `doc__id` for `pk="doc__id"`, is
-looked up and created by that name.
+another name of the key's property, is such a name. The exception is a value
+that is not made of JSON types, which raises `TypeError` before any request: a
+tuple, which would read back as a list, a mapping with a key that is not a
+string, and a generator. A float that is not finite, and a value that holds
+itself or nests more than 127 levels deep, so that the body nests more than
+128, raise `ValueError` before any request, and the message names the value as
+`[key]`. A float that is not finite raises it also when `files=` sends the
+extras as form fields. The lookup of `get_or_create()` builds the key under its
+JSON or write key too, so a `UUID` given in uppercase is sent in the query and
+in the `POST` in one spelling, where `filter()` sends such a name as it was
+given. A JSON key or write key that holds `__`, as `doc__id` for a field `id`
+or `the__title` for a field `title`, is no lookup of `get_or_create()`, which
+would read it as a field and a suffix, so the call raises `ValueError` naming
+the parameter before any request. Look the field up by its name, as `title`,
+and the key as `id` or `pk`. A key whose field name holds `__`, as `doc__id`
+for `pk="doc__id"`, is looked up and created by that name.
 
 A new object's key cannot be `None`. `create(id=None)`, `create(pk=None)`, the
 key under its JSON or write key, in `fields=`, or in the `defaults` of

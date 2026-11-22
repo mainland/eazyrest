@@ -133,6 +133,17 @@ def test_a_suffix_that_compares_no_value_may_take_a_collection(
     assert query_of(server) == "title__w__contains=a&title__w__contains=b"
 
 
+@pytest.mark.parametrize("name", ["owner__ref", "title__r", "title__w"])
+def test_get_or_create_refuses_a_key_that_holds_two_underscores(
+    name: str, server: Any
+) -> None:
+    """The creation would not send the field, so the call is refused."""
+    with pytest.raises(ValueError, match=name):
+        Doc.get_or_create(params={name: "a"})
+
+    assert server.call_count == 0
+
+
 def test_get_or_create_takes_a_python_name_that_holds_two_underscores(
     server: Any,
 ) -> None:
