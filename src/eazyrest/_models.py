@@ -2154,6 +2154,28 @@ def _check_related_class(value: JSONObject, model_type: type[Any]) -> None:
         )
 
 
+def _has_key_of(cls: type[Any], model_type: type[Any]) -> bool:
+    """Return whether a class is keyed by the field of a related model.
+
+    A subclass can choose another key field, so its objects name resources by a
+    key that the related model's relation does not hold.
+
+    Args:
+        cls: Class of an object that a relation holds.
+        model_type: Model that the relation's field names.
+
+    Returns:
+        Whether the key field of ``cls`` is the key field of ``model_type``.
+    """
+    key = _pk_property_of(cls)
+    related_key = _pk_property_of(model_type)
+    return (key is None and related_key is None) or (
+        key is not None
+        and related_key is not None
+        and key.field == related_key.field
+    )
+
+
 def _check_prefetched_class(
     obj: Any,
     model_type: type[Any],
@@ -5866,7 +5888,7 @@ class JSONProperty:
             collections.defaultdict(collections.deque)
         )
         for child in cached:
-            if isinstance(child, model):
+            if isinstance(child, model) and _has_key_of(type(child), model):
                 key = _relation_item_key(child.pk, model)
                 if isinstance(key, (int, str)):
                     children[key].append(child)

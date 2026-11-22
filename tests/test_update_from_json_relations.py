@@ -68,3 +68,40 @@ def test_a_single_relation_assigned_its_key_keeps_the_loaded_child(
 
     assert mocker.call_count == 1
     assert mocker.last_request.json() == {"name": "edited"}
+
+
+@json_object(pk="badge")
+class BadgeMember(Member):
+    """A subclass that identifies a different resource by its badge."""
+
+    badge: int
+
+
+@json_object
+class RegisteredMember(Member):
+    """A subclass that keeps its parent's primary key."""
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("compatible", [True, False])
+def test_assigning_keys_retains_only_children_with_the_declared_key(
+    mode: Literal["eager", "lazy"], compatible: bool
+) -> None:
+    """Recover the stored child if a local replacement has another key."""
+    obj = Team(json=BODY, write_mode=mode)
+    replacement = (
+        RegisteredMember(json={"id": 7, "name": "replacement"})
+        if compatible
+        else BadgeMember(json={"id": 99, "badge": 7, "name": "replacement"})
+    )
+    obj.members[0] = replacement
+
+    with requests_mock.Mocker() as mocker:
+        setattr(obj, "members", [7, 8])  # noqa: B010
+        if compatible:
+            assert obj.members[0] is replacement
+        else:
+            assert type(obj.members[0]) is Member
+            assert obj.members[0].name == "a"
+        obj.save()
+        assert mocker.call_count == 0
