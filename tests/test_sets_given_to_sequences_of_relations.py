@@ -77,6 +77,7 @@ WRITES: dict[str, Callable[[str, Any], Any]] = {
     "assignment": lambda f, v: assign(f, v, "lazy"),
     "eager assignment": lambda f, v: assign(f, v, "eager"),
     "create": lambda f, v: Post.create(**{f: v}),
+    "get_or_create": lambda f, v: Post.get_or_create(id=1, defaults={f: v}),
 }
 SETS = {
     "set": tags,

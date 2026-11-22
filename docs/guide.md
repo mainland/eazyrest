@@ -514,21 +514,65 @@ reads any other integer, a negative one included, as it is, so a response
 cannot grow the enum. A flag with a `_missing_()` of its own is asked, since
 the enum's rule decides what that method maps.
 
-An ordered collection converts each item according to its annotation, including
-items of a nested collection. A list, deque, or variable-length tuple reads as
-its declared type. `Sequence[T]`, `Iterable[T]`, and `Collection[T]` of
-ordinary values read as tuples, and `MutableSequence[T]` reads as a list.
-Assignment writes a JSON array in the supplied order. A set, frozenset, or view
-of a dictionary's keys has no order to write to such a field. Assigning one,
-including inside a nested sequence, raises `FieldConversionError`.
+Collection annotations are converted recursively, so item annotations are
+honored inside `list`, `tuple`, `set`, `frozenset`, and `deque` fields, and
+inside the abstract `Iterable`, `Collection`, `Sequence`, `MutableSequence`,
+`Set`, and `MutableSet` from `collections.abc`. An abstract type reads as a
+concrete one: `Iterable`, `Collection`, and `Sequence` as a tuple,
+`MutableSequence` as a list, `Set` as a `frozenset`, and `MutableSet` as a
+`set`. A set writes its items in one order, whatever order it iterates them in:
+numbers by value, strings by code point, and arrays and objects by their JSON
+text with sorted keys, which spells equal numbers inside them alike. That
+spelling only orders the items, and the values are written as given. Equal sets
+therefore write equal JSON, and replacing a set with an equal one is not a
+change that `save()` sends, even when the server lists the items in another
+order. That holds for a field annotated as a set or frozenset, an optional one,
+or a `NewType` of either. A set nested in a list, tuple, or mapping field is
+compared in the server's order. A set has no order to give a sequence, so a
+`set`, a `frozenset`, or a view of a dict's keys assigned to a field annotated
+as a list, a tuple, a deque, a `Sequence`, a `MutableSequence`, a `Collection`,
+or an `Iterable`, or to an inner list of one, raises `FieldConversionError`
+before any request, though a type checker accepts a set for a `Collection` or
+an `Iterable`. The same holds for a set given to `create()` or
+`get_or_create()`, as a lookup or in `defaults=`, and for one put into a nested
+sequence in place and then saved. Give `sorted()` or `list()` of the set, or
+annotate the field as a set. A query still sends a set for such a field sorted.
+A set whose items have no hash, as `set[dict[str, int]]`,
+`frozenset[list[int]]`, or a set of a dataclass that is not frozen, raises
+`TypeError` when the class is decorated, naming the field and the item type,
+since a set could hold none of its items. Any other parameterized type, such as
+`Counter[str]`, raises `TypeError` when the class is decorated, because its
+items would otherwise pass through unconverted. Annotate a tuple of any length
+as `tuple[T, ...]`. As Python's types say, `tuple[T]` is a tuple of exactly one
+item, and a bare `tuple` is a tuple of any length whose items read as they are.
+A bare alias from `typing`, such as `typing.List` or `typing.Dict`, reads as
+its class, `list` or `dict`:
 
-A set or frozenset field reads its items using their declared type. An abstract
-`Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
-items in order: null, booleans, numbers by value, strings by code point, and
-arrays and objects by their JSON text with sorted keys. Assigning the same set
-in a different order leaves the field unchanged. A set's item type must have a
-hash. A known unhashable item type is refused at decoration, and a forward
-reference is checked when it resolves.
+```python
+import datetime
+import enum
+
+from eazyrest import JSONObject, json_object
+
+
+class IssueStatus(str, enum.Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+
+
+@json_object
+class Timeline(JSONObject):
+    class_url = "/timelines/"
+
+    id: int
+    starts_at: list[datetime.datetime]
+    statuses: tuple[IssueStatus, ...]
+```
+
+In this example, ISO 8601 strings in `starts_at` become `datetime.datetime`
+objects, and JSON strings in `statuses` become `IssueStatus` values. Assigning
+or creating objects with those typed values encodes the nested items back to
+JSON.
 
 A field that is a collection of related objects, such as `members: list[User]`,
 reads each item as a related object, and `save()` finds a change made in place
@@ -1143,6 +1187,22 @@ todo = Todo.create(fields={"api": "v2"}, title="Write docs")
 
 Other keywords can accompany either mapping. Giving one name both ways raises
 `TypeError`.
+
+`get_or_create()` returns the one object that matches its keyword arguments, or
+creates an object from them if none matches. Its keyword arguments are sent in
+the lookup's query string, which servers and proxies may log, so pass a value
+that only the creation needs, such as a password, in `defaults`. The lookup
+query and the creation payload use the same conversions as `create()`. The
+lookup names a field by its JSON key, and the payload by its write key. Before
+it sends the lookup, `get_or_create()` refuses a value that `create()` could
+not send, such as a model under a name that is no field, so its error does not
+depend on whether the server has a match. As in Django, a keyword argument that
+contains `__` and is not a field, such as `title__iexact`, is sent only in the
+lookup query:
+
+```python
+todo, created = Todo.get_or_create(user=user, title="Write docs")
+```
 
 `get()` and `get_or_create()` trust the server to apply every lookup parameter.
 A server that ignores a parameter, as django-filter does for one that names no
@@ -2038,11 +2098,10 @@ whether or not `api=` is given and whatever the field holds, `null`, an empty
 collection, or a bare key included. Reading it, assigning it, giving it to the
 constructor, `create()`, or `get_or_create()`, prefetching it, and
 `save(full=True)` all raise, but a full save does not check a read-only
-relation, which it does not send. `get_or_create()` sends its lookup first, so
-it raises only when it would create the object. A query that names the field as
-a parameter is not checked, since it sends the related object's key. Read the
-key and call the other model's `get()` instead. A model with no registered API
-agrees with any, so `api=` serves a graph whose models are not registered.
+relation, which it does not send. A query that names the field as a parameter
+is not checked, since it sends the related object's key. Read the key and call
+the other model's `get()` instead. A model with no registered API agrees with
+any, so `api=` serves a graph whose models are not registered.
 
 A graph that mixes APIs in any other way is unsupported, and its outcome is
 unspecified. That covers objects built with an `api=` that is not the graph's,

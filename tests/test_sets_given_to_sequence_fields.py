@@ -73,6 +73,10 @@ WRITES: dict[str, Callable[[str, Any], Any]] = {
     "assignment": lambda f, v: assign(f, v, "lazy"),
     "eager assignment": lambda f, v: assign(f, v, "eager"),
     "create": lambda f, v: Labeled.create(**{f: v}),
+    "get_or_create lookup": lambda f, v: Labeled.get_or_create(**{f: v}),
+    "get_or_create defaults": lambda f, v: Labeled.get_or_create(
+        id=1, defaults={f: v}
+    ),
 }
 WORDS = ["labels", "queue"]
 SETS: dict[str, Callable[[], Any]] = {
