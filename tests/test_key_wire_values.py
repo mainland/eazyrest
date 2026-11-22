@@ -155,6 +155,65 @@ def test_a_string_or_integer_key_decorates(key_type: Any) -> None:
     _declare_key(key_type)
 
 
+class LoudString(str):
+    """String whose ``str()`` is another text."""
+
+    def __str__(self) -> str:
+        """Return another text."""
+        return "other"
+
+
+class LoudInt(int):
+    """Integer whose ``str()`` is another text."""
+
+    def __str__(self) -> str:
+        """Return another text."""
+        return "other"
+
+
+class LoudUUID(uuid.UUID):
+    """UUID whose ``str()`` is another text."""
+
+    def __str__(self) -> str:
+        """Return another text."""
+        return "other"
+
+
+U = uuid.UUID("6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40")
+
+
+@json_object
+class Doc(WireBase):
+    """Model keyed by a ``UUID``."""
+
+    class_url = "/docs/"
+
+    id: uuid.UUID
+
+
+@pytest.mark.parametrize(
+    ("model", "given", "wire", "plain"),
+    [
+        pytest.param(Label, LoudString("abc"), "abc", str, id="str"),
+        pytest.param(Item, LoudInt(7), 7, int, id="int"),
+        pytest.param(Item, Tag.ONE, 1, int, id="int-enum"),
+        pytest.param(Doc, LoudUUID(int=U.int), str(U), uuid.UUID, id="uuid"),
+    ],
+)
+def test_a_key_given_as_a_subclass_gives_the_plain_key(
+    model: Any, given: Any, wire: Any, plain: type
+) -> None:
+    """The key is the plain value, however a subclass of its type prints.
+
+    The URL and the key that ``pk`` reads both use it.
+    """
+    obj = model(id=given)
+
+    assert obj.url == f"{model.class_url}{wire}/"
+    assert type(obj.pk) is plain
+    assert obj.pk == model(json={"id": wire}).pk
+
+
 @pytest.mark.parametrize(
     ("model", "key", "url"),
     [

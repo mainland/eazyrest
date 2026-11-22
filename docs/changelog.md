@@ -745,6 +745,14 @@ the hook. `cls.api` continues to return the registered API.
   its name resolves raises its `TypeError` when an object is built, where `==`
   and `hash()` raised it. A relation to such a model, or to a model that is not
   defined yet, still lets its owner be built, and raises when it is read.
+- A key is built from the value that the program or the server gives, before
+  any conversion of the field, so no conversion can change which resource it
+  names. `pk` and the key field read the key as it is built: an `int` or a
+  `str`, or a `UUID` for a `UUID` key. A key given as a subclass, such as an
+  `IntEnum` member for an `int` key or a `str` subclass for a `str` key, reads
+  as the plain value, where `v1.0.0a5` returned the value as it was given. A
+  `UUID` subclass whose `str()` prints other text names its UUID, where
+  `v1.0.0a5` refused it with `FieldConversionError`.
 
 ## New features
 

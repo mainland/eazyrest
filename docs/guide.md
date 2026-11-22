@@ -163,10 +163,10 @@ separate from the returned value and may name a read-only file field.
 
 ### A key from construction
 
-Every object of a model that declares a key field has its key from
-construction. The object that `create()` passes to `merge_response()` is the
-exception, since it has no key yet. The key is given to the constructor, as
-`User(id=1)` or `User(pk=1)`, or read from the object's JSON, as
+Every object of a model that declares a key field has its key from construction
+to the end of its life. The object that `create()` passes to `merge_response()`
+is the exception, since it has no key yet. The key is given to the constructor,
+as `User(id=1)` or `User(pk=1)`, or read from the object's JSON, as
 `User(json={"id": 1, "name": "Ada"})` does. A constructor without a key raises,
 before any request:
 
@@ -176,6 +176,11 @@ before any request:
 - `User(json={})`, `User(json={"id": None})`, and a key that is not of the
   key's type, such as `User(json={"id": "7"})`, raise `FieldConversionError`
   naming `User.id`.
+
+The canonical key is built from the key that the program or the server gives,
+as it is, before any conversion of the field: the text of a `str` key, the
+integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
+subclass of `str`, `int`, or `UUID` gives the plain value.
 
 ### What a key may be
 

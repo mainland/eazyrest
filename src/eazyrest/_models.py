@@ -2587,6 +2587,21 @@ def _build_key(cls: type[JSONObject], value: Any) -> int | str | None:
     return _build_identifier(_key_kind_of(cls), value)
 
 
+def _public_key(cls: type[JSONObject], wire: Any) -> Any:
+    """Return the value that ``pk`` gives for a key's wire scalar.
+
+    Args:
+        cls: Model whose key it is.
+        wire: The key's wire scalar, or ``None``.
+
+    Returns:
+        A ``UUID`` for a ``UUID`` key, and the wire scalar for any other.
+    """
+    if wire is not None and _key_kind_of(cls) == "UUID":
+        return uuid.UUID(wire)
+    return wire
+
+
 def _related_wire_key(value: JSONObject, model_type: type[Any]) -> Any:
     """Return the wire value of a related object's key, as a relation reads it.
 
@@ -6819,8 +6834,10 @@ class JSONProperty:
                 "cannot be read"
             )
 
-        if self._is_key_of(obj) and obj._json is None:
-            return getattr(obj, "_pk_value", None)
+        if self._is_key_of(obj):
+            # The object has its key from construction, which the JSON's key
+            # names, so reading it needs no load.
+            return obj._key_value()
 
         # A field that cannot be read, or a relation to a model of another API,
         # is refused whatever the object holds, and before a load, so that it
@@ -8641,7 +8658,9 @@ class JSONObject:
             # A write-only assignment can install partial JSON without a load.
             json = self._readable_json(self._merged_response(resp, {}, {}))
             if json:
-                self.update_from_json(json)
+                return self._replace_json(
+                    json, clear_pending=True, partial=True
+                )
             self._pending_updates.clear()
             return True
 
@@ -8765,6 +8784,13 @@ class JSONObject:
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Return the state to install after a successful write.
+
+        For ``create()``, there is no object yet, because the response has not
+        named its key, so ``self`` is an object of the class with no key and no
+        JSON, which only this call sees. Its ``api`` and its class's hooks may
+        be used. Its ``pk``, its key field, and ``url`` must not be: they raise
+        ``UsageError``. ``create()`` then builds the object that it returns
+        from the result, which must hold the key.
 
         Each exact dict, list, tuple, deque, set, or frozenset value in
         ``current`` and ``sent`` is copied separately. Nested opaque values
@@ -9070,8 +9096,8 @@ class JSONObject:
         # An object without a URL cannot reload, so refuse before discarding
         # its state.
         _object_url(self)
-        # Store value of primary key
-        self._pk_value = self.pk
+        # The key stays, so the object still has its key without its JSON.
+        # Discard unsaved local changes
         self._pending_updates.clear()
         self._forget_fields()
         # Clear JSON
@@ -9096,13 +9122,13 @@ class JSONObject:
     def pk(self) -> Any:
         """Return this object's primary key value.
 
-        A model without a key field has the key ``None``.
+        A model without a key field has the key ``None``. A ``UUID`` key is a
+        ``UUID``, and any other key is the ``int`` or ``str`` that is sent.
         """
         pk_property: JSONProperty | None = getattr(type(self), "_pk", None)
         if pk_property is None:
             return None
-        value = pk_property.__get__(self, type(self))
-        return value.pk if isinstance(value, JSONObject) else value
+        return pk_property.__get__(self, type(self))
 
     @pk.setter
     def pk(self, value: Any) -> None:
@@ -9123,6 +9149,15 @@ class JSONObject:
         # Delegate to the class-installed descriptor instead of shadowing the
         # class variable on this instance.
         pk_property.__set__(self, value)
+
+    def _key_value(self) -> Any:
+        """Return the key that ``pk`` gives.
+
+        Returns:
+            The key, as ``_public_key()`` gives it, or ``None`` for an object
+            of a model without a key field.
+        """
+        return _public_key(type(self), self._key)
 
     @property
     def url(self) -> str:
