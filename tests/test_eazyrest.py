@@ -1619,6 +1619,12 @@ def test_constructor_decodes_uuid_primary_key(
     assert requests_mock.call_count == 0
 
 
+def test_constructor_rejects_invalid_uuid_primary_key() -> None:
+    """A key that the field cannot decode fails when the object is made."""
+    with pytest.raises(ValueError, match="UUID is not valid"):
+        UUIDUser(key="not-a-uuid")
+
+
 def test_update_from_json_rejects_different_uuid_primary_key() -> None:
     """Normalizing UUIDs must still reject updates for another object."""
     user = UUIDUser(json={"ID": str(BOOKING_TOKEN), "name": "Ada"})

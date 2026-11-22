@@ -218,10 +218,17 @@ way:
   or `True` raises `FieldConversionError`, except that `create()` sends its own
   key, and a query its `pk` parameter, with or without a suffix, as it is
   given.
-- A `UUID` key is a `uuid.UUID`, or a string that `uuid.UUID` reads. It is
-  written in its lowercase hyphenated form, except that `create()` sends its
-  own key, and a query its `pk` parameter, with or without a suffix, as it was
-  given.
+- A `UUID` key is the 128-bit value, given as a `uuid.UUID` or as a string in
+  one of four forms, in ASCII hex of either case: the hyphenated form, the
+  compact form without hyphens, the hyphenated form in braces, and the
+  hyphenated form after `urn:uuid:`. It is written in its lowercase hyphenated
+  form, except that `create()` sends its own key, and a query its `pk`
+  parameter, with or without a suffix, as it was given. Any other string raises
+  `FieldConversionError`, though `uuid.UUID` reads it, as a `0x` prefix, a
+  sign, an underscore, hyphens in other places, surrounding whitespace, and
+  digits that are not ASCII are, so that two texts never name one key by
+  accident. Declare a `str` key for a service that tells two spellings of one
+  UUID apart.
 
 Any other key raises `TypeError` when the class is decorated, naming the field
 and the types that a key may be. That includes an enum, a `Literal`, a
@@ -301,12 +308,19 @@ lazy_user = User(id=1)
 loaded_user = User(json={"id": 1, "name": "Ada"})
 ```
 
-An object constructed with `json=` copies the mapping's entries. Later edits to
-a nested dict or list stay with the caller. The copy preserves shared
-references within the entries. Other Python values use their own
-`copy.deepcopy()` behavior.
-
-Reading the primary key of a related object needs no request.
+An object constructed from a primary key is lazy. The first access to `json` or
+a JSON-backed field other than the primary key performs a `GET` against the
+object's `url`, caches the payload, and caches converted field values as they
+are read. Reading the primary key returns the canonical key without a request,
+before and after the object loads: the `int` or the `str` that is sent for it,
+or a `UUID` for a `UUID` key, whichever spelling it was given in. The
+constructor raises `FieldConversionError`, a `ValueError`, for a string that is
+not one of the four forms of a UUID. A model object given for the key raises
+`FieldConversionError`, as does a mapping. An object constructed from `json=`
+starts with that payload already loaded. Like `update_from_json()`, it keeps a
+deep copy of the mapping's entries. It copies plain dicts and lists
+recursively. Other Python values follow their own `copy.deepcopy()` behavior,
+which can share values.
 
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object. Before the first
@@ -546,11 +560,15 @@ Python types are converted automatically:
   Python. Basic and week dates are rejected. A date with a time is rejected,
   and so is a `datetime.datetime` assigned to the field, although it is also a
   `datetime.date`.
-- `uuid.UUID` values decode from ASCII hex digits in either case: hyphenated
-  text, 32 digits without hyphens, hyphenated text in braces, and hyphenated
-  text prefixed with `urn:uuid:`. Other spellings raise `FieldConversionError`.
-  They encode to lowercase hyphenated text, whatever a subclass's `str()`
-  prints.
+- `uuid.UUID` values decode from UUID strings in the hyphenated, compact,
+  braced, or URN form, in ASCII hex of either case, as a key reads them, and
+  encode their 128-bit value to the lowercase hyphenated form, whatever a
+  subclass's `str()` prints. Any other string, such as one that has a `0x`
+  prefix, a sign, an underscore, or surrounding whitespace, raises
+  `FieldConversionError`, though `uuid.UUID` reads it. A primary key of type
+  `UUID` is built without this conversion, as
+  [What a key may be](#what-a-key-may-be) says, and is written in the same
+  form.
 - `datetime.timedelta` values decode from duration strings and encode to ISO
   8601 durations such as `P1DT2H`. Decoding accepts ISO 8601, Django's
   `DurationField` format, the format of `str(timedelta)`, unit forms such as

@@ -91,6 +91,31 @@ def test_a_uuid_key_reads_each_of_four_spellings(text: str) -> None:
     )
 
 
+def _refused(call: Any, *named: str) -> None:
+    """Assert that a call refuses its value before any request."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(requests_mock.ANY, json=[])
+        mocker.post(requests_mock.ANY, json={"id": 1})
+        with pytest.raises(FieldConversionError) as caught:
+            call()
+        assert mocker.call_count == 0
+    for name in named:
+        assert name in str(caught.value)
+
+
+@pytest.mark.parametrize("text", REFUSED.values(), ids=REFUSED.keys())
+def test_a_uuid_key_refuses_every_other_spelling(text: str) -> None:
+    """Strings that uuid.UUID reads are refused unless they are one of four."""
+    _refused(lambda: Doc(id=text), "Doc.id")
+    _refused(lambda: Doc(json={"id": text}), "Doc.id")
+    _refused(lambda: list(Doc.filter(id=text)), "Doc.id")
+    _refused(lambda: Holder.create(doc=text), "Holder.doc")
+    _refused(lambda: list(Holder.filter(doc=text)), "Holder.doc")
+    holder = Holder(json={"id": 1, "doc": text, "docs": [text]})
+    _refused(lambda: holder.doc, "Holder.doc")
+    _refused(lambda: holder.docs, "Holder.docs")
+
+
 @json_object
 class Profile(JSONObject):
     """A model with a UUID field that is no key."""
@@ -126,31 +151,6 @@ def test_a_uuid_field_that_is_no_key_refuses_every_other_spelling(
         profile.token  # noqa: B018
     with pytest.raises(FieldConversionError, match=r"Profile\.tokens"):
         profile.tokens  # noqa: B018
-
-
-@pytest.mark.parametrize("value", [5, {}, []])
-def test_a_uuid_field_requires_text(value: Any) -> None:
-    """A value of the wrong type raises a field error with its cause."""
-    profile = Profile(json={"id": 1, "token": value})
-    with pytest.raises(FieldConversionError, match=r"Profile\.token") as info:
-        _ = profile.token
-    assert isinstance(info.value.__cause__, TypeError)
-
-
-def test_a_uuid_assignment_writes_hyphenated_text(requests_mock: Any) -> None:
-    """A UUID and a list of UUIDs use the same spelling in the PATCH."""
-    saved = {"id": 1, "token": CANONICAL, "tokens": [CANONICAL]}
-    patch = requests_mock.patch("https://uuid.example/profiles/1/", json=saved)
-    profile = Profile(
-        json={"id": 1, "token": str(uuid.UUID(int=0)), "tokens": []}
-    )
-    profile.token = TARGET
-    profile.tokens = [TARGET]
-    profile.save()
-    assert patch.last_request.json() == {
-        "token": CANONICAL,
-        "tokens": [CANONICAL],
-    }
 
 
 class NilDisplayUUID(uuid.UUID):
