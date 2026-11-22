@@ -2089,6 +2089,69 @@ def get_or_create_posts_the_key_when_nothing_is_found(world: World) -> None:
     assert unquote(urlsplit(world.requests[-2].url).query) == "id=7"
 
 
+RESPONSES_WITHOUT_THE_KEY: list[dict[str, Any]] = [
+    {},
+    {"id": None, "name": "a"},
+]
+
+
+@row(CREATE)
+def a_response_without_the_key_is_refused_after_create(
+    world: World,
+) -> None:
+    for body in RESPONSES_WITHOUT_THE_KEY:
+        world.mocker.post(requests_mock.ANY, json=body)
+        error = raises(
+            world,
+            ResponseShapeError,
+            lambda: User.create(name="a"),
+            "created",
+            requests=1,
+        )
+        names(str(error), "User.id")
+        assert isinstance(error, ResponseShapeError)
+        assert error.response is not None
+        assert error.response.json() == body
+
+
+@row(CREATE)
+def a_response_without_the_key_is_refused_after_get_or_create(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    for body in RESPONSES_WITHOUT_THE_KEY:
+        world.mocker.post(requests_mock.ANY, json=body)
+        error = raises(
+            world,
+            ResponseShapeError,
+            lambda: User.get_or_create(name="a"),
+            "created",
+            "User.id",
+            requests=2,
+        )
+        assert isinstance(error, ResponseShapeError)
+        assert error.response is not None
+        assert error.response.json() == body
+
+
+@row(CREATE)
+def a_none_key_is_refused_on_create(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    for call, name in (
+        (lambda: User.create(id=None, name="a"), "User.id"),
+        (lambda: User.create(pk=None), "User.id"),
+        (lambda: User.create(fields={"id": None}), "User.id"),
+        (lambda: Post.create(postId=None), "Post.id"),
+        (lambda: Post.create(id=None), "Post.id"),
+        (
+            lambda: User.get_or_create(name="a", defaults={"id": None}),
+            "User.id",
+        ),
+    ):
+        error = raises(world, FieldConversionError, call, name, "out")
+        assert "leave the key out" in str(error).lower()
+
+
 @row(CREATE)
 def an_extra_that_json_would_change_is_refused_by_create(
     world: World,
@@ -2534,9 +2597,7 @@ def parents_share_the_object_of_a_subclass(world: World) -> None:
         requests_mock.ANY,
         json=[{"id": 1, "owner": 7}, {"id": 2, "owner": 7}],
     )
-    items = PPost.all(prefetch=["owner"])
-    assert hook_calls == []
-    first, second = items
+    first, second = list(PPost.filter(prefetch=["owner"]))
     assert first.owner is second.owner
 
 
@@ -2581,7 +2642,7 @@ def bulk_get_by_urls_is_not_a_hook(world: World) -> None:
     assert not hasattr(JSONObject, "bulk_get_by_urls")
 
 
-@row("prefetch")
+@row(PREFETCH)
 def a_batch_size_that_no_batch_can_have_is_refused(world: World) -> None:
     world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}])
     calls: list[Callable[[], Any]] = [
@@ -2699,6 +2760,53 @@ def a_collection_is_written_as_keys(world: World) -> None:
 def the_write_schema_requires_nothing(world: World) -> None:
     for model in (User, Tag, Doc, Post):
         assert "required" not in model.json_schema("write")
+
+
+@row(PREFETCH)
+def a_parent_without_its_key_is_refused_before_the_hook(
+    world: World,
+) -> None:
+    hook_calls.clear()
+    world.mocker.get(
+        requests_mock.ANY, json=[{"id": 1, "owner": 7}, {"owner": 7}]
+    )
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: list(PPost.filter(prefetch=["owner"])),
+        "[1]",
+        "PPost.id",
+        requests=1,
+    )
+    assert hook_calls == []
+    world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}, None])
+    raises(
+        world,
+        ResponseShapeError,
+        lambda: list(PPost.filter(prefetch=["owner"])),
+        "[1]",
+        requests=1,
+    )
+    assert hook_calls == []
+    # An item of a later batch is named by its place in the whole collection.
+    world.mocker.get(
+        requests_mock.ANY,
+        json=[{"id": 1, "owner": 7}, {"id": 2, "owner": 8}, {"owner": 9}],
+    )
+    saved = PPost.prefetch_batch_size
+    PPost.prefetch_batch_size = 2
+    try:
+        raises(
+            world,
+            ResponseShapeError,
+            lambda: list(PPost.filter(prefetch=["owner"])),
+            "[2]",
+            "PPost.id",
+            requests=1,
+        )
+    finally:
+        PPost.prefetch_batch_size = saved
+    assert hook_calls == [{7, 8}]
 
 
 SUBCLASS = "a-plain-field-given-a-subclasss-value"

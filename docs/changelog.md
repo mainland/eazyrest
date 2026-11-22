@@ -683,6 +683,17 @@ the hook. `cls.api` continues to return the registered API.
   read, and before any request when a `None` item is assigned, added in place
   and saved, or given to `create()`. `v1.0.0a5` read it as `None`, kept it in a
   set, and sent it as `null`.
+- `create()` checks the key that it is given as the constructor does, before
+  the `POST`. A key of another JSON type, such as `"1"` for an `int` key, or
+  one that does not convert, such as `"not-a-uuid"` for a `UUID` key, raises
+  `FieldConversionError` and sends nothing. It used to send the key and keep it
+  as given.
+- `create()` and the creation of `get_or_create()` refuse `None` for the key,
+  under any of its names and in `fields=` or `defaults`, with
+  `FieldConversionError` naming the key field and saying to leave the key out,
+  before any request. `v1.0.0a5` posted `null`, and the creation then raised
+  `ResponseShapeError` whatever the server answered, after the resource might
+  exist.
 - `save()` and `save(full=True)` raise `FieldConversionError` before any
   request, naming the field and, for a sequence, the item's position, when a
   bare key was added in place to a collection of related objects, as in
