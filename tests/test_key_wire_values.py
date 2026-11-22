@@ -14,6 +14,7 @@ from eazyrest import (
     API,
     FieldConversionError,
     JSONObject,
+    ResponseShapeError,
     json_object,
 )
 
@@ -284,6 +285,16 @@ def test_top_level_key_of_another_json_type_is_refused(key: Any) -> None:
     """Such a key names no resource, so no object is built."""
     with pytest.raises(FieldConversionError, match=r"Item\.id"):
         Item(json={"id": key})
+
+
+def test_collection_item_with_a_key_of_another_json_type_is_refused(
+    requests_mock: Any,
+) -> None:
+    """A collection item whose key has another JSON type names no object."""
+    requests_mock.get("https://wire.example/items/", json=[{"id": "7"}])
+
+    with pytest.raises(ResponseShapeError, match=r"Item \[0\].*Item\.id"):
+        list(Item.filter())
 
 
 @json_object

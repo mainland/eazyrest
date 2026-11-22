@@ -2315,6 +2315,24 @@ def test_session(requests_mock: Any) -> None:
     api.close()
 
 
+def test_a_collection_item_without_its_key_is_refused(
+    requests_mock: Any,
+) -> None:
+    """An item whose JSON lacks the key field names no object.
+
+    The server's serializer may omit the key, such as one that names each
+    object by its URL, and then the query raises, naming the item.
+    """
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"url": "https://example.com/v1/todos/1/", "title": "t"}],
+    )
+
+    with pytest.raises(ResponseShapeError, match=r"Item \[0\].*Todo\.id"):
+        next(Todo.filter())
+    assert [r.method for r in requests_mock.request_history] == ["GET"]
+
+
 def test_refresh_refuses_before_it_discards_pending_changes(
     requests_mock: Any,
 ) -> None:

@@ -742,6 +742,26 @@ the hook. `cls.api` continues to return the registered API.
   refused the same way. `v1.0.0a5` decorated it, and a relation to the base
   refused its objects only when they were written. Redeclare the field with the
   base's type, or leave it out.
+- Every object of a model that declares a key field has its key from
+  construction. `User()`, `User(id=None)`, and `User(name="a")` raise
+  `TypeError` naming `User.id` and pointing to `create()`, and `json=` without
+  the key, with `null` for it, or with a key that is not of the key's type, as
+  `User(json={"id": "7"})`, raises `FieldConversionError` naming `User.id`.
+  `v1.0.0a5` built such objects, with the key `None` or a `pk` that raised. A
+  caller that built one to create a resource calls `create()` instead, and one
+  that built a resource at a fixed URL, such as `/me/`, reads it with the API
+  and builds the object from the response, as
+  `User(json=api.json(api.get("/me/")))`, whose `url` is the model's own. A
+  class that overrides `url` needs the key too. A query or a page whose item
+  names no key that the model reads raises `ResponseShapeError` naming the key
+  field and the item's position, and `create()` and `get_or_create()` raise
+  `ResponseShapeError` after the `POST` when the response names none, saying
+  that the resource may have been created, with the response as the error's
+  `response`. An embedded related object without its key, as
+  `"owner": {"name": "a"}`, raises `FieldConversionError` naming the relation
+  field when the field is read. An object therefore always equals the objects
+  of its model with its key and hashes, and the refusals of an object without a
+  key in relation writes, queries, and prefetch are gone with it.
 - An object of a model whose key annotation names a class that is not defined
   yet, as during a circular import, raises the error that resolving the name
   raises when the object is built, a `NameError`, an `AttributeError` for a

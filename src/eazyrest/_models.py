@@ -704,7 +704,7 @@ class _ModelPageSource(_PageSource[Any]):
             )
         else:
             objects = [
-                model._collection_object(index, item, self._query.api)
+                model._from_item(item, index, self._query.api)
                 for index, item in enumerate(raw.items)
             ]
         page: Page[Any] = Page(
@@ -8931,7 +8931,8 @@ class JSONObject:
         JSON, which only this call sees. Its ``api`` and its class's hooks may
         be used. Its ``pk``, its key field, and ``url`` must not be: they raise
         ``UsageError``. ``create()`` then builds the object that it returns
-        from the result, which must hold the key.
+        from the result, which must hold the key, or ``create()`` raises
+        ``ResponseShapeError``.
 
         Each exact dict, list, tuple, deque, set, or frozenset value in
         ``current`` and ``sent`` is copied separately. Nested opaque values
@@ -10177,6 +10178,10 @@ class JSONObject:
                 nothing to create. Post with the API and build the object with
                 ``json=`` instead. Also if a field that is given is a relation
                 to a model that is registered on another API than this model.
+            ResponseShapeError: If the object's JSON after ``merge_response()``
+                lacks the key, holds ``null`` for it, or holds a key that is
+                not of the key's type. The resource may have been created, and
+                the error's ``response`` holds the response.
         """
         _check_files(files)
         _require_decorated(cls)
@@ -10218,6 +10223,15 @@ class JSONObject:
             if err.response is None:
                 err.response = resp
             raise
+        except FieldConversionError as err:
+            if err.model is not cls or err.field != cls._pk.field:
+                raise
+            raise ResponseShapeError(
+                f"The response to the creation of a {cls.__name__} names no "
+                f"key that the {cls.__name__} has, although it may have been "
+                f"created: {err}",
+                response=resp,
+            ) from err
         obj._json_is_partial = not json_keys.issubset(result)
         return obj
 
@@ -10248,6 +10262,48 @@ class JSONObject:
         obj._json_is_partial = False
         obj._wire_key = _BEFORE_CREATION
         return obj
+
+    @classmethod
+    def _from_item(cls, item: Any, index: int, api: Client | None) -> Self:
+        """Build an object from an item of a collection response.
+
+        Args:
+            item: The item's JSON.
+            index: The item's position in the collection, or in its page.
+            api: The query's API, which the object keeps, if it was given.
+
+        Returns:
+            The object.
+
+        Raises:
+            ResponseShapeError: If the item is not a JSON object, has a name
+                that is no string, lacks the key, holds ``null`` for it, or
+                holds a key that is not of the key's type. The message names
+                the item's position.
+        """
+        if not isinstance(item, Mapping):
+            raise ResponseShapeError(
+                f"Item [{index}] of the {cls.__name__} collection must be a "
+                f"JSON object, got {type(item).__name__}"
+            )
+        place = f"Item [{index}] of the {cls.__name__} collection"
+        _check_names_mapping(
+            item,
+            place,
+            message=f"{place} must be a JSON object whose names are all "
+            "strings",
+            refuse=ResponseShapeError,
+        )
+        try:
+            return cls(json=_OwnedJSON(item), api=api)
+        except FieldConversionError as err:
+            prop = _pk_property_of(cls)
+            if prop is None or err.model is not cls or err.field != prop.field:
+                raise
+            raise ResponseShapeError(
+                f"Item [{index}] of the {cls.__name__} collection names no "
+                f"key: {err}"
+            ) from err
 
     @classmethod
     def bulk_get_by_pks(
@@ -10367,27 +10423,6 @@ class JSONObject:
             )
 
         return _follow_pages(api, read_page(resp), read_page)
-
-    @classmethod
-    def _collection_object(
-        cls, index: int, item: object, api: Client | None
-    ) -> Self:
-        """Construct the model at a position in the collection."""
-        if not isinstance(item, Mapping):
-            raise ResponseShapeError(
-                f"Item [{index}] of the {cls.__name__} collection must be a "
-                f"JSON object, got {type(item).__name__}"
-            )
-        place = f"Item [{index}] of the {cls.__name__} collection"
-        _check_names_mapping(
-            item,
-            place,
-            message=f"{place} must be a JSON object whose names are all "
-            "strings",
-            refuse=ResponseShapeError,
-        )
-        payload = _OwnedJSON(item)
-        return cls(json=payload) if api is None else cls(json=payload, api=api)
 
     @classmethod
     def collection_items(
@@ -10946,11 +10981,15 @@ class JSONObject:
             if len(raw_items) == 0:
                 return
 
+            # Build the parents first, so that an item that cannot be one is
+            # refused before any hook sends a request for the batch.
             parents = [
-                cls._collection_object(index, item, query.api)
+                cls._from_item(item, index, query.api)
                 for index, item in enumerate(raw_items, start)
             ]
-            prefetched_related = cls._apply_prefetch(raw_items, fields, query)
+            prefetched_related = cls._apply_prefetch(
+                [_OwnedJSON(item) for item in raw_items], fields, query
+            )
             start += len(raw_items)
 
             # Related objects inherit their parent's write mode and API. A
@@ -11062,7 +11101,7 @@ class JSONObject:
         if len(prefetch_fields) == 0:
             return Results(
                 (
-                    cls._collection_object(index, item, context.api)
+                    cls._from_item(item, index, context.api)
                     for index, item in enumerate(items)
                 ),
                 count,
@@ -11149,8 +11188,9 @@ class JSONObject:
                 related-object field or is named twice, if a parameter has a
                 value that requests would not send intact, or if
                 ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
-            ResponseShapeError: If an item of the page is not a JSON object.
-                The message names the item's position.
+            ResponseShapeError: If an item of the page is not a JSON object, or
+                holds no key, or a key that is not of the key's type. The
+                message names the item's position.
             TypeError: If ``url`` is given with query parameters, a parameter
                 is given both as a keyword argument and in ``params``,
                 ``request_options`` is not valid for a query, including

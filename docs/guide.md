@@ -177,6 +177,18 @@ before any request:
   key's type, such as `User(json={"id": "7"})`, raise `FieldConversionError`
   naming `User.id`.
 
+An item of a query, or the response to a creation, raises after its request if
+it has no key:
+
+- A query or a page whose item lacks the key, holds `null`, or holds a key that
+  is not of the key's type raises `ResponseShapeError`, naming the key field
+  and the item's position, as `Item [1]`.
+- `create()` and `get_or_create()` raise `ResponseShapeError` after the `POST`
+  when the object's JSON, after `merge_response()`, names no key that the model
+  reads. The server may have made the resource, so the message says so, and the
+  error's `response` holds the response, whose body or `Location` header may
+  name it.
+
 Server state may name only that key, and `refresh()` leaves it. The program
 cannot change it either, as Django's key field cannot be renamed through the
 object:
@@ -448,7 +460,9 @@ dataclass instead, or declare the key field.
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
-the object partial. Reading a missing field loads the detail record.
+the object partial. Reading a missing field loads the detail record. The result
+must hold the new object's key, or `create()` raises `ResponseShapeError` after
+the `POST`, with the response as its `response`.
 
 The name `pk` and the primary key's read and write names also supply the key on
 creation. The POST uses its write name, and the returned object keeps it under
@@ -923,16 +937,16 @@ happens when a field is named like its type and has the default `None`, as in
 Annotate the type as `datetime.date | None`, or rename the field with
 `field_map=`.
 
-Repeated reads of a converted field return the same Python object. A PATCH
-response keeps that object when its JSON has the same representation, including
-the types of values and the sharing of lists or dictionaries. A change from `7`
-to `7.0` makes an `Any` field read as a float. A refresh clears cached fields.
+A field's value is cached when it is first read. When a load or write response
+changes the input observed by the field, the next read converts it again. For
+example, a response that changes `7` to `7.0` makes an `Any` field read as a
+float. If you change a cached value in place, `save()` sends the change as it
+does for an assignment. The key cannot change. With `settings: dict[str, Any]`:
 
-For fields that contain ordinary JSON dictionaries or lists, assignment copies
-the value. To write an edit to a nested item, call `save()`. An eager write
-includes edits to other fields in the same PATCH. Reading a missing field from
-a partial object keeps those edits for the next save. Refreshing the object
-discards them.
+```python
+profile.settings["theme"] = "dark"
+profile.save()
+```
 
 The object detects such a change by comparing the value's encoding with its
 encoding when it was read. A collection of related objects, such as
@@ -1347,6 +1361,30 @@ todo = Todo.create(fields={"api": "v2"}, title="Write docs")
 
 Other keywords can accompany either mapping. Giving one name both ways raises
 `TypeError`.
+
+Every keyword argument to `filter()`, `get()`, or the lookup of
+`get_or_create()` must have a value that requests sends intact. It must not be
+`None`, an empty collection, or a mapping, and a collection must not hold
+`None` or another collection. requests omits `None` and empty collections,
+sends only a mapping's keys, and flattens nested collections, so the query
+would ignore or change the constraint, and `get()` could return an object that
+does not match. These methods raise `ValueError` instead of sending such a
+query. Any iterable other than a string, bytes, or a mapping, such as a
+generator, a `deque`, a `range`, or a set, counts as a collection, and is read
+once, whether or not the name is a field's. A field's conversion encodes each
+item. The exception is a value that the field's conversion takes as a whole,
+such as a model for a relation field or an instance of a class that
+`conversions` registers, which is one value even if it is iterable. Such a
+value is refused if the conversion writes it as a list, as for a `NamedTuple`
+or fixed-length tuple field, because requests would send the list as separate
+values, which a server cannot tell from a filter on several values. Under the
+field's own name, only a value that the conversion does not encode can be sent,
+such as text for a type that `conversions` registers. To filter on such a
+field, use a server filter under another name, as in
+`Todo.filter(point_text="1,2")`. A collection must be finite, because eazyrest
+reads all of it before it sends the request, so an endless generator never
+returns. Use the API's own null filter, such as `parent__isnull=True` in
+django-filter, to match objects whose field is null.
 
 `get_or_create()` returns the one object that matches its keyword arguments, or
 creates an object from them if none matches. Its keyword arguments are sent in
@@ -2147,30 +2185,6 @@ levels deep raises a `ValueError` too. A set, a frozenset, or a view of a
 dict's keys given for a sequence annotation such as `list[str]` raises
 `TypeError` saying that a set has no order to write, as an assignment does.
 Under `set[str]` it returns the items sorted.
-
-Every keyword argument to `filter()`, `get()`, or the lookup of
-`get_or_create()` must have a value that requests sends intact. It must not be
-`None`, an empty collection, or a mapping, and a collection must not hold
-`None` or another collection. requests omits `None` and empty collections,
-sends only a mapping's keys, and flattens nested collections, so the query
-would ignore or change the constraint, and `get()` could return an object that
-does not match. These methods raise `ValueError` instead of sending such a
-query. Any iterable other than a string, bytes, or a mapping, such as a
-generator, a `deque`, a `range`, or a set, counts as a collection, and is read
-once, whether or not the name is a field's. A field's conversion encodes each
-item. The exception is a value that the field's conversion takes as a whole,
-such as a model for a relation field or an instance of a class that
-`conversions` registers, which is one value even if it is iterable. Such a
-value is refused if the conversion writes it as a list, as for a `NamedTuple`
-or fixed-length tuple field, because requests would send the list as separate
-values, which a server cannot tell from a filter on several values. Under the
-field's own name, only a value that the conversion does not encode can be sent,
-such as text for a type that `conversions` registers. To filter on such a
-field, use a server filter under another name, as in
-`Todo.filter(point_text="1,2")`. A collection must be finite, because eazyrest
-reads all of it before it sends the request, so an endless generator never
-returns. Use the API's own null filter, such as `parent__isnull=True` in
-django-filter, to match objects whose field is null.
 
 ### Limits
 
