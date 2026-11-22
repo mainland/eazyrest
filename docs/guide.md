@@ -560,6 +560,12 @@ its read name. Give the key once. A Python field name takes precedence. If a
 wire name identifies the primary key and another field, use their Python names
 instead.
 
+A new object's key cannot be `None`. `create(id=None)`, `create(pk=None)`, the
+key under its JSON or write key, in `fields=`, or in the `defaults` of
+`get_or_create()` raise `FieldConversionError` naming the key field, before any
+request, also for an optional key. To let the server assign the key, leave it
+out.
+
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
@@ -1341,12 +1347,27 @@ class Profile(JSONObject):
 ```
 
 A name in the key's annotation may not be defined yet when the class is
-decorated. The class is then checked when its key is first used. `create()` and
-`get_or_create()` raise the error of resolving the name before the first
-request, the lookup of `get_or_create()` included, since they read the response
-for a key. Nothing of that is kept on the class, so once the name is defined,
-objects build with their keys, and a key that is refused then raises its
-`TypeError` when an object is built.
+decorated. The class is then checked when its key is first used, which is when
+an object of it is built, since every object has its key from construction. A
+name is not defined yet when a class is not, when a name is bound to another
+class later, as when a module finishes a circular import, or when a module does
+not have the attribute yet. Until it is defined, building an object of the
+model, from its key or from JSON, raises the error that resolving the name
+raised: a `NameError` for a class that is not defined, an `AttributeError` for
+an attribute of a module, and a `TypeError` that says so for a string in a type
+alias's value that cannot be resolved. A query raises it as it builds the
+objects, and a prefetch of a relation to such a model raises it before its bulk
+request. `create()` and `get_or_create()` raise it before the first request,
+the lookup of `get_or_create()` included, since they read the response for a
+key. Nothing of that is kept on the class, so once the name is defined, objects
+build with their keys, and a key that is refused then raises its `TypeError`
+when an object is built.
+
+Only the model's own key resolves when an object is built. A relation to a
+model that is not defined yet, or to a model whose key names a class that is
+not, does not stop its owner from being built. Reading the relation raises the
+error of the undefined name instead, and once the name is defined the relation
+reads.
 
 ## Custom field conversion
 

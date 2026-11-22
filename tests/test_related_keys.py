@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
 
-from eazyrest import API, FieldConversionError, JSONObject, json_object
+from eazyrest import API, Client, FieldConversionError, JSONObject, json_object
 
 
 class RelatedBase(JSONObject):
@@ -509,3 +510,107 @@ def test_the_error_of_a_creation_with_a_bad_list_item_names_the_field_once(
     assert str(error.value).count("Post.readers") == 1
     assert "[0]" in str(error.value)
     assert not post.called
+
+
+@json_object
+class Slot(RelatedBase):
+    """Model whose class formats its URL from its key."""
+
+    id: int
+
+    @property
+    def url(self) -> str:
+        """Return a URL built from the key."""
+        return f"/slots/{self.pk}/detail/"
+
+
+@json_object
+class Booking(RelatedBase):
+    """Model that relates to a slot."""
+
+    class_url = "/bookings/"
+
+    id: int
+    slot: Slot
+
+
+def test_a_class_that_overrides_url_takes_its_key_as_it_is_built() -> None:
+    """A URL that is formatted from the key needs the key given at once."""
+    slot = Slot(id=3)
+    booking = Booking(json={"id": 1, "slot": 4})
+
+    assert slot.url == "/slots/3/detail/"
+    assert booking.slot.url == "/slots/4/detail/"
+
+
+@pytest.mark.parametrize(
+    "lookup", ["account__user__in", "account__pk__in", "account__user__id__in"]
+)
+def test_a_lookup_on_a_path_that_the_class_does_not_know_sends_a_key(
+    lookup: str, requests_mock: Any
+) -> None:
+    """A model object on a path of no known field is sent as its key.
+
+    The class cannot check such a path, so the value is sent as given, except
+    that an object of a model is sent as its key.
+    """
+    requests_mock.get("https://related.example/tickets/", json=[])
+
+    list(Ticket.filter(params={lookup: [User(id=7)]}))
+
+    assert requests_mock.last_request.qs == {lookup: ["7"]}
+
+
+def test_a_key_given_as_none_through_pk_is_refused() -> None:
+    """``pk=None`` names no resource, as ``id=None`` does."""
+    for kwargs in ({"pk": None}, {"id": None}):
+        with pytest.raises(TypeError, match=r"User\.id"):
+            User(**kwargs)
+
+
+tag_keys: list[set[Any]] = []
+
+
+@json_object
+class Tag(RelatedBase):
+    """Model keyed by a UUID that a bulk hook records."""
+
+    class_url = "/tags/"
+
+    id: uuid.UUID
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, Tag]:
+        """Return a tag for each key, recording the keys."""
+        tag_keys.append(set(pks))
+        return {pk: cls(json={"id": pk}, api=api) for pk in pks}
+
+
+@json_object
+class Tagged(RelatedBase):
+    """Model whose relation prefetch loads in bulk."""
+
+    class_url = "/tagged/"
+
+    id: int
+    tag: Tag
+
+
+def test_prefetch_hands_the_hook_the_key_as_the_related_model_writes_it(
+    requests_mock: Any,
+) -> None:
+    """A parent's upper-case UUID is the canonical text for the hook."""
+    tag_keys.clear()
+    requests_mock.get(
+        "https://related.example/tagged/",
+        json=[
+            {"id": 1, "tag": "5f2a9f5b-0b6f-4f0e-9b7a-3a1c3b8a7c11"},
+            {"id": 2, "tag": "5F2A9F5B-0B6F-4F0E-9B7A-3A1C3B8A7C11"},
+        ],
+    )
+
+    list(Tagged.filter(prefetch=["tag"]))
+
+    assert tag_keys == [{"5f2a9f5b-0b6f-4f0e-9b7a-3a1c3b8a7c11"}]

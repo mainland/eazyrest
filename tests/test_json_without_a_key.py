@@ -67,6 +67,13 @@ def _query_item(case: Any) -> Any:
         return next(iter(Owner.filter()))
 
 
+def _assigned_over(case: Any) -> Any:
+    """Assign the owner that embedded JSON without a key already names."""
+    thing = Thing(json={"id": 1, "owner": case})
+    thing.owner = Owner(id=7)
+    return thing
+
+
 ENTRY_POINTS: dict[str, Callable[[Any], Any]] = {
     "Owner(json=...)": _object,
     "an embedded object": _embedded,
@@ -105,3 +112,12 @@ def test_json_with_a_key_is_taken_at_every_entry_point(
 ) -> None:
     """A key of zero is a key."""
     assert read(case).pk == case["id"]
+
+
+@pytest.mark.parametrize("case", [{"id": None}, {}])
+def test_an_embedded_object_without_a_key_is_replaced_by_an_assignment(
+    case: Any,
+) -> None:
+    """An object that names no key is not the object that is assigned."""
+    thing = _assigned_over(case)
+    assert thing.owner.pk == 7

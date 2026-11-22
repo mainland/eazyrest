@@ -745,6 +745,22 @@ the hook. `cls.api` continues to return the registered API.
   refused the same way. `v1.0.0a5` decorated it, and a relation to the base
   refused its objects only when they were written. Redeclare the field with the
   base's type, or leave it out.
+- Assigning the key of an object that has its key raises `AttributeError` when
+  the value names another key, where 0.9.0 sent a `PATCH` of the new key to the
+  object's URL and, for an object that had not loaded, pointed the object at
+  the new key. That covers the key field and `pk`. Assigning the key that the
+  object has does nothing and sends nothing. An object of a keyed model must
+  have its key at construction. To rename a resource on a server that allows
+  it, send the write with the raw API, as `api.patch(obj.url, json={"id": 2})`,
+  and build the object again from the response. A known key is also kept when
+  the server names another one. A load, a write's response, and
+  `update_from_json()` raise `ResponseShapeError`, a `ValueError`, and change
+  nothing, where 0.9.0 replaced the object's JSON and so its key. A write's
+  response that is refused leaves the pending updates. A key whose type is
+  `int` or `str` refuses a value of another JSON type where it is given, as
+  `User(id="1")` does for an `int` key, with `FieldConversionError`. So does a
+  related object that a read builds from the server's JSON, and the error names
+  the relation field.
 - Every object of a model that declares a key field has its key from
   construction. `User()`, `User(id=None)`, and `User(name="a")` raise
   `TypeError` naming `User.id` and pointing to `create()`, and `json=` without

@@ -2855,7 +2855,8 @@ def _resolve_key(cls: type[JSONObject]) -> None:
         cls: Model class that has a primary key.
 
     Raises:
-        TypeError: If the model's key declaration is refused.
+        TypeError: If the model's key declaration is refused, which carries a
+            mark that tells it from a name that is not defined yet.
         Exception: Whatever resolving a name in the key's type raises, such as
             a ``NameError`` or an ``AttributeError``.
     """
@@ -6488,7 +6489,8 @@ class JSONProperty:
             UsageError: If the model has no primary-key field, so that its
                 objects are read-only values.
             FieldConversionError: If ``check_stored`` finds an unsupported
-                stored relation carrier.
+                stored relation carrier, or the value is no key that the model
+                builds, as ``None`` is not.
         """
         _refuse_keyless_assignment(type(obj))
         if self.read_only:
@@ -6498,6 +6500,11 @@ class JSONProperty:
         self._check_relation_apis(type(obj))
         with _converting(type(obj), self.field):
             if self._is_key_of(obj):
+                if value is None:
+                    raise ValueError(
+                        "A new object's key cannot be None. Leave "
+                        "the key out to let the server assign it"
+                    )
                 # The key is sent as it is built, under its write key, and kept
                 # under its JSON key for the response merge.
                 return _build_key(type(obj), value)
@@ -7855,7 +7862,7 @@ class JSONObject:
             Whether the assigned objects can be kept after the update.
         """
         if self.write_mode == "eager":
-            self._queue_in_place_changes(replacing=name)
+            self._queue_changes(self._changes_in_place(replacing=name))
             return self._patch_fields(
                 {**self._pending_updates, name: value},
                 assigned=None if assigned is None else (assigned, value),
@@ -8009,14 +8016,28 @@ class JSONObject:
         self._field_occurrences.pop(field, None)
         self._prefetched.pop(field, None)
 
-    def _queue_in_place_changes(self, *, replacing: str | None = None) -> None:
-        """Queue changed encodings only after every value can be prepared."""
-        changes = {}
-        snapshots = []
+    def _changes_in_place(
+        self, *, replacing: str | None = None
+    ) -> list[tuple[str, JSONProperty, Any]]:
+        """Find the cached values that were changed in place.
+
+        Every changed value is encoded, so a value that cannot be encoded fails
+        before anything is queued.
+
+        Args:
+            replacing: Backing JSON key of the field whose cached value an
+                eager assignment supersedes.
+
+        Returns:
+            Each changed field, its descriptor, and the value's new encoding.
+
+        Raises:
+            FieldConversionError: If a changed value cannot be encoded.
+        """
+        changed: list[tuple[str, JSONProperty, Any]] = []
         for field, snapshot in list(self._field_snapshots.items()):
             descriptor = getattr(type(self), field)
-            name = descriptor.json_field
-            if name == replacing:
+            if descriptor.json_field == replacing:
                 continue
             with _converting(type(self), field):
                 _refuse_bare_items(
@@ -8030,13 +8051,30 @@ class JSONObject:
                 # however deep it is, so only a change is counted.
                 if not _json_equal(snapshot, encoded):
                     _check_write_depth(encoded, "")
-                    changes[name] = _copy_json(encoded)
-                    snapshots.append((field, descriptor, encoded))
-        self._pending_updates.update(changes)
-        for field, descriptor, encoded in snapshots:
+                    changed.append((field, descriptor, encoded))
+        return changed
+
+    def _queue_changes(
+        self, changed: list[tuple[str, JSONProperty, Any]]
+    ) -> None:
+        """Queue the updates for values that were changed in place.
+
+        Args:
+            changed: The changes that ``_changes_in_place()`` found.
+        """
+        for field, descriptor, encoded in changed:
+            self._pending_updates[descriptor.json_field] = _copy_json(encoded)
             descriptor._record_snapshot(
                 self, self._field_cache[field], encoded
             )
+
+    def _queue_in_place_changes(self) -> None:
+        """Queue updates for cached values that were changed in place.
+
+        Raises:
+            FieldConversionError: If a changed value cannot be encoded.
+        """
+        self._queue_changes(self._changes_in_place())
 
     def save(
         self,
@@ -8409,7 +8447,8 @@ class JSONObject:
 
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
-        self._queue_in_place_changes()
+        # Reloading drops cached values, so queue their in-place changes first.
+        self._queue_changes(self._changes_in_place())
         resp = self._request_api().get(_object_url(self))
         result = self._object_from_response(self.api.json(resp), resp)
         prop = getattr(type(self), "_pk", None)
@@ -9748,7 +9787,9 @@ class JSONObject:
         Raises:
             ValueError: If ``name`` is not a JSON-backed related-object field.
             PrefetchNotSupported: If the related model does not override
-                ``bulk_get_by_pks()`` or has no integer or text key.
+                ``bulk_get_by_pks()``.
+            Exception: Whatever resolving a name in the related model's key
+                type raises, as for a class that is not defined yet.
             UsageError: If the related model is registered on another API than
                 this model, or the query has no ``api=`` and no API is
                 registered for the related model.
@@ -9773,10 +9814,9 @@ class JSONObject:
                 f"{cls.__name__}.{name} cannot be prefetched because "
                 f"{model.__name__} does not implement bulk_get_by_pks()"
             )
-        if model._pk.ty not in (int, str):
-            raise PrefetchNotSupported(
-                f"{cls.__name__}.{name} needs an integer or text key"
-            )
+        # A key that the related model cannot resolve yet is the field's error,
+        # and comes before the API's and before any request.
+        _resolve_key(model)
         # The bulk request goes through the query's API, so the related model
         # is registered on it or on none. Without an ``api=``, the query's API
         # is the one that the related model is registered on, which must exist
