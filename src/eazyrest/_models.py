@@ -2494,7 +2494,8 @@ def _resolve_key(cls: type[JSONObject]) -> None:
         cls: Model class that has a primary key.
 
     Raises:
-        TypeError: If the model's key declaration is refused.
+        TypeError: If the model's key declaration is refused, which carries a
+            mark that tells it from a name that is not defined yet.
         Exception: Whatever resolving a name in the key's type raises, such as
             a ``NameError`` or an ``AttributeError``.
     """
@@ -10845,22 +10846,12 @@ class JSONObject:
                 f"{cls.__name__}.{field} cannot be prefetched, because "
                 f"{model_type.__name__} does not implement bulk_get_by_pks()"
             )
-        # The key type as ``ty`` read it: resolved, aliases expanded, and
-        # without ``Annotated``. An optional or a NewType is no plain key.
-        key = model_type._pk
-        try:
-            key_type = _expand_aliases(key._resolve_type())
-        except Exception as err:  # noqa: BLE001
-            key._refuse_analysis(err)
-        if typing.get_origin(key_type) is Annotated:
-            key_type = typing.get_args(key_type)[0]
-        if key_type not in (int, str):
-            raise PrefetchNotSupported(
-                f"{cls.__name__}.{field} needs an integer or text key"
-            )
         # The bulk request goes through the related model's class API, which an
         # assignment to its ``api`` would replace.
         _check_api_attribute(model_type, UsageError)
+        # A key that the related model cannot resolve yet is the field's error,
+        # and comes before the API's and before any request.
+        _resolve_key(model_type)
         # The bulk request goes through the query's API, so the related model
         # is registered on it or on none. Without an ``api=``, the query's API
         # is the one that the related model is registered on, which must exist
@@ -10896,6 +10887,17 @@ class JSONObject:
             items: Parent JSON objects to scan for related-object primary keys.
             fields: Model attribute names to prefetch.
             query: The query that prefetches.
+
+        Returns:
+            Mapping of each prefetched field name to related objects, keyed by
+            their canonical keys, as ``==`` compares keys. Fields with no
+            primary keys to fetch are omitted.
+
+        Raises:
+            ValueError: If any field is not a JSON-backed related-object field.
+            Exception: If the key type of a related model cannot be resolved
+                yet, whatever resolving it raises, as ``url`` of the related
+                model's objects raises it. The request is not sent.
         """
         prefetched_related: PrefetchMap = {}
 
@@ -10942,6 +10944,10 @@ class JSONObject:
 
             # The related model loads through the query's API.
             model_type = relation.related.model_type
+            # The objects that the bulk request returns match their parents by
+            # key. A key that cannot be read yet matches none, so raise before
+            # the request rather than keep an empty prefetch.
+            _resolve_key(model_type)
             related_objects = _hook_result(
                 model_type,
                 "bulk_get_by_pks",

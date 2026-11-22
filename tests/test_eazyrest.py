@@ -1636,6 +1636,39 @@ def test_update_from_json_rejects_different_uuid_primary_key() -> None:
     assert user.name == "Ada"
 
 
+def test_uuid_relations_reuse_prefetched_objects(requests_mock: Any) -> None:
+    """Scalar and collection UUID relations share bulk-loaded objects."""
+    requests_mock.get(
+        "https://example.com/v1/uuid-teams/",
+        json=[
+            {
+                "id": 1,
+                "owner": str(BOOKING_TOKEN),
+                "members": [str(BOOKING_TOKEN)],
+            },
+            {
+                "id": 2,
+                "owner": BOOKING_TOKEN.hex.upper(),
+                "members": [str(BOOKING_TOKEN)],
+            },
+        ],
+    )
+    requests_mock.get(
+        "https://example.com/v1/uuid-users/",
+        json=[{"ID": str(BOOKING_TOKEN), "name": "Ada"}],
+    )
+
+    first, second = UUIDTeam.filter(prefetch=["owner", "members"])
+    calls_after_prefetch = requests_mock.call_count
+
+    assert first.owner is second.owner
+    assert first.members[0] is second.members[0]
+    assert first.owner.name == first.members[0].name == "Ada"
+    # Each field has its own bulk lookup, but no individual user is fetched.
+    assert calls_after_prefetch == 3
+    assert requests_mock.call_count == calls_after_prefetch
+
+
 def test_date_and_uuid_fields_decode() -> None:
     """Date and UUID strings decode to ``date`` and ``UUID`` values."""
     booking = Booking(
