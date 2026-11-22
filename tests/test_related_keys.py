@@ -90,6 +90,146 @@ def _sent_bodies(requests_mock: Any) -> list[Any]:
     ]
 
 
+BAD_KEYS = [
+    pytest.param("7", id="string"),
+    pytest.param(True, id="bool"),
+    pytest.param([1], id="list"),
+    pytest.param({"a": 1}, id="mapping"),
+]
+
+
+@pytest.mark.parametrize("key", BAD_KEYS)
+def test_full_save_refuses_an_embedded_key_of_another_type(
+    key: Any, requests_mock: Any
+) -> None:
+    """The write reads the field as reading it does, before any request."""
+    put = requests_mock.put("https://related.example/posts/1/", json={})
+    post = Post(json={"id": 1, "owner": {"id": key}, "readers": []})
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        post.save(full=True)
+
+    assert not put.called
+
+
+@pytest.mark.parametrize("key", BAD_KEYS)
+def test_full_save_refuses_an_embedded_key_in_a_list_of_relations(
+    key: Any, requests_mock: Any
+) -> None:
+    """An item of a list relation is checked as a single relation is."""
+    put = requests_mock.put("https://related.example/posts/1/", json={})
+    post = Post(
+        json={"id": 1, "owner": {"id": 2}, "readers": [{"id": 3}, {"id": key}]}
+    )
+
+    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
+        post.save(full=True)
+
+    assert not put.called
+
+
+def test_full_save_refuses_a_bare_key_of_another_type_naming_the_field(
+    requests_mock: Any,
+) -> None:
+    """The error names the relation that the program knows."""
+    put = requests_mock.put("https://related.example/posts/1/", json={})
+    post = Post(json={"id": 1, "owner": "7", "readers": []})
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        post.save(full=True)
+
+    assert not put.called
+
+
+def test_full_save_refuses_what_it_loads_that_a_read_would_refuse(
+    requests_mock: Any,
+) -> None:
+    """The object that the full save loads is checked after it loads."""
+    requests_mock.get(
+        "https://related.example/posts/1/",
+        json={"id": 1, "owner": {"id": "7"}, "readers": []},
+    )
+    put = requests_mock.put("https://related.example/posts/1/", json={})
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        Post(id=1).save(full=True)
+
+    assert not put.called
+
+
+def _loaded_post() -> Post:
+    """Return a loaded post, which an assignment writes without a load."""
+    return Post(
+        json={"id": 1, "owner": {"id": 2}, "readers": []}, write_mode="lazy"
+    )
+
+
+def test_a_related_object_with_a_key_is_written_as_that_key(
+    requests_mock: Any,
+) -> None:
+    """A related object whose key builds is sent as its wire key."""
+    posted = requests_mock.post("https://related.example/posts/", json={})
+
+    Post.create(id=2, owner=User(json={"id": 7}), readers=[User(id=8)])
+
+    assert posted.last_request.json() == {"id": 2, "owner": 7, "readers": [8]}
+
+
+def test_the_error_of_a_list_relation_names_the_field_once(
+    requests_mock: Any,
+) -> None:
+    """A read and a full save each name the relation once."""
+    put = requests_mock.put("https://related.example/posts/1/", json={})
+    post = Post(json={"id": 1, "owner": 2, "readers": [{"id": "7"}]})
+    messages = []
+
+    with pytest.raises(FieldConversionError) as read:
+        _ = post.readers
+    messages.append(str(read.value))
+    with pytest.raises(FieldConversionError) as full:
+        post.save(full=True)
+    messages.append(str(full.value))
+
+    assert [message.count("Post.readers") for message in messages] == [1] * 2
+    assert not put.called
+
+
+def test_a_lookup_sends_the_keys_of_related_objects(
+    requests_mock: Any,
+) -> None:
+    """A lookup writes the wire key of each related object."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    list(Post.filter(owner__in=[User(id=1), User(json={"id": 2})]))
+
+    assert requests_mock.last_request.qs == {"owner__in": ["1,2"]}
+
+
+def test_the_error_of_a_list_relation_names_the_position_of_the_item() -> None:
+    """The index says which item of the server's list is wrong."""
+    post = Post(json={"id": 1, "owner": 2, "readers": [3, "x", 4]})
+    feed = Feed(json={"id": 1, "readers": [3, 4, "x"]})
+
+    with pytest.raises(FieldConversionError) as eager:
+        _ = post.readers
+    with pytest.raises(FieldConversionError) as lazy:
+        list(feed.readers)
+
+    assert str(eager.value) == (
+        "Post.readers: [1]: The key must be a JSON int, not a str"
+    )
+    assert str(lazy.value) == (
+        "Feed.readers: [2]: The key must be a JSON int, not a str"
+    )
+    assert isinstance(eager.value.__cause__, TypeError)
+    assert str(eager.value.__cause__) == (
+        "[1]: The key must be a JSON int, not a str"
+    )
+    assert str(lazy.value.__cause__) == (
+        "[2]: The key must be a JSON int, not a str"
+    )
+
+
 def test_a_list_relation_refuses_an_embedded_object_without_a_key() -> None:
     """An item of a collection has a key, as a single relation has."""
     post = Post(json={"id": 1, "owner": 2, "readers": [3, {"x": 1}]})
@@ -121,6 +261,64 @@ def test_an_unread_list_with_a_keyless_item_does_not_stop_a_save(
     post.save()
 
     assert patch.last_request.json() == {"owner": 5}
+
+
+BAD_BARE_KEYS = [
+    pytest.param("7", id="string"),
+    pytest.param(True, id="bool"),
+    pytest.param(1.5, id="float"),
+    pytest.param([1], id="list"),
+    pytest.param({"id": 5}, id="mapping"),
+]
+
+
+@pytest.mark.parametrize("key", BAD_BARE_KEYS)
+def test_assigning_a_bare_key_that_cannot_be_built_is_refused(
+    key: Any, requests_mock: Any
+) -> None:
+    """A bare key is built by the related model, as one that is read is."""
+    post = _loaded_post()
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        post.owner = key
+    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
+        post.readers = [User(id=3), key]
+
+    assert post._pending_updates == {}
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("key", BAD_BARE_KEYS)
+def test_create_refuses_a_bare_key_that_cannot_be_built(
+    key: Any, requests_mock: Any
+) -> None:
+    """The body holds no key that reading the field would refuse."""
+    posted = requests_mock.post("https://related.example/posts/", json={})
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        Post.create(id=2, owner=key, readers=[])
+    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
+        Post.create(id=2, owner=1, readers=[3, key])
+
+    assert not posted.called
+
+
+@pytest.mark.parametrize("key", BAD_BARE_KEYS)
+def test_save_refuses_a_bare_key_that_cannot_be_built(
+    key: Any, requests_mock: Any
+) -> None:
+    """A change in place of a list relation is checked when it is saved."""
+    patch = requests_mock.patch("https://related.example/posts/1/", json={})
+    post = Post(
+        json={"id": 1, "owner": 2, "readers": [3]},
+        write_mode="lazy",
+    )
+    post.readers.append(key)
+
+    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
+        post.save()
+
+    assert not patch.called
 
 
 @pytest.mark.parametrize(("key", "same"), [(1, True), (2, 2.0)])
@@ -443,6 +641,32 @@ def test_a_name_that_is_no_value_lookup_of_a_key_is_sent_as_given(
     assert requests_mock.last_request.qs == {name: [value]}
 
 
+@pytest.mark.parametrize("key", BAD_BARE_KEYS)
+def test_a_query_refuses_a_bare_key_that_cannot_be_built(
+    key: Any, requests_mock: Any
+) -> None:
+    """The query sends no key that the related model would not read."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
+        list(Post.filter(readers=[2, key]))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("key", ["7", True, 1.5, {"id": 5}])
+def test_a_query_refuses_a_single_bare_key_that_cannot_be_built(
+    key: Any, requests_mock: Any
+) -> None:
+    """A key given alone is built as one of several is."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        list(Post.filter(owner=key))
+
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
 @pytest.mark.parametrize("key", ["7", True, 1.5])
 def test_a_query_for_the_key_field_refuses_a_key_that_cannot_be_built(
@@ -462,6 +686,24 @@ def test_a_query_for_the_key_field_refuses_a_key_that_cannot_be_built(
         query(id=key)
 
     assert requests_mock.call_count == 0
+
+
+def test_a_bare_key_that_builds_is_written_as_the_wire_key(
+    requests_mock: Any,
+) -> None:
+    """A valid key is sent as it was, and a key of None still clears."""
+    posted = requests_mock.post("https://related.example/posts/", json={})
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    Post.create(id=2, owner=7, readers=[8, 9])
+    list(Post.filter(owner=7))
+
+    assert posted.last_request.json() == {
+        "id": 2,
+        "owner": 7,
+        "readers": [8, 9],
+    }
+    assert requests_mock.last_request.qs == {"owner": ["7"]}
 
 
 @pytest.mark.parametrize("lookup", ["owner__in", "owner__exact"])

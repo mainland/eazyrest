@@ -47,3 +47,25 @@ def test_a_key_and_a_field_of_one_type_have_one_schema(
     properties = model_of(key_type).json_schema(mode)["properties"]  # type: ignore[arg-type]
     assert properties["id"] == expected
     assert properties["other"] == expected
+
+
+@pytest.mark.parametrize("case", SCHEMAS, ids=_id)
+def test_a_relation_names_the_schema_of_the_key_of_its_model(
+    case: tuple[type, dict[str, Any]],
+) -> None:
+    """A related object is its key, and a read also takes it embedded."""
+    key_type, expected = case
+    related = model_of(key_type)
+
+    @json_object
+    class Holder(JSONObject):
+        """A model with a relation."""
+
+        class_url = "/holders/"
+        id: int
+        thing: related  # type: ignore[valid-type]
+
+    read = Holder.json_schema("read")["properties"]["thing"]
+    write = Holder.json_schema("write")["properties"]["thing"]
+    assert write == expected
+    assert read["anyOf"][0] == expected

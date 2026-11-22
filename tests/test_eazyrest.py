@@ -913,7 +913,7 @@ class Team(ModelBase):
 
 
 @json_object
-class TupleTeam(JSONObject):
+class TupleTeam(ModelBase):
     """Team with its members declared as tuple[User, ...]."""
 
     class_url = "/tuple-teams/"
@@ -5597,6 +5597,88 @@ def test_refresh_refuses_an_object_that_has_no_url(
     assert requests_mock.call_count == 0
 
 
+def _saved_user(state: str, write_mode: WriteMode) -> User:
+    """Return the user 1 in a loading state.
+
+    Args:
+        state: ``"unloaded"`` for a user known by its key, ``"loaded"`` for one
+            built from its JSON, or ``"refreshed"`` for a loaded user that has
+            discarded its JSON.
+        write_mode: Write mode of the user.
+
+    Returns:
+        The user, with its key 1.
+    """
+    if state == "unloaded":
+        return User(id=1, write_mode=write_mode)
+    user = User(json={"id": 1, "name": "Ada"}, write_mode=write_mode)
+    if state == "refreshed":
+        user.refresh()
+    return user
+
+
+@pytest.mark.parametrize("how", ["field", "pk"])
+@pytest.mark.parametrize("state", ["unloaded", "loaded", "refreshed"])
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_assigning_another_key_to_an_object_that_has_its_key_is_refused(
+    requests_mock: Any, write_mode: WriteMode, state: str, how: str
+) -> None:
+    """The key of a saved object cannot change, and nothing is sent.
+
+    The key, the hash, the URL, and the pending updates stay as they were.
+
+    Args:
+        write_mode: Write mode of the user.
+        state: Loading state of the user.
+        how: Whether the key is assigned as the field or as ``pk``.
+    """
+    user = _saved_user(state, write_mode)
+    hashed = hash(user)
+    if state == "loaded" and write_mode == "lazy":
+        user.name = "Grace"
+    before = copy.deepcopy(user._json)
+    pending = copy.deepcopy(user._pending_updates)
+    requests_mock.reset_mock()
+
+    name = "id" if how == "field" else "pk"
+    with pytest.raises(AttributeError, match=r"key .* cannot change"):
+        setattr(user, name, 2)
+
+    assert requests_mock.call_count == 0
+    assert user.pk == 1
+    assert user.url == "/users/1/"
+    assert hash(user) == hashed
+    assert user.pk == User(id=1).pk
+    assert user._pending_updates == pending
+    assert user._json == before
+
+
+@pytest.mark.parametrize("how", ["field", "pk"])
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_assigning_the_key_that_an_object_has_sends_nothing(
+    requests_mock: Any, write_mode: WriteMode, how: str
+) -> None:
+    """A key that names the object's own key is not a change.
+
+    Args:
+        write_mode: Write mode of the user.
+        how: Whether the key is assigned as the field or as ``pk``.
+    """
+    user = User(json={"id": 1, "name": "Ada"}, write_mode=write_mode)
+    hashed = hash(user)
+
+    if how == "field":
+        user.id = 1
+    else:
+        user.pk = 1
+    user.save()
+
+    assert requests_mock.call_count == 0
+    assert user.pk == 1
+    assert hash(user) == hashed
+    assert user._pending_updates == {}
+
+
 @json_object
 class TokenOwner(ModelBase):
     """Model whose key is a ``UUID``, which JSON can spell wrongly."""
@@ -5604,6 +5686,13 @@ class TokenOwner(ModelBase):
     class_url = "/token-owners/"
 
     id: uuid.UUID
+
+
+@json_object
+class NamedTokenOwner(TokenOwner):
+    """Model whose key is a ``UUID``, which JSON can spell several ways."""
+
+    name: str
 
 
 @pytest.mark.parametrize(
@@ -5642,16 +5731,6 @@ def test_update_from_json_refuses_a_payload_whose_key_cannot_be_read(
 
     assert obj._json == before
     assert requests_mock.call_count == 0
-
-
-@json_object
-class TextKeyed(ModelBase):
-    """Model whose key is a ``str``."""
-
-    class_url = "/text-keyed/"
-
-    id: str
-    name: str
 
 
 @json_object
@@ -5842,6 +5921,325 @@ def test_json_with_a_key_that_is_no_uuid_is_refused_by_the_constructor() -> (
         TokenOwner(json={"id": "not-a-uuid"})
 
 
+_CountKey = NewType("_CountKey", int)
+
+
+@json_object
+class TextKeyed(ModelBase):
+    """Model whose key is a ``str``."""
+
+    class_url = "/text-keyed/"
+
+    id: str
+    name: str
+
+
+@json_object
+class WrappedKeyed(ModelBase):
+    """Model whose key is an ``int`` in the wrappers that a key may have."""
+
+    class_url = "/wrapped-keyed/"
+
+    id: Annotated[_CountKey | None, "the key"]
+    name: str
+
+
+@pytest.mark.parametrize(
+    ("model", "given"),
+    [
+        (User, "1"),
+        (User, 1.0),
+        (User, True),
+        (TextKeyed, 1),
+        (TextKeyed, True),
+        (WrappedKeyed, "1"),
+    ],
+)
+def test_a_key_of_another_json_type_is_refused_where_it_is_given(
+    requests_mock: Any, model: type[JSONObject], given: Any
+) -> None:
+    """A key that is a leaf type has one JSON type, which a given key must be.
+
+    ``bool`` is not an ``int`` key, because the two encode differently. The
+    constructor and an assignment refuse the value, whether the key is a plain
+    type or wrapped as an optional, a ``NewType``, or ``Annotated``, and an
+    object keeps its key.
+
+    Args:
+        model: Model with a key of a leaf type.
+        given: A key of another JSON type than the field's.
+    """
+    with pytest.raises(FieldConversionError, match=rf"{model.__name__}\.id"):
+        model(id=given)
+    key = "a" if model is TextKeyed else 1
+    obj = model(id=key)
+    with pytest.raises(FieldConversionError, match=rf"{model.__name__}\.id"):
+        obj.pk = given
+    with pytest.raises(FieldConversionError, match=rf"{model.__name__}\.id"):
+        setattr(obj, "id", given)  # noqa: B010
+
+    assert obj.pk == key
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("model", "given"),
+    [
+        (User, 1),
+        (TextKeyed, "a"),
+        (WrappedKeyed, 1),
+    ],
+)
+def test_a_key_of_its_own_json_type_is_taken(
+    model: type[JSONObject], given: Any
+) -> None:
+    """The constructor takes the key of the field's type.
+
+    Args:
+        model: Model with a key of a leaf type.
+        given: A key of the field's JSON type.
+    """
+    obj = model(id=given)
+
+    assert obj.pk == given
+    assert obj.pk == model(id=given).pk
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("lead", "2"),
+        ("lead", 2.0),
+        ("lead", True),
+        ("members", ["3", 4]),
+    ],
+)
+def test_a_related_key_of_another_json_type_from_the_server_is_refused(
+    requests_mock: Any, field: str, value: Any
+) -> None:
+    """A related object read from the server's JSON has its key's JSON type.
+
+    The key is not given by the program, but a wrong one would name an object
+    that never equals the one with the key's own type, and would fail only at
+    its first load. The read refuses it, names the relation field and not the
+    related model's key, and caches nothing.
+
+    Args:
+        field: Name of the related field.
+        value: The field's JSON, with a key of another type.
+    """
+    crew = Crew(json={**CREW_JSON, field: value})
+
+    for _ in range(2):
+        with pytest.raises(FieldConversionError, match=rf"Crew\.{field}"):
+            getattr(crew, field)
+
+    assert field not in crew._field_cache
+    assert requests_mock.call_count == 0
+
+
+def _keyed_user(write_mode: WriteMode = "lazy") -> User:
+    """Return the user 1 with its JSON, in a hash set that it must stay in.
+
+    Args:
+        write_mode: Write mode of the user.
+
+    Returns:
+        The user.
+    """
+    User.register_api(test_api)
+    return User(json={"id": 1, "name": "Ada"}, write_mode=write_mode)
+
+
+def _assert_user_kept(user: User) -> None:
+    """Check that an object kept its key, hash, URL, and JSON.
+
+    Args:
+        user: The user 1, after a refused server state.
+    """
+    assert user.pk == 1
+    assert user.url == "/users/1/"
+    assert user.pk == User(id=1).pk
+    assert user.json["id"] == 1
+
+
+@pytest.mark.parametrize("named", [2, None, "1"])
+def test_a_load_that_names_another_key_is_refused(
+    requests_mock: Any, named: Any
+) -> None:
+    """The hash of an object never changes once its key is known.
+
+    Server state that names another key, no key, or the key in another JSON
+    type is refused, and the object, its JSON included, is as it was.
+
+    Args:
+        named: What the server's JSON holds for the key.
+    """
+    requests_mock.get(
+        "https://example.com/v1/users/1/", json={"id": named, "name": "Grace"}
+    )
+    user = _keyed_user()
+    members = {user}
+    user.refresh()
+
+    def load() -> None:
+        user.name  # noqa: B018
+
+    with pytest.raises(ResponseShapeError, match="primary key does not match"):
+        load()
+
+    assert user in members
+    assert user.pk == 1
+    assert user.url == "/users/1/"
+    assert user._json is None
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_a_write_response_that_names_another_key_is_refused(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """The object keeps its key and its pending updates, and the write is sent.
+
+    Args:
+        write_mode: Write mode of the user.
+    """
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/1/", json={"id": 2, "name": "Grace"}
+    )
+    user = _keyed_user(write_mode)
+    members = {user}
+
+    def write() -> None:
+        user.name = "Grace"
+        if write_mode == "lazy":
+            user.save()
+
+    with pytest.raises(ResponseShapeError, match="primary key does not match"):
+        write()
+
+    assert patch.call_count == 1
+    assert user in members
+    _assert_user_kept(user)
+    if write_mode == "lazy":
+        assert user._pending_updates == {"name": "Grace"}
+    else:
+        assert user._pending_updates == {}
+        assert user.json["name"] == "Ada"
+
+
+@pytest.mark.parametrize("named", [2, None])
+def test_update_from_json_refuses_a_payload_that_names_another_key(
+    requests_mock: Any, named: Any
+) -> None:
+    """The refusal is a ``ResponseShapeError``, which is a ``ValueError``.
+
+    Args:
+        named: What the payload holds for the key.
+    """
+    user = _keyed_user()
+    members = {user}
+
+    with pytest.raises(ResponseShapeError) as caught:
+        user.update_from_json({"id": named, "name": "Grace"})
+
+    assert isinstance(caught.value, ValueError)
+    assert user in members
+    _assert_user_kept(user)
+    assert user.name == "Ada"
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("path", ["load", "write", "update_from_json"])
+def test_server_state_that_spells_the_same_key_another_way_is_taken(
+    requests_mock: Any, path: str
+) -> None:
+    """Two spellings of one UUID are one key, so the hash and the URL stay.
+
+    Args:
+        path: How the object takes the server's state.
+    """
+    url = "https://example.com/v1/token-owners/12345678-1234-5678-1234-567812345678/"
+    spelled = {"id": "12345678-1234-5678-1234-567812345678", "name": "b"}
+    requests_mock.get(url, json=spelled)
+    requests_mock.patch(url, json=spelled)
+    owner = NamedTokenOwner(
+        json={"id": "12345678123456781234567812345678", "name": "a"}
+    )
+    members = {owner}
+    before = (owner.url, hash(owner))
+
+    if path == "load":
+        owner.refresh()
+        assert owner.name == "b"
+    elif path == "write":
+        owner.name = "b"
+        owner.save()
+    else:
+        owner.update_from_json(spelled)
+
+    assert owner.name == "b"
+    assert (owner.url, hash(owner)) == before
+    assert owner in members
+    assert owner.json["id"] == "12345678-1234-5678-1234-567812345678"
+
+
+def test_update_from_json_accepts_a_payload_that_names_the_key_it_has() -> (
+    None
+):
+    """A payload that names the object's own key, in any spelling, is taken."""
+    user = User(json={"id": 1, "name": "a"})
+    owner = NamedTokenOwner(
+        json={"id": "12345678-1234-5678-1234-567812345678", "name": "a"}
+    )
+    members = {user, owner}
+
+    user.update_from_json({"id": 1, "name": "z"})
+    owner.update_from_json(
+        {"id": "12345678-1234-5678-1234-567812345678", "name": "z"}
+    )
+
+    assert user.name == "z"
+    assert owner.name == "z"
+    assert user in members
+    assert owner in members
+    with pytest.raises(ValueError, match="does not match"):
+        user.update_from_json({"id": 2, "name": "z"})
+
+
+def test_a_payload_without_the_key_is_accepted() -> None:
+    """A payload that names no key cannot name another object."""
+    user = User(json={"id": 1, "name": "a"})
+    members = {user}
+
+    user.update_from_json({"name": "z"})
+
+    assert user.name == "z"
+    assert user in members
+
+
+def test_a_load_that_spells_a_uuid_key_another_way_keeps_the_url(
+    requests_mock: Any,
+) -> None:
+    """The URL names the key, whichever way a response spells it."""
+    requests_mock.get(
+        "https://example.com/v1/token-owners/12345678-1234-5678-1234-567812345678/",
+        json={"id": "12345678-1234-5678-1234-567812345678", "name": "a"},
+    )
+    owner = NamedTokenOwner(
+        json={"id": "{12345678-1234-5678-1234-567812345678}"}
+    )
+    url = owner.url
+    owner.refresh()
+
+    assert owner.name == "a"
+
+    assert (
+        owner.url
+        == url
+        == "/token-owners/12345678-1234-5678-1234-567812345678/"
+    )
+
+
 @pytest.mark.parametrize("loaded", [False, True])
 def test_update_from_json_matches_decoded_uuid_primary_keys(
     requests_mock: Any, loaded: bool
@@ -5926,6 +6324,97 @@ def test_create_without_a_returned_key_is_refused_with_its_response(
         assert e.value.response.status_code == body.get("status_code", 200)
         assert e.value.response.request.method == "POST"
     assert posted.call_count == 2
+
+
+@json_object
+class TodoNote(ModelBase):
+    """Model with a relation to a todo, for relation-write tests."""
+
+    class_url = "/todo-notes/"
+
+    id: int
+    todo: Todo
+
+
+_RELATIONS = [
+    (
+        Todo,
+        {"id": 1, "userId": 2, "title": "t", "completed": False},
+        "user",
+        "User",
+    ),
+    (TodoNote, {"id": 1, "todo": 2}, "todo", "Todo"),
+    (TupleTeam, {"id": 1, "members": []}, "members", "User"),
+    (SetTeam, {"id": 1, "members": []}, "members", "User"),
+]
+
+
+@pytest.mark.parametrize(
+    ("model", "json", "field", "expected"),
+    _RELATIONS,
+    ids=["renamed", "related", "tuple", "set"],
+)
+def test_a_relation_refuses_an_object_of_another_model(
+    requests_mock: Any,
+    model: type[JSONObject],
+    json: dict[str, Any],
+    field: str,
+    expected: str,
+) -> None:
+    """Assignment and ``create()`` refuse an object of another model.
+
+    The key or URL of such an object would name a resource of the wrong
+    collection. The other model here is ``Todo``, or ``User`` for a ``Todo``
+    relation.
+
+    Args:
+        model: Model with the relation.
+        json: JSON of an object of the model.
+        field: Name of the relation field.
+        expected: Name of the related model.
+    """
+    other: JSONObject = User(id=7) if expected == "Todo" else Todo(id=7)
+    value: Any = [other] if field in ("members", "readers") else other
+    message = (
+        rf"{model.__name__}\.{field}: (\[0\]: )?A relation to {expected} "
+        rf"cannot take an object of {type(other).__name__}"
+    )
+    holder = model(json=json)
+
+    with pytest.raises(FieldConversionError, match=message):
+        setattr(holder, field, value)
+    with pytest.raises(FieldConversionError, match=message):
+        model.create(**{field: value})
+    if field == "user":
+        with pytest.raises(FieldConversionError, match=message):
+            model.filter(**{field: value})
+        with pytest.raises(FieldConversionError, match=message):
+            model.filter(params={"user": value})
+
+    assert requests_mock.call_count == 0
+    assert holder._pending_updates == {}
+
+
+def test_encode_json_refuses_an_object_of_another_model() -> None:
+    """``encode_json()`` refuses an object of another model."""
+    with pytest.raises(TypeError, match="cannot take an object of Todo"):
+        encode_json(Todo(id=7), User)
+    assert encode_json(Admin(id=7), User) == 7
+
+
+def test_a_relation_refuses_an_object_of_another_model_in_a_list(
+    requests_mock: Any,
+) -> None:
+    """A list element of another model is refused, and a subclass is not."""
+    team = TupleTeam(json={"id": 1, "members": []})
+
+    with pytest.raises(FieldConversionError, match="cannot take an object of"):
+        team.members = (User(id=1), Todo(id=7))  # type: ignore[assignment]
+    assert team._pending_updates == {}
+
+    team.members = (User(id=1), Admin(id=2))
+    assert team._pending_updates == {"members": [1, 2]}
+    assert requests_mock.call_count == 0
 
 
 @pytest.mark.parametrize(

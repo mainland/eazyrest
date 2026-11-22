@@ -153,12 +153,22 @@ of `url` must return a `str`. Any other result raises `TypeError` naming the
 class and `url` from the request that reads it, not an `AttributeError`, which
 `hasattr()` and `getattr()` with a default would swallow.
 
+A keyed model that declares no `class_url`, or a `class_url` that is not a
+string, as `None` is in a base class that leaves it to its subclasses, has no
+URL. `url`, a read that loads the object, `refresh()`, `delete()`, `save()`
+when it has something to send, `save(full=True)`, an eager assignment,
+`create()`, and the query methods raise `UsageError` naming the class and
+`class_url`, before any request. Unlike an `AttributeError`, it is not
+swallowed by `hasattr()`.
+
 Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
 service that expects an object path such as `/users/1`.
 
 The keys `""`, `"."`, and `".."` have no resource URL. Accessing `url` raises
 `ValueError` because those keys could address the collection or another
-resource, and so do `delete()` and `refresh()`.
+resource, and so do `delete()` and `refresh()`, and `save()` when it has
+something to send. A `save()` with no pending update and no `files=` sends
+nothing and returns.
 
 Reading `pk` never sends a request, because the object has its key from
 construction, whether or not it has loaded.
@@ -571,7 +581,12 @@ parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
 the object partial. Reading a missing field loads the detail record. The result
 must hold the new object's key, or `create()` raises `ResponseShapeError` after
-the `POST`, with the response as its `response`.
+the `POST`, with the response as its `response`. It raises the same error, with
+the response, for a body that is not one JSON object, an empty list or a list
+of several objects among them, and for a response that names another key than
+the one that the request sent, as `save()` does. A response that names no key
+takes the key that was sent. The resource may exist in each case, so the
+response is the only record of it.
 
 Override `merge_response(self, resp, current, sent)` when a write returns a
 status or an envelope. Return a mapping with string keys. The hook can edit its
@@ -1256,6 +1271,14 @@ object:
   another object, build it, as `User(id=2)`.
 - A key is a `str`, an `int`, or a `UUID`, none of which can be changed in
   place.
+
+A program that must rename a resource, on a server that allows it, sends the
+write with the raw API and builds the object again from the response:
+
+```python
+response = user.api.patch(user.url, json={"id": 2})
+user = User(json=user.api.json(response))
+```
 
 The canonical key is built from the key that the program or the server gives,
 as it is, before any conversion of the field: the text of a `str` key, the

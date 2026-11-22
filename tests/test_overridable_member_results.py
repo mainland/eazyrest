@@ -324,11 +324,8 @@ def test_a_wrong_url_is_not_swallowed_by_hasattr() -> None:
 @pytest.mark.parametrize(
     ("use", "phrase"),
     [
-        (lambda: Plain(id=1).name, "Plain response is not a JSON object"),
-        (
-            lambda: Plain.create(name="a"),
-            "Plain response is not a JSON object",
-        ),
+        (lambda: Plain(id=1).name, "write or load of a Plain"),
+        (lambda: Plain.create(name="a"), "creation of a Plain"),
     ],
     ids=["load", "create"],
 )
