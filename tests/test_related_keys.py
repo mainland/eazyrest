@@ -213,6 +213,59 @@ def _article(**fields: Any) -> dict[str, Any]:
     } | fields
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param("7", id="string"),
+        pytest.param(True, id="bool"),
+        pytest.param(1.0, id="float"),
+    ],
+)
+def test_prefetch_refuses_a_key_that_cannot_be_built_before_the_hook(
+    key: Any, requests_mock: Any
+) -> None:
+    """The hook gets no key that reading the field would refuse."""
+    requests_mock.get(
+        "https://related.example/articles/",
+        json=[_article(writer=key), _article(id=2, writer=2)],
+    )
+
+    with pytest.raises(FieldConversionError, match=r"Article\.writer"):
+        list(Article.filter(prefetch=["writer"]))
+    with pytest.raises(FieldConversionError, match=r"Article\.writer"):
+        list(Article.filter(prefetch="writer"))
+
+    assert hook_calls == []
+
+
+def test_prefetch_refuses_a_key_in_a_list_before_the_hook(
+    requests_mock: Any,
+) -> None:
+    """An item of a list relation is built as a single relation is."""
+    requests_mock.get(
+        "https://related.example/articles/",
+        json=[_article(editors=[1, "7"])],
+    )
+
+    with pytest.raises(FieldConversionError, match=r"Article\.editors"):
+        list(Article.filter(prefetch=["editors"]))
+
+    assert hook_calls == []
+
+
+def test_prefetch_keeps_true_apart_from_one(requests_mock: Any) -> None:
+    """A valid 1 is not sent as True because a sibling holds true."""
+    requests_mock.get(
+        "https://related.example/articles/",
+        json=[_article(writer=1), _article(id=2, writer=True)],
+    )
+
+    with pytest.raises(FieldConversionError, match=r"Article\.writer"):
+        list(Article.filter(prefetch=["writer"]))
+
+    assert hook_calls == []
+
+
 def test_prefetch_hands_the_hook_each_key_once(requests_mock: Any) -> None:
     """Parents that share a key give the hook one key."""
     requests_mock.get(

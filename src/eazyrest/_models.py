@@ -82,6 +82,7 @@ from ._conversion import (
     _schema_parts,
     _supertype,
     _table_of,
+    _uuid_wire_text,
 )
 from ._errors import (
     _DEFAULT_MAX_JSON_DEPTH,
@@ -2479,6 +2480,92 @@ def _related_key_type(analyzed_type: AnalyzedType) -> RelatedType | None:
     return relation.related
 
 
+def _key_kind_of(cls: type[JSONObject]) -> str:
+    """Return the key type of a model that has a key field.
+
+    Args:
+        cls: Model class that has a primary key.
+
+    Returns:
+        ``"int"``, ``"str"``, or ``"UUID"``.
+
+    Raises:
+        TypeError: If the model's key declaration is refused.
+        Exception: Whatever resolving a name in the key's type raises, such as
+            a ``NameError`` for a class that is not defined yet.
+    """
+    kind: str = cls._pk._identifier_kind
+    return kind
+
+
+def _build_identifier(kind: str, value: Any) -> int | str:
+    """Build the wire scalar of a key from the value that names it.
+
+    The value is the one that the caller or the server gave, before any field
+    conversion, so no conversion can map two keys to one. An ``int`` key is an
+    ``int`` that is not a ``bool``, so a float and a numeric string are
+    refused. A ``str`` key is the text as given. A ``UUID`` key is a
+    ``uuid.UUID`` or a string that ``uuid.UUID`` reads, in any spelling, and is
+    sent in its lowercase hyphenated form. A subclass of ``int``, ``str``, or
+    ``UUID`` gives the plain value, so a key has one spelling whatever its
+    class prints.
+
+    Args:
+        kind: The key type, as ``_key_kind()`` returns it.
+        value: The key, from JSON or from the program.
+
+    Returns:
+        The key's wire scalar, an ``int`` or a ``str``.
+
+    Raises:
+        TypeError: If the value is not of the key type. The message does not
+            quote it.
+        ValueError: If a string is not a UUID for a ``UUID`` key.
+    """
+    if kind == "int":
+        if isinstance(value, int) and not isinstance(value, bool):
+            return int.__index__(value)
+    elif kind == "str":
+        if isinstance(value, str):
+            return str.__str__(value)
+    elif isinstance(value, uuid.UUID):
+        return _uuid_wire_text(value)
+    elif isinstance(value, str):
+        return str(uuid.UUID(value))
+    else:
+        raise TypeError(
+            "The key must be a UUID or a JSON str, not a "
+            f"{type(value).__name__}"
+        )
+    raise TypeError(
+        f"The key must be a JSON {kind}, not a {type(value).__name__}"
+    )
+
+
+def _build_key(cls: type[JSONObject], value: Any) -> int | str | None:
+    """Build a model's key from the value that names it, as every key is built.
+
+    A relation's key and the prefetch table derive from the result, so a key
+    has one spelling wherever it names a related object.
+
+    Args:
+        cls: Model whose key the value names.
+        value: The key, from JSON or from the program.
+
+    Returns:
+        The key's wire scalar, or ``None`` if the value is ``None``.
+
+    Raises:
+        TypeError: If the value is not of the model's key type.
+        ValueError: If a string is not a UUID for a ``UUID`` key.
+        Exception: If the key's type cannot be resolved yet, whatever resolving
+            it raises, as a ``NameError`` does for a class that is not defined.
+    """
+    if value is None:
+        return None
+    return _build_identifier(_key_kind_of(cls), value)
+
+
 def _json_identity(owner: type[Any], field: str, value: Any) -> str:
     """Return a text that tells a JSON value from every other.
 
@@ -2503,6 +2590,39 @@ def _json_identity(owner: type[Any], field: str, value: Any) -> str:
     except (TypeError, ValueError) as err:
         with _converting(owner, field):
             raise ValueError("The key is not a hashable JSON value") from err
+
+
+def _prefetch_keys(
+    owner: type[Any],
+    field: str,
+    model_type: type[Any],
+    values: Iterable[Any],
+) -> set[Any]:
+    """Build the keys that prefetch hands to ``bulk_get_by_pks()``.
+
+    The related model builds each key, as it does when a parent reads the
+    field, so the hook and the bulk request get no key that reading would
+    refuse.
+
+    Args:
+        owner: Class of the parent objects.
+        field: Name of the relation's field.
+        model_type: Model that the field names.
+        values: The distinct values that the parents hold, as the server sent
+            them.
+
+    Returns:
+        The keys' wire values.
+
+    Raises:
+        FieldConversionError: If a value is not a key that ``model_type``
+            reads. It names the relation's field.
+    """
+    keys: set[Any] = set()
+    for value in values:
+        with _converting(owner, field):
+            keys.add(_build_key(model_type, value))
+    return keys
 
 
 def _json_equal(left: Any, right: Any) -> bool:
@@ -3569,23 +3689,6 @@ def _copy_json_members(json: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _related_key(model: type[JSONObject], value: Any) -> Any:
-    """Read an integer or text key using the related model's declaration."""
-    key_type = model._pk.ty
-    if key_type is int:
-        if isinstance(value, int) and not isinstance(value, bool):
-            return int.__index__(value)
-    elif key_type is str:
-        if isinstance(value, str):
-            return str.__str__(value)
-    else:
-        return value
-    raise TypeError(
-        f"The key must be a JSON {key_type.__name__}, "
-        f"not a {type(value).__name__}"
-    )
-
-
 def _prefetch_type_error(prefetch: object) -> TypeError:
     """Return the error for a ``prefetch=`` that names no field."""
     return TypeError(
@@ -4037,6 +4140,11 @@ _KEY_TYPES: Mapping[Any, str] = MappingProxyType(
 )
 """The types that a primary key may be, by the name of each."""
 
+_KEY_TYPE_OF_KIND: Mapping[str, type] = MappingProxyType(
+    {kind: ty for ty, kind in _KEY_TYPES.items()}
+)
+"""The type of each kind of key, as ``_key_kind_of()`` names it."""
+
 
 def _key_type_error(cls: type[JSONObject], field: str) -> TypeError:
     """Return the refusal of a primary key whose type is not a key type.
@@ -4338,7 +4446,7 @@ def _relation_item_key(stored: Any, model: type[JSONObject]) -> Any:
     if stored is None:
         return _MISSING
     try:
-        return _related_key(model, stored)
+        return _build_key(model, stored)
     except (NameError, AttributeError, TypeError, ValueError):
         return _MISSING
 
@@ -5591,7 +5699,7 @@ def _array_schema(items: list[Any]) -> dict[str, Any]:
 
 
 def _key_schema(cls: type[JSONObject], mode: str) -> dict[str, Any]:
-    """Return the JSON schema of a model's primary key.
+    """Return the JSON schema of the key that a model's builder sends.
 
     A key is built from the value as given, before any field conversion, and a
     model has no conversion of its key's type, so the schema is that of the
@@ -5602,16 +5710,14 @@ def _key_schema(cls: type[JSONObject], mode: str) -> dict[str, Any]:
         mode: ``"read"`` or ``"write"``.
 
     Returns:
-        The schema of the key's type, such as ``integer`` for an ``int`` key,
-        in reads and writes alike. A key is never ``null``, even if its
-        annotation is optional.
+        ``integer`` for an ``int`` key, ``string`` for a ``str`` key, and
+        ``string`` with the format ``uuid`` for a ``UUID`` key, in reads and
+        writes alike. A key is never ``null``, even if its annotation is
+        optional.
     """
-    analyzed = cls._pk.analyzed_type
-    if isinstance(analyzed, OptionalType):
-        analyzed = analyzed.inner_type
-    if isinstance(analyzed, BaseType):
-        return _base_schema(analyzed.base_type, mode, DEFAULT_CONVERSIONS)
-    return {}
+    return _base_schema(
+        _KEY_TYPE_OF_KIND[_key_kind_of(cls)], mode, DEFAULT_CONVERSIONS
+    )
 
 
 def _json_schema_of(
@@ -6414,6 +6520,25 @@ class JSONProperty:
                 analyzes once what it names is defined.
         """
         return _analyze_field(self, self.ty, owner=self.cls)
+
+    @cached_property
+    def _identifier_kind(self) -> str:
+        """Return the key type of a primary key, once its type resolves.
+
+        Returns:
+            ``"int"``, ``"str"``, or ``"UUID"``, which selects how the key is
+            built.
+
+        Raises:
+            NameError: As ``analyzed_type`` raises it.
+            AttributeError: As ``analyzed_type`` raises it.
+            TypeError: As ``analyzed_type`` raises it. Nothing is cached when
+                any of them is raised.
+        """
+        kind = _key_kind(self.analyzed_type, _table_of(self.cls))
+        # Analyzing the key's type refused every type that is no key type.
+        assert kind is not None
+        return kind
 
     def __get__(
         self,
@@ -7236,10 +7361,16 @@ class JSONObject:
             arg: Either a JSON mapping for eager object creation, or a primary
                 key value for lazy lookup.
             ty: Related ``JSONObject`` subclass type.
-            field: Optional owning field name for prefetch lookup.
+            field: Optional owning field name for prefetch lookup and for the
+                error that a wrong key raises.
 
         Returns:
             Instance of ``ty``.
+
+        Raises:
+            UsageError: If a class in the MRO of ``ty`` had ``api`` assigned.
+            FieldConversionError: If a key is of another JSON type than the
+                related model's key. It names ``field`` when that is given.
         """
         # Refuse an assigned ``api`` before the object is built.
         _check_api_attribute(ty, UsageError)
@@ -7251,13 +7382,24 @@ class JSONObject:
             return ty(
                 json=_OwnedJSON(arg), api=api, write_mode=self.write_mode
             )
-        else:
-            key = _related_key(ty, arg)
-            if field is not None and field in self._prefetched_related:
-                prefetched = self._prefetched_related[field].get(key)
-                if prefetched is not None:
-                    return cast(T, prefetched)
-            return ty(pk=key, api=api, write_mode=self.write_mode)
+
+        try:
+            with _converting(ty, ty._pk.field):
+                key = _build_key(ty, arg)
+        except FieldConversionError as err:
+            # The server's value is the relation field's, so the error names
+            # that field and not the related model's key.
+            if field is None or err.__cause__ is None:
+                raise
+            raise FieldConversionError(
+                type(self), field, cast(Exception, err.__cause__)
+            ) from err.__cause__
+        if field is not None and field in self._prefetched_related:
+            prefetched = self._prefetched_related[field].get(key)
+            if prefetched is not None:
+                return cast(T, prefetched)
+
+        return ty(pk=key, api=api, write_mode=self.write_mode)
 
     def _read_at(
         self,
@@ -10143,13 +10285,13 @@ class JSONObject:
 
             # The related model loads through the query's API.
             model_type = relation.related.model_type
-            keys: set[Any] = set()
-            for value in raw_keys.values():
-                keys.add(_related_key(model_type, value))
             related_objects = _hook_result(
                 model_type,
                 "bulk_get_by_pks",
-                model_type.bulk_get_by_pks(keys, api=query.client),
+                model_type.bulk_get_by_pks(
+                    _prefetch_keys(cls, field, model_type, raw_keys.values()),
+                    api=query.client,
+                ),
             )
             for obj in related_objects.values():
                 _check_prefetched_class(
@@ -10162,7 +10304,7 @@ class JSONObject:
             # above come first, so a refused result changes no object.
             _adopt_hook_results(query, related_objects.values())
             prefetched_related[field] = {
-                _related_key(model_type, obj.pk): obj
+                _build_key(model_type, obj.pk): obj
                 for obj in related_objects.values()
             }
 
