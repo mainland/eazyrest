@@ -1579,6 +1579,29 @@ def get_or_create_posts_the_key_when_nothing_is_found(world: World) -> None:
 
 
 @row(CREATE)
+def an_extra_that_json_would_change_is_refused_by_create(
+    world: World,
+) -> None:
+    for value in ((1, 2), {1: "a"}):
+        for call in (
+            lambda: User.create(id=7, x=value),
+            lambda: User.create(fields={"id": 7, "x": value}),
+            lambda: User.create(id=7, x=value, files={}),
+            lambda: User.get_or_create(id=7, defaults={"x": value}),
+        ):
+            raises(world, TypeError, call)
+    # A generator is not JSON, whether it is read once for a lookup or not.
+    for call in (
+        lambda: User.create(id=7, x=(i for i in range(2))),
+        lambda: User.get_or_create(id=7, x=(i for i in range(2))),
+        lambda: User.get_or_create(
+            id=7, defaults={"x": (i for i in range(2))}
+        ),
+    ):
+        raises(world, TypeError, call)
+
+
+@row(CREATE)
 def an_extra_given_as_a_lookup_is_refused_as_a_query_value(
     world: World,
 ) -> None:
