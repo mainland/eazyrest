@@ -55,9 +55,11 @@ class Feed(RelatedBase):
 
 def test_a_list_relation_refuses_an_embedded_object_without_a_key() -> None:
     """An item of a collection has a key, as a single relation has."""
-    post = Post(json={"id": 1, "owner": 2, "readers": [3, {"x": 1}]})
+    post = Post(json={"id": 1, "owner": {"x": 1}, "readers": [3, {"x": 1}]})
     feed = Feed(json={"id": 1, "readers": [{"id": None}]})
 
+    with pytest.raises(FieldConversionError, match=r"Post\.owner: .*no key"):
+        post.owner  # noqa: B018
     with pytest.raises(
         FieldConversionError,
         match=(

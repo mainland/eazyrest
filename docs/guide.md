@@ -1271,23 +1271,34 @@ field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
 `range`, `gt`, `gte`, `lt`, and `lte` compare values of the field, so each
 value is encoded as the field's own parameter encodes it: `status__in` sends an
 enum member's `value`, `due__gte` sends an ISO 8601 string, and
-`flag__exact=True` sends `true`. A value that the field refuses raises
-`FieldConversionError` naming the field, and one that the field accepts as it
-is, such as `"done"` for an enum, is sent as given. A field whose conversion
-writes every value as a list or an object has no query string for its value, so
-a lookup on it, such as `point__exact=Point(1, 2)`, raises `ValueError` naming
-the parameter. Text such as `point__exact="1,2"` raises `FieldConversionError`
-for a type that eazyrest converts itself, such as a `NamedTuple`, since the
-field cannot read it, and is sent as given for a type that `conversions`
-registers. Filter such a field through a server filter under another name, as
-in `Todo.filter(point_text="1,2")`. A lookup is sent under the field's JSON
-key, with any suffix, so `field_map={"type_": "type"}` sends `type___in` as
-`type__in`. If two fields' names fit, the longer one is the field. Any other
-keyword argument, and a lookup whose suffix does not compare values of its
-field, such as `ordering`, `title__iexact`, or `due__isnull`, is sent
-unchanged, a `str` or `bytes` as its text and any other value as its `str()`,
-except that a model instance, also as an item of a collection, is sent as its
-primary key.
+`flag__exact=True` sends `true`. A value that the field refuses, a relation's
+key of the wrong type among them, raises `FieldConversionError` naming the
+field, and one that the field accepts as it is, such as `"done"` for an enum,
+is sent as given. A field whose conversion writes every value as a list or an
+object has no query string for its value, so a lookup on it, such as
+`point__exact=Point(1, 2)`, raises `ValueError` naming the parameter. Text such
+as `point__exact="1,2"` raises `FieldConversionError` for a type that eazyrest
+converts itself, such as a `NamedTuple`, since the field cannot read it, and is
+sent as given for a type that `conversions` registers. Filter such a field
+through a server filter under another name, as in
+`Todo.filter(point_text="1,2")`. A lookup is sent under the field's JSON key,
+with any suffix, so `field_map={"type_": "type"}` sends `type___in` as
+`type__in`. A name that starts with the name of no field, followed by `__`, is
+sent as given. A path through a relation, such as `owner__id` or `owner__pk`,
+names a field of the related model, and is sent with its first segment, the
+relation's name, under the field's JSON key, and the rest as given: for the
+field `user` with the JSON key `userId`, `Todo.filter(user__id=3)` sends
+`userId__id=3`. A related model object in it is sent as its primary key. If two
+fields' names fit, the longer one is the field. Any other keyword argument, and
+a lookup whose suffix does not compare values of its field, such as `ordering`,
+`title__iexact`, `due__isnull`, or `created__date__gte`, is sent unchanged, a
+`str` or `bytes` as its text and any other value as its `str()`, except that a
+model instance, also as an item of a collection, is sent as its primary key. A
+collection repeats the parameter, so `Todo.filter(tag=[a, b])` sends
+`tag=a&tag=b`, which a view that calls Django's `QueryDict.getlist()` reads, as
+django-filter does for a filter on a many-to-many field. A set, which is any
+`collections.abc.Set`, as a dict's key view is, is sent in sorted order, so the
+same query gives the same URL in every process.
 
 A lookup whose name ends in `__in` or `__range`, such as `user__in` or
 `due__range`, takes an iterable of values that is not a string, bytes, a
@@ -2156,12 +2167,10 @@ values, which a server cannot tell from a filter on several values. Under the
 field's own name, only a value that the conversion does not encode can be sent,
 such as text for a type that `conversions` registers. To filter on such a
 field, use a server filter under another name, as in
-`Todo.filter(point_text="1,2")`. A set, which is any `collections.abc.Set`, as
-a dict's key view is, is sent in sorted order, so the same query gives the same
-URL in every process. A collection must be finite, because eazyrest reads all
-of it before it sends the request, so an endless generator never returns. Use
-the API's own null filter, such as `parent__isnull=True` in django-filter, to
-match objects whose field is null.
+`Todo.filter(point_text="1,2")`. A collection must be finite, because eazyrest
+reads all of it before it sends the request, so an endless generator never
+returns. Use the API's own null filter, such as `parent__isnull=True` in
+django-filter, to match objects whose field is null.
 
 ### Limits
 

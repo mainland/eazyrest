@@ -7778,6 +7778,43 @@ class JSONObject:
             self._field_occurrences.pop(field, None)
             self._prefetched_related.pop(field, None)
 
+    def _check_embedded_key(
+        self, arg: dict[str, Any], ty: type[JSONObject], field: str
+    ) -> None:
+        """Refuse an embedded related object whose key is not a key.
+
+        The related model builds the key, as every key is built. A key that
+        cannot be built is an error of the relation's field, not an unknown
+        identity, since the server's JSON for a relation names the related
+        object. A key whose type is not defined yet is not refused now.
+
+        Args:
+            arg: JSON of the embedded related object.
+            ty: Related model.
+            field: Name of the relation's field, which the error names.
+
+        Raises:
+            FieldConversionError: If the embedded object lacks the key, holds
+                ``null`` for it, or holds a key that is not of the related
+                model's key type.
+        """
+        prop = _pk_property_of(ty)
+        if prop is None:
+            return
+        try:
+            _resolve_key(ty)
+        except Exception as err:
+            if getattr(err, _RAISED_AS_IS, False):
+                raise
+            return
+        with _converting(type(self), field):
+            _build_key(
+                ty,
+                _required_key(
+                    arg, prop, ty, f"The embedded {ty.__name__} object"
+                ),
+            )
+
     def _create_related(
         self,
         arg: Any,
@@ -7809,12 +7846,8 @@ class JSONObject:
         api = self._api_override
         # If the argument is a dict, we treat it as JSON.
         if isinstance(arg, dict):
-            prop = _pk_property_of(ty)
-            if prop is not None and field is not None:
-                with _converting(type(self), field):
-                    _required_key(
-                        arg, prop, ty, f"The embedded {ty.__name__} object"
-                    )
+            if field is not None:
+                self._check_embedded_key(arg, ty, field)
             return ty(
                 json=_OwnedJSON(arg), api=api, write_mode=self.write_mode
             )

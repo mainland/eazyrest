@@ -269,6 +269,17 @@ def test_url_refuses_an_empty_or_dot_segment(key: str) -> None:
 
 
 @pytest.mark.parametrize("key", ["7", 7.0, True, {"a": 1}, [1]])
+def test_embedded_related_object_with_a_key_of_another_json_type_raises(
+    key: Any,
+) -> None:
+    """An embedded object's key is checked as a bare key is."""
+    holder = Holder(json={"id": 1, "item": {"id": key, "name": "x"}})
+
+    with pytest.raises(FieldConversionError, match=r"Holder\.item"):
+        _ = holder.item
+
+
+@pytest.mark.parametrize("key", ["7", 7.0, True, {"a": 1}, [1]])
 def test_top_level_key_of_another_json_type_is_refused(key: Any) -> None:
     """Such a key names no resource, so no object is built."""
     with pytest.raises(FieldConversionError, match=r"Item\.id"):
@@ -283,6 +294,14 @@ class Cover(WireBase):
 
     id: int
     doc: Doc
+
+
+def test_embedded_key_that_does_not_convert_raises_for_the_relation() -> None:
+    """An embedded key goes through the same constructor as a given one."""
+    cover = Cover(json={"id": 1, "doc": {"id": "not-a-uuid"}})
+
+    with pytest.raises(FieldConversionError, match=r"Cover\.doc"):
+        _ = cover.doc
 
 
 def test_the_write_schema_of_a_relation_takes_the_key_that_it_sends(

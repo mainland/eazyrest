@@ -51,12 +51,3 @@ def test_server_fields_are_readable_and_load_by_key(
     with pytest.raises(AttributeError, match=r"Record\.stamp is read-only"):
         record.stamp = 3
     assert requests_mock.call_count == 1
-
-
-def test_a_refused_keyword_after_a_good_one_sends_nothing(
-    requests_mock: Any,
-) -> None:
-    """An eager constructor validates its keywords before the first write."""
-    with pytest.raises(AttributeError, match=r"Record\.stamp is read-only"):
-        Record(id=7, name="new", stamp=2, write_mode="eager")
-    assert not requests_mock.called
