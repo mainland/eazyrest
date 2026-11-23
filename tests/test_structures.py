@@ -738,6 +738,46 @@ def test_an_annotation_that_is_not_a_type_is_refused_when_decorated(
         json_object(type("Refused", (StructureBase,), namespace))
 
 
+def test_structure_schemas() -> None:
+    """Tuples are arrays by position, dataclasses objects, unions anyOf."""
+    properties = Shape.json_schema()["properties"]
+    date = {"type": "string", "format": "date"}
+
+    assert properties["span"] == {
+        "type": "array",
+        "prefixItems": [{"type": "integer"}, date],
+        "items": False,
+        "minItems": 2,
+        "maxItems": 2,
+    }
+    assert properties["point"]["prefixItems"] == [{"type": "integer"}, date]
+    assert properties["loose"] == {"type": "array", "items": {}}
+    assert properties["window"] == {
+        "type": "object",
+        "properties": {
+            "start": {
+                "anyOf": [
+                    {"type": "string", "format": "date-time"},
+                    {"type": "number"},
+                ]
+            },
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        },
+        "additionalProperties": False,
+        "required": ["start"],
+    }
+    assert properties["number"] == {
+        "anyOf": [{"type": "integer"}, {"type": "string"}]
+    }
+    assert properties["maybe"] == {
+        "anyOf": [
+            {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+            {"type": "null"},
+        ]
+    }
+
+
 Dates = NewType("Dates", list[datetime.date])
 
 
@@ -807,6 +847,50 @@ def test_abstract_collections_convert_their_items() -> None:
     assert schema["abstract_set"]["uniqueItems"] is True
     assert schema["mutable_set"]["uniqueItems"] is True
     assert "uniqueItems" not in schema["collection"]
+
+
+@dataclasses.dataclass
+class Node:
+    """Dataclass that holds itself."""
+
+    value: int
+    children: list[Node]
+
+
+class Link(NamedTuple):
+    """``NamedTuple`` that holds itself."""
+
+    value: int
+    rest: Link | None
+
+
+@json_object
+class Tree(StructureBase):
+    """Model with structures that refer to themselves."""
+
+    class_url = "/trees/"
+
+    id: int
+    node: Node
+    link: Link
+
+
+def test_structures_inside_themselves_have_finite_schemas() -> None:
+    """A dataclass or ``NamedTuple`` inside itself allows any value there."""
+    properties = Tree.json_schema()["properties"]
+
+    assert properties["node"]["properties"]["children"] == {
+        "type": "array",
+        "items": {"type": "object"},
+    }
+    assert properties["link"]["prefixItems"][1] == {
+        "anyOf": [{"type": "array"}, {"type": "null"}]
+    }
+    tree = Tree(
+        json={"id": 1, "node": {"value": 1, "children": []}, "link": [1, None]}
+    )
+    assert tree.node == Node(1, [])
+    assert tree.link == Link(1, None)
 
 
 @dataclasses.dataclass(eq=False)

@@ -4417,6 +4417,25 @@ def _hoist_nested_defs(value: Any, defs: dict[str, Any]) -> Any:
     return result
 
 
+def _array_schema(items: list[Any]) -> dict[str, Any]:
+    """Return the schema of an array whose items are fixed by position.
+
+    Args:
+        items: Each position's schema.
+
+    Returns:
+        The schema, in the JSON Schema 2020-12 vocabulary, which does not allow
+        ``prefixItems`` to be empty, so an array of no items has none.
+    """
+    schema: dict[str, Any] = {"type": "array"}
+    if items:
+        schema["prefixItems"] = items
+    schema.update(
+        {"items": False, "minItems": len(items), "maxItems": len(items)}
+    )
+    return schema
+
+
 def _key_schema(cls: type[JSONObject], mode: str) -> dict[str, Any]:
     """Return the JSON schema of a model's primary key.
 
@@ -4523,6 +4542,50 @@ def _json_schema_of(
                 "additionalProperties": _json_schema_of(
                     value_type, mode, defs, seen, table
                 ),
+            }
+        case FixedTupleType(item_types):
+            return _array_schema(
+                [
+                    _json_schema_of(item_type, mode, defs, seen, table)
+                    for item_type in item_types
+                ]
+            )
+        case NamedTupleType(named_tuple):
+            if named_tuple in seen:
+                # A NamedTuple inside itself allows any array there.
+                return {"type": "array"}
+            return _array_schema(
+                [
+                    _json_schema_of(
+                        item_type, mode, defs, seen | {named_tuple}, table
+                    )
+                    for _, item_type in analyzed.fields
+                ]
+            )
+        case DataclassType(dataclass_type):
+            if dataclass_type in seen:
+                # A dataclass inside itself allows any object there.
+                return {"type": "object"}
+            fields = analyzed.fields
+            inside = seen | {dataclass_type}
+            schema = {
+                "type": "object",
+                "properties": {
+                    name: _json_schema_of(item_type, mode, defs, inside, table)
+                    for name, item_type, _ in fields
+                },
+                "additionalProperties": False,
+            }
+            required = [name for name, _, needed in fields if needed]
+            if required:
+                schema["required"] = required
+            return schema
+        case UnionType(members):
+            return {
+                "anyOf": [
+                    _base_schema(member.base_type, mode, table)
+                    for member in members
+                ]
             }
         case BaseType(base_type):
             return _base_schema(base_type, mode, table)
@@ -7187,7 +7250,8 @@ class JSONObject:
         takes ``7.0``, but the key's builder refuses a float, so a key that the
         schema accepts as ``7.0`` still raises ``FieldConversionError``. The
         schema is a JSON Schema 2020-12 schema, as its ``$schema`` says, which
-        differs from the dialect of OpenAPI 3.0.
+        differs from the dialect of OpenAPI 3.0, as in its ``prefixItems`` for
+        a fixed-length tuple.
 
         Args:
             mode: ``"read"`` or ``"write"``.
