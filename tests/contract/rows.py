@@ -1735,6 +1735,37 @@ OWN = "queries-on-the-models-own-key"
 
 
 @row(OWN)
+def the_key_by_its_python_name_is_sent_by_its_json_name(
+    world: World,
+) -> None:
+    sends_query(world, Post, "postId=7", id=7)
+
+
+@row(OWN)
+def a_lookup_on_the_key_is_sent_by_its_json_name(world: World) -> None:
+    sends_query(world, Post, "postId__gt=7", id__gt=7)
+
+
+@row(OWN)
+def pk_is_sent_as_pk(world: World) -> None:
+    sends_query(world, Post, "pk=7", pk=7)
+
+
+@row(OWN)
+def pk_lookups_are_sent_as_pk(world: World) -> None:
+    sends_query(world, Post, "pk__in=7,8", pk__in=[7, 8])
+    sends_query(world, Post, "pk__range=1,5", pk__range=(1, 5))
+    api = API("https://rows.example/")
+    api.list_lookup_style = "repeat"
+    for call in (
+        lambda: list(Post.filter(pk__in=[7, 8], api=api)),
+        lambda: Post.get(pk__in=[7, 8], api=api),
+        lambda: Post.get_or_create(pk__in=[7, 8], api=api),
+    ):
+        assert world.query(call) == "pk__in=7&pk__in=8"
+
+
+@row(OWN)
 def a_key_of_the_wrong_type_is_refused_in_a_query(world: World) -> None:
     for kw in ({"id": "7"}, {"pk": "7"}, {"id__gt": "7"}, {"id": True}):
         refuses_query(world, Post, FieldConversionError, "Post.id", **kw)
@@ -1746,6 +1777,10 @@ def an_object_of_the_model_is_sent_as_the_key(world: World) -> None:
     sends_query_but_refuses_creation(
         world, Post, "postId=3", FieldConversionError, "Post.id", id=other
     )
+    sends_query_but_refuses_creation(
+        world, Post, "pk=3", FieldConversionError, "Post.id", pk=other
+    )
+    sends_query(world, Post, "pk__in=3", pk__in=[other])
 
 
 @row(OWN)
@@ -1817,6 +1852,11 @@ def a_collection_for_a_lookup_of_one_value_is_refused(world: World) -> None:
     ):
         for value in ([7, 8], (7, 8), {7, 8}):
             refuses_query(world, Post, ValueError, name, **{name: value})
+
+
+@row(OWN)
+def the_json_name_is_an_ordinary_name(world: World) -> None:
+    sends_query(world, Post, "postId=7", postId=7)
 
 
 @row(OWN)

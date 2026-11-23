@@ -3168,6 +3168,11 @@ class _Parameter:
     """Whether it is a path through a relation that compares one value, so
     that a collection is refused as for a field's own one-value lookups."""
 
+    key_suffix: str | None = None
+    """For a parameter that names the model's own key, the lookup suffix that
+    follows the name, empty for the key alone and for ``exact``. Two parameters
+    with one suffix name one comparison."""
+
     named: _Name | None = None
     """The field that the name names, or ``None`` for a name of no field."""
 
@@ -10028,7 +10033,9 @@ class JSONObject:
                 else collection.item_type
             )
             key = None
+            key_suffix = None
             if descriptor is _pk_property_of(cls):
+                key_suffix = "" if suffix == "exact" else suffix
                 key = RelatedType(cls)
         return _Parameter(
             wire,
@@ -10039,6 +10046,7 @@ class JSONObject:
             suffix in ("in", "range"),
             suffix == "range",
             key=key,
+            key_suffix=key_suffix,
         )
 
     @classmethod
@@ -10052,7 +10060,7 @@ class JSONObject:
         operands are sent as given, a model as its key. A field's JSON key and
         write key are ordinary names, sent as given, but a collection for one
         that compares one value is refused as it is for the field's Python
-        name.
+        name, and the model's key is compared by them as by ``pk``.
 
         Args:
             name: Name of the parameter.
@@ -10101,8 +10109,12 @@ class JSONObject:
                 )
             wire = name
         else:
-            # A JSON key and a write key are sent as given.
+            # A JSON key and a write key are sent as given, and the model's key
+            # is still compared by them.
             wire = name
+        key_suffix = None
+        if compares and descriptor is _pk_property_of(cls):
+            key_suffix = "" if suffix in (None, "exact") else suffix
         if suffix is None:
             one = named.by in ("json", "write") and not cls._holds_items(
                 descriptor
@@ -10120,6 +10132,7 @@ class JSONObject:
             several,
             ranged,
             one_value=one,
+            key_suffix=key_suffix,
             named=named,
         )
 
@@ -10414,11 +10427,11 @@ class JSONObject:
             Operands by JSON key.
 
         Raises:
-            ValueError: If two parameters are sent under one name. Also if a
-                parameter has a value that requests would not send intact, so
-                the query would ignore or change its constraint, or the
-                client's ``list_lookup_style`` is not ``"comma"`` or
-                ``"repeat"``.
+            ValueError: If two parameters are sent under one name, or both
+                compare the model's key. Also if a parameter has a value that
+                requests would not send intact, so the query would ignore or
+                change its constraint, or the client's ``list_lookup_style`` is
+                not ``"comma"`` or ``"repeat"``.
         """
         style = client.list_lookup_style
         if style not in ("comma", "repeat"):
@@ -10427,6 +10440,7 @@ class JSONObject:
             )
         payload: dict[str, Any] = {}
         senders: dict[str, str] = {}
+        keys: dict[str, str] = {}
         for name, value in params.items():
             parameter = cls._parameter(name)
             if parameter.wire in senders:
@@ -10436,6 +10450,15 @@ class JSONObject:
                     f"both send {parameter.wire}",
                 )
             senders[parameter.wire] = name
+            key_suffix = parameter.key_suffix
+            if key_suffix is not None:
+                if key_suffix in keys:
+                    raise _parameter_refusal(
+                        cls,
+                        (keys[key_suffix], name),
+                        "both compare its key. Name the key once",
+                    )
+                keys[key_suffix] = name
             payload[parameter.wire] = cls._query_operands(name, value, style)
 
         return payload

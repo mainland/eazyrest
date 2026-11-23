@@ -1524,6 +1524,22 @@ integer, raises `TypeError` naming `prefetch=`, and a field named twice raises
 by identity across parent objects in the same batch, similar to Django's
 `prefetch_related()`.
 
+A query that compares the key of the model itself, whether by `id` or `pk`,
+alone or with a value suffix, as in `User.filter(id=7)`,
+`User.filter(pk__in=[7, 8])`, or `User.get_or_create(id=7)`, builds each value
+as a key is built, so `"7"` for an `int` key raises `FieldConversionError`
+naming the field before any request. The key is named by `pk`, which is sent as
+`pk`, or by its field's Python name, which is sent under the field's JSON key.
+The JSON key, such as `postId` for a field `id`, is an ordinary name, sent as
+given, but it and its value suffixes (`exact`, `in`, `range`, `gt`, `gte`,
+`lt`, `lte`) compare the key. Two parameters that compare the key the same way,
+as in `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`,
+`filter(pk=7, postId=8)`, or `filter(pk__gt=7, postId__gt=8)`, raise
+`ValueError` naming both, and so do two parameters that are sent under one
+name, as in `filter(id=7, postId=8)`. An object of the model itself, as in
+`User.filter(pk=user)`, is sent as its key, and an object of another model
+raises `FieldConversionError`.
+
 ## Prefetching related objects
 
 Related fields are lazy by default. If a JSON payload stores a related object
