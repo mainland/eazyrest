@@ -120,6 +120,23 @@ class Post(Base):
     watchers: set[User]
 
 
+@json_object(field_map={"user": "userId"})
+class Task(Base):
+    """A relation whose JSON name differs from its field's name."""
+
+    class_url = "/tasks/"
+    id: int
+    user: User
+
+
+@json_object(pk="doc__id")
+class DU(Base):
+    """A key whose field name holds two underscores."""
+
+    class_url = "/du/"
+    doc__id: int
+
+
 @json_object
 class Bare(Base):
     """A keyed model that declares no ``class_url``."""
@@ -2247,7 +2264,7 @@ OWN = "queries-on-the-models-own-key"
 
 @row(OWN)
 def a_key_of_the_wrong_type_is_refused_in_a_query(world: World) -> None:
-    for kw in ({"id": "7"}, {"id__gt": "7"}, {"id": True}):
+    for kw in ({"id": "7"}, {"pk": "7"}, {"id__gt": "7"}, {"id": True}):
         refuses_query(world, Post, FieldConversionError, "Post.id", **kw)
 
 
@@ -2257,6 +2274,27 @@ def an_object_of_the_model_is_sent_as_the_key(world: World) -> None:
     sends_query_but_refuses_creation(
         world, Post, "id=3", FieldConversionError, "Post.id", id=other
     )
+    sends_query_but_refuses_creation(
+        world, Post, "pk=3", FieldConversionError, "Post.id", pk=other
+    )
+    sends_query(world, Post, "pk__in=3", pk__in=[other])
+
+
+@row(OWN)
+def a_collection_for_a_lookup_of_one_value_is_refused(world: World) -> None:
+    for name in (
+        "id",
+        "id__exact",
+        "id__gt",
+        "id__gte",
+        "id__lt",
+        "id__lte",
+        "pk",
+        "pk__exact",
+        "pk__gt",
+    ):
+        for value in ([7, 8], (7, 8), {7, 8}):
+            refuses_query(world, Post, ValueError, name, **{name: value})
 
 
 @row(OWN)
@@ -2276,12 +2314,13 @@ def an_object_of_another_model_is_refused_in_a_query(world: World) -> None:
 def an_object_of_a_base_class_is_refused_as_the_key_of_a_subclass(
     world: World,
 ) -> None:
-    for call in lookups(Admin, id=User(id=7)):
-        error = raises(
-            world, FieldConversionError, call, "Admin.id", "Admin", "User"
-        )
-        assert "relation" not in str(error)
-        assert "key" in str(error)
+    for name in ("id", "pk"):
+        for call in lookups(Admin, **{name: User(id=7)}):
+            error = raises(
+                world, FieldConversionError, call, "Admin.id", "Admin", "User"
+            )
+            assert "relation" not in str(error)
+            assert "key" in str(error)
 
 
 @row(OWN)
@@ -2293,6 +2332,53 @@ def a_uuid_key_is_sent_in_its_canonical_form(world: World) -> None:
 @row(OWN)
 def a_str_key_of_the_wrong_type_is_refused_in_a_query(world: World) -> None:
     refuses_query(world, Tag, FieldConversionError, "Tag.slug", slug=7)
+
+
+@row(OWN)
+def the_key_by_its_python_name_is_sent_by_its_json_name(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[{"ID": 1}])
+    sends_query(world, User, "ID=7", id=7)
+
+
+@row(OWN)
+def a_lookup_on_the_key_is_sent_by_its_json_name(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[{"ID": 1}])
+    sends_query(world, User, "ID__gt=7", id__gt=7)
+
+
+@row(OWN)
+def pk_is_sent_as_pk(world: World) -> None:
+    sends_query(world, Post, "pk=7", pk=7)
+
+
+@row(OWN)
+def pk_lookups_are_sent_as_pk(world: World) -> None:
+    sends_query(world, Post, "pk__in=7,8", pk__in=[7, 8])
+    sends_query(world, Post, "pk__range=1,5", pk__range=(1, 5))
+    api = API("https://rows.example/")
+    api.list_lookup_style = "repeat"
+    for call in (
+        lambda: list(Post.filter(pk__in=[7, 8], api=api)),
+        lambda: Post.get(pk__in=[7, 8], api=api),
+        lambda: Post.get_or_create(pk__in=[7, 8], api=api),
+    ):
+        assert world.query(call) == "pk__in=7&pk__in=8"
+
+
+@row(OWN)
+def the_json_name_is_an_ordinary_name(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[{"ID": 1}])
+    sends_query(world, User, "ID=7", ID=7)
+
+
+@row(OWN)
+def an_ordinary_name_is_sent_as_given(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[{"ID": 1}])
+    sends_query_but_refuses_creation(
+        world, User, "ID=7", FieldConversionError, "User.id", ID="7"
+    )
 
 
 REL = "queries-on-a-relation"
@@ -2313,6 +2399,23 @@ def a_key_of_the_wrong_type_among_several_is_refused(world: World) -> None:
     refuses_query(
         world, Post, FieldConversionError, "Post.owner", owner__in=["7"]
     )
+
+
+@row(REL)
+def a_relation_is_queried_under_its_json_name(world: World) -> None:
+    sends_query(world, Task, "userId=3", user=3)
+    sends_query(world, Task, "userId__in=3,5", user__in=[3, User(id=5)])
+
+
+THROUGH = "queries-through-a-relation"
+
+
+@row(THROUGH)
+def the_first_segment_of_a_path_is_sent_under_the_json_name(
+    world: World,
+) -> None:
+    sends_query(world, Task, "userId__id=3", user__id=3)
+    sends_query(world, Task, "userId__name=x", user__name="x")
 
 
 CREATE = "creating"
@@ -2359,6 +2462,28 @@ def a_key_and_a_field_are_posted(world: World) -> None:
     for body in posted(world, User, id=7, name="a"):
         assert body == {"ID": 7, "name": "a"}
     assert world.requests[-1].path == "/users/"
+
+
+@row(CREATE)
+def a_json_name_is_posted_as_given(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"ID": 7})
+    for body in posted(world, User, ID=7):
+        assert body == {"ID": 7}
+
+
+@row(CREATE)
+def a_key_field_name_with_two_underscores_is_looked_up_as_the_field(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[])
+    world.mocker.post(requests_mock.ANY, json={"doc__id": 7})
+    assert world.bodies(lambda: DU.get_or_create(doc__id=7)) == [
+        ("GET", None),
+        ("POST", {"doc__id": 7}),
+    ]
+    lookup = world.requests[-2]
+    assert unquote(urlsplit(lookup.url).query) == "doc__id=7"
+    assert world.query(lambda: list(DU.filter(doc__id=7))) == "doc__id=7"
 
 
 @row(CREATE)

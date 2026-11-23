@@ -274,7 +274,10 @@ query and the creation payload use the same JSON field names and conversions as
 `create()` could not send, such as a model under a name that is no field, so
 its error does not depend on whether the server has a match. As in Django, a
 keyword argument that contains `__` and is not a field, such as
-`title__iexact`, is sent only in the lookup query:
+`title__iexact`, is sent only in the lookup query. A field's JSON key or write
+key that holds `__`, such as `doc__id` for a key `id`, is neither, since the
+lookup would read it as a field and a suffix, so it raises `ValueError`. Look
+the field up by its name:
 
 ```python
 todo, created = Todo.get_or_create(user=user, title="Write docs")
@@ -488,7 +491,34 @@ a collection takes a collection, and sends each item, and a set field sends its
 distinct items in sorted order. A path through a relation that compares one
 value takes no collection either: one that ends with `exact`, `gt`, `gte`,
 `lt`, or `lte`, or names the related model's key, as `owner__id` and
-`owner__id__gt` do, raises `ValueError` naming the parameter.
+`owner__id__gt` do, raises `ValueError` naming the parameter. Use
+`owner__id__in`. So does any field by its JSON key or its write key, alone or
+with such a suffix, as `Title` and `Title__gt` for a field `title` with
+`field_map={"title": "Title"}`, `postId` for a key `id`, and `userId` for a
+relation `user`, and a path through a relation by the relation's JSON key, as
+`userId__id`. A name is read as the longest key of a field that it starts with,
+so a key that holds `__`, as `doc__id` for a key `id` or `the__title` for a
+field `title`, refuses a collection too. A field that is a collection takes a
+collection by its JSON key alone, as by its name. A name is resolved once, to
+the field, the kind of key, and the suffix after it, and what the parameter
+takes follows from that. A JSON key that ends in `__in` or `__range`, as
+`opt__in` for a field `opt`, takes one value, and `opt__in__in` takes several.
+
+A query that compares the key of the model itself, whether by `id` or `pk`,
+alone or with a value suffix, as in `User.filter(id=7)`,
+`User.filter(pk__in=[7, 8])`, or `User.get_or_create(id=7)`, builds each value
+as a key is built, so `"7"` for an `int` key raises `FieldConversionError`
+naming the field before any request. The key is named by `pk`, which is sent as
+`pk`, or by its field's Python name, which is sent under the field's JSON key.
+The JSON key, such as `postId` for a field `id`, is an ordinary name, sent as
+given, but it and its value suffixes (`exact`, `in`, `range`, `gt`, `gte`,
+`lt`, `lte`) compare the key. Two parameters that compare the key the same way,
+as in `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`,
+`filter(pk=7, postId=8)`, or `filter(pk__gt=7, postId__gt=8)`, raise
+`ValueError` naming both, and so do two parameters that are sent under one
+name, as in `filter(id=7, postId=8)`. An object of the model itself, as in
+`User.filter(pk=user)`, is sent as its key, and an object of another model
+raises `FieldConversionError`.
 
 A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
 field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
@@ -564,11 +594,22 @@ creating a task with `owner=user` sends the related user's key. An extra key
 and its JSON value pass through to the POST. Two names that map to the same
 JSON key raise `TypeError` before the request.
 
-The name `pk` and the primary key's read and write names also supply the key on
-creation. The POST uses its write name, and the returned object keeps it under
-its read name. Give the key once. A Python field name takes precedence. If a
-wire name identifies the primary key and another field, use their Python names
-instead.
+`create()` and `get_or_create()` take the primary key under its field's Python
+name, as `pk`, or under the key's JSON key or write key, such as `postId` for a
+field `id` with `field_map={"id": "postId"}`. Each name is the key, so the key
+field's read-only policy applies to it, the key is built as every key is, and
+it is sent under its write key and kept under its JSON key for the response
+merge. A Python name of a field comes first, and a name that is the key's JSON
+or write key and also another field's raises `TypeError`, naming the fields,
+before any request, as do two names of one field, such as
+`create(id=7, postId=8)`. Any other name that is no field is sent as it is, and
+`_pk`, another name of the key's property, is such a name. A JSON key or write
+key that holds `__`, as `doc__id` for a field `id` or `the__title` for a field
+`title`, is no lookup of `get_or_create()`, which would read it as a field and
+a suffix, so the call raises `ValueError` naming the parameter before any
+request. Look the field up by its name, as `title`, and the key as `id` or
+`pk`. A key whose field name holds `__`, as `doc__id` for `pk="doc__id"`, is
+looked up and created by that name.
 
 A new object's key cannot be `None`. `create(id=None)`, `create(pk=None)`, the
 key under its JSON or write key, in `fields=`, or in the `defaults` of

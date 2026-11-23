@@ -885,11 +885,25 @@ the hook. `cls.api` continues to return the registered API.
   that names another key than the request sent, where `v1.0.0a5` returned the
   object of the key that the response named, and a `save()` already raised for
   it. A response that names no key takes the key that the request sent.
-- A key of another type than the key field's, such as `"7"` for an `int` key,
-  is refused before the `POST` under any of its names. The key is sent as it is
-  built, so a `UUID` key given in compact uppercase is posted in its lowercase
-  hyphenated form, as a full save puts it, where `v1.0.0a5` posted the spelling
-  that it was given.
+- `create()` and `get_or_create()` resolve a name to its field before they
+  apply its policy and conversion. `pk` and the key's JSON and write keys name
+  the key, so `create(pk=7)` posts the key under its write key, where
+  `v1.0.0a5` posted a member named `pk`. A read-only key is refused under any
+  of its names, where `v1.0.0a5` posted it under its JSON key, and a key of
+  another type, such as `"7"` for an `int` key, is refused before the `POST`
+  under its write key too. The key is sent as it is built, so a `UUID` key
+  given in compact uppercase is posted in its lowercase hyphenated form, as a
+  full save puts it, where `v1.0.0a5` posted the spelling that it was given. A
+  name that is the key's JSON or write key and also another field's raises
+  `TypeError`. `get_or_create(pk=post)` for a `Post` object raises
+  `FieldConversionError` naming the key field before the lookup, as
+  `get_or_create(id=post)` does.
+- `get_or_create()` raises `ValueError` naming the parameter, before any
+  request, for a JSON key or write key that holds `__`, as `doc__id` for a key
+  `id` or `the__title` for a field `title`, where `v1.0.0a5` looked up the name
+  and then posted a body without the field. Look the key up as `id` or `pk`,
+  and any other field by its name. A key whose field name holds `__` is looked
+  up and created by that name.
 - A key is built from the value that the program or the server gives, before
   any conversion of the field, so no conversion can change which resource it
   names. `pk` and the key field read the key as it is built: an `int` or a
