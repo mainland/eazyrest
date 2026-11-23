@@ -918,6 +918,33 @@ def _is_named_tuple(ty: Any) -> bool:
     )
 
 
+def _check_named_tuple_annotated(ty: type[Any]) -> None:
+    """Refuse a tuple class whose fields have no annotations.
+
+    A ``NamedTuple`` annotates each field, which says how the field converts.
+    ``collections.namedtuple()`` makes a class without annotations, so nothing
+    says how its fields read or write.
+
+    Args:
+        ty: Tuple class with named fields.
+
+    Raises:
+        TypeError: If a field has no annotation on the class or a base.
+    """
+    missing = [
+        name
+        for name in ty._fields
+        if not any(name in _annotations(base) for base in ty.__mro__)
+    ]
+    if missing:
+        raise TypeError(
+            f"{ty.__name__} has the fields {', '.join(missing)} without "
+            "annotations, so eazyrest cannot tell how they convert. Declare "
+            f"{ty.__name__} with typing.NamedTuple, which annotates each "
+            "field."
+        )
+
+
 _RAW_JSON_CLASSES: frozenset[Any] = frozenset(
     {Any, object, str, int, float, bool, dict, list, type(None)}
 )
@@ -2979,11 +3006,16 @@ def _check_analyzed(
                 _check_analyzed(item_type, table, seen, late=late)
         case RelatedType():
             return
-        case TypedDictType(typed_dict):
-            if typed_dict in seen:
+        case TypedDictType(cls) | NamedTupleType(cls):
+            if isinstance(analyzed, NamedTupleType):
+                _check_named_tuple_annotated(cls)
+            if cls in seen:
                 return
             try:
-                members = tuple(analyzed.keys.values())
+                if isinstance(analyzed, TypedDictType):
+                    members = tuple(analyzed.keys.values())
+                else:
+                    members = tuple(item for _, item in analyzed.fields)
             except Exception:
                 if late:
                     raise
@@ -2991,7 +3023,7 @@ def _check_analyzed(
                 # defined yet, waits for the field's first use.
                 return
             for member in members:
-                _check_analyzed(member, table, seen | {typed_dict}, late=late)
+                _check_analyzed(member, table, seen | {cls}, late=late)
         case CollectionType(collection_type, item_type):
             if _READ_AS[collection_type] in (set, frozenset):
                 kind = _unhashable_item(item_type)

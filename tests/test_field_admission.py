@@ -12,7 +12,7 @@ import ipaddress
 import pathlib
 import typing
 from collections.abc import Callable
-from typing import Any, TypedDict
+from typing import Any, NamedTuple, TypedDict
 
 import pytest
 
@@ -73,6 +73,18 @@ def _in_typed_dict(ty: Any) -> Any:
     return typing.cast(Any, TypedDict)("Holding", {"inner": ty})
 
 
+def _in_named_tuple(ty: Any) -> Any:
+    """Return a ``NamedTuple`` that has a field of a type.
+
+    Args:
+        ty: Type of the field.
+
+    Returns:
+        The ``NamedTuple``.
+    """
+    return NamedTuple("Holding", [("inner", ty)])
+
+
 _PLACES: dict[str, Callable[[Any], Any]] = {
     "root": lambda ty: ty,
     "optional": lambda ty: ty | None,
@@ -82,6 +94,7 @@ _PLACES: dict[str, Callable[[Any], Any]] = {
     "union": lambda ty: int | ty,
     "new_type": lambda ty: typing.NewType("Wrapped", ty),
     "typed_dict": _in_typed_dict,
+    "named_tuple": _in_named_tuple,
 }
 
 
