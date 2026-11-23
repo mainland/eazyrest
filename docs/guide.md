@@ -124,6 +124,25 @@ for todo in todos:
     print(todo.title, todo.user.name)
 ```
 
+Related objects inherit their parent's write mode, including when they are
+prefetched. That holds even if the related model's API has a different default
+write mode. A prefetched object is shared by the parents in its batch, so it
+takes the write mode that they have when the batch is loaded. Changing one
+parent's write mode afterward does not change the mode of its prefetched
+related objects.
+
+Prefetching is batched so collection iteration can stay lazy.
+`prefetch_batch_size` controls how many parent JSON objects are scanned before
+each related bulk lookup:
+
+```python
+Todo.prefetch_batch_size = 250
+```
+
+A query with `prefetch=` raises `TypeError` before it sends a request if the
+size is not an `int`, `True` among them, and `ValueError` if it is below 1.
+`None` reads the whole collection as one batch.
+
 Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
 `all()` to load their keys together. Implement `bulk_get_by_pks(pks, *, api)`
 on the related model and return a mapping of the loaded objects. Its values are

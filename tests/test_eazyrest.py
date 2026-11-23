@@ -23,6 +23,7 @@ from eazyrest import (
     json_object,
 )
 from eazyrest.dateparse import parse_datetime, parse_duration
+from eazyrest.eazyrest import _api_registry
 
 ROOT = "https://example.com/"
 URL = ROOT + "users/"
@@ -682,6 +683,83 @@ def test_prefetch_reuses_related_instances_within_a_batch(
     first, second = list(Todo.filter(prefetch=["user"]))
 
     assert first.user is second.user
+
+
+def test_reading_shared_prefetched_relation_keeps_its_write_mode(
+    requests_mock: Any,
+) -> None:
+    """One parent's write mode does not change a relation it shares."""
+    User.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[
+            {"id": 1, "userId": 2, "title": "a", "completed": False},
+            {"id": 2, "userId": 2, "title": "b", "completed": True},
+        ],
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/", json=[{"id": 2, "name": "Ada"}]
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/2/", json={"id": 2, "name": "Hopper"}
+    )
+
+    first, second = list(Todo.filter(prefetch="user"))
+    first.user.name = "Grace"
+    second.set_write_mode("eager")
+    _ = second.user
+    first.user.name = "Hopper"
+
+    assert first.user.write_mode == "lazy"
+    assert patch.call_count == 0
+    first.user.save()
+    assert patch.last_request.json() == {"name": "Hopper"}
+
+
+@pytest.mark.parametrize("parent_mode", ["lazy", "eager"])
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_prefetch_preserves_related_write_mode(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_mode: WriteMode,
+    prefetch: bool,
+) -> None:
+    """A related object takes its parent's write mode and API.
+
+    Args:
+        parent_mode: Default write mode of the API that serves todos and users.
+        prefetch: Whether the todos are listed with the ``user`` relation
+            prefetched.
+    """
+    served = API(
+        "https://parents.example.com/", default_write_mode=parent_mode
+    )
+    monkeypatch.setitem(_api_registry, Todo, served)
+    monkeypatch.setitem(_api_registry, User, served)
+    requests_mock.get(
+        "https://parents.example.com/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+    requests_mock.get(
+        "https://parents.example.com/users/", json=[{"id": 2, "name": "Ada"}]
+    )
+    requests_mock.get(
+        "https://parents.example.com/users/2/", json={"id": 2, "name": "Ada"}
+    )
+    patch = requests_mock.patch(
+        "https://parents.example.com/users/2/",
+        json={"id": 2, "name": "Grace"},
+    )
+
+    todo = next(iter(Todo.filter(prefetch="user" if prefetch else None)))
+    todo.user.name = "Grace"
+
+    assert todo.user.write_mode == parent_mode
+    assert todo.user.api is served
+    assert patch.call_count == (1 if parent_mode == "eager" else 0)
+    todo.user.save()
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"name": "Grace"}
 
 
 def test_prefetches_scalar_members_from_mixed_related_collection(

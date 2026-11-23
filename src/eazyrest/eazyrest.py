@@ -639,6 +639,15 @@ class JSONObject:
     _json_fields: ClassVar[AbstractSet[str]]
     """All JSON fields."""
 
+    prefetch_batch_size: ClassVar[int | None] = 100
+    """Maximum number of parent objects to prefetch in one batch.
+
+    A query with ``prefetch=`` refuses a value that is not an ``int``, a
+    ``bool`` among them, with ``TypeError``, and one below ``1`` with
+    ``ValueError``, before it sends a request. ``None`` reads the whole
+    collection as one batch.
+    """
+
     _api_override: API | None
     """Instance-scoped API override."""
 
@@ -1208,17 +1217,51 @@ class JSONObject:
         return prefetched_related
 
     @classmethod
+    def _checked_prefetch_batch_size(cls) -> int | None:
+        """Return the checked batch size for a query, or refuse the setting.
+
+        Returns:
+            The size, or ``None`` to read the collection as one batch. No
+            collection has more items than ``sys.maxsize``, which is all that
+            ``islice()`` takes, so a larger size is that size.
+
+        Raises:
+            TypeError: If the size is neither an ``int`` nor ``None``. A
+                ``bool`` is not a size.
+            ValueError: If the size is below 1, which reads no object.
+        """
+        size = cls.prefetch_batch_size
+        if size is None:
+            return None
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError(
+                f"The prefetch_batch_size of {cls.__name__} must be an int or "
+                f"None, got {type(size).__name__}"
+            )
+        if size < 1:
+            raise ValueError(
+                f"The prefetch_batch_size of {cls.__name__} must be at least "
+                "1, or None to read the collection as one batch"
+            )
+        return min(size, sys.maxsize)
+
+    @classmethod
     def _prefetched_filter(
         cls: type[Self],
         items: Iterable[Any],
         fields: Sequence[str],
         api: API,
+        batch_size: int | None,
     ) -> Iterable[Self]:
-        """Read distinct related keys once per field in each batch."""
+        """Yield prefetched objects lazily in batches.
+
+        The query passes the size it checked before its request, so a change to
+        the model's setting does not alter a query in flight.
+        """
         iterator = iter(items)
         start = 0
         while True:
-            raw_items = list(itertools.islice(iterator, 100))
+            raw_items = list(itertools.islice(iterator, batch_size))
             if len(raw_items) == 0:
                 return
 
@@ -1228,6 +1271,15 @@ class JSONObject:
             ]
             prefetched_related = cls._apply_prefetch(raw_items, fields, api)
             start += len(raw_items)
+
+            # Related objects inherit their parent's write mode and API. A
+            # prefetched object is shared by every parent in the batch, so set
+            # its mode once, from the mode the parents are created with, rather
+            # than when a parent reads it. Reading a relation through one
+            # parent must not change how it saves through another.
+            for related_objects in prefetched_related.values():
+                for related in related_objects.values():
+                    related.set_write_mode(parents[0].write_mode)
 
             for obj in parents:
                 obj._set_prefetched_related(prefetched_related)
@@ -1248,7 +1300,9 @@ class JSONObject:
 
         Args:
             url: Optional endpoint override. Defaults to ``class_url``.
-            prefetch: Related fields to bulk-load.
+            prefetch: Optional related field name or field names to bulk-load
+                explicitly. Prefetched related objects may be shared by
+                identity across parent objects within the same batch.
             **kwargs: Query string parameters.
 
         Returns:
@@ -1261,6 +1315,9 @@ class JSONObject:
         prefetch_fields = _normalize_prefetch(prefetch)
         for field in prefetch_fields:
             cls._prefetch_info(field)
+        batch_size = (
+            cls._checked_prefetch_batch_size() if prefetch_fields else None
+        )
         api = cls.api
         resp = api.get(url, params=kwargs)
         items: object = cls.collection_items_from_response(resp)
@@ -1277,7 +1334,7 @@ class JSONObject:
                 for index, item in enumerate(items)
             )
 
-        return cls._prefetched_filter(items, prefetch_fields, api)
+        return cls._prefetched_filter(items, prefetch_fields, api, batch_size)
 
     @classmethod
     def all(
@@ -1286,7 +1343,9 @@ class JSONObject:
         """Return all objects for this resource type.
 
         Args:
-            prefetch: Related fields to bulk-load.
+            prefetch: Optional related field name or field names to bulk-load
+                explicitly. Prefetched related objects may be shared by
+                identity across parent objects within the same batch.
 
         Returns:
             Iterable of all objects.
@@ -1303,7 +1362,9 @@ class JSONObject:
         """Fetch exactly one object matching query parameters.
 
         Args:
-            prefetch: Related fields to bulk-load.
+            prefetch: Optional related field name or field names to bulk-load
+                explicitly. Prefetched related objects may be shared by
+                identity across parent objects within the same batch.
             **kwargs: Query string parameters.
 
         Returns:
