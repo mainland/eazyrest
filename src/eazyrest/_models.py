@@ -1567,14 +1567,18 @@ def _expand_aliases(
     if not args or origin is Literal:
         return ty
 
+    if origin is Annotated:
+        annotated_type = _expand_aliases(args[0], substitutions, expanding)
+        if annotated_type is args[0]:
+            return ty
+        params = (annotated_type, *args[1:])
+        return Annotated[params]
+
     new_args = tuple(
         _expand_aliases(arg, substitutions, expanding) for arg in args
     )
     if all(new is old for new, old in zip(new_args, args, strict=True)):
         return ty
-    if origin is Annotated:
-        params = new_args
-        return Annotated[params]
     if origin is types.UnionType:
         origin = Union
 
@@ -1709,6 +1713,14 @@ def _classify_type(ty: Any) -> _FieldType:
             return _classify_type(args[0])
     if lenient_issubclass(ty, JSONObject):
         return _FieldType(ty, ty)
+    if (supertype := _supertype(ty)) is not None:
+        # A NewType of a relation or a collection is the supertype for the
+        # field. One of a scalar converts by its own lookup.
+        inner = _classify_type(_without_metadata(supertype))
+        if inner.model is not None or inner.container is not None:
+            return inner
+        if inner.value_type is not supertype:
+            return inner
     if origin is tuple:
         if len(args) != 2 or args[1] is not Ellipsis:
             return _FieldType(ty)
@@ -1761,6 +1773,20 @@ def _literal_member(ty: Any, value: Any) -> Any:
     return _copy_json(value)
 
 
+def _literal_of(ty: Any) -> Any | None:
+    """Return the ``Literal`` that a declared type is, or a ``NewType`` of.
+
+    Args:
+        ty: Declared type of a leaf.
+
+    Returns:
+        ``ty``, or the supertype of the ``NewType`` that ``ty`` is, if it is a
+        ``Literal``. ``None`` for any other type.
+    """
+    ty = _final_supertype(ty)
+    return ty if typing.get_origin(ty) is Literal else None
+
+
 def _check_declared_scalar(ty: Any) -> None:
     """Refuse an annotation that cannot name a field type."""
     origin = typing.get_origin(ty)
@@ -1797,7 +1823,7 @@ def _refuse_unconverted_class(ty: Any) -> None:
             bare ``dict`` or ``list``, or a ``Literal``.
     """
     cls = ty
-    if typing.get_origin(cls) is typing.Literal:
+    if _literal_of(cls) is not None:
         return
     try:
         if cls in _RAW_JSON_CLASSES:
@@ -1906,8 +1932,9 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
     if field_type.container is None:
         scalar = field_type.value_type
         _check_declared_scalar(scalar)
-        if typing.get_origin(scalar) is typing.Literal:
-            for option in typing.get_args(scalar):
+        literal = _literal_of(scalar)
+        if literal is not None:
+            for option in typing.get_args(literal):
                 value = option
                 if isinstance(option, enum.Enum):
                     # An entry of its own for the enum decides what a member
@@ -3198,8 +3225,9 @@ class JSONObject:
         found = _conversion_of(ty, _table_of(type(self)))
         if found is not None:
             return found.entry.decode(_copy_json(value), found.declared)
-        if typing.get_origin(ty) is typing.Literal:
-            return _literal_member(ty, value)
+        literal = _literal_of(ty)
+        if literal is not None:
+            return _literal_member(literal, value)
         return _copy_json(value)
 
     def _to_json(self, value: Any, ty: type[Any]) -> Any:
@@ -3242,9 +3270,7 @@ class JSONObject:
         # datetime for a subclass of datetime, which must write back.
         if found is not None and _is_instance(value, found.key):
             return found.entry.encode(value, found.declared)
-        if typing.get_origin(ty) is typing.Literal and isinstance(
-            value, enum.Enum
-        ):
+        if _literal_of(ty) is not None and isinstance(value, enum.Enum):
             return value.value
         return value
 

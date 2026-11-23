@@ -15,6 +15,7 @@ import enum
 import math
 import re
 import sys
+import typing
 import uuid
 import weakref
 from collections.abc import (
@@ -29,7 +30,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, NamedTuple
+from typing import Annotated, Any, NamedTuple
 
 import isodate
 
@@ -728,18 +729,62 @@ def _final_supertype(ty: Any) -> Any:
 
 
 def _supertype(ty: Any) -> Any:
-    """Return the supertype of a ``NewType``.
+    """Return the supertype of a ``NewType``, as it converts.
 
     Args:
         ty: Declared type.
 
     Returns:
-        The type that ``ty`` was made from, or ``None`` if ``ty`` is not a
-        ``NewType``.
+        The type that ``ty`` was made from, with a named type alias expanded
+        and ``Annotated`` removed, so that a ``NewType`` of either converts as
+        the type that the alias or the ``Annotated`` holds. ``None`` if ``ty``
+        is not a ``NewType``.
+
+    Raises:
+        TypeError: If the supertype names a type by a string, or an alias in it
+            cannot be expanded.
+    """
+    # The module of the models imports this one, so it is read at use.
+    from ._models import _expand_aliases
+
+    supertype = _annotated_supertype(ty)
+    # Aliases and Annotated can wrap one another to any depth.
+    while typing.get_origin(supertype) is Annotated:
+        supertype = _expand_aliases(typing.get_args(supertype)[0])
+    return supertype
+
+
+def _annotated_supertype(ty: Any) -> Any:
+    """Return the supertype of a ``NewType``, with its ``Annotated`` kept.
+
+    Args:
+        ty: Declared type.
+
+    Returns:
+        The type that ``ty`` was made from, with a named type alias expanded.
+        ``None`` if ``ty`` is not a ``NewType``.
+
+    Raises:
+        TypeError: If the supertype names a type by a string. Python never
+            resolves a string in a ``NewType``'s supertype, so it would stay a
+            string in the type that eazyrest converts, which cannot be
+            converted as the type that the string names. Also if an alias in
+            the supertype cannot be expanded.
     """
     if isinstance(ty, type):
         return None
-    return getattr(ty, "__supertype__", None)
+    # The module of the models imports this one, so it is read at use.
+    from ._models import _expand_aliases, _names_by_string
+
+    supertype = getattr(ty, "__supertype__", None)
+    if supertype is not None and _names_by_string(supertype):
+        raise TypeError(
+            f"The NewType {getattr(ty, '__name__', ty)!r} has a string in its "
+            f"supertype {supertype!r}. Write the type itself."
+        )
+    if supertype is None:
+        return None
+    return _expand_aliases(supertype)
 
 
 class _Found(NamedTuple):

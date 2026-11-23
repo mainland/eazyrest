@@ -2562,6 +2562,22 @@ def test_string_metadata_of_a_quoted_alias_is_not_a_reference() -> None:
     assert noted.dates == [datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)]
 
 
+def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
+    """Only the first argument of an Annotated type is expanded."""
+
+    @json_object
+    class Noted(JSONObject):
+        id: int
+        dates: Annotated[Dates, ListOf]
+
+    text = "2024-01-01T00:00:00+00:00"
+    when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+    obj = Noted(json={"id": 1, "dates": [text]})
+    assert obj.dates == [when]
+    obj.dates = [when]
+    assert obj.json["dates"] == [text]
+
+
 def test_unknown_name_in_quoted_alias_reports_the_alias_and_module() -> None:
     """The error names the alias and the module where its string was read."""
     model: Any = json_object(

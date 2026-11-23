@@ -179,6 +179,11 @@ the hook. `cls.api` continues to return the registered API.
   and inside a collection. Annotate the field `Any` to keep its JSON, give a
   bare collection its items, as `set[Any]`, or register a `Conversion` for the
   class. A subclass's `conversions` decide for the fields that it inherits.
+- A `NewType` whose supertype holds a string, as in
+  `NewType("Stamps", list["datetime.datetime"])`, raises `TypeError` when the
+  class is decorated, naming the field and the `NewType` and saying to write
+  the type itself. Python never resolves such a string, so it would stay a
+  string in eazyrest's conversion.
 - `conversions` is a `JSONObject` attribute, so a model with a field of that
   name raises `ValueError` when it is decorated, and a class variable, method,
   or property of that name raises `TypeError` when the class is defined. Give
