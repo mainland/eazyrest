@@ -77,6 +77,7 @@ from ._conversion import (
     _table_of,
 )
 from ._errors import (
+    _DEFAULT_MAX_JSON_DEPTH,
     DoesNotExist,
     EazyrestError,
     MultipleObjectsReturned,
@@ -84,6 +85,7 @@ from ._errors import (
     ResponseShapeError,
     UsageError,
     _asked_url,
+    _json_depth,
 )
 from ._protocols import Client, Response
 from ._results import Results, _count_of, _valid_count
@@ -3402,6 +3404,37 @@ def encode_json(
     return model._to_reduced_json(value, analyzed)
 
 
+_MAX_WRITE_DEPTH = _DEFAULT_MAX_JSON_DEPTH - 1
+"""The greatest nesting depth of a value that a caller gives to be written.
+
+A field's value nests at most this many levels, so that a body that holds it
+nests at most 128, the default of ``API.max_json_depth``. What is written can
+then be read back from a server that answers with the body, or with the object
+that holds it, within the default limit. The depth is that of the value's
+encoding. Arrays and objects count, so a scalar has depth 0 and a flat array
+depth 1.
+
+``_check_write_depth()`` counts it once, where a value enters an object.
+Nothing that reads, copies, or compares a value counts it, which
+``API.max_json_depth`` limits.
+"""
+
+
+def _too_deep(path: str) -> ValueError:
+    """Return the error for a value that nests or holds itself too deeply.
+
+    Args:
+        path: Where the value is, as ``_check_json()`` takes it.
+
+    Returns:
+        The error, which no part of the library reports as anything else.
+    """
+    return ValueError(
+        f"The value{_at(path)} holds itself or nests too deeply to be JSON, "
+        f"which allows {_MAX_WRITE_DEPTH} levels"
+    )
+
+
 def _check_json(value: Any, path: str) -> bool:
     """Check that a value is made only of JSON types.
 
@@ -3429,6 +3462,24 @@ def _check_json(value: Any, path: str) -> bool:
         raise ValueError(
             f"The value{_at(path)} holds itself or nests too deeply to be JSON"
         ) from None
+
+
+def _check_write_depth(value: Any, path: str) -> None:
+    """Check that an encoded value is no deeper than a write may be.
+
+    The count is ``_json_depth()``, which stops at the first level that is too
+    deep, so the value needs no more stack than its depth allows, and a value
+    that holds itself ends the walk.
+
+    Args:
+        value: The JSON value that an encoding gave.
+        path: Where ``value`` is, as ``_check_json()`` takes it.
+
+    Raises:
+        ValueError: If ``value`` nests more deeply than ``_MAX_WRITE_DEPTH``.
+    """
+    if _json_depth(value, _MAX_WRITE_DEPTH) > _MAX_WRITE_DEPTH:
+        raise _too_deep(path)
 
 
 def _is_writable_int(value: int) -> bool:
@@ -4708,8 +4759,21 @@ class JSONProperty:
             return
         self._apply_assignment(obj, value, self._encode_value(obj, value))
 
-    def _encode_value(self, obj: JSONObject, value: Any) -> Any:
-        """Check the write policy and encode a value for the field."""
+    def _encode_value(
+        self, obj: JSONObject, value: Any, *, count_depth: bool = True
+    ) -> Any:
+        """Check the write policy and encode a value for the field.
+
+        Args:
+            obj: The object whose field it is.
+            value: The value that a caller gives to be written.
+            count_depth: Whether to refuse an encoding deeper than
+                ``_MAX_WRITE_DEPTH``. A caller that compares the encoding with
+                the value that was read counts it only for a change.
+
+        Returns:
+            The encoding of ``value``, as plain JSON.
+        """
         if self.read_only:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} is read-only"
@@ -4717,6 +4781,8 @@ class JSONProperty:
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
+            if count_depth:
+                return obj._to_written_json(value, conversion)
             return obj._to_reduced_json(value, conversion)
 
     def _apply_assignment(
@@ -5477,6 +5543,27 @@ class JSONObject:
                 )
 
     @classmethod
+    def _to_written_json(cls, value: Any, conversion: AnalyzedType) -> Any:
+        """Convert a value that a caller gives to be written.
+
+        Args:
+            value: Python value to serialize.
+            conversion: Analyzed type metadata that guides conversion.
+
+        Returns:
+            JSON-serializable representation of ``value``, which nests no more
+            deeply than ``_MAX_WRITE_DEPTH``.
+
+        Raises:
+            TypeError: As for ``_to_json()``.
+            ValueError: As for ``_to_json()``, if the encoding nests more
+                deeply than ``_MAX_WRITE_DEPTH``.
+        """
+        encoded = cls._to_reduced_json(value, conversion)
+        _check_write_depth(encoded, "")
+        return encoded
+
+    @classmethod
     def _to_reduced_json(cls, value: Any, conversion: AnalyzedType) -> Any:
         """Encode a value that a caller gives to be written, as plain JSON.
 
@@ -5812,9 +5899,14 @@ class JSONObject:
             name = descriptor.json_field
             if name == replacing:
                 continue
-            encoded = descriptor._encode_value(self, self._field_cache[field])
+            encoded = descriptor._encode_value(
+                self, self._field_cache[field], count_depth=False
+            )
             with _converting(type(self), field):
+                # A value that was read and not changed is not written,
+                # however deep it is, so only a change is counted.
                 if not _json_equal(snapshot, encoded):
+                    _check_write_depth(encoded, "")
                     changes[name] = _copy_json(encoded)
                     snapshots[field] = _copy_json(encoded)
         self._pending_updates.update(changes)
