@@ -412,42 +412,67 @@ def _refuse_models_in_json(value: Any, *, caller_json: bool) -> None:
 class _JSONCopyFrame:
     """An active container whose children are copied before it returns."""
 
-    target: dict[Any, Any] | list[Any]
+    target: dict[Any, Any] | list[Any] | collections.deque[Any]
     members: Iterator[Any]
     key: Any = None
+    identity: int | None = None
+    kind: type | None = None
 
 
-def _copy_json(value: Any, *, caller_json: bool = False) -> Any:
-    """Copy the JSON in a dict or list.
+def _copy_json(
+    value: Any,
+    *,
+    caller_json: bool = False,
+    collection_root: bool = False,
+    memo: dict[int, Any] | None = None,
+) -> Any:
+    """Copy the JSON in a supported container.
 
-    Plain dicts and lists are copied depth-first with an explicit stack, so a
-    hook sees completed earlier siblings and the copied prefix of an active
-    ancestor. The stack handles nesting beyond Python's recursion limit. A
-    container that the value holds more than once is copied once. Other nested
-    values follow ``copy.deepcopy()`` with the same memo.
+    Plain dicts and lists, including descendants of an admitted collection
+    root, are copied depth-first with an explicit stack. A hook sees completed
+    earlier siblings and the copied prefix of an active ancestor. The stack
+    handles nesting beyond Python's recursion limit. A container that the value
+    holds more than once is copied once. Other nested values follow
+    ``copy.deepcopy()`` with the same memo. The original value is checked
+    first, so a custom copy hook cannot hide a model and a model copied as an
+    unrelated side effect keeps its refused-copy message. The result is checked
+    too, since a hook can insert a model into its copy.
 
-    Check the input before invoking a copy hook and the result after copying.
-    A hook can hide a model it holds or return one from elsewhere.
+    For caller JSON, the check includes supported native holders' fields, such
+    as a datetime's timezone. Validation visits stored members and leaves
+    arbitrary iterables, such as generators, untouched.
 
     Args:
         value: JSON value to copy.
-        caller_json: Whether to include the native members of caller JSON.
+        caller_json: Whether the input is a caller-supplied payload.
+        collection_root: Whether to also copy exact tuple, deque, set, and
+            frozenset roots.
+        memo: Copies already made, by the identity of their originals, as
+            ``copy.deepcopy()`` takes it. Pass one memo to copy several values
+            that share containers, so that their copies share them too.
 
     Returns:
-        A deep copy of a dict or list, and ``value`` itself otherwise.
+        A deep copy of a supported container, and ``value`` itself otherwise.
 
     Raises:
-        TypeError: If the input or the copy holds a model.
+        TypeError: If a model object occurs among the visited references of a
+            copied value.
     """
-    if not isinstance(value, (dict, list)):
+    if not isinstance(value, (dict, list)) and not (
+        collection_root and id(type(value)) in _RAW_COLLECTION_TYPE_IDS
+    ):
         return value
 
-    memo: dict[int, Any] = {}
-    originals: list[Any] = []
+    if memo is None:
+        memo = {}
+    # A hook can edit its input graph. Keep the memo's identities alive until
+    # the copy is complete, in the list that copy.deepcopy() keeps them in.
+    originals: list[Any] = memo.setdefault(id(memo), [])
     stack: list[_JSONCopyFrame] = []
     pending = object()
+    tuple_root_id = id(value) if type(value) is tuple else None
 
-    def copy_item(item: Any) -> Any:
+    def copy_item(item: Any, *, root: bool = False) -> Any:
         """Copy an item or descend into a new plain container."""
         kind = type(item)
         if _is_json_scalar(kind):
@@ -456,25 +481,37 @@ def _copy_json(value: Any, *, caller_json: bool = False) -> Any:
         copied = memo.get(identity, pending)
         if copied is not pending:
             return copied
+        if not root and identity == tuple_root_id:
+            return copy.deepcopy(item, memo)
         if kind is dict:
             frame = _JSONCopyFrame({}, iter(item.items()))
         elif kind is list:
             frame = _JSONCopyFrame([], iter(item))
+        elif root and kind is tuple:
+            frame = _JSONCopyFrame(
+                [], iter(item), identity=identity, kind=kind
+            )
+        elif root and kind is collections.deque:
+            frame = _JSONCopyFrame(
+                collections.deque(maxlen=item.maxlen),
+                iter(item),
+                identity=identity,
+                kind=kind,
+            )
         else:
             return copy.deepcopy(item, memo)
-        # A hook can edit its input graph. Keep the memo's identities alive
-        # until the copy is complete, as deepcopy does for delegated items.
         originals.append(item)
-        memo[identity] = frame.target
+        if not (root and kind is tuple):
+            memo[identity] = frame.target
         stack.append(frame)
         return pending
 
     _refuse_models_in_json(value, caller_json=caller_json)
-    result = copy_item(value)
+    result = copy_item(value, root=True)
     while stack:
         frame = stack[-1]
         target = frame.target
-        if isinstance(target, list):
+        if isinstance(target, (list, collections.deque)):
             if result is not pending:
                 target.append(result)
             for item in frame.members:
@@ -484,6 +521,10 @@ def _copy_json(value: Any, *, caller_json: bool = False) -> Any:
                 target.append(result)
             else:
                 result = target
+                if frame.kind is tuple:
+                    result = memo.get(id(value), tuple(target))
+                if frame.identity is not None:
+                    memo[frame.identity] = result
         else:
             # Python copies the value before the key. A key cannot be an exact
             # dict or list, so copying it cannot suspend this frame.
@@ -502,6 +543,31 @@ def _copy_json(value: Any, *, caller_json: bool = False) -> Any:
             stack.pop()
     _refuse_models_in_json(result, caller_json=caller_json)
     return result
+
+
+def _copy_json_members(json: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy the members of a JSON object, keeping the containers they share.
+
+    Each member is copied as a collection root, so an exact tuple or deque
+    member is copied with the explicit stack, however deep its contents. One
+    memo serves every member, so a container that two members hold is copied
+    once.
+
+    Args:
+        json: JSON object to copy.
+
+    Returns:
+        A new dict of the copied members.
+
+    Raises:
+        TypeError: If a model object occurs among the visited references of a
+            copied member.
+    """
+    memo: dict[int, Any] = {}
+    return {
+        key: _copy_json(value, collection_root=True, memo=memo)
+        for key, value in json.items()
+    }
 
 
 def _related_key(model: type[JSONObject], value: Any) -> Any:
@@ -1494,7 +1560,15 @@ class JSONObject:
     def _patch_fields(self, changes: dict[str, Any]) -> None:
         """Replace the local state after a successful update."""
         resp = self._request_api().patch(self.url, json=changes)
-        result = self._write_response_json(resp, self.json, changes)
+        current = {
+            name: _copy_json(value, collection_root=True)
+            for name, value in self.json.items()
+        }
+        sent = {
+            name: _copy_json(value, collection_root=True)
+            for name, value in changes.items()
+        }
+        result = self._merged_response(resp, current, sent)
         self._replace_json(result)
         self._pending_updates.clear()
 
@@ -1719,7 +1793,10 @@ class JSONObject:
         """Extract one object from a decoded response.
 
         Override this hook to unwrap an envelope. The default also accepts a
-        list containing one item.
+        list containing one item. The object keeps a copy of an override's
+        result, as of ``merge_response()``'s, so the hook may keep what it
+        returns and change it for a later response. A model object in an
+        override's result raises ``TypeError`` before the object changes.
 
         Args:
             payload: Decoded JSON response.
@@ -1750,20 +1827,78 @@ class JSONObject:
                 f"{cls.__name__} response is not a JSON object, "
                 f"but a {type(value).__name__}"
             )
+        if cls._overrides_hook("object_json"):
+            # An override may keep what it returns and change it for a later
+            # response, which would change this object's JSON under its cached
+            # fields. The default returns part of a payload that nothing else
+            # holds.
+            return _copy_json_members(value)
         return dict(value)
 
     @classmethod
-    def _write_response_json(
-        cls,
+    def _overrides_hook(cls, name: str) -> bool:
+        """Return whether this class overrides one of ``JSONObject``'s hooks.
+
+        Args:
+            name: Name of the hook, such as ``"object_json"``.
+
+        Returns:
+            Whether the nearest class in the MRO that defines ``name`` is not
+            ``JSONObject``.
+        """
+        owner = next(base for base in cls.__mro__ if name in vars(base))
+        return owner is not JSONObject
+
+    def merge_response(
+        self,
         resp: requests.Response,
         current: Mapping[str, Any],
         sent: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Apply sent fields and then any fields returned by the server."""
+        """Return the state to install after a successful write.
+
+        The object keeps a copy of an override's result, with any container
+        that two of its values share copied once, so the hook may keep what it
+        returns and change it during a later write. A model object in an
+        override's result raises ``TypeError`` before the object changes, as
+        one in ``json=`` does, and a write's updates stay pending.
+
+        Args:
+            resp: The server's response to the PATCH or creation request.
+            current: Copied fields of the object, or an empty mapping for
+                creation.
+            sent: Copied fields sent by the write that the model can retain.
+
+        Returns:
+            The previous fields with sent values applied, followed by any
+            fields in the response. Override this method for other formats.
+        """
         result = {**current, **sent}
         if resp.content:
-            result.update(cls._object_from_response(resp.json()))
+            result.update(self._object_from_response(resp.json()))
         return result
+
+    def _merged_response(
+        self,
+        resp: requests.Response,
+        current: Mapping[str, Any],
+        sent: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Check the hook's result before installing its fields."""
+        result: object = self.merge_response(resp, current, sent)
+        if not isinstance(result, Mapping) or not all(
+            isinstance(name, str) for name in result
+        ):
+            raise TypeError(
+                f"{type(self).__name__}.merge_response() must return a "
+                "mapping with string keys"
+            )
+        if type(self)._overrides_hook("merge_response"):
+            # An override may keep what it returns and change it during a later
+            # write, which would change this object's JSON under its cached
+            # fields.
+            return _copy_json_members(result)
+        return dict(result)
 
     @classmethod
     def create(cls: type[Self], **kwargs: Any) -> Self:
@@ -1776,10 +1911,18 @@ class JSONObject:
             Newly created object instance.
         """
         _check_api_attribute(cls, UsageError)
-        resp = cls.api.post(cls.class_url, json=kwargs)
         names = {getattr(cls, field).json_field for field in cls._json_fields}
-        sent = {name: value for name, value in kwargs.items() if name in names}
-        result = cls._write_response_json(resp, {}, sent)
+        sent = {
+            name: _copy_json(value, collection_root=True)
+            for name, value in kwargs.items()
+            if name in names
+        }
+        resp = cls.api.post(cls.class_url, json=kwargs)
+        # The response identifies the new object. Run the hook before calling
+        # its constructor with the returned identity.
+        reader = object.__new__(cls)
+        JSONObject.__init__(reader, json={})
+        result = reader._merged_response(resp, {}, sent)
         obj = cls(json=result)
         obj._json_is_partial = not names.issubset(result)
         return obj

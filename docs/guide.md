@@ -126,6 +126,12 @@ parameters are sent but only declared fields from the request become part of
 the returned object. A creation response with only the key can therefore leave
 the object partial. Reading a missing field loads the detail record.
 
+Override `merge_response(self, resp, current, sent)` when a write returns a
+status or an envelope. Return a mapping with string keys. The hook can edit its
+copies of the current and sent fields. An exception leaves the object's pending
+writes in place even if the server accepted the request. Creation calls the
+hook before constructing the returned object.
+
 Use `obj.update_from_json(payload)` to apply a full or partial server record,
 for example one received over a websocket. The object copies the payload. Its
 members replace pending writes to the same fields. Other pending writes

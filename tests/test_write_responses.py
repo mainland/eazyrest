@@ -108,3 +108,53 @@ def test_create_with_full_body_is_not_partial(requests_mock: Any) -> None:
     assert row.name == "remote"
     assert row.items == []
     assert requests_mock.call_count == 1
+
+
+def test_merge_response_can_be_overridden(requests_mock: Any) -> None:
+    """A creation and an eager write can each ignore a status body."""
+
+    class StatusRow(Row):
+        def merge_response(
+            self, resp: Any, current: Any, sent: Any
+        ) -> dict[str, Any]:
+            assert resp.json() == {"status": "done"}
+            return {"id": 1, **current, **sent}
+
+    StatusRow.register_api(API(ROOT))
+    requests_mock.post(ROOT + "rows/", json={"status": "done"})
+    requests_mock.patch(URL, json={"status": "done"})
+    row = StatusRow.create(name="created", extra="request only")
+    assert row.json == {"id": 1, "name": "created"}
+    row.set_write_mode("eager")
+    row.name = "updated"
+    assert row.json == {"id": 1, "name": "updated"}
+
+
+def test_invalid_merge_result_keeps_the_fields_and_queued_write(
+    requests_mock: Any,
+) -> None:
+    """An invalid result leaves the queued name available for retry."""
+
+    class RetryRow(Row):
+        def merge_response(self, resp: Any, current: Any, sent: Any) -> Any:
+            current["items"].clear()
+            if resp.content:
+                return resp.json()
+            return {**current, **sent}
+
+    row = RetryRow(
+        json={"id": 1, "name": "old", "items": [1]},
+        api=API(ROOT),
+        write_mode="lazy",
+    )
+    row.name = "new"
+    patch = requests_mock.patch(URL, [{"json": []}, {"status_code": 204}])
+    with pytest.raises(
+        TypeError, match=r"RetryRow.merge_response\(\).*mapping"
+    ):
+        row.save()
+    assert row.json["items"] == [1]
+    row.save()
+    assert patch.call_count == 2
+    assert patch.last_request.json() == {"name": "new"}
+    assert row.items == []
