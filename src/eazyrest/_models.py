@@ -3725,6 +3725,45 @@ def _class_url_of(cls: type[JSONObject]) -> str:
     return url
 
 
+def _refuse_bare_items(value: Any, conversion: AnalyzedType) -> None:
+    """Refuse a bare key that was added in place to a collection of relations.
+
+    A collection of relations that a field returns holds related objects, so an
+    item that a caller adds to it in place must be one. An assignment takes a
+    bare key and reads it back as an object, but a change in place would leave
+    the key in the collection.
+
+    Args:
+        value: The value that the field returned and the caller may have
+            changed in place.
+        conversion: The field's analyzed type.
+
+    Raises:
+        ValueError: If the field holds a collection of relations and an item is
+            not a related object. A sequence's error names the item's position.
+            A ``None`` item is refused when the value is encoded.
+    """
+    relation = _relation_of(conversion)
+    if (
+        relation is None
+        or relation.collection is None
+        or not isinstance(value, Collection)
+    ):
+        return
+    analyzed = relation.collection
+
+    def check(item: Any) -> Any:
+        if item is not None and not isinstance(item, JSONObject):
+            raise ValueError(_BARE_ITEM)
+        return item
+
+    if _READ_AS[analyzed.collection_type] in (set, frozenset):
+        for item in value:
+            check(item)
+    else:
+        _each_item(check, value)
+
+
 _WRITING: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "eazyrest_writing", default=False
 )
@@ -3939,6 +3978,11 @@ def _require_item_key(item: Any, model: type[JSONObject]) -> None:
 _NULL_ITEM = (
     "A collection of relations holds relations, so no item is null. Leave "
     "the item out"
+)
+
+_BARE_ITEM = (
+    "A collection of relations holds related objects, so an item that is "
+    "added in place is an object, not a bare key. Add the related object"
 )
 
 
@@ -5960,7 +6004,6 @@ class JSONProperty:
         obj: JSONObject,
         value: Any,
         *,
-        count_depth: bool = True,
         check_stored: bool = False,
         captured_items: list[Any] | None = None,
     ) -> Any:
@@ -5969,9 +6012,6 @@ class JSONProperty:
         Args:
             obj: The object whose field it is.
             value: The value that a caller gives to be written.
-            count_depth: Whether to refuse an encoding deeper than
-                ``_MAX_WRITE_DEPTH``. A caller that compares the encoding with
-                the value that was read counts it only for a change.
             check_stored: Whether to check an already loaded relation carrier
                 before the constructor applies any assignments.
             captured_items: Where to keep the items of the outer collection as
@@ -5994,14 +6034,9 @@ class JSONProperty:
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
-            if count_depth:
-                new_value = obj._to_written_json(
-                    value, conversion, captured_items=captured_items
-                )
-            else:
-                new_value = obj._to_reduced_json(
-                    value, conversion, captured_items=captured_items
-                )
+            new_value = obj._to_written_json(
+                value, conversion, captured_items=captured_items
+            )
         relation = _relation_of(conversion)
         if (
             check_stored
@@ -7493,16 +7528,21 @@ class JSONObject:
             name = descriptor.json_field
             if name == replacing:
                 continue
-            encoded = descriptor._encode_value(
-                self, self._field_cache[field], count_depth=False
-            )
+            current = self._field_cache[field]
             with _converting(type(self), field):
-                # A value that was read and not changed is not written,
-                # however deep it is, so only a change is counted.
-                if not _json_equal(snapshot, encoded):
-                    _check_write_depth(encoded, "")
-                    changes[name] = _copy_json(encoded)
-                    snapshots.append((field, descriptor, encoded))
+                _refuse_bare_items(current, descriptor.analyzed_type)
+                # A set put into a nested sequence in place is a value that a
+                # caller gave to be written, as an assigned one is.
+                encoded = self._to_reduced_json(
+                    current, descriptor.analyzed_type
+                )
+                # A value that was read and not changed is not written, however
+                # deep it is, so only a change is counted.
+                if _json_equal(encoded, snapshot):
+                    continue
+                _check_write_depth(encoded, "")
+            changes[name] = _copy_json(encoded)
+            snapshots.append((field, descriptor, encoded))
         self._pending_updates.update(changes)
         for field, descriptor, encoded in snapshots:
             descriptor._record_snapshot(
@@ -7898,6 +7938,7 @@ class JSONObject:
         try:
             with _converting(type(self), field):
                 current = self._field_cache[field]
+                _refuse_bare_items(current, prop.analyzed_type)
                 encoded = self._to_json(current, prop.analyzed_type)
         except (NameError, AttributeError, TypeError):
             return False

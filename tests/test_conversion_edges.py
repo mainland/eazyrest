@@ -72,6 +72,21 @@ def test_a_newtype_of_a_model_reads_and_keeps_an_assigned_object() -> None:
     assert obj.first is tag
 
 
+@pytest.mark.parametrize("field", ["tags", "tagset"])
+def test_a_bare_key_added_in_place_to_a_newtype_collection_is_refused(
+    field: str,
+) -> None:
+    """The collection's items are objects, as they are without the alias."""
+    obj = post()
+    if field == "tags":
+        obj.tags.append("b")  # type: ignore[arg-type]
+    else:
+        assert obj.tagset is not None
+        obj.tagset.add("b")
+    with pytest.raises(FieldConversionError, match="added in place"):
+        obj.save()
+
+
 def test_a_newtype_of_a_model_is_prefetched_in_one_request() -> None:
     """Each alias is a relation that a prefetch can load."""
     with requests_mock.Mocker() as mocker:

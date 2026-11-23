@@ -533,7 +533,28 @@ by comparing the items' keys, which is what it would send. The annotation must
 say whether the order of the items counts. A sequence, a `list`, a `tuple`, a
 `deque`, `Sequence`, or `MutableSequence`, compares its keys in order. A set,
 `set`, `frozenset`, `Set`, or `MutableSet`, compares them without order and is
-sent as its distinct keys, sorted.
+sent as its distinct keys, sorted. A set field may hold two objects of one key,
+such as `User(id=7)` and `Admin(id=7)`, and sends the key once. A sequence of
+relations takes no set, as any sequence field takes none, which the paragraph
+on collection annotations above describes. Replacing an item with an object of
+the same key, such as one of a subclass, is not a change. `Collection[User]`
+and `Iterable[User]`, also optional or in a `NewType`, raise `TypeError` when
+the class is decorated, naming the field, because neither says. Declare
+`list[User]` or `set[User]` instead. Every item has a key, so no item is `None`
+and no item is a collection of related objects: `list[User | None]` and
+`list[list[User]]`, also optional, in a `NewType`, or under another collection
+type, raise `TypeError` when the class is decorated, naming the field. An item
+that the server embeds without one raises `FieldConversionError` naming the
+field and the item's position when the field is read, and so does a `null`
+item. A `None` item in a list, tuple, deque, or set that you assign, add in
+place and save, or pass to `create()` raises `FieldConversionError` naming the
+field, and for a sequence the item's position, before any request. An item that
+you add in place is a related object, as in `team.members.append(user)`. A bare
+key added so, as in `team.members.append(7)`, raises the same error when you
+save, where an assignment such as `team.members = [7]` takes the keys. A save
+of another field does not read or send a collection that you did not read.
+Declare items that have no key as a `TypedDict` or a dataclass, which need
+none.
 
 A related object that a field returns keeps your unsaved changes for as long as
 the field's JSON is unchanged. Loading missing fields and merging a payload
