@@ -1,10 +1,11 @@
-"""A hook works on copies of the object's JSON.
+"""A hook works on copies of the object's JSON, and its result is copied.
 
 ``merge_response()`` is given copies of the object's JSON and the update. An
 override may change what it is given, as one that sorts a list that the server
 keeps sorted does. The object's JSON and the field's cached value must still
 agree after the write, and a hook that changes its arguments and then raises
-leaves the object as it was.
+leaves the object as it was. The object copies what an override of
+``merge_response()`` or ``object_json()`` returns, so the hook may reuse it.
 """
 
 from __future__ import annotations
@@ -223,3 +224,220 @@ def test_carrier_copy_preserves_sharing_cycles_and_deque_limits() -> None:
     member.root = native
     copied_frozen = _copy_json(native, collection_root=True)
     assert type(next(iter(copied_frozen)).root) is frozenset
+
+
+BUFFER_URL = BASE + "records/1/"
+
+
+def detail_record(buffer: list[int]) -> JSONObject:
+    """Return an unloaded record whose ``object_json()`` reuses a list.
+
+    Args:
+        buffer: List that the hook fills with each response's items and
+            returns.
+
+    Returns:
+        A lazy record with key 1 that loads on its first read.
+    """
+
+    @json_object
+    class Record(JSONObject):
+        """A model whose detail hook returns the same list every time."""
+
+        class_url = "/records/"
+        id: int
+        name: str
+        items: list[int]
+
+        @classmethod
+        def object_json(cls, payload: Any, **kwargs: Any) -> Any:
+            """Return the payload with its items in the reused list."""
+            buffer[:] = payload["items"]
+            return {**payload, "items": buffer}
+
+    return Record(pk=1, api=api, write_mode="lazy")
+
+
+@pytest.mark.parametrize("returned", [[1], [2]])
+def test_a_detail_hook_may_reuse_a_list_it_returned(
+    returned: list[int],
+) -> None:
+    """A field reads the latest response, and is kept if that is unchanged."""
+    record: Any = detail_record([])
+    with requests_mock.Mocker() as mocker:
+        mocker.get(BUFFER_URL, json={"id": 1, "name": "old", "items": [1]})
+        mocker.patch(
+            BUFFER_URL, json={"id": 1, "name": "new", "items": returned}
+        )
+        previous = record.items
+        record.name = "new"
+        record.save()
+
+    assert record.json["items"] == returned
+    assert record.items == returned
+    assert (record.items is previous) == (returned == [1])
+
+
+def merge_row(buffer: list[int]) -> JSONObject:
+    """Return a row whose ``merge_response()`` reuses a list.
+
+    Args:
+        buffer: List that the hook fills and returns as the items: ``[1]`` for
+            a write of the name ``"first"``, and ``[2]`` otherwise. The hook
+            raises after filling it for the name ``"refused"``.
+
+    Returns:
+        A lazy row with key 1 whose items are ``[0]``.
+    """
+
+    @json_object
+    class Row(JSONObject):
+        """A model whose write hook returns the same list every time."""
+
+        class_url = "/rows/"
+        id: int
+        name: str
+        items: list[int]
+
+        def merge_response(
+            self, resp: Any, current: Any, sent: Any, **kwargs: Any
+        ) -> dict[str, Any]:
+            """Return the sent name with the reused list as the items."""
+            buffer[:] = [1 if sent["name"] == "first" else 2]
+            if sent["name"] == "refused":
+                raise RuntimeError("the hook refuses the response")
+            return {**current, **sent, "items": buffer}
+
+    return Row(
+        json={"id": 1, "name": "start", "items": [0]},
+        api=api,
+        write_mode="lazy",
+    )
+
+
+@pytest.mark.parametrize("second", ["second", "refused"])
+def test_a_write_hook_may_reuse_a_list_it_returned(second: str) -> None:
+    """A later write changes the items only if its hook returns."""
+    row: Any = merge_row([])
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(BASE + "rows/1/", status_code=204)
+        row.name = "first"
+        row.save()
+        assert row.items == [1]
+        row.name = second
+        if second == "refused":
+            with pytest.raises(RuntimeError, match="refuses"):
+                row.save()
+        else:
+            row.save()
+
+    expected = [1] if second == "refused" else [2]
+    assert row.json["items"] == expected
+    assert row.items == expected
+
+
+def test_a_write_hook_result_keeps_what_its_fields_share() -> None:
+    """A list that two returned fields hold is one list in the object."""
+
+    @json_object
+    class Pair(JSONObject):
+        """A model whose write hook puts one list in two fields."""
+
+        class_url = "/pairs/"
+        id: int
+        name: str
+        left: Any
+        right: Any
+
+        def merge_response(
+            self, resp: Any, current: Any, sent: Any, **kwargs: Any
+        ) -> dict[str, Any]:
+            """Return the sent name with one list in both other fields."""
+            child: list[int] = []
+            return {
+                **current,
+                **sent,
+                "left": {"items": child},
+                "right": [child],
+            }
+
+    pair = Pair(json={"id": 1, "name": "start"}, api=api, write_mode="lazy")
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(BASE + "pairs/1/", status_code=204)
+        pair.name = "changed"
+        pair.save()
+
+    assert pair._json is not None
+    assert pair._json["left"]["items"] is pair._json["right"][0]
+
+
+@json_object
+class Tag(JSONObject):
+    """A model that a hook wrongly puts in another object's JSON."""
+
+    class_url = "/tags/"
+    id: int
+
+
+Tag.register_api(api)
+
+
+@json_object
+class Holder(JSONObject):
+    """A model whose hooks return a model object in a field."""
+
+    class_url = "/holders/"
+    id: int
+    name: str
+    extra: Any
+
+    @classmethod
+    def object_json(cls, payload: Any, **kwargs: Any) -> Any:
+        """Return the payload with a model object as its extra."""
+        return {**payload, "extra": [Tag(json={"id": 1})]}
+
+    def merge_response(
+        self, resp: Any, current: Any, sent: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Return the sent fields with a model object as the extra."""
+        return {**current, **sent, "extra": [Tag(json={"id": 1})]}
+
+
+Holder.register_api(api)
+
+
+def test_a_write_hook_result_that_holds_a_model_is_refused() -> None:
+    """The save raises, and the object holds no model and keeps its update."""
+    holder = Holder(
+        json={"id": 1, "name": "a", "extra": None}, write_mode="lazy"
+    )
+    holder.name = "b"
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(BASE + "holders/1/", status_code=204)
+        with pytest.raises(TypeError, match="Tag object is no JSON value"):
+            holder.save()
+        patch = mocker.patch(BASE + "holders/1/", status_code=204)
+        with pytest.raises(TypeError, match="Tag object is no JSON value"):
+            holder.save()
+    assert patch.last_request.json() == {"name": "b"}
+    assert holder.json == {"id": 1, "name": "b", "extra": None}
+    assert holder._json == {"id": 1, "name": "b", "extra": None}
+
+
+def test_a_detail_hook_result_that_holds_a_model_is_refused() -> None:
+    """The load raises, and the object stays unloaded."""
+    holder = Holder(pk=1)
+    with requests_mock.Mocker() as mocker:
+        mocker.get(BASE + "holders/1/", json={"id": 1, "name": "a"})
+        with pytest.raises(TypeError, match="Tag object is no JSON value"):
+            _ = holder.name
+    assert holder._json is None
+
+
+def test_a_creation_hook_result_that_holds_a_model_is_refused() -> None:
+    """create() raises after its POST, as for a model in json=."""
+    with requests_mock.Mocker() as mocker:
+        post = mocker.post(BASE + "holders/", json={"id": 1, "name": "a"})
+        with pytest.raises(TypeError, match="Tag object is no JSON value"):
+            Holder.create(name="a")
+    assert post.call_count == 1

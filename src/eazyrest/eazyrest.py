@@ -585,6 +585,31 @@ def _copy_json(
     return result
 
 
+def _copy_json_members(json: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy the members of a JSON object, keeping the containers they share.
+
+    Each member is copied as a collection root, so an exact tuple or deque
+    member is copied with the explicit stack, however deep its contents. One
+    memo serves every member, so a container that two members hold is copied
+    once.
+
+    Args:
+        json: JSON object to copy.
+
+    Returns:
+        A new dict of the copied members.
+
+    Raises:
+        TypeError: If a model object occurs among the visited references of a
+            copied member.
+    """
+    memo: dict[int, Any] = {}
+    return {
+        key: _copy_json(value, collection_root=True, memo=memo)
+        for key, value in json.items()
+    }
+
+
 def _related_key(model: type[JSONObject], value: Any) -> Any:
     """Read an integer or text key using the related model's declaration."""
     key_type = model._pk.ty
@@ -1924,7 +1949,10 @@ class JSONObject:
         """Extract one object from a decoded response.
 
         Override this hook to unwrap an envelope. The default also accepts a
-        list containing one item.
+        list containing one item. The object keeps a copy of an override's
+        result, as of ``merge_response()``'s, so the hook may keep what it
+        returns and change it for a later response. A model object in an
+        override's result raises ``TypeError`` before the object changes.
 
         Args:
             payload: Decoded JSON response.
@@ -1961,7 +1989,27 @@ class JSONObject:
                 f"{cls.__name__} response is not a JSON object, "
                 f"but a {type(value).__name__}"
             )
+        if cls._overrides_hook("object_json"):
+            # An override may keep what it returns and change it for a later
+            # response, which would change this object's JSON under its cached
+            # fields. The default returns part of a payload that nothing else
+            # holds.
+            return _copy_json_members(value)
         return dict(value)
+
+    @classmethod
+    def _overrides_hook(cls, name: str) -> bool:
+        """Return whether this class overrides one of ``JSONObject``'s hooks.
+
+        Args:
+            name: Name of the hook, such as ``"object_json"``.
+
+        Returns:
+            Whether the nearest class in the MRO that defines ``name`` is not
+            ``JSONObject``.
+        """
+        owner = next(base for base in cls.__mro__ if name in vars(base))
+        return owner is not JSONObject
 
     def merge_response(
         self,
@@ -2015,6 +2063,11 @@ class JSONObject:
                 f"{type(self).__name__}.merge_response() must return a "
                 "mapping with string keys"
             )
+        if type(self)._overrides_hook("merge_response"):
+            # An override may keep what it returns and change it during a later
+            # write, which would change this object's JSON under its cached
+            # fields.
+            return _copy_json_members(result)
         return dict(result)
 
     @classmethod
