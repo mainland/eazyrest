@@ -4201,6 +4201,32 @@ def _pk_property_of(cls: type[JSONObject]) -> JSONProperty | None:
     return getattr(cls, "_pk", None)
 
 
+def _field_named(cls: type[Any], name: str) -> JSONProperty | None:
+    """Return the JSON-backed field that a class has under a name.
+
+    Only a name in ``_json_fields`` is a field. The key's property is also the
+    class attribute ``_pk``, which is another name of it and no field.
+
+    The class attribute is read without running its descriptor, since any name
+    may be given, and ``api`` is a descriptor that raises for a class with no
+    registered API.
+
+    Args:
+        cls: Model class.
+        name: Name to look up.
+
+    Returns:
+        The field, or ``None`` if the name is no field of the class.
+    """
+    if name not in getattr(cls, "_json_fields", ()):
+        return None
+    try:
+        found = inspect.getattr_static(cls, name)
+    except AttributeError:
+        return None
+    return found if isinstance(found, JSONProperty) else None
+
+
 def _missing_field_error(
     obj: JSONObject, field: str, json_field: str
 ) -> AttributeError:
@@ -8745,9 +8771,7 @@ class JSONObject:
                     f"{cls.__name__}, which a request cannot upload. Give "
                     "the key as a field value, or leave it out."
                 )
-            descriptor = (
-                getattr(cls, name) if name in cls._json_fields else None
-            )
+            descriptor = _field_named(cls, name)
             key = name if descriptor is None else descriptor.write_field
             if key in uploads:
                 raise TypeError(f"Multiple files write the form key {key}")
@@ -11069,11 +11093,13 @@ class JSONObject:
                 model, or the query has no ``api=`` and no API is registered
                 for the related model.
         """
-        descriptor = inspect.getattr_static(cls, field, None)
-        if field not in getattr(cls, "_json_fields", ()) or not isinstance(
-            descriptor, JSONProperty
-        ):
-            raise ValueError(f"{cls.__name__}.{field} is not a JSON field")
+        descriptor = _field_named(cls, field)
+        if descriptor is None:
+            # The field name is the invalid value, so this is a ValueError even
+            # though the check is on the descriptor's type.
+            raise ValueError(
+                f"{cls.__name__}.{field} is not a JSON-backed field"
+            )
 
         relation = _relation_of(descriptor.analyzed_type)
         if relation is None:
