@@ -1,7 +1,10 @@
-"""Run Python examples from the guide."""
+"""Tests for code examples in the documentation."""
+
+from __future__ import annotations
 
 import datetime
 import re
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +14,7 @@ from eazyrest import APIError, DoesNotExist, json_object
 
 GUIDE = Path(__file__).resolve().parents[1] / "docs/guide.md"
 _PYTHON_BLOCK_RE = re.compile(
-    r"^```python\n(.*?)^```", re.MULTILINE | re.DOTALL
+    r"^```python\n(.*?)^```$", re.MULTILINE | re.DOTALL
 )
 
 
@@ -41,6 +44,21 @@ def run_guide_example(
     namespace: dict[str, Any] = {"__name__": "guide_example", **names}
     exec(code, namespace)  # noqa: S102
     return namespace
+
+
+def test_address_example_converts_only_address_fields() -> None:
+    """The ``IPv4Address`` conversion converts addresses, in lists too."""
+    example = run_guide_example("class APIObject")
+    host = example["Host"](
+        json={"id": 1, "address": "10.0.0.1", "allowed": ["10.0.0.2"]}
+    )
+
+    assert host.address == IPv4Address("10.0.0.1")
+    assert host.allowed == [IPv4Address("10.0.0.2")]
+    host.address = IPv4Address("10.0.0.3")
+    host.allowed = [IPv4Address("10.0.0.4")]
+    assert host.json["address"] == "10.0.0.3"
+    assert host.json["allowed"] == ["10.0.0.4"]
 
 
 def test_timestamp_example_encodes_datetimes_as_timestamps() -> None:

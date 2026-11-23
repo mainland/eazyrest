@@ -1,4 +1,4 @@
-"""Hypothesis properties of the request limits.
+"""Hypothesis properties of the request limits and of conversion.
 
 The example-based tests check chosen cases of these contracts. The properties
 here check them over generated values.
@@ -6,11 +6,14 @@ here check them over generated values.
 
 from __future__ import annotations
 
+import copy
+import datetime
 import http.server
+import itertools
 import threading
 import time
 import typing
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urljoin
 
 import pytest
@@ -18,14 +21,18 @@ import requests
 import requests_mock
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from typing_extensions import TypeAliasType
 from urllib3.util import Retry
 
 from eazyrest import (
     API,
+    FieldConversionError,
+    JSONObject,
     LimitExceeded,
     PaginationError,
     follow_link_headers,
     follow_next_links,
+    json_object,
 )
 
 if TYPE_CHECKING:
@@ -402,3 +409,260 @@ def test_retries_stay_within_the_request_budget(
     else:
         assert outcome is without_limit
         assert server.attempts == min(failures, total) + 1
+
+
+@json_object
+class Owner(JSONObject):
+    """A model that the generated types may relate to."""
+
+    class_url = "/owners/"
+    id: int
+
+
+_ALIAS_NAMES = (f"Alias{n}" for n in itertools.count())
+"""Names for the aliases that the type strategies create."""
+
+_T = TypeVar("_T")
+_Box = TypeAliasType("_Box", list[_T], type_params=(_T,))
+"""Generic alias, which expands to a list of its argument."""
+
+# Recursive aliases, whose quoted references resolve in this module. A field
+# that reaches one cannot be converted.
+_Loop = TypeAliasType("_Loop", "list[_Loop] | int")
+_Ping = TypeAliasType("_Ping", "list[_Pong]")
+_Pong = TypeAliasType("_Pong", "_Ping | None")
+
+
+class _TypePair(typing.NamedTuple):
+    """A type that may use aliases, and the same type with them expanded."""
+
+    aliased: Any
+    expanded: Any
+    recursive: bool
+
+
+_LEAF_TYPES = st.sampled_from(
+    [
+        _TypePair(int, int, False),
+        _TypePair(str, str, False),
+        _TypePair(datetime.date, datetime.date, False),
+        _TypePair(Owner, Owner, False),
+    ]
+)
+_RECURSIVE_LEAVES = st.sampled_from(
+    [_TypePair(_Loop, None, True), _TypePair(_Ping, None, True)]
+)
+
+
+# Type constructors applied to types built at run time, which a type checker
+# would otherwise read as type expressions.
+_LIST: Any = list
+_TUPLE: Any = tuple
+_SET: Any = set
+_UNION: Any = typing.Union
+_ALIAS: Any = TypeAliasType
+_BOX: Any = _Box
+
+_CONSTRUCTORS = st.sampled_from(
+    [
+        lambda ty: _LIST[ty],
+        lambda ty: _TUPLE[ty, ...],
+        lambda ty: _SET[ty],
+        lambda ty: _UNION[ty, None],
+    ]
+)
+
+
+def _type_nodes(
+    children: st.SearchStrategy[_TypePair],
+) -> st.SearchStrategy[_TypePair]:
+    """Return pairs built from smaller pairs by one type constructor.
+
+    Args:
+        children: Strategy for the pairs to build on.
+
+    Returns:
+        Strategy for lists, tuples, sets, and optional types of the children,
+        each as written and as expanded.
+    """
+    return st.tuples(_CONSTRUCTORS, children).map(
+        lambda t: _TypePair(
+            t[0](t[1].aliased), t[0](t[1].expanded), t[1].recursive
+        )
+    )
+
+
+def _aliased(pair: _TypePair, how: str) -> _TypePair:
+    """Return a pair whose written type is wrapped in an alias.
+
+    Args:
+        pair: Pair to wrap.
+        how: ``"plain"`` for a named alias of the type, ``"generic"`` for the
+            generic list alias applied to it, or ``"none"`` to leave it.
+
+    Returns:
+        The wrapped pair, with the same expansion as the alias.
+    """
+    if how == "plain":
+        alias = _ALIAS(next(_ALIAS_NAMES), pair.aliased)
+        return _TypePair(alias, pair.expanded, pair.recursive)
+    if how == "generic":
+        return _TypePair(
+            _BOX[pair.aliased], _LIST[pair.expanded], pair.recursive
+        )
+    return pair
+
+
+def _field_model(annotation: Any) -> Any:
+    """Return a model whose ``value`` field has a type.
+
+    Args:
+        annotation: Type of the field.
+
+    Returns:
+        A decorated model with the fields ``id`` and ``value``.
+    """
+    return json_object(
+        type(
+            "Generated",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": int, "value": annotation},
+                "class_url": "/generated/",
+            },
+        )
+    )
+
+
+def _is_declarable(ty: Any) -> bool:
+    """Return whether a class may declare a field of a type.
+
+    Args:
+        ty: A type built from ``_LEAF_TYPES`` and the type constructors.
+
+    Returns:
+        Whether decorating a class with a field of ``ty`` succeeds.
+    """
+    try:
+        _field_model(ty)
+    except TypeError:
+        return False
+    return True
+
+
+def _declarable(
+    trees: st.SearchStrategy[_TypePair],
+) -> st.SearchStrategy[_TypePair]:
+    """Return the pairs of a strategy that a class may declare.
+
+    Args:
+        trees: Strategy for type pairs.
+
+    Returns:
+        The pairs that are recursive, which have no expansion to check, or
+        whose expanded type ``_is_declarable()``.
+    """
+    return trees.filter(
+        lambda pair: pair.recursive or _is_declarable(pair.expanded)
+    )
+
+
+def _alias_trees() -> st.SearchStrategy[_TypePair]:
+    """Return type pairs of up to three levels, with aliases at any level.
+
+    Returns:
+        Strategy for pairs whose written type uses aliases.
+    """
+    hows = st.sampled_from(["plain", "generic", "none", "none"])
+    leaves = st.one_of(_LEAF_TYPES, _RECURSIVE_LEAVES)
+    return _declarable(
+        st.recursive(
+            st.tuples(leaves, hows).map(lambda t: _aliased(*t)),
+            lambda children: st.tuples(_type_nodes(children), hows).map(
+                lambda t: _aliased(*t)
+            ),
+            max_leaves=3,
+        )
+    )
+
+
+# JSON values that the leaf types accept, and some that they reject, nested in
+# lists as the collection types read them.
+_ALIAS_JSON = st.recursive(
+    st.one_of(
+        st.none(),
+        st.integers(-3, 3),
+        st.sampled_from(["a", "2024-01-01", "not a date", "1"]),
+    ),
+    lambda items: st.lists(items, max_size=3),
+    max_leaves=6,
+)
+
+
+def _plain(value: Any) -> Any:
+    """Return a value read from a field in a form that compares by content.
+
+    Args:
+        value: Value read from a field.
+
+    Returns:
+        ``value``, with each related object replaced by its class name and
+        primary key, and each collection tagged with its type, so that a list
+        and a tuple of the same items differ.
+    """
+    if isinstance(value, JSONObject):
+        return type(value).__name__, value.pk
+    if isinstance(value, (set, frozenset)):
+        return "set", sorted(repr(_plain(item)) for item in value)
+    if isinstance(value, (list, tuple)):
+        return type(value).__name__, [_plain(item) for item in value]
+    return value
+
+
+def _read_outcome(model: Any, value: Any) -> tuple[str, Any]:
+    """Read a ``value`` field, then write the result back as JSON.
+
+    Args:
+        model: Model from ``_field_model()``.
+        value: JSON value of the field.
+
+    Returns:
+        ``("ok", (read, reread))`` with the value read and the value read
+        again from the JSON that writing it gives, each in ``_plain()`` form,
+        so that a set compares regardless of its JSON order, or
+        ``("raise", type)`` with the type of the exception that reading or
+        writing raised.
+    """
+    obj = model(json={"id": 1, "value": copy.deepcopy(value)})
+    try:
+        read = obj.value
+        written = obj._to_json(read, vars(model)["value"].ty)
+        reread = model(json={"id": 1, "value": written}).value
+        return "ok", (_plain(read), _plain(reread))
+    except (FieldConversionError, TypeError, ValueError) as err:
+        return "raise", type(err)
+
+
+@settings(max_examples=150)
+@given(pair=_alias_trees(), value=_ALIAS_JSON)
+def test_named_type_aliases_convert_as_their_expansions(
+    pair: _TypePair, value: Any
+) -> None:
+    """A field typed by aliases converts as one typed by their expansion.
+
+    Named aliases, generic aliases, and aliases inside other types expand
+    before conversion. A field that reaches a recursive alias cannot be
+    converted, and its class is refused when it is decorated.
+
+    Args:
+        pair: Type as written with aliases and as expanded.
+        value: JSON value of the field.
+    """
+    if pair.recursive:
+        with pytest.raises(TypeError, match="refers to itself"):
+            _field_model(pair.aliased)
+        return
+
+    aliased = _field_model(pair.aliased)
+    expanded = _field_model(pair.expanded)
+    assert _read_outcome(aliased, value) == _read_outcome(expanded, value)

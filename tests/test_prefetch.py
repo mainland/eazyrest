@@ -196,16 +196,16 @@ def test_unresolved_key_is_checked_before_the_parent_request(
     assert list(parent.filter(prefetch=["child"])) == []
 
 
-def test_an_override_can_delegate_conversion_of_a_prefetched_field(
+def test_an_override_can_delegate_creation_of_a_prefetched_object(
     requests_mock: Any,
 ) -> None:
-    """Delegating to the ordinary conversion hook uses the loaded child."""
+    """Delegating to the ordinary factory uses the loaded child."""
     seen: list[Any] = []
 
     class CustomGroup(Group):
-        def from_json(self, value: Any, ty: type[Any]) -> Any:
-            seen.append(value)
-            return super().from_json(value, ty)
+        def create_related(self, arg: Any, ty: type[Any]) -> Any:
+            seen.append(arg)
+            return super().create_related(arg, ty)
 
     requests_mock.get(
         "https://bulk.example/groups/", json=[{"id": 1, "owner": "x"}]
@@ -220,16 +220,13 @@ def test_an_override_can_delegate_conversion_of_a_prefetched_field(
 def test_a_query_without_prefetch_keeps_the_existing_override_arguments(
     requests_mock: Any,
 ) -> None:
-    """An existing query and conversion override can still use no keywords."""
+    """An existing query override can still use no keywords."""
 
     class CustomGroup(Group):
         @classmethod
         def filter(cls, **kwargs: Any) -> Results[CustomGroup]:
             assert kwargs == {}
             return Results(list(super().filter()))
-
-        def from_json(self, value: Any, ty: type[Any]) -> Any:
-            return super().from_json(value, ty)
 
     requests_mock.get(
         "https://bulk.example/groups/", json=[{"id": 1, "owner": "x"}]
@@ -238,19 +235,18 @@ def test_a_query_without_prefetch_keeps_the_existing_override_arguments(
     assert next(iter(CustomGroup.all())).id == 1
 
 
-def test_nested_conversion_restores_the_prefetched_field_after_failure(
+def test_a_nested_read_restores_the_prefetched_field(
     requests_mock: Any,
 ) -> None:
-    """A nested conversion on the same parent cannot consume its lead."""
+    """A nested read on the same parent cannot consume its lead."""
+    nested: list[bool] = []
 
-    class GroupWithFallback(Group):
-        def from_json(self, value: Any, ty: type[Any]) -> Any:
-            if ty == list[Member]:
-                raise ValueError("cannot convert members")
-            if ty is Member:
-                with pytest.raises(ValueError, match="cannot convert"):
-                    _ = self.members
-            return super().from_json(value, ty)
+    class GroupWithNestedRead(Group):
+        def create_related(self, arg: Any, ty: type[Any]) -> Any:
+            if not nested:
+                nested.append(True)
+                _ = self.members
+            return super().create_related(arg, ty)
 
     requests_mock.get(
         "https://bulk.example/groups/",
@@ -259,7 +255,7 @@ def test_nested_conversion_restores_the_prefetched_field_after_failure(
     requests_mock.get(
         "https://bulk.example/members/", json=[{"slug": "x", "name": "Ada"}]
     )
-    group = GroupWithFallback.get(prefetch=["lead"])
+    group = GroupWithNestedRead.get(prefetch=["lead"])
     assert group.lead.name == "Ada"
     assert group.create_related("x", Member) is not group.lead
     assert requests_mock.call_count == 2

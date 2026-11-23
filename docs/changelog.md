@@ -162,6 +162,32 @@ the hook. `cls.api` continues to return the registered API.
   optional fields and collections.
 - A `Literal` field matches enum values and plain members before it tries each
   enum's fallback rule.
+- A field typed as a subclass of a type that converts, such as a subclass of
+  `datetime`, converts as that type, and a `NewType` as its supertype, where
+  0.9.0 read their JSON values unchanged.
+- `from_json()` and `to_json()` are no longer override points. Declare a
+  model's `conversions` instead, mapping each type to a `Conversion` that
+  decodes and encodes it, as the guide's Custom field conversion section shows.
+  A class that still overrides either method with 0.9.0's `ty` parameter, as
+  `from_json(self, value, ty)`, raises `TypeError` when it is defined, since
+  the override would never be called.
+- A field type that eazyrest has no way to convert is refused, where 0.9.0 read
+  and wrote its JSON as it was. That covers `bytes` without a conversion,
+  `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`, `Mapping`, or
+  `Sequence`, their aliases in `typing`, and any class that no entry of
+  `conversions` converts, a subclass of `str` or `int` among them, at the field
+  and inside a collection. Annotate the field `Any` to keep its JSON, give a
+  bare collection its items, as `set[Any]`, or register a `Conversion` for the
+  class. A subclass's `conversions` decide for the fields that it inherits.
+- A `NewType` whose supertype holds a string, as in
+  `NewType("Stamps", list["datetime.datetime"])`, raises `TypeError` when the
+  class is decorated, naming the field and the `NewType` and saying to write
+  the type itself. Python never resolves such a string, so it would stay a
+  string in eazyrest's conversion.
+- `conversions` is a `JSONObject` attribute, so a model with a field of that
+  name raises `ValueError` when it is decorated, and a class variable, method,
+  or property of that name raises `TypeError` when the class is defined. Give
+  the field another attribute name, with `field_map=` to keep its JSON key.
 - An integral float reads as the corresponding integer for a flag combination.
   A literal of flag members observes the flag's boundary and fallback.
 - Duration parsing accepts Django's day-and-clock form and reads Python's
@@ -337,3 +363,15 @@ the hook. `cls.api` continues to return the registered API.
 - Import model classes and decorators from `eazyrest`. The former
   `eazyrest.eazyrest` module has moved to `eazyrest._models`.
 - `eazyrest.__version__` gives the installed package version.
+
+## New features
+
+- Named type aliases, including `typing_extensions.TypeAliasType` and the
+  `type` statement.
+- Conversion tables: a model's `conversions` maps a type to a `Conversion` that
+  reads and writes its JSON form, merged over its bases' and the default table,
+  so a shared base model can convert a type of its own, such as `IPv4Address`,
+  or replace a default, such as writing datetimes as timestamps.
+  `DEFAULT_CONVERSIONS` holds the default table. A class checks its table when
+  it is defined, and refuses a key that is a model or a type that eazyrest
+  converts itself, such as `int`, whose entry would also convert `bool`.
