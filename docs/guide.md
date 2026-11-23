@@ -801,9 +801,9 @@ types, as a server's schema does. It allows properties that the class does not
 declare, which a server may send. Validating a payload with the schema is
 therefore not the same as reading it.
 
-A field that is a `TypedDict`, a `NamedTuple`, a dataclass, a mapping, a
-fixed-length tuple, or a union has no schema yet, and `json_schema()` raises
-`FieldConversionError` for its model.
+A field that is a `NamedTuple`, a dataclass, a fixed-length tuple, or a union
+has no schema yet, and `json_schema()` raises `FieldConversionError` for its
+model.
 
 The schema is in the JSON Schema 2020-12 dialect, which its `$schema` names.
 OpenAPI 3.1 uses the same dialect, but OpenAPI 3.0, which Django REST

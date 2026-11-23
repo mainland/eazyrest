@@ -9,7 +9,13 @@ import enum
 import sys
 import typing
 import uuid
-from collections.abc import KeysView
+from collections.abc import (
+    Collection,
+    KeysView,
+    MutableMapping,
+    MutableSequence,
+    MutableSet,
+)
 from collections.abc import Set as AbstractSet
 from typing import (
     Any,
@@ -730,6 +736,77 @@ def test_an_annotation_that_is_not_a_type_is_refused_when_decorated(
 
     with pytest.raises(TypeError, match=r"^Refused\.value: .*not a type"):
         json_object(type("Refused", (StructureBase,), namespace))
+
+
+Dates = NewType("Dates", list[datetime.date])
+
+
+@json_object
+class Collections(StructureBase):
+    """Model with each kind of collection whose items eazyrest converts."""
+
+    class_url = "/collections/"
+
+    id: int
+    mutable: MutableSequence[datetime.date]
+    collection: Collection[datetime.date]
+    abstract_set: AbstractSet[datetime.date]
+    mutable_set: MutableSet[datetime.date]
+    queue: collections.deque[datetime.date]
+    by_name: MutableMapping[str, datetime.date]
+    dates: Dates
+
+
+SECOND = datetime.date(2026, 1, 2)
+
+
+def test_abstract_collections_convert_their_items() -> None:
+    """Each collection type reads as a concrete one, its items converted.
+
+    A ``NewType`` of a collection converts as the collection.
+    """
+    item = Collections(
+        json={
+            "id": 1,
+            **{
+                key: ["2026-01-02"]
+                for key in (
+                    "mutable",
+                    "collection",
+                    "abstract_set",
+                    "mutable_set",
+                    "queue",
+                    "dates",
+                )
+            },
+            "by_name": {"a": "2026-01-02"},
+        }
+    )
+
+    assert item.mutable == [SECOND]
+    assert item.collection == (SECOND,)
+    assert item.abstract_set == frozenset({SECOND})
+    assert item.mutable_set == {SECOND}
+    assert item.queue == collections.deque([SECOND])
+    assert item.by_name == {"a": SECOND}
+    assert item.dates == [SECOND]
+
+    item.mutable.append(SECOND)
+    item.queue = collections.deque([SECOND, SECOND])
+    item.by_name["b"] = SECOND
+    assert item.json["queue"] == ["2026-01-02", "2026-01-02"]
+    with requests_mock.Mocker() as mock:
+        mock.patch(f"{BASE}collections/1/", json={"id": 1})
+        item.save()
+        assert mock.last_request.json() == {
+            "mutable": ["2026-01-02", "2026-01-02"],
+            "queue": ["2026-01-02", "2026-01-02"],
+            "by_name": {"a": "2026-01-02", "b": "2026-01-02"},
+        }
+    schema = Collections.json_schema()["properties"]
+    assert schema["abstract_set"]["uniqueItems"] is True
+    assert schema["mutable_set"]["uniqueItems"] is True
+    assert "uniqueItems" not in schema["collection"]
 
 
 @dataclasses.dataclass(eq=False)

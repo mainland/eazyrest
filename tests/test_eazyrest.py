@@ -16,14 +16,7 @@ import sys
 import types
 import typing
 import uuid
-from collections import deque
-from collections.abc import (
-    Collection,
-    Iterable,
-    Mapping,
-    MutableSequence,
-    Sequence,
-)
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from http.cookiejar import CookieJar
 from typing import (
@@ -311,12 +304,6 @@ class Timeline(JSONObject):
 
     id: int
     starts_at: list[datetime.datetime]
-    codes: tuple[datetime.datetime, ...]
-    ordered: Sequence[datetime.datetime]
-    stream: Iterable[datetime.datetime]
-    collection: Collection[datetime.datetime]
-    mutable: MutableSequence[datetime.datetime]
-    queue: deque[datetime.datetime]
     nested: list[tuple[datetime.datetime, ...]]
 
 
@@ -448,29 +435,6 @@ class NoBulkUser(JSONObject):
 
 
 NoBulkUser.register_api(Todo.api)
-
-
-@pytest.mark.parametrize(
-    ("name", "kind"),
-    [
-        ("starts_at", list),
-        ("codes", tuple),
-        ("ordered", tuple),
-        ("stream", tuple),
-        ("collection", tuple),
-        ("mutable", list),
-        ("queue", deque),
-    ],
-)
-def test_ordered_collection_fields_convert_each_item(
-    name: str, kind: type
-) -> None:
-    """Each collection reads as its declared concrete form."""
-    timeline = Timeline(json={"id": 1, name: [1, 2]})
-    values = getattr(timeline, name)
-    assert type(values) is kind
-    assert isinstance(values, Iterable)
-    assert [item.timestamp() for item in values] == [1, 2]
 
 
 def test_nested_sequence_field_writes_its_converted_items(
@@ -5766,6 +5730,7 @@ class Specimen(ModelBase):
     tags: list[str]
     labels: set[str]
     note: str | None
+    extra: dict[str, Any]
     owner: User
     secret: str
     created: datetime.datetime
@@ -5816,6 +5781,7 @@ def test_json_schema_describes_what_a_model_reads() -> None:
                 "uniqueItems": True,
             },
             "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "extra": {"type": "object", "additionalProperties": {}},
             "owner": owner,
             "created": {
                 "anyOf": [

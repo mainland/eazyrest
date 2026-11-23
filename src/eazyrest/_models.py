@@ -4445,6 +4445,7 @@ def _json_schema_of(
     analyzed: AnalyzedType,
     mode: str,
     defs: dict[str, Any],
+    seen: frozenset[type],
     table: Mapping[Any, Conversion],
 ) -> Any:
     """Return the JSON schema of a field's analyzed type.
@@ -4453,6 +4454,9 @@ def _json_schema_of(
         analyzed: Analyzed type of the field.
         mode: ``"read"`` or ``"write"``.
         defs: Definitions shared by the model's schema, updated in place.
+        seen: Models whose key schema is being built, and structures whose
+            schema is, to stop a cycle of related primary keys or of a
+            structure inside itself.
         table: Conversion table of the model whose field it is.
 
     Returns:
@@ -4466,18 +4470,18 @@ def _json_schema_of(
         return _schema_of_entry(found.entry, found.declared, mode)
     match analyzed:
         case NewTypeType(_, inner):
-            return _json_schema_of(inner, mode, defs, table)
+            return _json_schema_of(inner, mode, defs, seen, table)
         case OptionalType(inner):
             return {
                 "anyOf": [
-                    _json_schema_of(inner, mode, defs, table),
+                    _json_schema_of(inner, mode, defs, seen, table),
                     {"type": "null"},
                 ]
             }
         case CollectionType(collection_type, item_type):
             schema: dict[str, Any] = {
                 "type": "array",
-                "items": _json_schema_of(item_type, mode, defs, table),
+                "items": _json_schema_of(item_type, mode, defs, seen, table),
             }
             if _READ_AS[collection_type] in (set, frozenset):
                 schema["uniqueItems"] = True
@@ -4499,6 +4503,27 @@ def _json_schema_of(
                     ]
                 }
             return key
+        case TypedDictType(typed_dict):
+            if typed_dict in seen:
+                # A TypedDict inside itself allows any object there.
+                return {"type": "object"}
+            return {
+                "type": "object",
+                "properties": {
+                    key: _json_schema_of(
+                        key_type, mode, defs, seen | {typed_dict}, table
+                    )
+                    for key, key_type in analyzed.keys.items()
+                },
+                "additionalProperties": True,
+            }
+        case MappingType(value_type):
+            return {
+                "type": "object",
+                "additionalProperties": _json_schema_of(
+                    value_type, mode, defs, seen, table
+                ),
+            }
         case BaseType(base_type):
             return _base_schema(base_type, mode, table)
     raise TypeError(f"Unsupported analyzed type {type(analyzed).__name__}")
@@ -7152,8 +7177,8 @@ class JSONObject:
         model's primary key, which a read also accepts as an embedded object.
         The definitions of a conversion's schema move into the schema's
         ``$defs``, renamed with the references to them when two share a name. A
-        type whose JSON form eazyrest does not check, such as ``Any``, allows
-        any value.
+        ``TypedDict`` or ``dict[str, T]`` is an object. A type whose JSON form
+        eazyrest does not check, such as ``Any``, allows any value.
 
         A read schema requires the primary key's JSON name, because every
         object that is read holds its key, and a write schema requires nothing,
@@ -7175,7 +7200,8 @@ class JSONObject:
             NameError: If a field's annotation names a type that cannot be
                 resolved, as when the field is read.
             FieldConversionError: If a field's type cannot be converted, as
-                when the field is read.
+                when the field is read, such as a member of a ``TypedDict``
+                that refers to itself through a type alias.
             TypeError: If the class is not decorated, has a decorated ancestor,
                 and sets ``conversions`` itself or inherits them from a class
                 that is not an ancestor of that decorated class, such as a
@@ -7216,6 +7242,7 @@ class JSONObject:
                         descriptor.analyzed_type,
                         mode,
                         defs,
+                        frozenset(),
                         _table_of(cls),
                     )
                 )
