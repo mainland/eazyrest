@@ -171,54 +171,6 @@ def test_unresolved_key_is_checked_before_the_parent_request(
     assert list(parent.filter(prefetch=["child"])) == []
 
 
-def test_an_override_can_delegate_conversion_of_a_prefetched_field(
-    requests_mock: Any,
-) -> None:
-    """Delegating to the ordinary conversion hook uses the loaded child."""
-    seen: list[Any] = []
-
-    class CustomGroup(Group):
-        def from_json(self, value: Any, ty: type[Any]) -> Any:
-            seen.append(value)
-            return super().from_json(value, ty)
-
-    requests_mock.get(
-        "https://bulk.example/groups/", json=[{"id": 1, "owner": "x"}]
-    )
-    requests_mock.get(
-        "https://bulk.example/members/", json=[{"slug": "x", "name": "Ada"}]
-    )
-    assert CustomGroup.get(prefetch=["lead"]).lead.name == "Ada"
-    assert seen == ["x"]
-
-
-def test_nested_conversion_restores_the_prefetched_field_after_failure(
-    requests_mock: Any,
-) -> None:
-    """A nested conversion on the same parent cannot consume its lead."""
-
-    class GroupWithFallback(Group):
-        def from_json(self, value: Any, ty: type[Any]) -> Any:
-            if ty == list[Member]:
-                raise ValueError("cannot convert members")
-            if ty is Member:
-                with pytest.raises(ValueError, match="cannot convert"):
-                    _ = self.members
-            return super().from_json(value, ty)
-
-    requests_mock.get(
-        "https://bulk.example/groups/",
-        json=[{"id": 1, "owner": "x", "members": ["x"]}],
-    )
-    requests_mock.get(
-        "https://bulk.example/members/", json=[{"slug": "x", "name": "Ada"}]
-    )
-    group = GroupWithFallback.get(prefetch=["lead"])
-    assert group.lead.name == "Ada"
-    assert group.create_related("x", Member) is not group.lead
-    assert requests_mock.call_count == 2
-
-
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
 @pytest.mark.parametrize("prefetch", [None, "lead"])
 def test_related_assignment_uses_the_parent_write_mode(

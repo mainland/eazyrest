@@ -5,11 +5,12 @@ from __future__ import annotations
 import datetime
 import io
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import pytest
 import requests
 from requests_mock import ANY as requests_mock_ANY
+from typing_extensions import TypeAliasType
 
 from eazyrest import (
     API,
@@ -867,6 +868,32 @@ def test_api_descriptor_resolves_without_an_owner_class() -> None:
     assert descriptor.__get__(doc, None) is MockedBase.api
     with pytest.raises(UsageError, match="owner class"):
         descriptor.__get__(None, None)
+
+
+Stamps = TypeAliasType("Stamps", list[datetime.date])
+
+
+@json_object
+class AliasedDoc(MockedBase):
+    """Resource whose aliases sit inside ``Annotated`` and a union."""
+
+    id: int
+    annotated: Annotated[Stamps, "metadata"]
+    optional: list[Stamps] | None
+
+
+def test_aliases_expand_inside_annotated_and_unions() -> None:
+    """A named alias converts within ``Annotated`` and an ``X | Y`` union."""
+    doc = AliasedDoc(
+        json={
+            "id": 1,
+            "annotated": ["2024-04-01"],
+            "optional": [["2024-04-02"]],
+        }
+    )
+
+    assert doc.annotated == [datetime.date(2024, 4, 1)]
+    assert doc.optional == [[datetime.date(2024, 4, 2)]]
 
 
 def test_redirect_guard_runs_without_session_response_hooks(

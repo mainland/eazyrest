@@ -14,7 +14,12 @@ from typing import Any, Literal
 
 import pytest
 
-from eazyrest import FieldConversionError, JSONObject, json_object
+from eazyrest import (
+    Conversion,
+    FieldConversionError,
+    JSONObject,
+    json_object,
+)
 
 MANY = 200_000
 
@@ -101,6 +106,21 @@ class Doc(JSONObject):
     sfield: list[SPerm]
 
 
+@json_object
+class Mapped(JSONObject):
+    """A model whose conversion of ``IPerm`` reads every integer as ``R``."""
+
+    conversions = {  # noqa: RUF012
+        IPerm: Conversion(
+            decode=lambda value, cls: IPerm.R,
+            encode=lambda value, cls: int(value.value),
+        )
+    }
+    class_url = "/mapped/"
+    id: int
+    pick: Literal[IPerm.R, IPerm.W]
+
+
 def _read(field: str, raw: Any) -> Any:
     return getattr(Doc(json={"id": 1, field: raw}), field)
 
@@ -153,6 +173,14 @@ def test_a_literal_of_a_flag_with_its_own_missing_still_maps() -> None:
     """Only ``Flag``'s own ``_missing_()`` is skipped."""
     assert _read("mpick", 99) is MPerm.R
     assert _read("mpick", 5) == 5
+
+
+def test_a_literal_of_flag_members_asks_a_conversion_of_the_models_own() -> (
+    None
+):
+    """Only eazyrest's own conversion of enums is skipped."""
+    assert Mapped(json={"id": 1, "pick": 5}).pick is IPerm.R
+    assert Mapped(json={"id": 1, "pick": 2}).pick is IPerm.W
 
 
 def test_a_literal_of_a_flag_with_a_static_missing_asks_it() -> None:

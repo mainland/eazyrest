@@ -2,26 +2,39 @@
 
 Each keyword is an assignment, so the constructor converts its value once and
 applies what the conversion gave. A one-shot iterable, which the conversion
-uses up, is written as its items.
+uses up, is written as its items, and a conversion's ``encode()`` runs once.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
+import ipaddress
+from collections.abc import Callable, Mapping
+from typing import Any, ClassVar
 
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, Conversion, JSONObject, json_object
 
 BASE = "https://constructor-parity.example/"
 
 CALLS: list[Any] = []
 
 
+def _encode(value: Any, cls: type[Any]) -> str:
+    """Encode an address and count the call."""
+    CALLS.append(value)
+    return str(value)
+
+
 class Base(JSONObject):
     """Models served by the mocked API."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        ipaddress.IPv4Address: Conversion(
+            decode=lambda value, cls: cls(value), encode=_encode
+        )
+    }
 
 
 Base.register_api(API(BASE))
@@ -45,6 +58,7 @@ class Post(Base):
     marks: set[int]
     tags: list[Tag]
     owner: Tag | None
+    hosts: list[ipaddress.IPv4Address]
     secrets: list[str]
     note: str
 
@@ -55,6 +69,7 @@ BODY = {
     "marks": [],
     "tags": [9],
     "owner": None,
+    "hosts": [],
     "note": "",
 }
 
@@ -99,6 +114,20 @@ def test_a_one_shot_iterable_keyword_is_written_as_its_items(
         "constructor", mode, {"labels": (s for s in ["a", "b"])}
     )
     assert sent[-1] == ("PATCH", "/posts/1/", {"labels": ["a", "b"]})
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+def test_a_conversion_encodes_a_keyword_once(mode: str) -> None:
+    """The constructor converts each keyword once, as an assignment does."""
+    values = {
+        "hosts": [
+            ipaddress.IPv4Address("10.0.0.1"),
+            ipaddress.IPv4Address("10.0.0.2"),
+        ]
+    }
+    _, _, by_keyword = _write("constructor", mode, values)
+    _, _, by_assignment = _write("assignment", mode, values)
+    assert by_keyword == by_assignment
 
 
 SENT: dict[str, tuple[Callable[[], dict[str, Any]], dict[str, Any]]] = {

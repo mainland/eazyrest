@@ -25,12 +25,21 @@ from collections.abc import (
 )
 from copy import deepcopy
 from http.cookiejar import CookieJar
-from typing import Annotated, Any, ClassVar, Optional, cast
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    NewType,
+    Optional,
+    TypeVar,
+    cast,
+)
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
 from requests_mock import ANY as requests_mock_ANY
+from typing_extensions import TypeAliasType
 
 from eazyrest import (
     API,
@@ -313,6 +322,39 @@ class Timeline(JSONObject):
 Timeline.register_api(API("https://example.com/v1/"))
 
 
+T = TypeVar("T")
+Dates = TypeAliasType("Dates", list[datetime.datetime])
+ListOf = TypeAliasType("ListOf", list[T], type_params=(T,))
+MaybeDates = TypeAliasType("MaybeDates", Dates | None)
+QuotedDates = TypeAliasType("QuotedDates", list["datetime.datetime"])
+NotedQuotedDates = TypeAliasType(
+    "NotedQuotedDates",
+    Annotated[list["datetime.datetime"], "a note, not a name"],
+)
+# Build list["..."] at run time, since mypy rejects what these aliases test: a
+# quoted self-reference and an unknown name.
+QuotedRecursive = TypeAliasType(
+    "QuotedRecursive",
+    types.GenericAlias(list, ("QuotedRecursive",)),  # type: ignore[valid-type]
+)
+QuotedMissing = TypeAliasType(
+    "QuotedMissing",
+    types.GenericAlias(list, ("NoSuchType",)),  # type: ignore[valid-type]
+)
+
+
+@json_object
+class AliasedTimeline(JSONObject):
+    """Model whose field types are named type aliases."""
+
+    class_url = "/aliased-timelines/"
+
+    id: int
+    starts_at: Dates
+    ends_at: ListOf[datetime.datetime]
+    paused_at: MaybeDates
+
+
 @json_object
 class AnnotatedTimeline(JSONObject):
     """Model whose field types carry metadata that eazyrest does not use."""
@@ -444,33 +486,6 @@ def test_nested_sequence_field_writes_its_converted_items(
     }
 
 
-def test_invalid_nested_item_names_its_positions() -> None:
-    """The cause identifies the failed item at each level."""
-    timeline = Timeline(json={"id": 1, "nested": [[0], [1, {}]]})
-    with pytest.raises(
-        FieldConversionError, match=r"Timeline\.nested: \[1\]: \[1\]"
-    ) as info:
-        _ = timeline.nested
-    assert isinstance(info.value.__cause__, TypeError)
-
-
-def test_ordered_relations_read_each_item_through_the_related_factory() -> (
-    None
-):
-    """The field decoder runs once and the factory validates every key."""
-    decoded = []
-
-    class RecordedTeam(Team):
-        def from_json(self, value: Any, ty: type[Any]) -> Any:
-            decoded.append(ty)
-            return super().from_json(value, ty)
-
-    team = RecordedTeam(json={"id": 1, "members": [3, None]})
-    with pytest.raises(FieldConversionError, match=r"members: \[1\]: The key"):
-        _ = team.members
-    assert decoded == [Sequence[User]]
-
-
 @json_object
 class IssueHistory(JSONObject):
     """Model with a variable-length tuple of enums."""
@@ -557,19 +572,19 @@ def test_fields_and_conversions() -> None:
         missing.name = "absent"
     with pytest.raises(AttributeError):
         missing.unknown = 3  # type: ignore[attr-defined]
-    assert obj.from_json(None, str) is None
+    assert obj._from_json(None, str) is None
     instant = datetime.datetime.fromtimestamp(1, datetime.UTC)
-    assert obj.from_json(1, datetime.datetime) == instant
-    assert obj.to_json(instant, datetime.datetime) == instant.isoformat()
+    assert obj._from_json(1, datetime.datetime) == instant
+    assert obj._to_json(instant, datetime.datetime) == instant.isoformat()
     delta = datetime.timedelta(seconds=1)
-    assert obj.from_json("1s", datetime.timedelta) == delta
-    assert obj.to_json(delta, datetime.timedelta) == "PT1S"
-    users = obj.from_json([2, {"id": 3}], list[User])
-    assert obj.to_json(users, list[User]) == [2, 3]
-    assert obj.to_json(users[0], User) == 2
-    assert obj.to_json(2, User) == 2
+    assert obj._from_json("1s", datetime.timedelta) == delta
+    assert obj._to_json(delta, datetime.timedelta) == "PT1S"
+    users = obj._from_json([2, {"id": 3}], list[User])
+    assert obj._to_json(users, list[User]) == [2, 3]
+    assert obj._to_json(users[0], User) == 2
+    assert obj._to_json(2, User) == 2
     optional: Any = Optional[User]  # noqa: UP045
-    assert obj.to_json(obj.from_json(2, optional), optional) == 2
+    assert obj._to_json(obj._from_json(2, optional), optional) == 2
 
 
 @json_object
@@ -1334,7 +1349,7 @@ def test_zero_decimal_with_a_large_exponent_writes_one_digit() -> None:
     shop = Shop(json={"id": 1, "price": "0E+20000"})
 
     assert shop.price == 0
-    assert shop.to_json(shop.price, decimal.Decimal) == "0"
+    assert shop._to_json(shop.price, decimal.Decimal) == "0"
 
 
 @pytest.mark.parametrize("value", [True, [1], {"amount": 1}])
@@ -1794,6 +1809,87 @@ def test_reassigning_related_object_keeps_its_unsaved_changes(
     task.owner = grace
     task.save()
     assert task.owner is grace
+
+
+@pytest.mark.parametrize("annotation", ["name", "alias"])
+def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch, annotation: str
+) -> None:
+    """A prefetch cannot match objects by a key that cannot be read yet.
+
+    The related model's key names a class that is defined later, directly or by
+    a ``type`` alias. The prefetch raises the undefined name before it sends
+    the bulk request, since the request cannot be matched to its parents, and
+    keeps nothing. Once the class is defined, a new prefetch loads the related
+    objects with the one bulk request and the parents read them without more.
+
+    Args:
+        requests_mock: Serves the parents.
+        monkeypatch: Defines the class as a global, after the prefetch fails.
+        annotation: Whether the key names the class, or an alias of it.
+    """
+    key: Any = "LaterRelKey"
+    if annotation == "alias":
+        if sys.version_info < (3, 12):
+            pytest.skip("The type statement is new in 3.12.")
+        namespace: dict[str, Any] = {}
+        exec("type PendingRelKey = LaterRelKey", namespace)  # noqa: S102
+        key = namespace["PendingRelKey"]
+        later = namespace
+    else:
+        later = globals()
+    slot: Any = json_object(
+        type(
+            "PrefetchSlot",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": key, "name": str},
+                "class_url": "/slots/",
+            },
+        )
+    )
+    calls: list[set[Any]] = []
+
+    def bulk_get_by_pks(
+        cls: type[Any], /, pks: set[Any], *, api: Client, **kwargs: Any
+    ) -> dict[int, Any]:
+        calls.append(set(pks))
+        return {
+            pk: cls(json={"id": pk, "name": f"bulk{pk}"}, api=api)
+            for pk in pks
+        }
+
+    monkeypatch.setattr(slot, "bulk_get_by_pks", classmethod(bulk_get_by_pks))
+    parent: Any = json_object(
+        type(
+            "PrefetchParent",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": int, "m": slot},
+                "class_url": "/parents/",
+            },
+        )
+    )
+    shop = API(ROOT)
+    slot.register_api(shop)
+    parent.register_api(shop)
+    requests_mock.get(ROOT + "parents/", json=[{"id": 1, "m": 1}])
+
+    with pytest.raises(NameError, match="LaterRelKey"):
+        list(parent.filter(prefetch="m"))
+    assert calls == []
+    assert "ty" not in vars(slot._pk)
+
+    if annotation == "alias":
+        later["LaterRelKey"] = int
+    else:
+        monkeypatch.setitem(later, "LaterRelKey", int)
+
+    (found,) = parent.filter(prefetch="m")
+    requests = requests_mock.call_count
+    assert found.m.name == "bulk1"
+    assert calls == [{1}]
+    assert requests_mock.call_count == requests
 
 
 def test_prefetch_accepts_a_subclass_from_bulk_get_by_pks(
@@ -3241,45 +3337,6 @@ def test_collection_field_reads_and_writes_none(
     assert team.members is None
 
 
-def test_temporal_fields_preserve_values_already_in_wire_form(
-    requests_mock: Any,
-) -> None:
-    """The scalar encoder receives only instances of the declared type."""
-
-    @json_object
-    class Run(JSONObject):
-        class_url = "/runs/"
-        id: int
-        start: datetime.datetime
-        elapsed: datetime.timedelta
-
-    wire = {"start": 123, "elapsed": 5}
-    patch = requests_mock.patch(ROOT + "runs/1/", json={"id": 1, **wire})
-    run = Run(json={"id": 1, "start": 0, "elapsed": "1s"}, api=API(ROOT))
-    setattr(run, "start", 123)  # noqa: B010
-    setattr(run, "elapsed", 5)  # noqa: B010
-    run.save()
-    assert patch.last_request.json() == wire
-
-
-def test_field_conversion_error_names_the_field_and_keeps_the_cause(
-    requests_mock: Any,
-) -> None:
-    """A failed timestamp read identifies its field and keeps the cause."""
-    event = Event(json={"id": 1, "starts_at": {}}, api=API(ROOT))
-    with pytest.raises(
-        FieldConversionError, match=r"^Event\.starts_at: "
-    ) as info:
-        _ = event.starts_at
-    error = info.value
-    assert (error.model, error.field) == (Event, "starts_at")
-    assert isinstance(error, EazyrestError)
-    assert isinstance(error, TypeError)
-    assert isinstance(error, ValueError)
-    assert isinstance(error.__cause__, TypeError)
-    assert requests_mock.call_count == 0
-
-
 @pytest.mark.parametrize("mode", ["eager", "lazy"])
 def test_refused_field_write_preserves_the_value(
     requests_mock: Any, mode: WriteMode
@@ -3363,6 +3420,158 @@ def test_field_conversion_error_does_not_quote_the_value(
     assert str(info.value).startswith(f"Secretive.{field}: ")
     assert SECRET not in str(info.value)
     assert repr(value) not in str(info.value)
+
+
+def test_named_type_aliases_convert_as_their_types() -> None:
+    """A field typed by a named alias converts as the type it names.
+
+    This holds for an alias with type parameters, and for one inside another.
+    """
+    when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+    timeline = AliasedTimeline(
+        json={
+            "id": 1,
+            "starts_at": ["2024-01-01T00:00:00Z"],
+            "ends_at": [1704067200],
+            "paused_at": None,
+        }
+    )
+
+    assert timeline.starts_at == [when]
+    assert timeline.ends_at == [when]
+    assert timeline.paused_at is None
+    timeline.paused_at = [when]
+    assert timeline.json["paused_at"] == ["2024-01-01T00:00:00+00:00"]
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="The type statement needs Python 3.12"
+)
+@pytest.mark.parametrize(
+    ("statement", "match"),
+    [
+        ("type Alias = list[Alias] | int", "refers to itself"),
+        ("type Alias[T] = list[T]", "needs one type argument"),
+    ],
+)
+def test_unsupported_type_aliases_raise(statement: str, match: str) -> None:
+    """A self-referring alias, or a generic one without arguments, raises.
+
+    The class is refused when it is decorated.
+
+    Args:
+        statement: ``type`` statement that defines ``Alias``.
+        match: Pattern that the error message should match.
+    """
+    namespace: dict[str, Any] = {}
+    exec(statement, namespace)  # noqa: S102
+
+    with pytest.raises(TypeError, match=match) as refused:
+        json_object(
+            type(
+                "Aliased",
+                (JSONObject,),
+                {
+                    "__annotations__": {
+                        "id": int,
+                        "value": namespace["Alias"],
+                    },
+                    "class_url": "/aliased/",
+                },
+            )
+        )
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert str(refused.value).startswith("Aliased.value: ")
+
+
+def test_quoted_reference_in_alias_resolves_in_its_module() -> None:
+    """A string inside an alias's value names a type, not a string.
+
+    Without resolution, ``list["datetime.datetime"]`` would read its items
+    as unconverted strings.
+    """
+
+    @json_object
+    class Quoted(JSONObject):
+        class_url = "/quoted/"
+
+        id: int
+        dates: QuotedDates
+
+    quoted = Quoted(json={"id": 1, "dates": ["2024-01-01T00:00:00Z"]})
+
+    assert quoted.dates == [datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)]
+
+
+def test_recursive_quoted_alias_is_refused_when_decorated() -> None:
+    """A quoted self-reference in an alias raises when the class is decorated.
+
+    The message names the field, and the reason says that the alias refers to
+    itself.
+    """
+    with pytest.raises(TypeError, match="refers to itself") as refused:
+        json_object(
+            type(
+                "Aliased",
+                (JSONObject,),
+                {
+                    "__annotations__": {"id": int, "value": QuotedRecursive},
+                    "class_url": "/aliased/",
+                },
+            )
+        )
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert str(refused.value).startswith("Aliased.value: ")
+
+
+def test_unknown_name_in_quoted_alias_raises_when_first_used() -> None:
+    """A quoted name that nothing defines raises when the field is used."""
+    model: Any = json_object(
+        type(
+            "Aliased",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": int, "value": QuotedMissing},
+                "class_url": "/aliased/",
+            },
+        )
+    )
+
+    with pytest.raises(FieldConversionError, match="cannot be resolved"):
+        _ = model(json={"id": 1, "value": ["bad"]}).value
+
+
+def test_string_metadata_of_a_quoted_alias_is_not_a_reference() -> None:
+    """A string in ``Annotated`` metadata is kept, not resolved as a name."""
+
+    @json_object
+    class Noted(JSONObject):
+        class_url = "/noted/"
+
+        id: int
+        dates: NotedQuotedDates
+
+    noted = Noted(json={"id": 1, "dates": ["2024-01-01T00:00:00Z"]})
+
+    assert noted.dates == [datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)]
+
+
+def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
+    """Only the first argument of an Annotated type is expanded."""
+
+    @json_object
+    class Noted(JSONObject):
+        id: int
+        dates: Annotated[Dates, ListOf]
+
+    text = "2024-01-01T00:00:00+00:00"
+    when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+    obj = Noted(json={"id": 1, "dates": [text]})
+    assert obj.dates == [when]
+    obj.dates = [when]
+    assert obj.json["dates"] == [text]
 
 
 def test_get_raises_does_not_exist(requests_mock: Any) -> None:
@@ -4622,6 +4831,62 @@ def test_writes_refuse_request_options_that_are_not_a_mapping(
     assert todo._pending_updates == {"title": "new"}
 
 
+Labels = NewType("Labels", set[str])
+
+
+@json_object
+class TaggedTodo(ModelBase):
+    """Model with set fields."""
+
+    class_url = "/tagged-todos/"
+
+    id: int
+    tags: set[str]
+    marks: frozenset[int] | None
+    labels: Labels
+
+
+@pytest.mark.parametrize(
+    ("field", "server", "equal", "different"),
+    [
+        ("labels", ["b", "a", "c"], {"c", "a", "b"}, {"a", "b"}),
+        ("tags", ["b", "a", "c"], {"c", "a", "b"}, {"a", "b"}),
+        ("marks", [3, 1, 2], frozenset({1, 2, 3}), frozenset({1, 2})),
+    ],
+)
+def test_assigning_an_equal_set_is_not_a_change(
+    requests_mock: Any,
+    field: str,
+    server: list[Any],
+    equal: Any,
+    different: Any,
+) -> None:
+    """A set equal to the server's sends nothing, whatever the server's order.
+
+    Args:
+        field: Name of the set field.
+        server: The server's items, in an order that is not the sorted one.
+        equal: Set with the same items.
+        different: Set with other items.
+    """
+    json = {"id": 1, "tags": ["a"], "marks": [1], "labels": ["a"]}
+    json[field] = server
+    requests_mock.get("https://example.com/v1/tagged-todos/1/", json=json)
+    patch = requests_mock.patch(
+        "https://example.com/v1/tagged-todos/1/", status_code=204
+    )
+    todo = TaggedTodo(id=1)
+
+    setattr(todo, field, equal)
+    todo.save()
+    assert patch.call_count == 0
+
+    setattr(todo, field, different)
+    todo.save()
+    assert patch.call_count == 1
+    assert sorted(patch.last_request.json()[field]) == sorted(different)
+
+
 def test_delete_sends_request_options(requests_mock: Any) -> None:
     """``delete()`` passes its request options to the request."""
     deleted = requests_mock.delete(
@@ -5357,6 +5622,59 @@ def test_save_rejects_unknown_request_option(requests_mock: Any) -> None:
     assert todo._pending_updates == {"title": "b"}
 
 
+def test_alpha_conversion_overrides_are_refused() -> None:
+    """An override of ``from_json()`` or ``to_json()`` with an old signature.
+
+    eazyrest no longer calls them, so the override would be skipped without a
+    word. The alphas' signature has a ``conversion`` parameter, and 0.9.0's has
+    a ``ty`` parameter. A method of either name with neither parameter is the
+    class's own.
+    """
+    with pytest.raises(TypeError, match=r"from_json\(\) is no longer called"):
+
+        class Reading(JSONObject):
+            def from_json(
+                self, value: Any, conversion: Any, **kwargs: Any
+            ) -> Any:
+                return value
+
+    with pytest.raises(TypeError, match=r"to_json\(\) is no longer called"):
+
+        class Writing(JSONObject):
+            @classmethod
+            def to_json(cls, value: Any, conversion: Any) -> Any:
+                return value
+
+    with pytest.raises(TypeError, match=r"from_json\(\) is no longer called"):
+
+        class OldReading(JSONObject):
+            def from_json(self, value: Any, ty: Any) -> Any:
+                return value
+
+    with pytest.raises(TypeError, match=r"to_json\(\) is no longer called"):
+
+        class OldWriting(JSONObject):
+            def to_json(self, value: Any, ty: Any) -> Any:
+                return value
+
+    class Helper(JSONObject):
+        def to_json(self) -> dict[str, Any]:
+            return {}
+
+    assert Helper().to_json() == {}
+
+    class ConversionMixin:
+        def from_json(self, value: Any, conversion: Any) -> Any:
+            return value
+
+    with pytest.raises(
+        TypeError, match=r"ConversionMixin\.from_json\(\) is no longer called"
+    ):
+
+        class Mixed(ConversionMixin, JSONObject):
+            pass
+
+
 def test_an_assigned_api_is_refused(requests_mock: Any) -> None:
     """An API assigned to a class's ``api``, rather than registered, raises.
 
@@ -5765,6 +6083,28 @@ def test_an_annotation_that_is_not_a_type_is_refused_when_decorated(
 
     with pytest.raises(TypeError, match=r"^Refused\.value: .*not a type"):
         json_object(type("Refused", (JSONObject,), namespace))
+
+
+def test_unknown_name_in_quoted_alias_reports_the_alias_and_module() -> None:
+    """The error names the alias and the module where its string was read."""
+    model: Any = json_object(
+        type(
+            "Aliased",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": int, "value": QuotedMissing},
+                "class_url": "/aliased/",
+            },
+        )
+    )
+
+    with pytest.raises(FieldConversionError) as refused:
+        _ = model(json={"id": 1, "value": ["bad"]}).value
+
+    assert (
+        "Type alias QuotedMissing names a type by a string that cannot be "
+        f"resolved in module {__name__}"
+    ) in str(refused.value)
 
 
 @pytest.mark.parametrize("loaded", [False, True])

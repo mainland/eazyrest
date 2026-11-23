@@ -2,6 +2,7 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
+from ._conversion import DEFAULT_CONVERSIONS, Conversion
 from ._errors import (
     APIError,
     DoesNotExist,
@@ -41,8 +42,10 @@ except PackageNotFoundError:  # pragma: no cover - only without metadata
 
 __all__ = [
     "API",
+    "DEFAULT_CONVERSIONS",
     "APIError",
     "Client",
+    "Conversion",
     "DoesNotExist",
     "EazyrestError",
     "FieldConversionError",

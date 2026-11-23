@@ -120,13 +120,24 @@ when it is defined. Put shared fields on one decorated base class instead.
 Undecorated base classes, which declare no fields, can be mixed in freely, for
 example to share hooks such as `collection_items()`.
 
+A subclass of a decorated model that sets its own `conversions` must be
+decorated too. The fields that it inherits were checked against its base's
+conversions, and what a field's type may be depends on the conversions of the
+model that owns it, so decorating the subclass checks them against its own. An
+undecorated subclass that sets `conversions`, or inherits from one that does,
+raises `TypeError` the first time it is used, naming the class and saying to
+decorate it. Making an instance, a query, and `create()` all use it. The error
+cannot come when the class is defined, because the decorator runs after the
+class exists. A base class that sets `conversions` and has no decorated
+ancestor, as a model's own base class usually does, is not refused.
+
 A class attribute of a subclass that has the name of an inherited field, such
 as a property, a method, a plain value, or `None`, hides the field's
 descriptor, which the library reads. A decorated subclass raises `TypeError`
 naming the class and the field when it is defined. An undecorated one raises it
-the first time it is used, by making an instance, a query, or `create()`,
-before any request. Declare the field again in the subclass with an annotation
-to replace it, or rename the attribute.
+the first time it is used, in the same places, before any request. Declare the
+field again in the subclass with an annotation to replace it, or rename the
+attribute.
 
 Use `read_only=` for returned values that ordinary writes must omit, such as
 computed values and file URLs. These fields remain readable and usable in
@@ -251,10 +262,6 @@ a field that the object's JSON lacks raises `AttributeError` too, and a lazy
 object sends its `GET` before it raises. Call `refresh()` first to load the
 detail, and assign the field after it.
 
-With the default conversion methods, assigning a related object to a single
-related field keeps that object and its unsaved changes. If the server returns
-a different key or an embedded record, the field reads the returned value.
-
 Use `obj.update_from_json(payload)` to apply a full or partial server record,
 for example one received over a websocket. The object copies the payload. Its
 members replace pending writes to the same fields. Other pending writes
@@ -362,6 +369,14 @@ its type, so `T | None` does not change conversion. A server that sends `null`
 for a field typed `list[int]` therefore reads as `None`, and assigning `None`
 to that field writes `null`.
 
+A named type alias, such as `type Dates = list[datetime.datetime]` or a
+`typing_extensions.TypeAliasType`, converts as the type it stands for, also
+with type arguments, as in `ListOf[datetime.datetime]`. A string inside an
+alias, as in `list["datetime.datetime"]`, names a type in the module that
+defines the alias. A string that names no type there raises
+`FieldConversionError`. An alias that refers to itself raises `TypeError` when
+a field's own type holds it, at decoration.
+
 A value that a field cannot convert, when it is read, assigned, or passed to
 `create()`, raises `FieldConversionError`. Its message names the model and
 field, as in `Booking.day: Date has a year, month, or day out of range`, but
@@ -376,7 +391,8 @@ boolean and a number name different values.
 
 Enum members must have values that JSON can carry. A member whose value is
 `None` would never be read because every field reads JSON null as `None`.
-Declaring a field of such an enum raises `TypeError`.
+Declaring a field of such an enum raises `TypeError`, unless the model's
+`conversions` has an entry for the enum.
 
 A JSON value that an enum lacks, such as a status that the server added after
 the client was written, raises `FieldConversionError`. Python calls an enum's
@@ -445,14 +461,12 @@ cannot grow the enum. A flag with a `_missing_()` of its own is asked, since
 the enum's rule decides what that method maps.
 
 An ordered collection converts each item according to its annotation, including
-items of a nested collection. An `Iterable` or a `Collection` of related
-objects is not converted, so declare a `Sequence` or a `list` of them. A list,
-deque, or variable-length tuple reads as its declared type. `Sequence[T]`,
-`Iterable[T]`, and `Collection[T]` of ordinary values read as tuples, and
-`MutableSequence[T]` reads as a list. Assignment writes a JSON array in the
-supplied order. A set, frozenset, or view of a dictionary's keys has no order
-to write to such a field. Assigning one, including inside a nested sequence,
-raises `FieldConversionError`.
+items of a nested collection. A list, deque, or variable-length tuple reads as
+its declared type. `Sequence[T]`, `Iterable[T]`, and `Collection[T]` of
+ordinary values read as tuples, and `MutableSequence[T]` reads as a list.
+Assignment writes a JSON array in the supplied order. A set, frozenset, or view
+of a dictionary's keys has no order to write to such a field. Assigning one,
+including inside a nested sequence, raises `FieldConversionError`.
 
 A set or frozenset field reads its items using their declared type. An abstract
 `Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
@@ -473,9 +487,6 @@ a method `date` beside a field `created: date`, makes the annotation evaluate
 to the method, and the class is refused for the same reason. Annotate the type
 by a name that the class does not shadow, such as `datetime.date`.
 
-If an annotation names a class that has yet to be defined, the field retries
-when it is first used.
-
 A field has no default. A default in the class body, as in
 `name: str = "anonymous"`, raises `TypeError` naming the class and the field
 when the class is decorated, since no read applies it and the field raises
@@ -494,8 +505,6 @@ Repeated reads of a converted field return the same Python object. A PATCH
 response keeps that object when its JSON has the same representation, including
 the types of values and the sharing of lists or dictionaries. A change from `7`
 to `7.0` makes an `Any` field read as a float. A refresh clears cached fields.
-A model that overrides `from_json()` or `create_related()` decodes fields again
-after a PATCH because its reader can also use other fields.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, call `save()`. An eager write
@@ -506,19 +515,104 @@ discards them.
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
 
-For an API that expects timestamp writes, override the model's encoder:
+## Custom field conversion
+
+A model converts field values by a table of conversions, keyed by type. The
+default table converts `datetime`, `date`, `time`, `timedelta`, `UUID`,
+`Decimal`, and enums. A field may also be a related model, a `TypedDict`, a
+`NamedTuple`, a dataclass, a collection of these, a `Literal`, `Any` or
+`object` for any JSON, or a JSON type: `str`, `int`, `float`, `bool`, and a
+bare `dict`, `list`, or `tuple`. Any other class, such as `bytes`,
+`pathlib.Path`, `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`,
+`Mapping`, or `Sequence`, their aliases in `typing`, or a class of your own,
+has no JSON form that eazyrest knows, and a field that names it raises
+`TypeError` when the class is decorated, or, for a type that is defined only
+after the class, `FieldConversionError` when the field is first used. Annotate
+such a field `Any` to keep its JSON as it is, or give a bare collection its
+items, as `set[Any]`, `frozenset[Any]`, or `Sequence[Any]`.
+
+A bare `tuple` reads as a list. eazyrest does not convert the members of a
+`TypedDict`, a `NamedTuple`, or a dataclass. Its JSON reads and writes as it
+is.
+
+To convert another type, or to convert one of the default table's types
+differently, declare `conversions` on a shared base model, mapping the type to
+a `Conversion`:
+
+```python
+import ipaddress
+
+from eazyrest import Conversion, JSONObject, json_object
+
+
+class APIObject(JSONObject):
+    conversions = {
+        ipaddress.IPv4Address: Conversion(
+            decode=lambda value, cls: cls(value),
+            encode=lambda value, cls: str(value),
+        ),
+    }
+
+
+@json_object
+class Host(APIObject):
+    class_url = "/hosts/"
+
+    id: int
+    address: ipaddress.IPv4Address
+    allowed: list[ipaddress.IPv4Address]
+```
+
+`decode` reads a JSON value as the declared type, and `encode` writes a value
+of the declared type as JSON. Both receive the declared type, so one conversion
+can serve a family of types, as the default one for enums does. The conversion
+applies to a field of its type and to each item of a list, a set, or a
+sequence, so `Host.allowed` converts each item. `null` reads as `None` and
+`None` writes as `null` without a conversion, and `encode` is called only for
+instances of the type that the entry is keyed by: any other value, such as a
+string assigned to `Host.address`, is written as it is. `decode` and `encode`
+report a value that they cannot convert by raising `TypeError` or `ValueError`,
+which reaches the caller as a `FieldConversionError` that names the field, with
+the error as its cause. Their messages should not quote the value, which may be
+a secret. Any other exception is a bug in the conversion and propagates
+unchanged, and so does an error of eazyrest, such as a `ResponseShapeError` or
+a `PaginationError` that the code raises, though each is a `ValueError`.
+
+A class's `conversions` are merged over those of its bases, and theirs over the
+default table, so a subclass can add conversions or replace its bases'. A field
+type converts by the entry for exactly that type, else by the entry of the
+nearest class in its MRO, so a subclass of `datetime.datetime` converts as a
+`datetime`, and reads a plain `datetime`, which writes back, unless it has an
+entry of its own. A `NewType` converts by its own entry, or else as its
+supertype, which may be a named alias or an `Annotated`. A key cannot be a
+model, whose fields are relations, a type that eazyrest converts itself:
+`object`, `bool`, `int`, `float`, `str`, `None`'s type, or a collection type
+such as `list` or `dict`, or a type whose instances `isinstance()` cannot
+recognize, such as `Any` or a `Protocol` that is not runtime-checkable. An
+entry for `int` would also convert `bool` and `IntEnum` fields, so to convert
+some integers differently, key the entry by a `NewType`, such as
+`Cents = NewType("Cents", int)`. Declare `conversions` in the class body,
+because a class merges and checks its table when it is defined, and raises
+`TypeError` for a bad entry. `DEFAULT_CONVERSIONS` holds the default table, so
+an entry can reuse a default's `decode` or `encode`.
+
+Decoding accepts Unix timestamps for `datetime.datetime` fields, but encoding
+writes ISO 8601 strings. For an API that requires timestamps in requests,
+replace the `datetime` conversion:
 
 ```python
 import datetime
 
-from eazyrest import JSONObject
+from eazyrest import Conversion, JSONObject, parse_datetime
 
 
 class TimestampObject(JSONObject):
-    def to_json(self, value, ty):
-        if ty is datetime.datetime and isinstance(value, datetime.datetime):
-            return value.timestamp()
-        return super().to_json(value, ty)
+    conversions = {
+        datetime.datetime: Conversion(
+            decode=lambda value, cls: parse_datetime(value),
+            encode=lambda value, cls: value.timestamp(),
+        ),
+    }
 ```
 
 ## Collections
