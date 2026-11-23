@@ -116,6 +116,32 @@ changes in one PATCH. `obj.refresh()` discards them. Set
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.
 
+A successful PATCH keeps the fields it sent and applies the members of the
+response over them. A response with no body, including `204 No Content`,
+confirms the sent values. Other fields keep their values until the server
+returns replacements or the object is refreshed.
+
+Creation also keeps sent JSON fields that the response omits. Extra request
+parameters are sent but only declared fields from the request become part of
+the returned object. A creation response with only the key can therefore leave
+the object partial. Reading a missing field loads the detail record.
+
+Override `merge_response(self, resp, current, sent)` when a write returns a
+status or an envelope. Return a mapping with string keys. The hook can edit its
+copies of the current and sent fields. An exception leaves the object's pending
+writes in place even if the server accepted the request. Creation calls the
+hook before constructing the returned object.
+
+Use `obj.update_from_json(payload)` to apply a full or partial server record,
+for example one received over a websocket. The object copies the payload. Its
+members replace pending writes to the same fields. Other pending writes
+survive. A supplied key must identify the same object. An unchanged single
+relation keeps its related object, including unsaved edits to that object.
+
+Merging a payload into an unloaded object makes the supplied fields available
+without a request. Reading a missing field fetches the full record once. A
+detail response that omits the key keeps the key used for the request.
+
 A single related field reads a key using the related model's declared primary
 key, even when that field has a different JSON name. Assign the key or a
 related object to send the key on the next update.
@@ -128,9 +154,16 @@ fetch the member’s details. Assign keys or related objects to update the field
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
 
-Repeated reads of a converted field return the same Python object. Assigning a
-different value invalidates that field after the write succeeds. A refresh
-clears cached fields, as does a successful PATCH.
+Repeated reads of a converted field return the same Python object. A PATCH
+response keeps that object when its JSON has the same representation, including
+the types of values and the sharing of lists or dictionaries. A change from `7`
+to `7.0` makes an `Any` field read as a float. A refresh clears cached fields.
+A model that overrides `from_json()` or `create_related()` decodes fields again
+after a PATCH because its reader can also use other fields.
+
+With the default conversion methods, assigning a related object to a single
+related field keeps that object and its unsaved changes. If the server returns
+a different key or an embedded record, the field reads the returned value.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, assign the edited container back
