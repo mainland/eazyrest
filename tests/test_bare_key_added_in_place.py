@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 import requests_mock
 
 from eazyrest import (
     API,
+    APIError,
     FieldConversionError,
     JSONObject,
     json_object,
@@ -117,3 +118,35 @@ def test_assignment_replaces_a_bare_key_added_in_place(
     assert mocker.call_count == 1
     assert mocker.last_request.json() == {"labels": ["c"], "queue": ["a", "d"]}
     assert [label.pk for label in note.labels] == ["e"]
+
+
+def test_eager_replacement_still_checks_other_cached_fields() -> None:
+    """An invalid in-place value in a different field prevents the write."""
+    note = Note(json=BODY, write_mode="eager")
+    old = note.labels
+    old.append("b")  # type: ignore[arg-type]
+    note.queue.append("d")  # type: ignore[arg-type]
+    with requests_mock.Mocker() as mocker:
+        with pytest.raises(FieldConversionError, match=r"Note\.queue"):
+            note.labels = [Label(slug="c")]
+        assert mocker.call_count == 0
+
+    assert note.labels is old
+    assert cast(Any, old[-1]) == "b"
+
+
+def test_refused_eager_replacement_leaves_the_old_cached_value() -> None:
+    """Keep the old cache if the server refuses its replacement."""
+    note = Note(json=BODY, write_mode="eager")
+    old = note.labels
+    old.append("b")  # type: ignore[arg-type]
+    with requests_mock.Mocker() as mocker:
+        mocker.patch("https://bare.example/notes/1/", status_code=400, json={})
+        with pytest.raises(APIError):
+            note.labels = [Label(slug="c")]
+
+    assert mocker.call_count == 1
+    assert mocker.last_request.json() == {"labels": ["c"]}
+    assert note.labels is old
+    assert cast(Any, old[-1]) == "b"
+    assert note.json == BODY

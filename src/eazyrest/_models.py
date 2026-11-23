@@ -6907,7 +6907,9 @@ class JSONObject:
             new = pending.get(
                 prop.json_field, result.get(prop.json_field, _MISSING)
             )
-            if not default_reader or not prop._same_cached_input(old, new):
+            if not default_reader or not prop._same_cached_input(
+                old, new, prefetched=self._prefetched.get(field)
+            ):
                 stale.append(field)
 
         keep_assigned = True

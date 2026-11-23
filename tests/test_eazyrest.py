@@ -3992,7 +3992,7 @@ def _model_with_field(annotation: Any) -> Any:
         "__annotations__": {"id": int, "links": annotation},
     }
     cls = types.new_class(
-        "LinkedTeam", (JSONObject,), exec_body=lambda ns: ns.update(namespace)
+        "LinkedTeam", (ModelBase,), exec_body=lambda ns: ns.update(namespace)
     )
     return json_object(cls)
 
@@ -4020,3 +4020,57 @@ def test_other_collections_of_relations_are_accepted(
 
     assert len(list(team.links)) == 1
     assert requests_mock.call_count == 0
+
+
+@json_object(pk="slug")
+class BulkLabel(ModelBase):
+    """Model keyed by a ``str``, which loads in bulk."""
+
+    class_url = "/bulk-labels/"
+
+    slug: str
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, BulkLabel]:
+        """Return an object named ``bulk`` for each key, without a request.
+
+        Args:
+            pks: Keys as the parents' JSON spells them.
+            api: Ignored.
+            **kwargs: Ignored.
+
+        Returns:
+            The objects, keyed as the parents spell the keys.
+        """
+        return {pk: cls(json={"slug": pk, "name": "bulk"}) for pk in pks}
+
+
+@json_object
+class LabelHolder(ModelBase):
+    """Model with a relation to ``BulkLabel``."""
+
+    class_url = "/label-holders/"
+
+    id: int
+    label: BulkLabel
+
+
+def test_prefetch_keeps_str_keys_of_another_case_apart(
+    requests_mock: Any,
+) -> None:
+    """Parents that spell a ``str`` key in two cases get two objects."""
+    requests_mock.get(
+        "https://example.com/v1/label-holders/",
+        json=[{"id": 1, "label": "a"}, {"id": 2, "label": "A"}],
+    )
+
+    first, second = LabelHolder.filter(prefetch="label")
+
+    assert first.label is not second.label
+    assert first.label.url == "/bulk-labels/a/"
+    assert second.label.url == "/bulk-labels/A/"
+    assert first.label.name == second.label.name == "bulk"
+    assert requests_mock.call_count == 1

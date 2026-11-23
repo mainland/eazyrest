@@ -399,3 +399,26 @@ def test_ordered_assignment_accepts_a_one_shot_iterator() -> None:
         )
         obj.save()
         assert mocker.call_count == 0
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+def test_explicit_objects_replace_matching_cached_children(
+    mode: Literal["lazy", "eager"],
+) -> None:
+    """Explicit objects with the same keys supply the new cache."""
+    obj = Team(json=BODY, write_mode=mode)
+    old_lead = obj.lead
+    old_members = obj.members
+    lead = Member(json={"id": 7, "name": "replacement"})
+    members = [lead, Member(json={"id": 8, "name": "replacement"})]
+
+    with requests_mock.Mocker() as mocker:
+        obj.lead = lead
+        obj.members = members
+        assert mocker.call_count == 0
+
+    assert obj.lead is lead
+    assert obj.lead is not old_lead
+    assert obj.members[0] is members[0]
+    assert obj.members[1] is members[1]
+    assert obj.members is not old_members
