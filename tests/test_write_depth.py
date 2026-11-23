@@ -11,6 +11,7 @@ written can be read back from a server that echoes it.
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Iterator
 from typing import Any, NamedTuple
 
 import pytest
@@ -124,6 +125,17 @@ def nested(depth: int) -> Any:
     for _ in range(depth - 1):
         value = [value]
     return value
+
+
+def cyclic(kind: type[Any]) -> Any:
+    """Return a value of a recursive structure that holds itself."""
+    if kind is Chain:
+        chain: Any = {}
+        chain["next"] = chain
+        return chain
+    link = Link()
+    link.next = link
+    return link
 
 
 def value_of(field: str, depth: int) -> Any:
@@ -350,6 +362,23 @@ def test_create_copies_its_payload_before_the_request() -> None:
         assert mocker.call_count == 0
 
 
+@pytest.mark.parametrize("kind", [Chain, Link])
+def test_a_value_that_holds_itself_is_refused_as_too_deep(kind: Any) -> None:
+    """The error does not blame the annotations, from any depth of stack."""
+    value = cyclic(kind)
+
+    def deeper(frames: int) -> None:
+        if frames:
+            deeper(frames - 1)
+        else:
+            encode_json(value, kind)
+
+    for frames in (0, 60):
+        with pytest.raises(ValueError, match="nests too deeply") as caught:
+            deeper(frames)
+        assert "cannot be resolved" not in str(caught.value)
+
+
 @pytest.mark.parametrize("kind", [Chain, Link, Node])
 @pytest.mark.parametrize("depth", [129, 200, 400])
 def test_a_deep_chain_of_each_recursive_structure_is_refused(
@@ -361,6 +390,35 @@ def test_a_deep_chain_of_each_recursive_structure_is_refused(
         value = {"next": value} if kind is Chain else kind(next=value)
     with pytest.raises(ValueError, match="nests too deeply"):
         encode_json(value, kind | None)
+
+
+@pytest.mark.parametrize("kind", [Chain, Link])
+def test_a_field_refuses_a_value_that_holds_itself(kind: Any) -> None:
+    """The field raises ``FieldConversionError`` from any depth of stack."""
+    model: Any = json_object(
+        type(
+            "Cycle",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": int, "value": kind | None},
+                "class_url": "/cycles/",
+            },
+        )
+    )
+    obj = model(json={"id": 1, "value": None})
+    value = cyclic(kind)
+
+    def deeper(frames: int) -> None:
+        if frames:
+            deeper(frames - 1)
+        else:
+            obj.value = value
+
+    for frames in (0, 60):
+        with pytest.raises(FieldConversionError) as caught:
+            deeper(frames)
+        assert "cannot be resolved" not in str(caught.value)
+        assert "nests too deeply" in str(caught.value)
 
 
 def test_a_write_only_field_takes_127_levels_and_refuses_128() -> None:
@@ -380,3 +438,43 @@ def test_a_container_that_a_value_holds_twice_is_no_cycle() -> None:
     obj = holder()
     obj.value = value
     assert obj.value == [[1], [1], {"again": [1]}]
+
+
+class CountedList(list[Any]):
+    """A list that fails the test when it is iterated too many times."""
+
+    walks = 0
+
+    def __iter__(self) -> Iterator[Any]:
+        """Count the walk, and give up on one that does not end."""
+        type(self).walks += 1
+        if type(self).walks > 1000:
+            pytest.fail("The walk of a value that holds itself did not end")
+        return super().__iter__()
+
+
+class CountedDict(dict[str, Any]):
+    """A dict that fails the test when its items are read too many times."""
+
+    walks = 0
+
+    def items(self) -> Any:
+        """Count the walk, and give up on one that does not end."""
+        type(self).walks += 1
+        if type(self).walks > 1000:
+            pytest.fail("The walk of a value that holds itself did not end")
+        return super().items()
+
+
+@pytest.mark.parametrize("kind", [CountedList, CountedDict])
+def test_the_walk_of_a_value_that_holds_itself_ends(kind: Any) -> None:
+    """A container that is met again while it is open ends the walk."""
+    kind.walks = 0
+    value = kind()
+    if kind is CountedList:
+        value.append(value)
+    else:
+        value["self"] = value
+    with pytest.raises(ValueError, match="holds itself"):
+        encode_json(value, Any)
+    assert kind.walks == 1

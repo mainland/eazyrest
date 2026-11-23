@@ -264,7 +264,12 @@ from a server that echoes it. Only a write counts the depth. Reading a field
 and comparing JSON take any depth that `max_json_depth` let through, or that
 `json=` and `update_from_json()` were given, and `save()` sends a field that
 was read and not changed in place as it was. If the stack gives out first,
-reading a field raises `FieldConversionError`.
+reading a field whose type is a `TypedDict`, a `NamedTuple`, or a dataclass
+that contains itself raises `FieldConversionError` naming the field. Any other
+field raises the stack's own `RecursionError`. A write that the server refuses
+is different. In lazy mode its updates stay pending, so a later `save()` sends
+them again. In eager mode the refused assignment is not pending, and the field
+keeps its old value.
 
 A field of a plain type writes a subclass's plain value. A member of an enum
 that mixes in `str`, `int`, or `float`, and any other subclass of those types
@@ -1313,7 +1318,7 @@ class StatusObject(JSONObject):
 ```
 
 An empty list or a list containing several objects raises `ResponseShapeError`
-with the response attached. A failed save keeps its pending updates.
+with the response attached.
 
 Call `refresh()` to discard unsaved local changes and force the next read to
 reload object state from the API.

@@ -9,6 +9,7 @@ stack.
 from __future__ import annotations
 
 import dataclasses
+import sys
 from typing import Any
 
 import pytest
@@ -204,3 +205,28 @@ def test_json_that_holds_itself_is_copied_once() -> None:
     for _ in range(601):
         loop = loop[0]
     assert loop is copied["anything"]
+
+
+def test_an_assignment_of_a_deep_value_needs_little_stack() -> None:
+    """Queuing an update does not recurse once for each level of the value."""
+    obj = Wide(json=dict(START))
+    value = nested(127)
+
+    def depth() -> int:
+        frame: Any = sys._getframe()
+        count = 0
+        while frame is not None:
+            count += 1
+            frame = frame.f_back
+        return count
+
+    def assign(frames: int) -> None:
+        if frames:
+            assign(frames - 1)
+        else:
+            obj.anything = value
+
+    assign(sys.getrecursionlimit() - depth() - 120)
+    pending = obj._pending_updates["anything"]
+    assert pending == value
+    assert pending is not value

@@ -1656,6 +1656,10 @@ def _member_hint(
     """
     try:
         return _resolve_annotation(_annotation_owner(cls, name), name, hidden)
+    except RecursionError:
+        # A stack that gives out is no fault of the annotations, and a caller
+        # that holds a value too deep for it reports that instead.
+        raise
     except Exception as err:
         raise TypeError(
             f"The annotations of {cls.__name__} cannot be resolved: {err}"
@@ -3421,6 +3425,14 @@ request. Nothing that reads, copies, or compares a value counts it, which
 """
 
 
+class _DepthExceeded(Exception):
+    """A value holds itself.
+
+    The walk of a value raises it, and ``_check_json()`` reports it as the
+    ``ValueError`` that names where the value starts.
+    """
+
+
 def _too_deep(path: str) -> ValueError:
     """Return the error for a value that nests or holds itself too deeply.
 
@@ -3455,14 +3467,15 @@ def _check_json(value: Any, path: str) -> bool:
             key that is not a string.
         ValueError: If ``value`` holds a float that is not finite, which JSON
             cannot write, an integer that Python cannot write as text, or holds
-            itself, or nests more deeply than Python can check.
+            itself. It does not count depth, which ``_check_write_depth()``
+            does for a value that is written.
     """
     try:
         return _walk_json(value, path)
-    except RecursionError:
-        raise ValueError(
-            f"The value{_at(path)} holds itself or nests too deeply to be JSON"
-        ) from None
+    except _DepthExceeded:
+        # Name where the value starts, not the container that repeats, so that
+        # the message stays short.
+        raise _too_deep(path) from None
 
 
 def _check_write_depth(value: Any, path: str) -> None:
@@ -3630,8 +3643,39 @@ def _reduced_members(container: Any) -> Iterator[tuple[Any, Any]]:
             yield _plain_scalar(key), item
 
 
+def _walk_json_members(
+    container: Any, path: str
+) -> Iterator[tuple[str, Any, bool]]:
+    """Yield the members of an array or an object, with where each is.
+
+    Args:
+        container: A list or a dict.
+        path: Where ``container`` is, as ``_check_json()`` takes it.
+
+    Yields:
+        Each member's place within the container, as ``[0]`` or ``[key]``, the
+        member, and whether its key is a string of a subclass.
+
+    Raises:
+        TypeError: If ``container`` is a dict with a key that is not a string.
+    """
+    if isinstance(container, list):
+        for index, item in enumerate(container):
+            yield f"[{index}]", item, False
+        return
+    for key, item in container.items():
+        if not isinstance(key, str):
+            raise TypeError(
+                f"The value{_at(path)} has a key that is not a string, "
+                "which JSON objects cannot have"
+            )
+        yield "[key]", item, type(key) is not str
+
+
 def _walk_json(value: Any, path: str) -> bool:
-    """Check each part of a value, which may recurse without bound.
+    """Check each part of a value, which may hold itself.
+
+    The walk is iterative, so that it takes any depth.
 
     Args:
         value: Value to check.
@@ -3646,25 +3690,31 @@ def _walk_json(value: Any, path: str) -> bool:
             that is not a string.
         ValueError: If ``value`` holds a float that is not finite, or an
             integer that Python cannot write as text.
-        RecursionError: If ``value`` holds itself, or nests more deeply than
-            Python can check.
+        _DepthExceeded: If ``value`` holds itself.
     """
+    if not isinstance(value, (list, dict)):
+        return _check_json_leaf(value, path)
     reducible = False
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            reducible = _walk_json(item, f"{path}[{index}]") or reducible
-        return reducible
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError(
-                    f"The value{_at(path)} has a key that is not a string, "
-                    "which JSON objects cannot have"
+    open_containers = {id(value)}
+    stack = [(_walk_json_members(value, path), path, id(value))]
+    while stack:
+        members, here, identity = stack[-1]
+        for place, item, reduces_key in members:
+            there = here + place
+            reducible = reducible or reduces_key
+            if isinstance(item, (list, dict)):
+                if id(item) in open_containers:
+                    raise _DepthExceeded
+                open_containers.add(id(item))
+                stack.append(
+                    (_walk_json_members(item, there), there, id(item))
                 )
-            reducible = type(key) is not str or reducible
-            reducible = _walk_json(item, f"{path}[key]") or reducible
-        return reducible
-    return _check_json_leaf(value, path)
+                break
+            reducible = _check_json_leaf(item, there) or reducible
+        else:
+            stack.pop()
+            open_containers.discard(identity)
+    return reducible
 
 
 def _literal_json(member: Any, table: Mapping[Any, Conversion]) -> Any:
@@ -4737,7 +4787,7 @@ class JSONProperty:
                         # Encoding the value rather than copying the JSON keeps
                         # a different spelling of the same value, such as "Z"
                         # for "+00:00", from counting as a change.
-                        encoded = obj._to_json(value, conversion)
+                        encoded = obj._to_json(value, conversion, reading=True)
                         obj._field_snapshots[self.field] = _copy_json(encoded)
                     # Cache the value only once its encoding is known, so that
                     # a field whose value cannot be encoded fails on every
@@ -5249,6 +5299,26 @@ class JSONObject:
         with _at_key(where):
             return self._from_json(value, conversion, field=field)
 
+    @classmethod
+    def _write_at(
+        cls,
+        where: str,
+        value: Any,
+        conversion: AnalyzedType,
+    ) -> Any:
+        """Write one item of a structure, naming it in a conversion error.
+
+        Args:
+            where: The item's position or declared key, such as ``[0]``.
+            value: The item's value.
+            conversion: The item's analyzed type.
+
+        Returns:
+            The item's JSON value.
+        """
+        with _at_key(where):
+            return cls._encode_value(value, conversion)
+
     def _from_json(
         self,
         value: Any,
@@ -5404,12 +5474,25 @@ class JSONObject:
                 )
 
     @classmethod
-    def _to_json(cls, value: Any, conversion: AnalyzedType) -> Any:
-        """Convert a typed Python value to JSON.
+    def _to_json(
+        cls, value: Any, conversion: AnalyzedType, *, reading: bool = False
+    ) -> Any:
+        """Convert a typed Python value to a JSON-serializable value.
+
+        A collection converts to a list. ``None`` converts to ``None``, which
+        JSON writes as ``null``, whatever the type, as ``_from_json()`` reads
+        ``null``.
+
+        The conversion does not count depth, so that a read, which converts a
+        value of any depth that the response let through, takes it.
+        ``_to_written_json()`` counts it for a value that is written.
 
         Args:
             value: Python value to serialize.
             conversion: Analyzed type metadata that guides conversion.
+            reading: Whether ``value`` was just read from JSON, so that it
+                cannot hold itself, and a stack that gives out is not its
+                fault.
 
         Returns:
             JSON-serializable representation of ``value``.
@@ -5419,134 +5502,17 @@ class JSONObject:
                 not a collection. A string, bytes, or a mapping is not a
                 collection of items. Also raised if ``conversion`` is
                 ``datetime.date`` and ``value`` is a ``datetime.datetime``.
+            ValueError: If ``value`` holds itself, or so deeply that the
+                conversion of its parts runs out of stack, unless ``reading``.
+                A ``RecursionError`` that a conversion's own code raises, or
+                that a read meets, propagates unchanged.
         """
-        if value is None:
-            return None
-
-        found = _class_entry(conversion, _table_of(cls))
-        if found is not None:
-            if _encodes(value, found):
-                return _checked_json(_encode_by(found, value))
-            # The entry replaces the structure, so another value is written
-            # as it is, as for an entry of a leaf type.
-            return _checked_json(value)
-
-        match conversion:
-            case OptionalType(inner_type):
-                return cls._to_json(value, inner_type)
-            case NewTypeType(_, inner_type):
-                return cls._to_json(value, inner_type)
-            case RelatedType():
-                return value.pk if isinstance(value, JSONObject) else value
-
-            case BaseType(base_type):
-                found = _conversion_of(base_type, _table_of(cls))
-                # A subclass of the key reads as the key's type, such as a
-                # plain datetime for a subclass of datetime, which must write
-                # back.
-                if found is not None and _encodes(value, found):
-                    return _checked_json(_encode_by(found, value))
-
-                if _literal_of(base_type) is not None and isinstance(
-                    value, enum.Enum
-                ):
-                    value = _literal_json(value, _table_of(cls))
-
-                # A value that is not JSON must fail here, naming the field,
-                # rather than in json.dumps() when it is sent.
-                return _checked_json(value)
-
-            case FixedTupleType(item_types):
-                items = _fixed_items(value, len(item_types), "write")
-                written_items = []
-                for index, (item, item_type) in enumerate(
-                    zip(items, item_types, strict=True)
-                ):
-                    with _at_key(f"[{index}]"):
-                        written_items.append(cls._to_json(item, item_type))
-                return written_items
-
-            case NamedTupleType():
-                positions = conversion.fields
-                items = _fixed_items(value, len(positions), "write")
-                written_fields = []
-                for item, (name, item_type) in zip(
-                    items, positions, strict=True
-                ):
-                    with _at_key(f"[{name!r}]"):
-                        written_fields.append(cls._to_json(item, item_type))
-                return written_fields
-
-            case DataclassType(dataclass_type):
-                name = dataclass_type.__name__
-                if not isinstance(value, dataclass_type):
-                    raise TypeError(
-                        f"{name} field values must be {name} instances, got "
-                        f"{type(value).__name__}"
-                    )
-                declared = {field for field, _, _ in conversion.fields}
-                if any(
-                    field.init and field.name not in declared
-                    for field in dataclasses.fields(value)
-                ):
-                    # Writing only the declared fields would drop the rest.
-                    raise TypeError(
-                        f"{type(value).__name__} has fields that {name} does "
-                        f"not declare, which a {name} field cannot write"
-                    )
-                written_data = {}
-                for field_name, item_type, _ in conversion.fields:
-                    with _at_key(f"[{field_name!r}]"):
-                        written_data[field_name] = cls._to_json(
-                            getattr(value, field_name), item_type
-                        )
-                return written_data
-            case UnionType():
-                return _checked_json(value)
-            case TypedDictType():
-                keys = conversion.keys
-                _check_mapping(value, conversion)
-                written: dict[str, Any] = {}
-                for key, item in value.items():
-                    if key in keys:
-                        with _at_key(f"[{key!r}]"):
-                            written[key] = cls._to_json(item, keys[key])
-                    else:
-                        # An undeclared key is written as it is, so it must
-                        # already be JSON.
-                        with _at_key("[key]"):
-                            written[key] = _checked_json(item)
-                return written
-            case MappingType(value_type):
-                _check_mapping(value, conversion)
-                written = {}
-                for key, item in value.items():
-                    with _at_key("[key]"):
-                        written[key] = cls._to_json(item, value_type)
-                return written
-
-            case CollectionType(collection_type, item_type):
-                if not _is_collection_value(value):
-                    raise TypeError(
-                        "Collection field values must be collections, "
-                        f"got {type(value).__name__}"
-                    )
-                if _READ_AS[collection_type] in (set, frozenset):
-                    return _distinct_sorted(
-                        cls._to_json(arg, item_type) for arg in value
-                    )
-                if isinstance(value, AbstractSet):
-                    raise TypeError(
-                        "A set has no order to write as a sequence. Give a "
-                        "list or a tuple, or declare the field as a set"
-                    )
-                return _ordered_items(
-                    value, lambda arg: cls._to_json(arg, item_type)
-                )
-            case _:
-                raise TypeError(
-                    f"Unsupported analyzed type {type(conversion).__name__}"
-                )
+        try:
+            return cls._encode_value(value, conversion)
+        except RecursionError as err:
+            if reading or getattr(err, _CONVERSION_RECURSION, False):
+                raise
+            raise _too_deep("") from None
 
     @classmethod
     def _to_written_json(cls, value: Any, conversion: AnalyzedType) -> Any:
@@ -5591,6 +5557,149 @@ class JSONObject:
             ValueError: As for ``_to_written_json()``, except for the depth.
         """
         return _checked_json(cls._to_json(value, conversion))
+
+    @classmethod
+    def _encode_value(cls, value: Any, conversion: AnalyzedType) -> Any:
+        """Convert a value and each item of it, as ``_to_json()`` does.
+
+        Args:
+            value: Python value to serialize.
+            conversion: Analyzed type metadata that guides conversion.
+
+        Returns:
+            JSON-serializable representation of ``value``.
+
+        Raises:
+            TypeError: As for ``_to_json()``.
+            RecursionError: If ``value`` holds itself, or nests more deeply
+                than the stack takes, or a conversion's own code raises it. The
+                error of a conversion's code carries the mark that
+                ``_to_json()`` looks for.
+        """
+        if value is None:
+            return None
+
+        found = _class_entry(conversion, _table_of(cls))
+        if found is not None:
+            if _encodes(value, found):
+                return _checked_json(_encode_by(found, value))
+            # The entry replaces the structure, so another value is written
+            # as it is, as for an entry of a leaf type.
+            return _checked_json(value)
+
+        match conversion:
+            case OptionalType(inner_type):
+                return cls._encode_value(value, inner_type)
+            case NewTypeType(_, inner_type):
+                return cls._encode_value(value, inner_type)
+            case RelatedType():
+                return value.pk if isinstance(value, JSONObject) else value
+
+            case BaseType(base_type):
+                found = _conversion_of(base_type, _table_of(cls))
+                # A subclass of the key reads as the key's type, such as a
+                # plain datetime for a subclass of datetime, which must write
+                # back.
+                if found is not None and _encodes(value, found):
+                    return _checked_json(_encode_by(found, value))
+
+                if _literal_of(base_type) is not None and isinstance(
+                    value, enum.Enum
+                ):
+                    value = _literal_json(value, _table_of(cls))
+
+                # A value that is not JSON must fail here, naming the field,
+                # rather than in json.dumps() when it is sent.
+                return _checked_json(value)
+
+            case FixedTupleType(item_types):
+                items = _fixed_items(value, len(item_types), "write")
+                return [
+                    cls._write_at(f"[{index}]", item, item_type)
+                    for index, (item, item_type) in enumerate(
+                        zip(items, item_types, strict=True)
+                    )
+                ]
+            case NamedTupleType():
+                positions = conversion.fields
+                items = _fixed_items(value, len(positions), "write")
+                return [
+                    cls._write_at(f"[{name!r}]", item, item_type)
+                    for item, (name, item_type) in zip(
+                        items, positions, strict=True
+                    )
+                ]
+            case DataclassType(dataclass_type):
+                name = dataclass_type.__name__
+                if not isinstance(value, dataclass_type):
+                    raise TypeError(
+                        f"{name} field values must be {name} instances, got "
+                        f"{type(value).__name__}"
+                    )
+                declared = {field for field, _, _ in conversion.fields}
+                if any(
+                    field.init and field.name not in declared
+                    for field in dataclasses.fields(value)
+                ):
+                    # Writing only the declared fields would drop the rest.
+                    raise TypeError(
+                        f"{type(value).__name__} has fields that {name} does "
+                        f"not declare, which a {name} field cannot write"
+                    )
+                return {
+                    name: cls._write_at(
+                        f"[{name!r}]",
+                        getattr(value, name),
+                        item_type,
+                    )
+                    for name, item_type, _ in conversion.fields
+                }
+            case UnionType():
+                return _checked_json(value)
+            case TypedDictType():
+                keys = conversion.keys
+                _check_mapping(value, conversion)
+                written: dict[str, Any] = {}
+                for key, item in value.items():
+                    if key in keys:
+                        with _at_key(f"[{key!r}]"):
+                            written[key] = cls._encode_value(item, keys[key])
+                    else:
+                        # An undeclared key is written as it is, so it must
+                        # already be JSON.
+                        with _at_key("[key]"):
+                            written[key] = _checked_json(item)
+                return written
+            case MappingType(value_type):
+                _check_mapping(value, conversion)
+                written = {}
+                for key, item in value.items():
+                    with _at_key("[key]"):
+                        written[key] = cls._encode_value(item, value_type)
+                return written
+
+            case CollectionType(collection_type, item_type):
+                if not _is_collection_value(value):
+                    raise TypeError(
+                        "Collection field values must be collections, "
+                        f"got {type(value).__name__}"
+                    )
+                if _READ_AS[collection_type] in (set, frozenset):
+                    return _distinct_sorted(
+                        cls._encode_value(arg, item_type) for arg in value
+                    )
+                if isinstance(value, AbstractSet):
+                    raise TypeError(
+                        "A set has no order to write as a sequence. Give a "
+                        "list or a tuple, or declare the field as a set"
+                    )
+                return _ordered_items(
+                    value, lambda arg: cls._encode_value(arg, item_type)
+                )
+            case _:
+                raise TypeError(
+                    f"Unsupported analyzed type {type(conversion).__name__}"
+                )
 
     def delete(
         self, *, request_options: Mapping[str, Any] | None = None
@@ -6166,6 +6275,7 @@ class JSONObject:
                 payload[descriptor.json_field] = self._to_json(
                     self._from_json(json[descriptor.json_field], conversion),
                     conversion,
+                    reading=True,
                 )
         write_only = self._write_only_keys()
         payload.update(
