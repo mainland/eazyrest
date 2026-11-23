@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, JSONObject, WriteMode, json_object
 from eazyrest.eazyrest import _api_registry
 
 
@@ -239,3 +239,50 @@ def test_nested_conversion_restores_the_prefetched_field_after_failure(
     assert group.lead.name == "Ada"
     assert group.create_related("x", Member) is not group.lead
     assert requests_mock.call_count == 2
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("prefetch", [None, "lead"])
+def test_related_assignment_uses_the_parent_write_mode(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: WriteMode,
+    prefetch: str | None,
+) -> None:
+    """Fetching a child in bulk preserves when an assignment sends PATCH."""
+    opposite: WriteMode = "eager" if mode == "lazy" else "lazy"
+    service = API("https://bulk.example/", default_write_mode=mode)
+    monkeypatch.setitem(_api_registry, Group, service)
+
+    def members(
+        cls: type[Member], keys: set[Any], *, api: API
+    ) -> dict[Any, Member]:
+        return {
+            key: cls(
+                json={"slug": key, "name": "Ada"}, api=api, write_mode=opposite
+            )
+            for key in keys
+        }
+
+    monkeypatch.setattr(Member, "bulk_get_by_pks", classmethod(members))
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[{"id": 1, "owner": "x"}, {"id": 2, "owner": "x"}],
+    )
+    requests_mock.get(
+        "https://bulk.example/members/x/", json={"slug": "x", "name": "Ada"}
+    )
+    patch = requests_mock.patch(
+        "https://bulk.example/members/x/", json={"slug": "x", "name": "Grace"}
+    )
+    first, second = Group.all(prefetch=prefetch)
+    child = first.lead
+    if prefetch:
+        second.set_write_mode(opposite)
+        assert second.lead is child
+    assert child.write_mode == mode
+    child.name = "Grace"
+    assert patch.call_count == (1 if mode == "eager" else 0)
+    child.save()
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"name": "Grace"}

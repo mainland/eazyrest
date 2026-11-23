@@ -568,6 +568,9 @@ class JSONObject:
     _json_fields: ClassVar[AbstractSet[str]]
     """All JSON fields."""
 
+    prefetch_batch_size: ClassVar[int | None] = 100
+    """Maximum parents per prefetch batch. None reads the whole collection."""
+
     _api_override: API | None
     """The API passed to this instance."""
 
@@ -1019,15 +1022,49 @@ class JSONObject:
         return prop, model, many
 
     @classmethod
+    def _checked_prefetch_batch_size(cls) -> int | None:
+        """Return the checked batch size for a query, or refuse the setting.
+
+        Returns:
+            The size, or ``None`` to read the collection as one batch. No
+            collection has more items than ``sys.maxsize``, which is all that
+            ``islice()`` takes, so a larger size is that size.
+
+        Raises:
+            TypeError: If the size is neither an ``int`` nor ``None``. A
+                ``bool`` is not a size.
+            ValueError: If the size is below 1, which reads no object.
+        """
+        size = cls.prefetch_batch_size
+        if size is None:
+            return None
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError(
+                f"The prefetch_batch_size of {cls.__name__} must be an int or "
+                f"None, got {type(size).__name__}"
+            )
+        if size < 1:
+            raise ValueError(
+                f"The prefetch_batch_size of {cls.__name__} must be at least "
+                "1, or None to read the collection as one batch"
+            )
+        return min(size, sys.maxsize)
+
+    @classmethod
     def _prefetch_objects(
         cls,
         objects: Iterable[Self],
         fields: Sequence[tuple[JSONProperty, type[JSONObject], bool]],
         api: API,
+        batch_size: int | None,
     ) -> Iterable[Self]:
-        """Read distinct related keys once per field in each batch."""
+        """Read distinct related keys once per field in each batch.
+
+        The query passes the size it checked before its request, so a change to
+        the model's setting does not alter a query in flight.
+        """
         iterator = iter(objects)
-        while batch := list(itertools.islice(iterator, 100)):
+        while batch := list(itertools.islice(iterator, batch_size)):
             for prop, model, many in fields:
                 keys: set[Any] = set()
                 for parent in batch:
@@ -1054,6 +1091,8 @@ class JSONObject:
                             f"{cls.__name__}.{prop.field}"
                         )
                     by_key[_related_key(model, child.pk)] = child
+                for child in by_key.values():
+                    child.set_write_mode(batch[0].write_mode)
                 for parent in batch:
                     parent._prefetched[prop.field] = by_key
             yield from batch
@@ -1083,12 +1122,15 @@ class JSONObject:
         fields = [
             cls._prefetch_field(name) for name in _normalize_prefetch(prefetch)
         ]
+        batch_size = cls._checked_prefetch_batch_size() if fields else None
         api = cls.api
         resp = api.get(url, params=kwargs)
         items = cls.collection_items_from_response(resp)
         objects = cls._collection_objects(items)
         return (
-            cls._prefetch_objects(objects, fields, api) if fields else objects
+            cls._prefetch_objects(objects, fields, api, batch_size)
+            if fields
+            else objects
         )
 
     @classmethod

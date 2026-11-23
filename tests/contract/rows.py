@@ -206,3 +206,56 @@ def a_field_named_twice_is_refused(world: World) -> None:
         PPost.filter(prefetch=["owner", "owner"])
     assert world.count == 0
     assert hook_calls == []
+
+
+@row("prefetch")
+def a_batch_size_that_no_batch_can_have_is_refused(world: World) -> None:
+    calls: list[Callable[[], object]] = [
+        lambda: PPost.filter(prefetch="owner"),
+        lambda: PPost.all(prefetch="owner"),
+        lambda: PPost.get(prefetch="owner"),
+    ]
+    saved = PPost.prefetch_batch_size
+    try:
+        for size, exc in (
+            (0, ValueError),
+            (-1, ValueError),
+            (1.5, TypeError),
+            (True, TypeError),
+            ("2", TypeError),
+        ):
+            PPost.prefetch_batch_size = size  # type: ignore[assignment]
+            for call in calls:
+                with pytest.raises(exc, match="prefetch_batch_size of PPost"):
+                    call()
+        assert world.count == 0
+        world.mocker.get(requests_mock.ANY, json=[])
+        assert list(PPost.all(prefetch=[])) == []
+    finally:
+        PPost.prefetch_batch_size = saved
+
+
+@row("prefetch")
+def each_batch_reads_only_its_own_parents(world: World) -> None:
+    saved = PPost.prefetch_batch_size
+    try:
+        PPost.prefetch_batch_size = 2
+        world.mocker.get(
+            requests_mock.ANY,
+            json=[
+                {"id": 1, "owner": 7},
+                {"id": 2, "owner": 8},
+                {"id": 3, "owner": 7},
+            ],
+        )
+        hook_calls.clear()
+        results = iter(PPost.filter(prefetch="owner"))
+        assert hook_calls == []
+        assert next(results).owner.pk == 7
+        assert hook_calls == [{7, 8}]
+        assert next(results).owner.pk == 8
+        assert hook_calls == [{7, 8}]
+        assert [post.owner.pk for post in results] == [7]
+        assert hook_calls == [{7, 8}, {7}]
+    finally:
+        PPost.prefetch_batch_size = saved

@@ -154,3 +154,11 @@ Give `prefetch=` one field name or a sequence of distinct names. For example,
 the same field. Duplicate names raise `ValueError`. A mapping, bytes, a
 generator, or a sequence containing a non-string raises `TypeError` before the
 query sends a request.
+
+Set `Group.prefetch_batch_size` to the number of parents to read before each
+bulk lookup. The default is 100. Use `None` to read the whole collection as one
+batch. A nonempty prefetch rejects booleans and other non-integers with
+`TypeError` and integers below one with `ValueError` before sending a request.
+
+A shared child takes the parents' write mode when its batch loads. Changing one
+parent's mode later leaves the child's mode intact.
