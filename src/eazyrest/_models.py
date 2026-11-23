@@ -632,7 +632,7 @@ def _refuse_unconverted_class(ty: Any) -> None:
             bare ``dict`` or ``list``, or a ``Literal``.
     """
     cls = ty
-    if typing.get_origin(cls) is typing.Literal:
+    if _literal_of(cls) is not None:
         return
     try:
         if cls in _RAW_JSON_CLASSES:
@@ -666,6 +666,20 @@ def _is_structure(ty: Any) -> bool:
         or (issubclass(ty, tuple) and hasattr(ty, "_fields"))
         or (issubclass(ty, dict) and hasattr(ty, "__total__"))
     )
+
+
+def _literal_of(ty: Any) -> Any | None:
+    """Return the ``Literal`` that a declared type is, or a ``NewType`` of.
+
+    Args:
+        ty: Declared type of a leaf.
+
+    Returns:
+        ``ty``, or the supertype of the ``NewType`` that ``ty`` is, if it is a
+        ``Literal``. ``None`` for any other type.
+    """
+    ty = _final_supertype(ty)
+    return ty if typing.get_origin(ty) is Literal else None
 
 
 def _check_admitted(ty: Any, table: Mapping[Any, Conversion]) -> None:
@@ -2280,21 +2294,21 @@ def _check_field_type(ty: Any, table: Mapping[Any, Conversion]) -> None:
     if field_type.container is None:
         base_type = field_type.value_type
         _check_declared_scalar(base_type)
-        if typing.get_origin(base_type) is typing.Literal:
+        if (literal := _literal_of(base_type)) is not None:
             # As for an enum, a conversion of its own decides what a member
             # writes, so only eazyrest's conversion of enums is checked.
             _check_member_values(
                 "A Literal",
                 (
                     _literal_json(member, table)
-                    for member in typing.get_args(base_type)
+                    for member in typing.get_args(literal)
                     if not isinstance(member, enum.Enum)
                     or _is_default_enum_entry(
                         _conversion_of(type(member), table)
                     )
                 ),
             )
-            for member in typing.get_args(base_type):
+            for member in typing.get_args(literal):
                 if not isinstance(member, enum.Enum):
                     continue
                 held = _conversion_of(type(member), table)
@@ -2875,6 +2889,14 @@ def _classify_type(ty: Any) -> _FieldType:
             return _classify_type(args[0])
     if lenient_issubclass(ty, JSONObject):
         return _FieldType(ty, ty)
+    if (supertype := _supertype(ty)) is not None:
+        # A NewType of a relation or a collection is the supertype for the
+        # field. One of a scalar converts by its own lookup.
+        inner = _classify_type(_without_metadata(supertype))
+        if inner.model is not None or inner.container is not None:
+            return inner
+        if inner.value_type is not supertype:
+            return inner
     if origin is tuple:
         if len(args) != 2 or args[1] is not Ellipsis:
             return _FieldType(ty)
@@ -3729,8 +3751,9 @@ class JSONObject:
         found = _conversion_of(ty, _table_of(type(self)))
         if found is not None:
             return found.entry.decode(_copy_json(value), found.declared)
-        if typing.get_origin(ty) is typing.Literal:
-            return _literal_member(ty, value, _table_of(type(self)))
+        literal = _literal_of(ty)
+        if literal is not None:
+            return _literal_member(literal, value, _table_of(type(self)))
 
         # Changing the returned value in place must not change the
         # object's JSON without recording an update.
@@ -3776,9 +3799,7 @@ class JSONObject:
         # datetime for a subclass of datetime, which must write back.
         if found is not None and _is_instance(value, found.key):
             return found.entry.encode(value, found.declared)
-        if typing.get_origin(ty) is typing.Literal and isinstance(
-            value, enum.Enum
-        ):
+        if _literal_of(ty) is not None and isinstance(value, enum.Enum):
             return value.value
         return value
 

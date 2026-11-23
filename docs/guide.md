@@ -584,8 +584,7 @@ type converts by the entry for exactly that type, else by the entry of the
 nearest class in its MRO, so a subclass of `datetime.datetime` converts as a
 `datetime`, and reads a plain `datetime`, which writes back, unless it has an
 entry of its own. A `NewType` converts by its own entry, or else as its
-supertype, which may be a named alias or an `Annotated`. A `NewType` of a
-collection raises `TypeError` when the class is decorated. A key cannot be a
+supertype, which may be a named alias or an `Annotated`. A key cannot be a
 model, whose fields are relations, a type that eazyrest converts itself:
 `object`, `bool`, `int`, `float`, `str`, `None`'s type, or a collection type
 such as `list` or `dict`, or a type whose instances `isinstance()` cannot

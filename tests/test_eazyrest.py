@@ -29,6 +29,7 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    NewType,
     Optional,
     TypeVar,
     cast,
@@ -4828,6 +4829,62 @@ def test_writes_refuse_request_options_that_are_not_a_mapping(
 
     assert requests_mock.call_count == 0
     assert todo._pending_updates == {"title": "new"}
+
+
+Labels = NewType("Labels", set[str])
+
+
+@json_object
+class TaggedTodo(ModelBase):
+    """Model with set fields."""
+
+    class_url = "/tagged-todos/"
+
+    id: int
+    tags: set[str]
+    marks: frozenset[int] | None
+    labels: Labels
+
+
+@pytest.mark.parametrize(
+    ("field", "server", "equal", "different"),
+    [
+        ("labels", ["b", "a", "c"], {"c", "a", "b"}, {"a", "b"}),
+        ("tags", ["b", "a", "c"], {"c", "a", "b"}, {"a", "b"}),
+        ("marks", [3, 1, 2], frozenset({1, 2, 3}), frozenset({1, 2})),
+    ],
+)
+def test_assigning_an_equal_set_is_not_a_change(
+    requests_mock: Any,
+    field: str,
+    server: list[Any],
+    equal: Any,
+    different: Any,
+) -> None:
+    """A set equal to the server's sends nothing, whatever the server's order.
+
+    Args:
+        field: Name of the set field.
+        server: The server's items, in an order that is not the sorted one.
+        equal: Set with the same items.
+        different: Set with other items.
+    """
+    json = {"id": 1, "tags": ["a"], "marks": [1], "labels": ["a"]}
+    json[field] = server
+    requests_mock.get("https://example.com/v1/tagged-todos/1/", json=json)
+    patch = requests_mock.patch(
+        "https://example.com/v1/tagged-todos/1/", status_code=204
+    )
+    todo = TaggedTodo(id=1)
+
+    setattr(todo, field, equal)
+    todo.save()
+    assert patch.call_count == 0
+
+    setattr(todo, field, different)
+    todo.save()
+    assert patch.call_count == 1
+    assert sorted(patch.last_request.json()[field]) == sorted(different)
 
 
 def test_delete_sends_request_options(requests_mock: Any) -> None:

@@ -6,7 +6,7 @@ type alias and a ``NewType`` read the types that they name by strings alike.
 """
 
 import datetime
-from typing import Annotated, Any, ForwardRef, Literal
+from typing import Annotated, Any, ForwardRef, Literal, NewType
 
 import pytest
 from typing_extensions import TypeAliasType
@@ -88,9 +88,22 @@ def test_a_type_names_a_type_by_a_string_as_the_rule_says(
     assert _names_by_string(ty) is names
 
 
-def holder_of(ty: Any) -> type[JSONObject]:
-    """Return a model with a field of an alias of ``ty``."""
+def holder_of(ty: Any, new_type: bool) -> type[JSONObject]:
+    """Return a model with a field of an alias or a ``NewType`` of ``ty``."""
     Alias = TypeAliasType("Alias", ty)
+    Made = NewType("Made", ty)  # type: ignore[valid-newtype]
+
+    if new_type:
+
+        @json_object
+        class WithNewType(JSONObject):
+            """A model with a field of a ``NewType`` of ``ty``."""
+
+            class_url = "/holders/"
+            id: int
+            value: Made
+
+        return WithNewType
 
     @json_object
     class WithAlias(JSONObject):
@@ -109,5 +122,19 @@ def test_a_type_alias_reads_the_type_that_it_names(
 ) -> None:
     """A field of an alias reads as the type, with a string in it or not."""
     _, ty, _, wire, read = case
-    holder = holder_of(ty)(json={"id": 1, "value": wire})
+    holder = holder_of(ty, new_type=False)(json={"id": 1, "value": wire})
     assert holder.value == read  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("case", TYPES_OF_A_FIELD, ids=_id)
+def test_a_newtype_refuses_a_string_and_reads_otherwise(
+    case: tuple[str, Any, bool, Any, Any],
+) -> None:
+    """A ``NewType`` is refused for a type that names a type by a string."""
+    _, ty, names, wire, read = case
+    if names:
+        with pytest.raises(TypeError, match="has a string in its supertype"):
+            holder_of(ty, new_type=True)(json={"id": 1, "value": wire}).value  # type: ignore[attr-defined]  # noqa: B018
+    else:
+        holder = holder_of(ty, new_type=True)(json={"id": 1, "value": wire})
+        assert holder.value == read  # type: ignore[attr-defined]

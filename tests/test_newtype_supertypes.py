@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import datetime
+import enum
 import sys
 from collections.abc import Callable
-from typing import Annotated, Any, NewType, Optional
+from typing import Annotated, Any, Literal, NewType, Optional
 
 import pytest
 import requests_mock
@@ -108,3 +109,24 @@ def test_a_newtype_over_a_wrapped_date_is_sent_by_filter(
         mocker.get("https://newtype.example/bookings/", json=[])
         list(model.filter(day=datetime.date(2024, 5, 6)))
         assert mocker.last_request.qs == {"day": ["2024-05-06"]}
+
+
+class Color(enum.Enum):
+    """A member of a ``Literal`` and an enum of the fields below."""
+
+    RED = "red"
+    BLUE = "blue"
+
+
+Warm = NewType("Warm", Literal[Color.RED])  # type: ignore[valid-newtype]
+Word = NewType("Word", Literal["a", "b"])  # type: ignore[valid-newtype]
+
+
+def test_a_newtype_of_a_literal_reads_its_values() -> None:
+    """A ``NewType`` of a ``Literal`` is the ``Literal`` for the field."""
+    model = declare(Warm)
+    assert model(json={"id": 1, "day": "red"}).day is Color.RED
+    assert declare(Word)(json={"id": 1, "day": "a"}).day == "a"
+    obj = model(json={"id": 1, "day": "red"})
+    obj.day = Color.RED
+    assert obj._pending_updates == {}
