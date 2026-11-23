@@ -4268,6 +4268,25 @@ def _hoist_nested_defs(value: Any, defs: dict[str, Any]) -> Any:
     return result
 
 
+def _array_schema(items: list[Any]) -> dict[str, Any]:
+    """Return the schema of an array whose items are fixed by position.
+
+    Args:
+        items: Each position's schema.
+
+    Returns:
+        The schema, in the JSON Schema 2020-12 vocabulary, which does not allow
+        ``prefixItems`` to be empty, so an array of no items has none.
+    """
+    schema: dict[str, Any] = {"type": "array"}
+    if items:
+        schema["prefixItems"] = items
+    schema.update(
+        {"items": False, "minItems": len(items), "maxItems": len(items)}
+    )
+    return schema
+
+
 def _key_schema(cls: type[JSONObject], mode: str) -> dict[str, Any]:
     """Return the JSON schema of a model's primary key.
 
@@ -4296,6 +4315,7 @@ def _json_schema_of(
     analyzed: AnalyzedType,
     mode: str,
     defs: dict[str, Any],
+    seen: frozenset[type],
     table: Mapping[Any, Conversion],
 ) -> Any:
     """Return the JSON schema of a field's analyzed type.
@@ -4304,6 +4324,9 @@ def _json_schema_of(
         analyzed: Analyzed type of the field.
         mode: ``"read"`` or ``"write"``.
         defs: Definitions shared by the model's schema, updated in place.
+        seen: Models whose key schema is being built, and structures whose
+            schema is, to stop a cycle of related primary keys or of a
+            structure inside itself.
         table: Conversion table of the model whose field it is.
 
     Returns:
@@ -4317,18 +4340,18 @@ def _json_schema_of(
         return _schema_of_entry(found.entry, found.declared, mode)
     match analyzed:
         case NewTypeType(_, inner):
-            return _json_schema_of(inner, mode, defs, table)
+            return _json_schema_of(inner, mode, defs, seen, table)
         case OptionalType(inner):
             return {
                 "anyOf": [
-                    _json_schema_of(inner, mode, defs, table),
+                    _json_schema_of(inner, mode, defs, seen, table),
                     {"type": "null"},
                 ]
             }
         case CollectionType(collection_type, item_type):
             schema: dict[str, Any] = {
                 "type": "array",
-                "items": _json_schema_of(item_type, mode, defs, table),
+                "items": _json_schema_of(item_type, mode, defs, seen, table),
             }
             if _READ_AS[collection_type] in (set, frozenset):
                 schema["uniqueItems"] = True
@@ -4350,6 +4373,71 @@ def _json_schema_of(
                     ]
                 }
             return key
+        case TypedDictType(typed_dict):
+            if typed_dict in seen:
+                # A TypedDict inside itself allows any object there.
+                return {"type": "object"}
+            return {
+                "type": "object",
+                "properties": {
+                    key: _json_schema_of(
+                        key_type, mode, defs, seen | {typed_dict}, table
+                    )
+                    for key, key_type in analyzed.keys.items()
+                },
+                "additionalProperties": True,
+            }
+        case MappingType(value_type):
+            return {
+                "type": "object",
+                "additionalProperties": _json_schema_of(
+                    value_type, mode, defs, seen, table
+                ),
+            }
+        case FixedTupleType(item_types):
+            return _array_schema(
+                [
+                    _json_schema_of(item_type, mode, defs, seen, table)
+                    for item_type in item_types
+                ]
+            )
+        case NamedTupleType(named_tuple):
+            if named_tuple in seen:
+                # A NamedTuple inside itself allows any array there.
+                return {"type": "array"}
+            return _array_schema(
+                [
+                    _json_schema_of(
+                        item_type, mode, defs, seen | {named_tuple}, table
+                    )
+                    for _, item_type in analyzed.fields
+                ]
+            )
+        case DataclassType(dataclass_type):
+            if dataclass_type in seen:
+                # A dataclass inside itself allows any object there.
+                return {"type": "object"}
+            fields = analyzed.fields
+            inside = seen | {dataclass_type}
+            schema = {
+                "type": "object",
+                "properties": {
+                    name: _json_schema_of(item_type, mode, defs, inside, table)
+                    for name, item_type, _ in fields
+                },
+                "additionalProperties": False,
+            }
+            required = [name for name, _, needed in fields if needed]
+            if required:
+                schema["required"] = required
+            return schema
+        case UnionType(members):
+            return {
+                "anyOf": [
+                    _base_schema(member.base_type, mode, table)
+                    for member in members
+                ]
+            }
         case BaseType(base_type):
             return _base_schema(base_type, mode, table)
     raise TypeError(f"Unsupported analyzed type {type(analyzed).__name__}")
@@ -5998,8 +6086,8 @@ class JSONObject:
         model's primary key, which a read also accepts as an embedded object.
         The definitions of a conversion's schema move into the schema's
         ``$defs``, renamed with the references to them when two share a name. A
-        type whose JSON form eazyrest does not check, such as ``Any``, allows
-        any value.
+        ``TypedDict`` or ``dict[str, T]`` is an object. A type whose JSON form
+        eazyrest does not check, such as ``Any``, allows any value.
 
         A read schema requires the primary key's JSON name, because every
         object that is read holds its key, and a write schema requires nothing,
@@ -6008,7 +6096,8 @@ class JSONObject:
         takes ``7.0``, but the key's builder refuses a float, so a key that the
         schema accepts as ``7.0`` still raises ``FieldConversionError``. The
         schema is a JSON Schema 2020-12 schema, as its ``$schema`` says, which
-        differs from the dialect of OpenAPI 3.0.
+        differs from the dialect of OpenAPI 3.0, as in its ``prefixItems`` for
+        a fixed-length tuple.
 
         Args:
             mode: ``"read"`` or ``"write"``.
@@ -6021,7 +6110,8 @@ class JSONObject:
             NameError: If a field's annotation names a type that cannot be
                 resolved, as when the field is read.
             FieldConversionError: If a field's type cannot be converted, as
-                when the field is read.
+                when the field is read, such as a member of a ``TypedDict``
+                that refers to itself through a type alias.
             TypeError: If the class is not decorated, has a decorated ancestor,
                 and sets ``conversions`` itself or inherits them from a class
                 that is not an ancestor of that decorated class, such as a
@@ -6062,6 +6152,7 @@ class JSONObject:
                         descriptor.analyzed_type,
                         mode,
                         defs,
+                        frozenset(),
                         _table_of(cls),
                     )
                 )

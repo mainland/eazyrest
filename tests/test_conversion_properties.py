@@ -4,7 +4,8 @@ Each property generates an annotation tree: leaves that eazyrest converts, or
 JSON scalars, inside optionals, lists, tuples, sets, mappings, and
 TypedDicts, nested a few levels. It then checks a promise that every path
 that reads or writes JSON keeps: writes are JSON that reads back as the value,
-changes made in place are saved, and errors never quote the input.
+changes made in place are saved, written values match the schema, and errors
+never quote the input.
 
 The properties use only public API, so they hold across changes to how
 conversion is implemented.
@@ -25,6 +26,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, NamedTuple, Optional
 
+import jsonschema
 import pytest
 import requests_mock
 from hypothesis import HealthCheck, given, settings
@@ -604,6 +606,23 @@ def test_changes_made_in_place_are_saved(data: st.DataObject) -> None:
         assert not patch.called
     else:
         assert patch.last_request.json() == {"value": changed}
+
+
+@_SETTINGS
+@given(st.data())
+def test_written_values_match_the_schema(data: st.DataObject) -> None:
+    """The JSON that a field writes is valid under its read and write schemas.
+
+    Formats are not checked, since they are annotations in the JSON schema
+    vocabulary eazyrest uses, but every structural constraint is.
+    """
+    node = data.draw(NODES)
+    value = data.draw(node.values)
+    model = _model(node.annotation)
+    instance = {"id": 1, "value": _encode(value, node.annotation)}
+
+    for mode in ("read", "write"):
+        jsonschema.validate(instance, model.json_schema(mode))
 
 
 _BAD_NODES = NODES.filter(lambda node: node.bad is not None)

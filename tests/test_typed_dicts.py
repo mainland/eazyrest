@@ -426,6 +426,52 @@ def test_typed_dict_keys_are_checked_when_first_used(
         getattr(item, field)
 
 
+def test_json_schema_describes_typed_dicts_and_mappings() -> None:
+    """A ``TypedDict`` and a mapping are JSON objects in the schema."""
+    properties = Job.json_schema()["properties"]
+
+    assert properties["window"] == {
+        "type": "object",
+        "properties": {
+            "start": {
+                "anyOf": [
+                    {"type": "string", "format": "date-time"},
+                    {"type": "number"},
+                ]
+            },
+            "length": {
+                "anyOf": [
+                    {"type": "string", "format": "duration"},
+                    {"type": "number"},
+                ]
+            },
+            "note": {"type": "string"},
+            "token": {"type": "string", "format": "uuid"},
+            "day": {"type": "string", "format": "date"},
+        },
+        "additionalProperties": True,
+    }
+    # A TypedDict inside itself allows any object there.
+    assert properties["tree"] == {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "children": {"type": "array", "items": {"type": "object"}},
+        },
+        "additionalProperties": True,
+    }
+    assert properties["days"] == {
+        "type": "object",
+        "additionalProperties": {"type": "string", "format": "date"},
+    }
+    assert properties["labels"] == {
+        "anyOf": [
+            {"type": "object", "additionalProperties": {"type": "string"}},
+            {"type": "null"},
+        ]
+    }
+
+
 def test_encode_json_writes_values_as_fields_write_them() -> None:
     """``encode_json()`` encodes by the annotation, as a field would."""
     assert encode_json(WINDOW, Window) == {

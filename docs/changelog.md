@@ -472,9 +472,13 @@ the hook. `cls.api` continues to return the registered API.
 - Import model classes and decorators from `eazyrest`. The former
   `eazyrest.eazyrest` module has moved to `eazyrest._models`.
 - `eazyrest.__version__` gives the installed package version.
-- `json_schema()` describes fields that it gave as `{}`, such as `Decimal` and
-  `time`, and names its dialect, JSON Schema 2020-12, in `$schema`, so a schema
-  that a client compared with a saved copy changes.
+- `json_schema()` describes fields that it gave as `{}`, such as `Decimal`,
+  `time`, `int | str`, `dict[str, Any]`, and tuples, and names its dialect,
+  JSON Schema 2020-12, in `$schema`, so a schema that a client compared with a
+  saved copy changes.
+- The schema of a `Flag` or `IntFlag` field is `{"type": "integer"}`, because
+  the field reads and writes the combinations of its members, such as `3` for
+  `READ | WRITE`, which a list of the single members would reject.
 
 ## New features
 

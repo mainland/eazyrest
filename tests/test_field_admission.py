@@ -194,6 +194,43 @@ def test_raw_json_of_any_is_kept_as_it_is() -> None:
     assert Holder(json={"value": [1, {"a": None}]}).value == [1, {"a": None}]
 
 
+_ADMITTED: dict[str, Any] = {
+    "any": Any,
+    "object": object,
+    "str": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+    "dict": dict,
+    "list": list,
+    "typing_list": typing.List,  # noqa: UP006
+    "typing_dict": typing.Dict,  # noqa: UP006
+    "literal": typing.Literal["a", "b"],
+    "list_of_str": list[str],
+    "mapping_of_any": dict[str, Any],
+    "bare_tuple": tuple,
+    "optional_int": int | None,
+    "union_of_primitives": int | str,
+    "new_type_of_str": typing.NewType("Name", str),
+    "annotated_str": typing.Annotated[str, "metadata"],
+}
+
+
+@pytest.mark.parametrize("name", sorted(_ADMITTED))
+def test_a_field_type_with_a_defined_reading_is_admitted(name: str) -> None:
+    """A JSON type, ``Any``, and a supported structure decorate.
+
+    The model also gives each a JSON schema.
+
+    Args:
+        name: Which type.
+    """
+    model = _model(_ADMITTED[name])
+
+    assert "value" in model.json_schema("read")["properties"]
+    assert "value" in model.json_schema("write")["properties"]
+
+
 class Pair(enum.Enum):
     """Enum whose member values are tuples, which JSON does not have."""
 

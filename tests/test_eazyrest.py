@@ -3320,6 +3320,7 @@ class Specimen(ModelBase):
     tags: list[str]
     labels: set[str]
     note: str | None
+    extra: dict[str, Any]
     owner: User
     secret: str
     created: datetime.datetime
@@ -3370,6 +3371,7 @@ def test_json_schema_describes_what_a_model_reads() -> None:
                 "uniqueItems": True,
             },
             "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "extra": {"type": "object", "additionalProperties": {}},
             "owner": owner,
             "created": {
                 "anyOf": [

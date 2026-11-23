@@ -17,6 +17,7 @@ import pytest
 from eazyrest import (
     DEFAULT_CONVERSIONS,
     Conversion,
+    FieldConversionError,
     JSONObject,
     json_object,
 )
@@ -72,3 +73,23 @@ def test_a_schema_that_is_no_mapping_is_refused_when_it_is_made(
     """The conversion raises ``TypeError`` that says what is wrong."""
     with pytest.raises(TypeError, match="schema must be a mapping"):
         conversion(schema)
+
+
+@pytest.mark.parametrize("schema", [True, "string", [{"type": "string"}]])
+def test_a_function_that_returns_no_mapping_is_refused(schema: Any) -> None:
+    """The model's schema raises when it calls the function."""
+
+    @json_object
+    class Holder(JSONObject):
+        """A model whose conversion's function gives the schema."""
+
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            Span: conversion(lambda ty, mode: schema)
+        }
+        class_url = "/holders/"
+        id: int
+        span: Span
+
+    with pytest.raises(FieldConversionError) as caught:
+        Holder.json_schema()
+    assert isinstance(caught.value.__cause__, TypeError)
