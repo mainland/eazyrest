@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from eazyrest import json_object
+from eazyrest import API, JSONObject, json_object
 
 GUIDE = Path(__file__).resolve().parents[1] / "docs/guide.md"
 _PYTHON_BLOCK_RE = re.compile(
@@ -69,3 +69,29 @@ def test_enum_fallback_example_maps_unknown_values() -> None:
 
     assert status("open") is status.OPEN
     assert status("archived") is status.UNKNOWN
+
+
+def test_merge_response_example_ignores_status_bodies(
+    requests_mock: Any,
+) -> None:
+    """The ``merge_response()`` example keeps the sent fields."""
+    example = run_guide_example("class StatusObject")
+    base: type[JSONObject] = example["StatusObject"]
+
+    @json_object
+    class Ticket(base):  # type: ignore[valid-type,misc]
+        class_url = "/tickets/"
+
+        id: int
+        title: str
+
+    Ticket.register_api(API("https://api.example.com/"))
+    requests_mock.patch(
+        "https://api.example.com/tickets/1/", json={"status": "ok"}
+    )
+    ticket = Ticket(json={"id": 1, "title": "old"})
+
+    ticket.title = "new"
+    ticket.save()
+
+    assert ticket.json == {"id": 1, "title": "new"}

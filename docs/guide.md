@@ -15,9 +15,7 @@ a nested dict or list stay with the caller. The copy preserves shared
 references within the entries. Other Python values use their own
 `copy.deepcopy()` behavior.
 
-Reading the primary key of a related object needs no request. Reading another
-field can fetch its details. Assign keys or related objects to update a
-relation.
+Reading the primary key of a related object needs no request.
 
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
@@ -30,11 +28,15 @@ same exceptions as one, such as `requests.HTTPError` or
 returning `False`.
 
 A model object inside caller JSON raises `TypeError`. Supply its key or JSON
-instead. The constructor checks the supplied entries and their copies, so a
-custom copy hook cannot hide a model in its input or return one in its result.
-The check follows stored values, including bound callbacks and the timezone of
-a time or datetime. It checks the stored slots of a module subclass, including
-a slot whose descriptor is wrapped.
+instead.
+
+A model object is no JSON value. `json=` and `update_from_json()` check the
+mapping's entries before copying and check the completed copy before using it.
+They follow container keys and values, sequence and set elements, ordinary
+instance attributes and slots, and a `datetime` or `time` value's timezone.
+They also follow a `defaultdict` factory, a partial's callable and arguments,
+and the receiver of a bound method, including a method held by a property
+accessor or by a weak reference's callback.
 
 Functions and classes shared by Python's copy protocol are kept by identity.
 The check leaves function closures and class state alone. It follows a weak
@@ -54,6 +56,25 @@ assigned.
 
 An attribute annotated with `ClassVar` belongs to the model class. The
 decorator leaves it available under its declared name.
+
+With the default conversion methods, assigning a related object to a single
+related field keeps that object and its unsaved changes. If the server returns
+a different key or an embedded record, the field reads the returned value.
+
+Use `obj.update_from_json(payload)` to apply a full or partial server record,
+for example one received over a websocket. The object copies the payload. Its
+members replace pending writes to the same fields. Other pending writes
+survive. A supplied key must identify the same object. An unchanged single
+relation keeps its related object, including unsaved edits to that object.
+
+Merging a payload into an unloaded object makes the supplied fields available
+without a request. Reading a missing field fetches the full record once. A
+detail response that omits the key keeps the key used for the request.
+
+Creation also keeps sent JSON fields that the response omits. Extra request
+parameters are sent but only declared fields from the request become part of
+the returned object. A creation response with only the key can therefore leave
+the object partial. Reading a missing field loads the detail record.
 
 ## Resource URLs
 
@@ -237,9 +258,12 @@ in a different order leaves the field unchanged. A set's item type must have a
 hash. A known unhashable item type is refused at decoration, and a forward
 reference is checked when it resolves.
 
-Repeated reads of a converted field return the same Python object. Assigning a
-different value invalidates that field after the write succeeds. A refresh
-clears cached fields, as does a successful PATCH.
+Repeated reads of a converted field return the same Python object. A PATCH
+response keeps that object when its JSON has the same representation, including
+the types of values and the sharing of lists or dictionaries. A change from `7`
+to `7.0` makes an `Any` field read as a float. A refresh clears cached fields.
+A model that overrides `from_json()` or `create_related()` decodes fields again
+after a PATCH because its reader can also use other fields.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, assign the edited container back
@@ -380,6 +404,29 @@ todo.completed = True
 the mode of one object. Related objects inherit the mode of the object that
 reads them, except prefetched ones, which keep the mode that they were loaded
 with.
+
+### Write responses
+
+After a successful write, the object's JSON holds the fields that were sent,
+with the object that the response body holds, if any, merged over them. A
+response with no body, such as `204 No Content`, and a body that holds only
+some fields, such as only the changed ones, therefore leave the other fields as
+they were. A field that the server computes, such as a modification time, keeps
+its old value unless the body holds it. Call `refresh()` to reload it.
+
+`merge_response()` computes the new JSON, and an API whose write responses hold
+something else, such as a status message, can override it on a shared base
+model:
+
+```python
+from eazyrest import JSONObject
+
+
+class StatusObject(JSONObject):
+    def merge_response(self, resp, current, sent, **kwargs):
+        # The body is {"status": "ok"}, not the object.
+        return {**current, **sent}
+```
 
 ## API client
 
