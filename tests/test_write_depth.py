@@ -197,6 +197,26 @@ def test_a_refused_assignment_leaves_the_field_and_the_queue(
     assert obj._pending_updates == {}
 
 
+EXTRAS: dict[str, Any] = {
+    "create": lambda v: Doc.create(extra=v),
+}
+
+
+@pytest.mark.parametrize("write", EXTRAS.values(), ids=EXTRAS.keys())
+def test_an_extra_takes_127_levels_and_refuses_128(write: Any) -> None:
+    """The echo of 127 levels reads, and the refusal names the extra."""
+    value = nested(127)
+    with requests_mock.Mocker() as mocker:
+        echoing(mocker)
+        write(value)
+        assert mocker.last_request.json()["extra"] == value
+    with requests_mock.Mocker() as mocker:
+        echoing(mocker)
+        with pytest.raises(ValueError, match=r"value at \[key\] holds"):
+            write(nested(128))
+        assert mocker.call_count == 0
+
+
 def test_a_save_ignores_an_unchanged_value_too_deep_to_write() -> None:
     """A value that was read and not changed is not written."""
     deep = API(BASE + "unlimited/")
@@ -247,6 +267,31 @@ def test_a_value_changed_in_place_to_be_too_deep_is_refused() -> None:
         for _ in range(2):
             with pytest.raises(FieldConversionError, match=r"Holder\.value"):
                 obj.save()
+        assert mocker.call_count == 0
+
+
+@pytest.mark.parametrize("depth", [129, 500, 990])
+def test_create_refuses_a_deep_value_before_its_request(depth: int) -> None:
+    """No resource is made that the caller then cannot reach."""
+    with requests_mock.Mocker() as mocker:
+        with pytest.raises(FieldConversionError, match=r"Holder\.value"):
+            Holder.create(value=nested(depth))
+        assert mocker.call_count == 0
+
+
+def test_create_copies_its_payload_before_the_request() -> None:
+    """A value that cannot be copied is refused while nothing exists."""
+
+    class Uncopyable(dict[str, Any]):
+        """A JSON object that refuses to be copied."""
+
+        def __deepcopy__(self, memo: Any) -> Any:
+            raise RuntimeError("cannot copy")
+
+    with requests_mock.Mocker() as mocker:
+        mocker.post(BASE + "holders/", json={"id": 1, "value": {}})
+        with pytest.raises(RuntimeError, match="cannot copy"):
+            Holder.create(value=Uncopyable())
         assert mocker.call_count == 0
 
 

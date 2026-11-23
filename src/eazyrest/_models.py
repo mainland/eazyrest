@@ -3407,15 +3407,15 @@ def encode_json(
 _MAX_WRITE_DEPTH = _DEFAULT_MAX_JSON_DEPTH - 1
 """The greatest nesting depth of a value that a caller gives to be written.
 
-A field's value nests at most this many levels, so that a body that holds it
-nests at most 128, the default of ``API.max_json_depth``. What is written can
-then be read back from a server that answers with the body, or with the object
-that holds it, within the default limit. The depth is that of the value's
-encoding. Arrays and objects count, so a scalar has depth 0 and a flat array
-depth 1.
+A field's value or an extra of a request nests at most this many levels, so
+that a body that holds it nests at most 128, the default of
+``API.max_json_depth``. What is written can then be read back from a server
+that answers with the body, or with the object that holds it, within the
+default limit. The depth is that of the value's encoding. Arrays and objects
+count, so a scalar has depth 0 and a flat array depth 1.
 
-``_check_write_depth()`` counts it once, where a value enters an object.
-Nothing that reads, copies, or compares a value counts it, which
+``_check_write_depth()`` counts it once, where a value enters an object or a
+request. Nothing that reads, copies, or compares a value counts it, which
 ``API.max_json_depth`` limits.
 """
 
@@ -3473,7 +3473,8 @@ def _check_write_depth(value: Any, path: str) -> None:
 
     Args:
         value: The JSON value that an encoding gave.
-        path: Where ``value`` is, as ``_check_json()`` takes it.
+        path: Where ``value`` is, as ``_check_json()`` takes it. It is empty
+            for a field's value and ``[key]`` for an extra.
 
     Raises:
         ValueError: If ``value`` nests more deeply than ``_MAX_WRITE_DEPTH``.
@@ -3940,13 +3941,17 @@ def _checked_payload(
             or a mapping key that is not a string, or if two members are
             written under one key.
         ValueError: If a member holds a float that is not finite, an integer
-            that Python cannot write as text, or holds itself. The message
-            names the member as ``[key]``, since its name can be a secret.
+            that Python cannot write as text, holds itself, or nests more
+            deeply than ``_MAX_WRITE_DEPTH``, which makes the body nest more
+            than 128 levels. The message names the member as ``[key]``, since
+            its name can be a secret.
     """
     cls._to_wire(payload)
-    return {
-        key: _checked_json(value, "[key]") for key, value in payload.items()
-    }
+    checked = {}
+    for key, value in payload.items():
+        checked[key] = _checked_json(value, "[key]")
+        _check_write_depth(checked[key], "[key]")
+    return checked
 
 
 def _at(path: str) -> str:
@@ -6571,6 +6576,11 @@ class JSONObject:
             payload = _checked_payload(cls, payload)
         # The object keeps neither a write-only field nor an extra key.
         json_keys = cls._json_keys() - cls._write_only_keys()
+        # The payload can hold the caller's own containers, such as a dict
+        # field's value, and merge_response() may change what it is given, so
+        # it gets copies. The object copies the result again. The copy comes
+        # before the request, so that a value that cannot be copied is refused
+        # while no resource exists.
         sent = {
             key: _copy_json(value, collection_root=True)
             for key, value in payload.items()
