@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import typing
 from collections.abc import Sequence
 from http.cookiejar import CookieJar
-from typing import Any, Optional, cast
+from typing import Any, ClassVar, Optional, cast
 
 import pytest
 import requests
@@ -16,14 +17,21 @@ from eazyrest import (
     DoesNotExist,
     JSONObject,
     MultipleObjectsReturned,
+    PrefetchNotSupported,
     UsageError,
     WriteMode,
     json_object,
 )
 from eazyrest.dateparse import parse_datetime, parse_duration
+from eazyrest.eazyrest import _api_registry
 
 ROOT = "https://example.com/"
 URL = ROOT + "users/"
+
+
+if typing.TYPE_CHECKING:
+    # Imported only for type checkers, so the name is unbound at run time.
+    from fractions import Fraction
 
 
 @json_object
@@ -34,6 +42,26 @@ class User(JSONObject):
 
     id: int
     name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls,
+        pks: set[Any],
+        *,
+        api: API | None = None,
+        **kwargs: Any,
+    ) -> dict[Any, User]:
+        """Load users in one request for explicit prefetch support.
+
+        Args:
+            pks: Primary keys of the users to load.
+            api: API to load the users with, or ``None`` for the model's own.
+
+        Returns:
+            The loaded users, keyed by primary key.
+        """
+        users = list(cls.filter(id__in=sorted(pks)))
+        return {user.pk: user for user in users}
 
 
 @json_object(field_map={"user": "userId"})
@@ -125,6 +153,19 @@ class SequenceTeam(JSONObject):
 SequenceTeam.register_api(Todo.api)
 
 
+@json_object
+class NoBulkUser(JSONObject):
+    """Related model without bulk prefetch support."""
+
+    class_url = "/nobulk-users/"
+
+    id: int
+    name: str
+
+
+NoBulkUser.register_api(Todo.api)
+
+
 @json_object(field_map={"owner": "userId"}, exclude={"other"})
 class Task(JSONObject):
     """Task with a related user."""
@@ -209,6 +250,13 @@ def test_fields_and_conversions() -> None:
     assert obj.to_json(obj.from_json(2, optional), optional) == 2
 
 
+@json_object
+class Admin(User):
+    """Decorated subclass of a decorated model."""
+
+    role: str
+
+
 @json_object(field_map={"id": "ID"})
 class LegacyUser(JSONObject):
     """Model whose primary key has a different JSON name."""
@@ -233,6 +281,20 @@ class LegacyTodo(JSONObject):
 
 
 LegacyTodo.register_api(LegacyUser.api)
+
+
+@json_object(field_map={"user": "userId"})
+class NoBulkTodo(JSONObject):
+    """Todo model whose relation does not opt into bulk prefetch."""
+
+    class_url = "/nobulk-todos/"
+
+    id: int
+    user: NoBulkUser
+    title: str
+
+
+NoBulkTodo.register_api(Todo.api)
 
 
 def test_filter_returns_iterable_and_preserves_base_path_prefix(
@@ -498,6 +560,296 @@ def test_failed_read_leaves_no_cached_value() -> None:
         with pytest.raises(TypeError):
             _ = event.starts_at
     assert "starts_at" not in event._field_cache
+
+
+def test_prefetch_accepts_a_subclass_from_bulk_get_by_pks(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An object of a subclass of the related model is a related object."""
+    User.register_api(Todo.api)
+
+    def bulk_get_by_pks(
+        cls: type[User], /, pks: set[Any], *, api: API, **kwargs: Any
+    ) -> dict[int, User]:
+        return {
+            pk: Admin(json={"id": pk, "name": "root"}, api=api) for pk in pks
+        }
+
+    monkeypatch.setattr(User, "bulk_get_by_pks", classmethod(bulk_get_by_pks))
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+
+    (todo,) = Todo.filter(prefetch="user")
+
+    assert isinstance(todo.user, Admin)
+    assert todo.user.name == "root"
+    assert requests_mock.call_count == 1
+
+
+def test_get_supports_prefetch_for_single_result(
+    requests_mock: Any,
+) -> None:
+    """Single-object lookups should accept the same prefetch option."""
+    User.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[{"id": 2, "name": "Ada"}],
+    )
+
+    todo = Todo.get(id=1, prefetch=["user"])
+
+    assert todo.user.name == "Ada"
+    assert requests_mock.call_count == 2
+
+
+def test_all_supports_prefetch(
+    requests_mock: Any,
+) -> None:
+    """All-object lookups should accept the same prefetch option."""
+    User.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[{"id": 2, "name": "Ada"}],
+    )
+
+    todo = next(iter(Todo.all(prefetch=["user"])))
+
+    assert todo.user.name == "Ada"
+    assert requests_mock.call_count == 2
+
+
+def test_prefetch_accepts_single_field_name(
+    requests_mock: Any,
+) -> None:
+    """A single prefetch field string should not be split into characters."""
+    User.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[{"id": 2, "name": "Ada"}],
+    )
+
+    todo = next(iter(Todo.all(prefetch="user")))
+
+    assert todo.user.name == "Ada"
+    assert requests_mock.call_count == 2
+
+
+def test_empty_prefetch_is_treated_like_no_prefetch(
+    requests_mock: Any,
+) -> None:
+    """An empty prefetch list should behave the same as no prefetch."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+
+    todos = list(Todo.filter(prefetch=[]))
+
+    assert [todo.id for todo in todos] == [1]
+    assert requests_mock.call_count == 1
+
+
+def test_prefetch_reuses_related_instances_within_a_batch(
+    requests_mock: Any,
+) -> None:
+    """Prefetch should share one related instance across matching parents."""
+    User.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[
+            {"id": 1, "userId": 2, "title": "a", "completed": False},
+            {"id": 2, "userId": 2, "title": "b", "completed": True},
+        ],
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[{"id": 2, "name": "Ada"}],
+    )
+
+    first, second = list(Todo.filter(prefetch=["user"]))
+
+    assert first.user is second.user
+
+
+def test_reading_shared_prefetched_relation_keeps_its_write_mode(
+    requests_mock: Any,
+) -> None:
+    """One parent's write mode does not change a relation it shares."""
+    User.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[
+            {"id": 1, "userId": 2, "title": "a", "completed": False},
+            {"id": 2, "userId": 2, "title": "b", "completed": True},
+        ],
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/", json=[{"id": 2, "name": "Ada"}]
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/2/", json={"id": 2, "name": "Hopper"}
+    )
+
+    first, second = list(Todo.filter(prefetch="user"))
+    first.user.name = "Grace"
+    second.set_write_mode("eager")
+    _ = second.user
+    first.user.name = "Hopper"
+
+    assert first.user.write_mode == "lazy"
+    assert patch.call_count == 0
+    first.user.save()
+    assert patch.last_request.json() == {"name": "Hopper"}
+
+
+@pytest.mark.parametrize("parent_mode", ["lazy", "eager"])
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_prefetch_preserves_related_write_mode(
+    requests_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    parent_mode: WriteMode,
+    prefetch: bool,
+) -> None:
+    """A related object takes its parent's write mode and API.
+
+    Args:
+        parent_mode: Default write mode of the API that serves todos and users.
+        prefetch: Whether the todos are listed with the ``user`` relation
+            prefetched.
+    """
+    served = API(
+        "https://parents.example.com/", default_write_mode=parent_mode
+    )
+    monkeypatch.setitem(_api_registry, Todo, served)
+    monkeypatch.setitem(_api_registry, User, served)
+    requests_mock.get(
+        "https://parents.example.com/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+    requests_mock.get(
+        "https://parents.example.com/users/", json=[{"id": 2, "name": "Ada"}]
+    )
+    requests_mock.get(
+        "https://parents.example.com/users/2/", json={"id": 2, "name": "Ada"}
+    )
+    patch = requests_mock.patch(
+        "https://parents.example.com/users/2/",
+        json={"id": 2, "name": "Grace"},
+    )
+
+    todo = next(iter(Todo.filter(prefetch="user" if prefetch else None)))
+    todo.user.name = "Grace"
+
+    assert todo.user.write_mode == parent_mode
+    assert todo.user.api is served
+    assert patch.call_count == (1 if parent_mode == "eager" else 0)
+    todo.user.save()
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"name": "Grace"}
+
+
+def test_prefetches_scalar_members_from_mixed_related_collection(
+    requests_mock: Any,
+) -> None:
+    """Mixed embedded/scalar collections should still prefetch scalars."""
+    User.register_api(Todo.api)
+    Team.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/teams/",
+        json=[{"id": 1, "members": [{"id": 2, "name": "Ada"}, 3]}],
+    )
+    users = requests_mock.get(
+        "https://example.com/v1/users/",
+        json=[{"id": 3, "name": "Grace"}],
+    )
+
+    team = next(iter(Team.filter(prefetch=["members"])))
+
+    assert [member.name for member in team.members] == ["Ada", "Grace"]
+    assert requests_mock.call_count == 2
+    assert users.last_request.qs == {"id__in": ["3"]}
+
+
+@pytest.mark.parametrize(
+    ("members", "expected_names", "expected_ids"),
+    [
+        ([{"id": 3, "name": "Grace"}], ["Grace"], []),
+        (
+            [2, {"id": 3, "name": "Grace"}, 2],
+            ["Ada", "Grace", "Ada"],
+            ["2"],
+        ),
+    ],
+)
+def test_prefetch_skips_embedded_collection_members(
+    requests_mock: Any,
+    members: list[Any],
+    expected_names: list[str],
+    expected_ids: list[str],
+) -> None:
+    """Embedded members need no primary-key lookup.
+
+    Args:
+        members: JSON value of the team's ``members`` collection.
+        expected_names: Names of the loaded members.
+        expected_ids: Primary keys that the prefetch request should ask for, as
+            query-string values.
+    """
+    User.register_api(Todo.api)
+
+    @json_object
+    class MaybeTeam(JSONObject):
+        """Model with a related collection that embeds some members."""
+
+        class_url = "/maybe-teams/"
+
+        id: int
+        members: list[User]
+
+    MaybeTeam.register_api(Todo.api)
+
+    requests_mock.get(
+        "https://example.com/v1/maybe-teams/",
+        json=[{"id": 1, "members": members}],
+    )
+    users = requests_mock.get(
+        "https://example.com/v1/users/", json=[{"id": 2, "name": "Ada"}]
+    )
+
+    team = next(iter(MaybeTeam.filter(prefetch="members")))
+
+    assert [member.name for member in team.members] == expected_names
+    assert users.call_count == bool(expected_ids)
+    if expected_ids:
+        assert users.last_request.qs == {"id__in": [",".join(expected_ids)]}
+        assert team.members[0] is team.members[-1]
+    assert requests_mock.call_count == 1 + bool(expected_ids)
+
+
+def test_prefetch_requires_explicit_bulk_support(
+    requests_mock: Any,
+) -> None:
+    """Prefetch without bulk support fails before sending the request."""
+    requests_mock.get("https://example.com/v1/nobulk-todos/", json=[])
+
+    with pytest.raises(PrefetchNotSupported, match="bulk_get_by_pks"):
+        NoBulkTodo.filter(prefetch=["user"])
+
+    assert requests_mock.call_count == 0
 
 
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
@@ -866,6 +1218,50 @@ def test_assignment_and_refresh_replace_cached_relations(
     assert task.owner.pk == 5
 
 
+def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
+    """Only a field's own annotation must resolve when the field is read."""
+
+    @json_object(exclude={"excluded_ratio"})
+    class Measurement(JSONObject):
+        """Model with annotations that name a type-checking-only import."""
+
+        class_url = "/measurements/"
+        default_ratio: ClassVar[Fraction]
+
+        id: int
+        name: str
+        excluded_ratio: Fraction
+        ratio: Fraction
+
+    measurement = Measurement(json={"id": 1, "name": "x", "ratio": "1/2"})
+
+    assert measurement.id == 1
+    assert measurement.name == "x"
+    with pytest.raises(NameError, match="Fraction"):
+        _ = measurement.ratio
+
+
+def test_class_var_annotations_are_not_fields() -> None:
+    """``ClassVar`` annotations declare class attributes, not fields."""
+
+    @json_object
+    class Widget(JSONObject):
+        """Model with annotated class attributes."""
+
+        class_url: ClassVar[str] = "/widgets/"
+        prefetch_batch_size: typing.ClassVar[int] = 5
+        kind: ClassVar[str] = "widget"
+
+        id: int
+
+    widget = Widget(json={"id": 1})
+
+    assert Widget._json_fields == {"id"}
+    assert widget.url == "/widgets/1/"
+    assert Widget.prefetch_batch_size == 5
+    assert widget.kind == "widget"
+
+
 def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
     """A related key works when the primary key has a JSON name mapping."""
     requests_mock.get(
@@ -892,6 +1288,16 @@ def test_related_object_inherits_instance_api_override(
     todo = Todo(id=1, api=override)
 
     assert todo.user.api is override
+
+
+def test_filter_rejects_unknown_prefetch_field_before_request(
+    requests_mock: Any,
+) -> None:
+    """A misspelled prefetch field fails without sending a request."""
+    with pytest.raises(ValueError, match="usr"):
+        Todo.filter(prefetch="usr")
+
+    assert requests_mock.call_count == 0
 
 
 @pytest.mark.parametrize("key", ["a/b?c", "", ".", "..", None])
@@ -1097,6 +1503,45 @@ def test_reassigning_an_unsent_value_in_eager_mode_retries_the_write(
     user.save()
     assert patch.call_count == 2
     assert patch.last_request.json() == {"name": "Grace"}
+
+
+def test_prefetch_of_field_that_is_not_related_raises() -> None:
+    """``prefetch=`` names a related-object field, checked before a request."""
+    with pytest.raises(ValueError, match="not a related-object field"):
+        Todo.filter(prefetch="title")
+
+
+def test_prefetch_skips_missing_null_and_malformed_relations(
+    requests_mock: Any,
+) -> None:
+    """Items without a usable related key are left out of the bulk load."""
+    User.register_api(Todo.api)
+    Team.register_api(Todo.api)
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[
+            {"id": 1, "title": "no user", "completed": False},
+            {"id": 2, "userId": None, "title": "null", "completed": False},
+            {"id": 3, "userId": 5, "title": "user", "completed": False},
+        ],
+    )
+    users = requests_mock.get(
+        "https://example.com/v1/users/?id__in=5",
+        json=[{"id": 5, "name": "Eve"}],
+        complete_qs=True,
+    )
+    requests_mock.get(
+        "https://example.com/v1/teams/",
+        json=[{"id": 1, "members": "not a list"}, {"id": 2}],
+    )
+
+    todos = list(Todo.filter(prefetch="user"))
+    teams = list(Team.filter(prefetch="members"))
+
+    assert getattr(todos[1], "user") is None  # noqa: B009
+    assert todos[2].user.name == "Eve"
+    assert users.call_count == 1
+    assert len(teams) == 2
 
 
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(

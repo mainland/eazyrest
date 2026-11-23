@@ -7,12 +7,13 @@ from typing import Any
 
 import pytest
 import requests_mock as requests_mock_module
-from rows import ROWS, Row, World
+from rows import ROWS, Row, World, hook_results
 
 
 @pytest.fixture
 def world() -> Iterator[World]:
     """Serve the mocked API and record its requests."""
+    hook_results.clear()
     with requests_mock_module.Mocker() as mocker:
         yield World(mocker)
 

@@ -6,7 +6,7 @@ newer.
 ## Migrating from 0.9.0
 
 - `reset_session()` keeps the session's headers, cookies, and query parameters,
-  which 0.9.0 dropped. A reset that raises leaves the session as it was.
+  which 0.9.0 dropped.
 - Requests send `Accept: application/json`, where 0.9.0 sent requests' `*/*`.
   Set `api.session.headers["Accept"]` for a server that answers JSON only to
   another type.
@@ -42,3 +42,9 @@ newer.
 - Repeated reads of a related field share a model instance.
 - Editing a list or dictionary read from an ordinary JSON field leaves the
   stored JSON intact. Assign the edited value to save it.
+- Use `prefetch=` to load related objects by key in bulk.
+- A prefetch accepts a single field name or a sequence of distinct names.
+- Set `prefetch_batch_size` to control how far a query reads ahead. Prefetched
+  children inherit the write mode their parents have when the batch loads. A
+  query keeps the size it checked before its request, so changing the setting
+  while a query runs does not change that query.

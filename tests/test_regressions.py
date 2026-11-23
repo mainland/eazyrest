@@ -1,20 +1,204 @@
-"""Regression tests for model API resolution."""
+"""Regression tests for fixed defects."""
+
+from __future__ import annotations
+
+from typing import Any
 
 import pytest
 
-from eazyrest import API, JSONObject, UsageError
+from eazyrest import API, JSONObject, UsageError, json_object
+
+
+class MockedBase(JSONObject):
+    """Models served by the mocked API."""
+
+
+MockedBase.register_api(API("https://mocked.example/"))
+
+
+@json_object
+class MockedUser(MockedBase):
+    """Related resource with explicit bulk lookup support."""
+
+    class_url = "/users/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: API | None = None, **kwargs: Any
+    ) -> dict[Any, MockedUser]:
+        """Return loaded users for the requested keys.
+
+        Args:
+            pks: Keys to load.
+            api: Query API override.
+
+        Returns:
+            Users keyed by their primary keys.
+        """
+        return {pk: cls(json={"id": pk, "name": "Ada"}, api=api) for pk in pks}
+
+
+@json_object
+class MockedDoc(MockedBase):
+    """Resource combining the new write and relation features."""
+
+    class_url = "/docs/"
+
+    id: int
+    title: str
+    body: str
+    tags: list[str]
+    owner: MockedUser
+    password: str
+
+
+DOC_URL = "https://mocked.example/docs/1/"
+DOC_JSON = {
+    "id": 1,
+    "title": "old",
+    "body": "keep",
+    "tags": ["a"],
+    "owner": 2,
+}
+
+
+@json_object
+class CountingUser(MockedBase):
+    """Related resource whose bulk lookup omits one key."""
+
+    class_url = "/counting-users/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: API | None = None, **kwargs: Any
+    ) -> dict[Any, CountingUser]:
+        """Return loaded users for every key except 99.
+
+        Args:
+            pks: Keys to load.
+            api: Query API override.
+
+        Returns:
+            Users keyed by their primary keys.
+        """
+        return {
+            pk: cls(json={"id": pk, "name": "Ada"}, api=api)
+            for pk in pks
+            if pk != 99
+        }
+
+
+@json_object(pk="user")
+class Profile(MockedBase):
+    """Resource keyed by the key of the user whose profile it is."""
+
+    class_url = "/profiles/"
+
+    user: int
+    bio: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: API | None = None, **kwargs: Any
+    ) -> dict[Any, Profile]:
+        """Return loaded profiles for the requested keys.
+
+        Args:
+            pks: Keys to load.
+            api: Query API override.
+
+        Returns:
+            Profiles keyed by their primary keys.
+        """
+        return {pk: cls(json={"user": pk, "bio": "b"}, api=api) for pk in pks}
+
+
+@json_object
+class Post(MockedBase):
+    """Resource relating to a profile and to a user."""
+
+    class_url = "/posts/"
+
+    id: int
+    profile: Profile
+    author: CountingUser
+
+
+def test_prefetch_matches_keys_and_loads_misses(
+    requests_mock: Any,
+) -> None:
+    """Prefetched objects are found by their keys, and missing keys load."""
+    requests_mock.get(
+        "https://mocked.example/posts/",
+        json=[{"id": 1, "profile": 3, "author": 99}],
+    )
+    missing = requests_mock.get(
+        "https://mocked.example/counting-users/99/",
+        json={"id": 99, "name": "Zed"},
+    )
+
+    (post,) = Post.filter(prefetch=["profile", "author"])
+
+    assert post.profile.bio == "b"
+    assert not missing.called
+    assert post.author.name == "Zed"
+    assert missing.call_count == 1
 
 
 def test_api_descriptor_resolves_without_an_owner_class() -> None:
     """The descriptor falls back to the instance's class, or refuses."""
-
-    class Model(JSONObject):
-        pass
-
-    Model.register_api(API("https://example.com/"))
     descriptor = vars(JSONObject)["api"]
-    obj = Model(json={})
+    doc = MockedDoc(json=DOC_JSON)
 
-    assert descriptor.__get__(obj, None) is Model.api
+    assert descriptor.__get__(doc, None) is MockedBase.api
     with pytest.raises(UsageError, match="owner class"):
         descriptor.__get__(None, None)
+
+
+@json_object
+class Team(MockedBase):
+    """Resource with a to-one and a to-many prefetchable relation."""
+
+    class_url = "/teams/"
+
+    id: int
+    lead: MockedUser
+    members: list[MockedUser]
+
+
+def test_prefetch_skips_embedded_objects(requests_mock: Any) -> None:
+    """An embedded related object is used as is, not looked up again."""
+    requests_mock.get(
+        "https://mocked.example/teams/",
+        json=[{"id": 1, "lead": {"id": 5, "name": "Eve"}, "members": [2]}],
+    )
+
+    (team,) = Team.filter(prefetch=["lead", "members"])
+
+    assert team.lead.name == "Eve"
+    assert [member.name for member in team.members] == ["Ada"]
+    assert requests_mock.call_count == 1
+
+
+@pytest.mark.parametrize("method", ["filter", "all", "get"])
+@pytest.mark.parametrize(
+    "make", [lambda: ["owner", "owner"], lambda: ("owner", "owner")]
+)
+def test_prefetch_refuses_a_field_named_twice(
+    method: str, make: Any, requests_mock: Any
+) -> None:
+    """A field is bulk-loaded once, so naming it twice is refused."""
+    requests_mock.get("https://mocked.example/docs/", json=[])
+    query = getattr(MockedDoc, method)
+    kwargs = {} if method == "all" else {"id": 1} if method == "get" else {}
+
+    with pytest.raises(ValueError, match=r"owner.*twice"):
+        list(query(prefetch=make(), **kwargs))
+
+    assert requests_mock.call_count == 0

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Optional
 
+import pytest
 import requests_mock
 
 from eazyrest import API, JSONObject, json_object
@@ -135,3 +136,159 @@ def an_embedded_object_is_read_without_a_request(world: World) -> None:
     assert obj.owner is not None
     assert obj.owner.name == "a"
     assert world.count == 0
+
+
+PREFETCH = "prefetch"
+
+hook_calls: list[Any] = []
+hook_results: dict[str, Any] = {}
+
+
+@json_object
+class PUser(Base):
+    class_url = "/pusers/"
+    id: int
+
+    @classmethod
+    def bulk_get_by_pks(cls, pks: set[Any], **kwargs: Any) -> dict[Any, Any]:
+        hook_calls.append(set(pks))
+        make = hook_results.get("make", lambda pk: cls(json={"id": pk}))
+        return {pk: make(pk) for pk in pks}
+
+    @classmethod
+    def bulk_get_by_urls(cls, urls: set[Any], **kwargs: Any) -> dict[Any, Any]:
+        hook_calls.append(("urls", set(urls)))
+        return {}
+
+
+@json_object
+class PAdmin(PUser):
+    pass
+
+
+@json_object
+class POther(Base):
+    class_url = "/pothers/"
+    id: int
+
+
+@json_object
+class PPost(Base):
+    class_url = "/pposts/"
+    id: int
+    owner: PUser
+    members: list[PUser]
+
+
+def prefetched(world: World, *owners: Any) -> list[PPost]:
+    hook_calls.clear()
+    hook_results.clear()
+    world.mocker.get(
+        requests_mock.ANY,
+        json=[{"id": i, "owner": owner} for i, owner in enumerate(owners, 1)],
+    )
+    return list(PPost.filter(prefetch=["owner"]))
+
+
+@row(PREFETCH)
+def the_hook_receives_the_keys(world: World) -> None:
+    prefetched(world, 7)
+    assert hook_calls == [{7}]
+    assert world.count == 1
+
+
+@row(PREFETCH)
+def parents_share_the_object_of_a_subclass(world: World) -> None:
+    hook_calls.clear()
+    hook_results.clear()
+    hook_results["make"] = lambda pk: PAdmin(json={"id": pk})
+    world.mocker.get(
+        requests_mock.ANY,
+        json=[{"id": 1, "owner": 7}, {"id": 2, "owner": 7}],
+    )
+    items = PPost.all(prefetch=["owner"])
+    assert hook_calls == []
+    first, second = items
+    assert first.owner is second.owner
+    assert isinstance(first.owner, PAdmin)
+    assert hook_calls == [{7}]
+
+
+@row(PREFETCH)
+def an_object_of_another_model_from_the_hook_is_refused(
+    world: World,
+) -> None:
+    hook_calls.clear()
+    hook_results.clear()
+    hook_results["make"] = lambda pk: POther(json={"id": pk})
+    world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}])
+    with pytest.raises(TypeError) as caught:
+        list(PPost.filter(prefetch=["owner"]))
+    message = str(caught.value)
+    for name in ("PUser.bulk_get_by_pks", "PUser", "PPost.owner", "POther"):
+        assert name in message
+    assert world.count == 1
+
+
+@row(PREFETCH)
+def a_field_named_twice_is_refused(world: World) -> None:
+    hook_calls.clear()
+    with pytest.raises(ValueError, match=r"owner.*twice"):
+        PPost.filter(prefetch=["owner", "owner"])
+    assert world.count == 0
+    assert hook_calls == []
+
+
+@row("prefetch")
+def a_batch_size_that_no_batch_can_have_is_refused(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[{"id": 1, "owner": 7}])
+    calls: list[Callable[[], Any]] = [
+        lambda: list(PPost.filter(prefetch="owner")),
+        lambda: list(PPost.all(prefetch="owner")),
+        lambda: PPost.get(prefetch="owner"),
+    ]
+    saved = PPost.prefetch_batch_size
+    try:
+        for size, exc in (
+            (0, ValueError),
+            (-1, ValueError),
+            (1.5, TypeError),
+            (True, TypeError),
+            ("2", TypeError),
+        ):
+            PPost.prefetch_batch_size = size  # type: ignore[assignment]
+            for call in calls:
+                with pytest.raises(exc, match="prefetch_batch_size of PPost"):
+                    call()
+        assert world.count == 0
+        # An empty prefetch has no batches, so its size is never checked.
+        world.mocker.get(requests_mock.ANY, json=[])
+        assert list(PPost.all(prefetch=[])) == []
+    finally:
+        PPost.prefetch_batch_size = saved
+
+
+@row(PREFETCH)
+def each_batch_reads_only_its_own_parents(world: World) -> None:
+    saved = PPost.prefetch_batch_size
+    try:
+        PPost.prefetch_batch_size = 2
+        world.mocker.get(
+            requests_mock.ANY,
+            json=[
+                {"id": 1, "owner": 7},
+                {"id": 2, "owner": 8},
+                {"id": 3, "owner": 7},
+            ],
+        )
+        hook_calls.clear()
+        results = iter(PPost.filter(prefetch="owner"))
+        assert hook_calls == []
+        assert next(results).owner.pk == 7
+        assert hook_calls == [{7, 8}]
+        assert next(results).owner.pk == 8
+        assert hook_calls == [{7, 8}]
+        assert [post.owner.pk for post in results] == [7]
+        assert hook_calls == [{7, 8}, {7}]
+    finally:
+        PPost.prefetch_batch_size = saved

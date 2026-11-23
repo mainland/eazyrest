@@ -40,6 +40,13 @@ For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, assign the edited container back
 to the field.
 
+Reading a field resolves its own annotation. A type imported only for type
+checking can remain undefined until a field annotated with it is read or
+assigned.
+
+An attribute annotated with `ClassVar` belongs to the model class. The
+decorator leaves it available under its declared name.
+
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary
@@ -85,9 +92,77 @@ admins = list(User.filter(role="admin"))
 a `POST`, so two clients can both create the object. Rely on a uniqueness
 constraint on the server, and handle the error it returns.
 
+`filter()`, `all()`, and `get()` also accept `prefetch=...` for explicit
+bulk-loading of related fields when the related model implements
+`bulk_get_by_pks()` and annotates its key `int` or `str`, alone or inside
+`Annotated`. Another annotation of the key raises `PrefetchNotSupported`. Pass
+a single field name as a string, or multiple field names as a sequence of
+strings. Anything else, such as a mapping, a set, or an integer, raises
+`TypeError` naming `prefetch=`, and a field named twice raises `ValueError`,
+both before any request. Prefetched related objects may be shared by identity
+across parent objects in the same batch, similar to Django's
+`prefetch_related()`.
+
 Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
 on headers. Each item must be a mapping with string keys.
+
+## Prefetching related objects
+
+Related fields are lazy by default. If a JSON payload stores a related object
+as a primary key, `eazyrest` creates a lazy related object and fetches it when
+you first read one of its fields. That keeps initial collection queries small,
+but it can produce one HTTP request per related object.
+
+Use `prefetch=...` when you know you will access a related field for many
+objects:
+
+```python
+todos = Todo.filter(userId=1, prefetch="user")
+
+for todo in todos:
+    print(todo.title, todo.user.name)
+```
+
+Related objects inherit their parent's write mode, including when they are
+prefetched. That holds even if the related model's API has a different default
+write mode. A prefetched object is shared by the parents in its batch, so it
+takes the write mode that they have when the batch is loaded. Changing one
+parent's write mode afterward does not change the mode of its prefetched
+related objects.
+
+Prefetching is batched so collection iteration can stay lazy.
+`prefetch_batch_size` controls how many parent JSON objects are scanned before
+each related bulk lookup:
+
+```python
+Todo.prefetch_batch_size = 250
+```
+
+A query with `prefetch=` raises `TypeError` before it sends a request if the
+size is not an `int`, `True` among them, and `ValueError` if it is below 1.
+`None` reads the whole collection as one batch.
+
+Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
+`all()` to load their keys together. Implement `bulk_get_by_pks(pks, *, api)`
+on the related model and return a mapping of the loaded objects. Its values are
+matched by their own primary keys. Parents in the same batch share the loaded
+object for a common key. Embedded objects already have their data.
+
+For example, a service that accepts one query parameter for each key can
+implement the related model's hook as follows.
+
+```python
+@classmethod
+def bulk_get_by_pks(cls, pks, *, api, **kwargs):
+    response = api.get(cls.class_url, params={"slug": sorted(pks)})
+    return {item["slug"]: cls(json=item, api=api) for item in response.json()}
+```
+
+`bulk_get_by_pks()` receives distinct keys from the parent response. A value of
+the wrong JSON type for an integer or text key raises before the call. Reading
+an embedded related object sends no bulk request for it. If `bulk_get_by_pks()`
+omits a key, that object loads on demand.
 
 ## Write modes
 
@@ -116,7 +191,8 @@ todo.completed = True
 
 `obj.refresh()` discards pending changes. `obj.set_write_mode("eager")` changes
 the mode of one object. Related objects inherit the mode of the object that
-reads them.
+reads them, except prefetched ones, which keep the mode that they were loaded
+with.
 
 ## API client
 
@@ -209,6 +285,14 @@ Supported methods:
 - `patch()`
 - `put()`
 - `delete()`
+
+## Errors
+
+eazyrest raises a subclass of `EazyrestError` for each condition in the list
+below, so `except EazyrestError` catches them all:
+
+- `PrefetchNotSupported`, for a prefetch of a model without
+  `bulk_get_by_pks()`.
 
 ## Threads
 
