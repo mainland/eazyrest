@@ -1,0 +1,122 @@
+"""A query sends a name that names no field as it is given.
+
+A name that starts with no field's Python name is sent as given. A JSON key
+needs no type, and a model is sent as its key, whatever it iterates as.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+import pytest
+import requests_mock as requests_mock_module
+
+from eazyrest import API, JSONObject, json_object
+
+URL = "https://example.com/v1/"
+
+
+class Base(JSONObject):
+    """Models served by the mocked API."""
+
+
+Base.register_api(API(URL))
+
+
+@json_object
+class User(Base):
+    """A model with a key."""
+
+    class_url = "/users/"
+    id: int
+
+
+@json_object
+class Crew(User):
+    """A user that iterates as members that are not its key."""
+
+    def __iter__(self) -> Iterator[str]:
+        """Return members that are not the user's key."""
+        return iter(["x", "y"])
+
+
+@json_object(
+    field_map={"owner": "owner__ref", "title": "title__r"},
+    write_map={"title": "title__w", "label": "label__w"},
+)
+class Doc(Base):
+    """Fields whose JSON keys or write keys hold ``__``."""
+
+    class_url = "/docs/"
+    id: int
+    owner: User
+    title: str
+    label: str
+    tags: list[str]
+
+
+@json_object(field_map={"later": "Later"})
+class Late(Base):
+    """A field whose type is never defined."""
+
+    class_url = "/late/"
+    id: int
+    later: NotDefined  # type: ignore[name-defined]  # noqa: F821
+
+
+@json_object(field_map={"user": "userId"})
+class Task(Base):
+    """A relation whose JSON key differs from its name."""
+
+    class_url = "/tasks/"
+    id: int
+    user: User
+
+
+@pytest.fixture
+def server() -> Iterator[Any]:
+    """Serve one object for every request."""
+    with requests_mock_module.Mocker() as mocker:
+        mocker.get(requests_mock_module.ANY, json=[{"id": 1}])
+        yield mocker
+
+
+def query_of(mocker: Any) -> str:
+    """Return the decoded query string of the last request."""
+    return unquote(urlsplit(mocker.last_request.url).query)
+
+
+def test_a_name_with_no_field_is_sent_as_given(server: Any) -> None:
+    """A name that starts with no key of a field is not read as one."""
+    list(Doc.filter(titles=["a", "b"], title_x__gt=["a", "b"]))
+
+    assert query_of(server) == "titles=a&titles=b&title_x__gt=a&title_x__gt=b"
+
+
+def test_a_field_not_defined_yet_is_sent_as_given_by_its_json_key(
+    server: Any,
+) -> None:
+    """A JSON key needs no type, so an undefined one does not stop it."""
+    list(Late.filter(Later=3))
+    assert query_of(server) == "Later=3"
+
+    list(Late.filter(Later__in=[3, 4]))
+    assert query_of(server) == "Later__in=3,4"
+
+    with pytest.raises(NameError):
+        list(Late.filter(later=3))
+
+
+def test_an_iterable_model_given_by_a_json_key_is_one_value(
+    server: Any,
+) -> None:
+    """A model is sent as its key, whatever it iterates as."""
+    crew = Crew(json={"id": 5})
+
+    list(Task.filter(userId=crew))
+    assert query_of(server) == "userId=5"
+
+    list(Task.filter(userId__in=[crew]))
+    assert query_of(server) == "userId__in=5"

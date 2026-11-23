@@ -1793,6 +1793,13 @@ def an_object_of_a_base_class_is_refused_as_the_key_of_a_subclass(
 
 
 @row(OWN)
+def an_ordinary_name_is_sent_as_given(world: World) -> None:
+    sends_query_but_refuses_creation(
+        world, Post, "postId=7", FieldConversionError, "Post.id", postId="7"
+    )
+
+
+@row(OWN)
 def a_uuid_key_is_sent_in_its_canonical_form(world: World) -> None:
     sends_query(world, Doc, f"id={LOWER}", id=UP)
     sends_query(world, Doc, f"id={LOWER}", id=U)
@@ -1914,7 +1921,27 @@ def a_collection_relation_takes_a_key_or_an_object(world: World) -> None:
     )
 
 
+@row(REL)
+def a_list_of_keys_repeats_the_parameter(world: World) -> None:
+    sends_query(world, Post, "tags=a&tags=b", tags=["a", "b"])
+
+
 THROUGH = "queries-through-a-relation"
+
+
+@row(THROUGH)
+def a_path_through_a_relation_is_sent(world: World) -> None:
+    sends_query(world, Post, "owner__id=7", owner__id=7)
+
+
+@row(THROUGH)
+def a_string_through_a_relation_is_sent_as_given(world: World) -> None:
+    sends_query(world, Post, "owner__id=7", owner__id="7")
+
+
+@row(THROUGH)
+def a_bool_through_a_relation_is_sent_as_given(world: World) -> None:
+    sends_query(world, Post, "owner__id=True", owner__id=True)
 
 
 @row(THROUGH)
@@ -1934,6 +1961,11 @@ def an_object_of_another_model_through_a_relation_is_sent(
     world: World,
 ) -> None:
     sends_query(world, Post, "owner__id=8", owner__id=Other(id=8))
+
+
+@row(THROUGH)
+def another_field_through_a_relation_is_sent(world: World) -> None:
+    sends_query(world, Post, "owner__name=x", owner__name="x")
 
 
 @row(THROUGH)
@@ -1991,6 +2023,11 @@ def a_string_operand_is_refused_as_the_field_encodes_it(
     refuses_query(
         world, Post, FieldConversionError, "Post.point", point__exact="1,2"
     )
+
+
+@row(STRUCT)
+def other_suffixes_are_sent_as_given(world: World) -> None:
+    sends_query(world, Post, "point__iexact=1,2", point__iexact="1,2")
 
 
 @row(STRUCT)
