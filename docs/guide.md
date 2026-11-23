@@ -517,7 +517,8 @@ collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
 which the server chose, as `[key]`.
 
 A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
-of exactly that length, each position by its own annotation, and writes a list.
+of exactly that length, each position by its own annotation, and a `NamedTuple`
+reads one by its fields, in order. Both write lists.
 
 Some annotations raise because eazyrest cannot read them as their types. A
 mapping whose keys are not strings is one, because JSON object keys are
@@ -591,8 +592,8 @@ field is first used. Annotate such a field `Any` to keep its JSON as it is, or
 give a bare collection its items, as `set[Any]`, `frozenset[Any]`,
 `Mapping[str, Any]`, or `Sequence[Any]`.
 
-eazyrest does not convert the members of a `NamedTuple` or a dataclass. Its
-JSON reads and writes as it is.
+eazyrest does not convert the members of a dataclass. Its JSON reads and writes
+as it is.
 
 To convert another type, or to convert one of the default table's types
 differently, declare `conversions` on a shared base model, mapping the type to
@@ -657,13 +658,13 @@ because a class merges and checks its table when it is defined, and raises
 an entry can reuse a default's `decode` or `encode`.
 
 An entry can also convert a class whose structure eazyrest would otherwise
-convert: a `TypedDict`. The entry replaces the structure, and eazyrest does not
-analyze the class's keys, so the entry can convert one that eazyrest refuses,
-such as a closed `TypedDict`. A `NewType` of such a class converts by its own
-entry, else by the class's. An entry for a `TypedDict` converts exactly that
-`TypedDict`, because a `TypedDict` that extends it does not have it in its MRO,
-and its `encode` is called for any mapping, because a `TypedDict` has no
-instances.
+convert: a `NamedTuple` or a `TypedDict`. The entry replaces the structure, and
+eazyrest does not analyze the class's fields or keys, so the entry can convert
+one that eazyrest refuses, such as a closed `TypedDict`. A `NewType` of such a
+class converts by its own entry, else by the class's. An entry for a
+`TypedDict` converts exactly that `TypedDict`, because a `TypedDict` that
+extends it does not have it in its MRO, and its `encode` is called for any
+mapping, because a `TypedDict` has no instances.
 
 Decoding accepts Unix timestamps for `datetime.datetime` fields, but encoding
 writes ISO 8601 strings. For an API that requires timestamps in requests,

@@ -708,6 +708,31 @@ class FixedTupleType:
 
 
 @dataclass(frozen=True)
+class NamedTupleType:
+    """Type metadata for a ``NamedTuple``, whose JSON form is an array.
+
+    The array's items convert by position, as the fields' annotations say.
+    The fields are analyzed when they are first needed.
+    """
+
+    named_tuple: type[Any]
+
+    @cached_property
+    def fields(self) -> tuple[tuple[str, AnalyzedType], ...]:
+        """Return each field's name and analyzed type, in order.
+
+        Raises:
+            TypeError: If an annotation cannot be resolved or converted, or
+                holds a model.
+        """
+        hints = _hints_of(self.named_tuple)
+        return tuple(
+            (name, _structure_member(hints[name], self.named_tuple, name))
+            for name in self.named_tuple._fields
+        )
+
+
+@dataclass(frozen=True)
 class NewTypeType:
     """Type metadata for a ``NewType`` of a type that eazyrest structures.
 
@@ -731,6 +756,7 @@ AnalyzedType: TypeAlias = (
     | MappingType
     | TypedDictType
     | FixedTupleType
+    | NamedTupleType
 )
 
 
@@ -842,6 +868,8 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
         return TypedDictType(ty)
 
     _check_json_form(ty, ty_origin)
+    if _is_named_tuple(ty):
+        return NamedTupleType(ty)
     _check_is_type(ty, ty_origin)
     return BaseType(ty)
 
@@ -871,6 +899,22 @@ def _check_is_type(ty: Any, ty_origin: Any) -> None:
         "class, such as int or datetime.datetime, or Any to keep any JSON. "
         "A method or an attribute of the class that has the type's name can "
         "hide it, so annotate such a type by a name that is not shadowed."
+    )
+
+
+def _is_named_tuple(ty: Any) -> bool:
+    """Return whether a type is a ``NamedTuple`` class.
+
+    Args:
+        ty: Type to test.
+
+    Returns:
+        Whether ``ty`` is a tuple class with named fields.
+    """
+    return (
+        isinstance(ty, type)
+        and issubclass(ty, tuple)
+        and hasattr(ty, "_fields")
     )
 
 
@@ -916,20 +960,16 @@ def _refuse_unconverted_class(ty: Any) -> None:
 
 
 def _is_structure(ty: Any) -> bool:
-    """Return whether a class is a dataclass or a ``NamedTuple``.
+    """Return whether a class is a dataclass.
 
     Args:
         ty: Declared type.
 
     Returns:
-        Whether ``ty`` is a class of one of those two kinds, whose JSON a
-        field reads and writes as it is.
+        Whether ``ty`` is a dataclass, whose JSON a field reads and writes as
+        it is.
     """
-    if not isinstance(ty, type):
-        return False
-    return dataclasses.is_dataclass(ty) or (
-        issubclass(ty, tuple) and hasattr(ty, "_fields")
-    )
+    return isinstance(ty, type) and dataclasses.is_dataclass(ty)
 
 
 def _literal_of(ty: Any) -> Any | None:
@@ -1032,7 +1072,7 @@ def _hints_of(cls: type[Any]) -> dict[str, Any]:
     """Resolve the annotations of a class whose fields eazyrest converts.
 
     Args:
-        cls: ``TypedDict``.
+        cls: ``TypedDict`` or ``NamedTuple``.
 
     Returns:
         Each annotation, resolved, with its ``Annotated`` metadata.
@@ -1040,7 +1080,8 @@ def _hints_of(cls: type[Any]) -> dict[str, Any]:
     Raises:
         TypeError: If an annotation cannot be resolved.
     """
-    names = tuple(_annotations(cls))
+    # A subclass of a NamedTuple annotates no field, and inherits them.
+    names = tuple(getattr(cls, "_fields", None) or _annotations(cls))
     return {name: _member_hint(cls, name, names) for name in names}
 
 
@@ -1049,12 +1090,12 @@ def _member_hint(
 ) -> Any:
     """Resolve the annotation of one member of a structure.
 
-    Every member of a ``TypedDict`` resolves here, by
+    Every member of a ``TypedDict`` or ``NamedTuple`` resolves here, by
     ``_resolve_annotation()``, so that a structure declared inside a function
     can name itself, whatever its form.
 
     Args:
-        cls: ``TypedDict``.
+        cls: ``TypedDict`` or ``NamedTuple``.
         name: Name of one of its members.
         hidden: Names of the class's attributes that must not resolve, as for
             ``_resolve_annotation()``.
@@ -1129,6 +1170,26 @@ def _resolve_annotation(
     return _resolve_in_module(
         _annotations(owner)[name], owner.__module__, owner.__name__, localns
     )
+
+
+def _structure_member(hint: Any, container: Any, name: str) -> AnalyzedType:
+    """Analyze the annotation of a field of a ``NamedTuple``.
+
+    Args:
+        hint: The field's annotation.
+        container: The class, for messages.
+        name: The field's name, for messages.
+
+    Returns:
+        The field's type metadata.
+
+    Raises:
+        TypeError: If the annotation cannot be converted, or holds a model.
+    """
+    del name
+    analyzed = analyze_type(hint)
+    _check_no_models(analyzed, container)
+    return analyzed
 
 
 def _names_typed_dict(ty: Any) -> bool:
@@ -1309,7 +1370,7 @@ def _check_prefetched_class(
 
 
 def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
-    """Refuse a model inside a ``TypedDict``, a mapping, or a tuple.
+    """Refuse a model inside a container type.
 
     Reading a related object inside such a value would need its own rules,
     for its API, for reloads, and for prefetch, which a later release may
@@ -1317,7 +1378,8 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
 
     Args:
         analyzed: Analyzed type of a value that ``container`` holds.
-        container: The ``TypedDict``, mapping, or tuple, for the message.
+        container: The ``TypedDict``, mapping, tuple, or ``NamedTuple``, for
+            the message.
 
     Raises:
         TypeError: If ``analyzed`` holds a related model.
@@ -1327,9 +1389,9 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
             name = getattr(container, "__name__", repr(container))
             raise TypeError(
                 f"{name} holds the model {model_type.__name__}, which "
-                "eazyrest does not convert inside a TypedDict, a mapping, or "
-                "a fixed-length tuple. Annotate the model's primary key type "
-                "instead."
+                "eazyrest does not convert inside a TypedDict, a mapping, a "
+                "fixed-length tuple, or a NamedTuple. Annotate the model's "
+                "primary key type instead."
             )
         case OptionalType(inner):
             _check_no_models(inner, container)
@@ -1346,8 +1408,9 @@ def _check_json_form(ty: Any, ty_origin: Any) -> None:
     """Refuse a type whose JSON form eazyrest cannot read as the type.
 
     A mapping with keys other than strings has string keys in JSON, and a
-    parameterized type that eazyrest does not convert would pass its items
-    through unconverted.
+    parameterized generic ``NamedTuple`` would need its type arguments
+    substituted, which a later release may do. Any other parameterized type
+    that eazyrest does not convert would pass its items through unconverted.
 
     Args:
         ty: Declared type, which eazyrest would otherwise pass through.
@@ -1361,6 +1424,11 @@ def _check_json_form(ty: Any, ty_origin: Any) -> None:
             f"{ty!r} is a mapping whose keys are not strings, whose JSON form "
             "eazyrest would read as another type. Annotate its JSON form, "
             "such as dict[str, Any]."
+        )
+    if _is_named_tuple(ty_origin):
+        raise TypeError(
+            f"{ty!r} is a parameterized generic class, which eazyrest cannot "
+            "convert. Annotate the class itself."
         )
     if ty_origin is not None and ty_origin is not Literal:
         raise TypeError(
@@ -3336,6 +3404,16 @@ def _unhashable_item(analyzed: AnalyzedType) -> str | None:
                 if (unhashable := _unhashable_item(item_type)) is not None:
                     return unhashable
             return None
+        case NamedTupleType():
+            try:
+                fields = analyzed.fields
+            except Exception:  # noqa: BLE001
+                # A field that cannot be analyzed yet is left to first use.
+                return None
+            for _, item_type in fields:
+                if (unhashable := _unhashable_item(item_type)) is not None:
+                    return unhashable
+            return None
         case CollectionType(collection_type, item_type):
             kind = _READ_AS[collection_type]
             if kind in (frozenset, tuple):
@@ -3433,12 +3511,12 @@ def _class_key(analyzed: AnalyzedType) -> Any:
         analyzed: Analyzed type.
 
     Returns:
-        The ``TypedDict``, or the ``NewType`` of a structure, which a
+        The ``NamedTuple`` or ``TypedDict``, or the ``NewType`` of one, which a
         conversion table entry may convert instead. ``None`` for any other
         type.
     """
     match analyzed:
-        case TypedDictType(key):
+        case NamedTupleType(key) | TypedDictType(key):
             return key
         case NewTypeType(key, _):
             return key
@@ -4370,6 +4448,17 @@ class JSONObject:
                     )
                 )
 
+            case NamedTupleType(named_tuple):
+                positions = conversion.fields
+                items = _fixed_items(value, len(positions), "read")
+                read_items = [
+                    self._read_at(f"[{name!r}]", item, item_type, field)
+                    for item, (name, item_type) in zip(
+                        items, positions, strict=True
+                    )
+                ]
+                return named_tuple(*read_items)
+
             case CollectionType(collection_type, item_type):
                 if not _is_collection_value(value):
                     expected = (
@@ -4456,6 +4545,17 @@ class JSONObject:
                     with _at_key(f"[{index}]"):
                         written_items.append(self._to_json(item, item_type))
                 return written_items
+
+            case NamedTupleType():
+                positions = conversion.fields
+                items = _fixed_items(value, len(positions), "write")
+                written_fields = []
+                for item, (name, item_type) in zip(
+                    items, positions, strict=True
+                ):
+                    with _at_key(f"[{name!r}]"):
+                        written_fields.append(self._to_json(item, item_type))
+                return written_fields
 
             case TypedDictType():
                 keys = conversion.keys
