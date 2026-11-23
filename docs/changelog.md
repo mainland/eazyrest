@@ -473,6 +473,9 @@ the hook. `cls.api` continues to return the registered API.
   `time`, `int | str`, `dict[str, Any]`, and tuples, and names its dialect,
   JSON Schema 2020-12, in `$schema`, so a schema that a client compared with a
   saved copy changes.
+- The schema of a `Flag` or `IntFlag` field is `{"type": "integer"}`, because
+  the field reads and writes the combinations of its members, such as `3` for
+  `READ | WRITE`, which a list of the single members would reject.
 
 ## New features
 
