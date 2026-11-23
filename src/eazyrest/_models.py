@@ -80,6 +80,7 @@ from ._conversion import (
     _table_of,
 )
 from ._errors import (
+    _DEFAULT_MAX_JSON_DEPTH,
     DoesNotExist,
     EazyrestError,
     MultipleObjectsReturned,
@@ -87,6 +88,7 @@ from ._errors import (
     ResponseShapeError,
     UsageError,
     _asked_url,
+    _json_depth,
 )
 from ._protocols import Client, Response
 from ._results import Results, _count_of, _valid_count
@@ -2112,6 +2114,10 @@ def _member_hint(
     """
     try:
         return _resolve_annotation(_annotation_owner(cls, name), name, hidden)
+    except RecursionError:
+        # A stack that gives out is no fault of the annotations, and a caller
+        # that holds a value too deep for it reports that instead.
+        raise
     except Exception as err:
         raise TypeError(
             f"The annotations of {cls.__name__} cannot be resolved: {err}"
@@ -3214,8 +3220,9 @@ def encode_json(
             declared key, field, or position where the value is, shows a
             mapping's own keys as ``[key]``, and does not quote the value.
         ValueError: If a value cannot be encoded, as for a field, or is a float
-            that is not finite, which JSON cannot write, or an integer of more
-            than ``sys.get_int_max_str_digits()`` digits, or holds itself.
+            that is not finite, which JSON cannot write, or holds itself, or
+            nests more than 127 levels deep, so that a body that holds it nests
+            no more than 128.
     """
     if model is None:
         model = JSONObject
@@ -3225,7 +3232,46 @@ def encode_json(
         )
     analyzed = analyze_type(annotation)
     _check_analyzed(analyzed, _table_of(model), late=True)
-    return model._to_reduced_json(value, analyzed)
+    return model._to_written_json(value, analyzed)
+
+
+_MAX_WRITE_DEPTH = _DEFAULT_MAX_JSON_DEPTH - 1
+"""The greatest nesting depth of a value that a caller gives to be written.
+
+A field's value or an extra of a request nests at most this many levels, so
+that a body that holds it nests at most 128, the default of
+``API.max_json_depth``. What is written can then be read back from a server
+that answers with the body, or with the object that holds it, within the
+default limit. The depth is that of the value's encoding. Arrays and objects
+count, so a scalar has depth 0 and a flat array depth 1.
+
+``_check_write_depth()`` counts it once, where a value enters an object or a
+request. Nothing that reads, copies, or compares a value counts it, which
+``API.max_json_depth`` limits.
+"""
+
+
+class _DepthExceeded(Exception):
+    """A value holds itself.
+
+    The walk of a value raises it, and ``_check_json()`` reports it as the
+    ``ValueError`` that names where the value starts.
+    """
+
+
+def _too_deep(path: str) -> ValueError:
+    """Return the error for a value that nests or holds itself too deeply.
+
+    Args:
+        path: Where the value is, as ``_check_json()`` takes it.
+
+    Returns:
+        The error, which no part of the library reports as anything else.
+    """
+    return ValueError(
+        f"The value{_at(path)} holds itself or nests too deeply to be JSON, "
+        f"which allows {_MAX_WRITE_DEPTH} levels"
+    )
 
 
 def _check_json(value: Any, path: str) -> bool:
@@ -3247,51 +3293,34 @@ def _check_json(value: Any, path: str) -> bool:
             key that is not a string.
         ValueError: If ``value`` holds a float that is not finite, which JSON
             cannot write, an integer that Python cannot write as text, or holds
-            itself, or nests more deeply than Python can check.
+            itself. It does not count depth, which ``_check_write_depth()``
+            does for a value that is written.
     """
     try:
         return _walk_json(value, path)
-    except RecursionError:
-        raise ValueError(
-            f"The value{_at(path)} holds itself or nests too deeply to be JSON"
-        ) from None
+    except _DepthExceeded:
+        # Name where the value starts, not the container that repeats, so that
+        # the message stays short.
+        raise _too_deep(path) from None
 
 
-def _walk_json(value: Any, path: str) -> bool:
-    """Check each part of a value, which may recurse without bound.
+def _check_write_depth(value: Any, path: str) -> None:
+    """Check that an encoded value is no deeper than a write may be.
+
+    The count is ``_json_depth()``, which stops at the first level that is too
+    deep, so the value needs no more stack than its depth allows, and a value
+    that holds itself ends the walk.
 
     Args:
-        value: Value to check.
-        path: Where ``value`` is, as ``_check_json()`` takes it.
-
-    Returns:
-        Whether a part of ``value`` is a string, an integer, or a float of a
-        subclass, or a mapping key that is a string of a subclass.
+        value: The JSON value that an encoding gave.
+        path: Where ``value`` is, as ``_check_json()`` takes it. It is empty
+            for a field's value and ``[key]`` for an extra.
 
     Raises:
-        TypeError: If ``value`` holds a value of another type, or a mapping key
-            that is not a string.
-        ValueError: If ``value`` holds a float that is not finite, or an
-            integer that Python cannot write as text.
-        RecursionError: If ``value`` holds itself, or nests more deeply than
-            Python can check.
+        ValueError: If ``value`` nests more deeply than ``_MAX_WRITE_DEPTH``.
     """
-    reducible = False
-    if isinstance(value, list):
-        for index, item in enumerate(value):
-            reducible = _walk_json(item, f"{path}[{index}]") or reducible
-        return reducible
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError(
-                    f"The value{_at(path)} has a key that is not a string, "
-                    "which JSON objects cannot have"
-                )
-            reducible = type(key) is not str or reducible
-            reducible = _walk_json(item, f"{path}[key]") or reducible
-        return reducible
-    return _check_json_leaf(value, path)
+    if _json_depth(value, _MAX_WRITE_DEPTH) > _MAX_WRITE_DEPTH:
+        raise _too_deep(path)
 
 
 def _check_json_leaf(value: Any, path: str) -> bool:
@@ -3394,6 +3423,80 @@ def _reduced_members(container: Any) -> Iterator[tuple[Any, Any]]:
             yield _plain_scalar(key), item
 
 
+def _walk_json_members(
+    container: Any, path: str
+) -> Iterator[tuple[str, Any, bool]]:
+    """Yield the members of an array or an object, with where each is.
+
+    Args:
+        container: A list or a dict.
+        path: Where ``container`` is, as ``_check_json()`` takes it.
+
+    Yields:
+        Each member's place within the container, as ``[0]`` or ``[key]``, the
+        member, and whether its key is a string of a subclass.
+
+    Raises:
+        TypeError: If ``container`` is a dict with a key that is not a string.
+    """
+    if isinstance(container, list):
+        for index, item in enumerate(container):
+            yield f"[{index}]", item, False
+        return
+    for key, item in container.items():
+        if not isinstance(key, str):
+            raise TypeError(
+                f"The value{_at(path)} has a key that is not a string, "
+                "which JSON objects cannot have"
+            )
+        yield "[key]", item, type(key) is not str
+
+
+def _walk_json(value: Any, path: str) -> bool:
+    """Check each part of a value, which may hold itself.
+
+    The walk is iterative, so that it takes any depth.
+
+    Args:
+        value: Value to check.
+        path: Where ``value`` is, as ``_check_json()`` takes it.
+
+    Returns:
+        Whether a part of ``value`` is a string, an integer, or a float of a
+        subclass, or a mapping key that is a string of a subclass.
+
+    Raises:
+        TypeError: If ``value`` holds a value of another type, or a mapping key
+            that is not a string.
+        ValueError: If ``value`` holds a float that is not finite, or an
+            integer that Python cannot write as text.
+        _DepthExceeded: If ``value`` holds itself.
+    """
+    if not isinstance(value, (list, dict)):
+        return _check_json_leaf(value, path)
+    reducible = False
+    open_containers = {id(value)}
+    stack = [(_walk_json_members(value, path), path, id(value))]
+    while stack:
+        members, here, identity = stack[-1]
+        for place, item, reduces_key in members:
+            there = here + place
+            reducible = reducible or reduces_key
+            if isinstance(item, (list, dict)):
+                if id(item) in open_containers:
+                    raise _DepthExceeded
+                open_containers.add(id(item))
+                stack.append(
+                    (_walk_json_members(item, there), there, id(item))
+                )
+                break
+            reducible = _check_json_leaf(item, there) or reducible
+        else:
+            stack.pop()
+            open_containers.discard(identity)
+    return reducible
+
+
 def _checked_json(value: Any, path: str = "") -> Any:
     """Return a value after checking that it is made only of JSON types.
 
@@ -3434,13 +3537,17 @@ def _checked_payload(
             or a mapping key that is not a string, or if two members are
             written under one key.
         ValueError: If a member holds a float that is not finite, an integer
-            that Python cannot write as text, or holds itself. The message
-            names the member as ``[key]``, since its name can be a secret.
+            that Python cannot write as text, holds itself, or nests more
+            deeply than ``_MAX_WRITE_DEPTH``, which makes the body nest more
+            than 128 levels. The message names the member as ``[key]``, since
+            its name can be a secret.
     """
     cls._to_wire(payload)
-    return {
-        key: _checked_json(value, "[key]") for key, value in payload.items()
-    }
+    checked = {}
+    for key, value in payload.items():
+        checked[key] = _checked_json(value, "[key]")
+        _check_write_depth(checked[key], "[key]")
+    return checked
 
 
 def _at(path: str) -> str:
@@ -4257,7 +4364,9 @@ class JSONProperty:
                         ):
                             # Compare encodings so that alternate spellings
                             # of unchanged values do not cause writes.
-                            encoded = obj._to_json(value, conversion)
+                            encoded = obj._to_json(
+                                value, conversion, reading=True
+                            )
                             obj._field_snapshots[self.field] = _copy_json(
                                 encoded
                             )
@@ -4281,8 +4390,21 @@ class JSONProperty:
             return
         self._apply_assignment(obj, value, self._encode_value(obj, value))
 
-    def _encode_value(self, obj: JSONObject, value: Any) -> Any:
-        """Check the write policy and encode a value for the field."""
+    def _encode_value(
+        self, obj: JSONObject, value: Any, *, count_depth: bool = True
+    ) -> Any:
+        """Check the write policy and encode a value for the field.
+
+        Args:
+            obj: The object whose field it is.
+            value: The value that a caller gives to be written.
+            count_depth: Whether to refuse an encoding deeper than
+                ``_MAX_WRITE_DEPTH``. A caller that compares the encoding with
+                the value that was read counts it only for a change.
+
+        Returns:
+            The encoding of ``value``, as plain JSON.
+        """
         if self.read_only:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} is read-only"
@@ -4290,6 +4412,8 @@ class JSONProperty:
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
+            if count_depth:
+                return obj._to_written_json(value, conversion)
             return obj._to_reduced_json(value, conversion)
 
     def _apply_assignment(
@@ -4756,8 +4880,92 @@ class JSONObject:
                 return _copy_json(value)
 
     @classmethod
-    def _to_json(cls, value: Any, conversion: AnalyzedType) -> Any:
+    def _to_json(
+        cls, value: Any, conversion: AnalyzedType, *, reading: bool = False
+    ) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
+
+        A collection converts to a list. ``None`` converts to ``None``, which
+        JSON writes as ``null``, whatever the type, as ``_from_json()`` reads
+        ``null``.
+
+        The conversion does not count depth, so that a read, which converts a
+        value of any depth that the response let through, takes it.
+        ``_to_written_json()`` counts it for a value that is written.
+
+        Args:
+            value: Python value to serialize.
+            conversion: Analyzed type metadata that guides conversion.
+            reading: Whether ``value`` was just read from JSON, so that it
+                cannot hold itself, and a stack that gives out is not its
+                fault.
+
+        Returns:
+            JSON-serializable representation of ``value``.
+
+        Raises:
+            TypeError: If ``conversion`` is a collection type and ``value`` is
+                not a collection, or a mapping type and ``value`` is not a
+                mapping with string keys.
+            ValueError: If ``value`` holds itself, or so deeply that the
+                conversion of its parts runs out of stack, unless ``reading``.
+                A ``RecursionError`` that a conversion's own code raises, or
+                that a read meets, propagates unchanged.
+        """
+        try:
+            return cls._encode_value(value, conversion)
+        except RecursionError as err:
+            if reading or getattr(err, _CONVERSION_RECURSION, False):
+                raise
+            raise _too_deep("") from None
+
+    @classmethod
+    def _to_written_json(cls, value: Any, conversion: AnalyzedType) -> Any:
+        """Convert a value that a caller gives to be written.
+
+        Args:
+            value: Python value to serialize.
+            conversion: Analyzed type metadata that guides conversion.
+
+        Returns:
+            JSON-serializable representation of ``value``, which nests no more
+            deeply than ``_MAX_WRITE_DEPTH``.
+
+        Raises:
+            TypeError: As for ``_to_json()``.
+            ValueError: As for ``_to_json()``, if the encoding nests more
+                deeply than ``_MAX_WRITE_DEPTH``.
+        """
+        encoded = cls._to_reduced_json(value, conversion)
+        _check_write_depth(encoded, "")
+        return encoded
+
+    @classmethod
+    def _to_reduced_json(cls, value: Any, conversion: AnalyzedType) -> Any:
+        """Encode a value that a caller gives to be written, as plain JSON.
+
+        This is the one place that reduces what is written to plain types, so
+        that every check after it, and the JSON that an object stores, see
+        ``str``, ``int``, ``float``, ``bool``, and ``None`` only, in values and
+        in mapping keys.
+
+        Args:
+            value: Python value to serialize.
+            conversion: Analyzed type metadata that guides conversion.
+
+        Returns:
+            The encoding, with each scalar and key reduced to its plain type.
+            It may nest more deeply than ``_MAX_WRITE_DEPTH``.
+
+        Raises:
+            TypeError: As for ``_to_json()``.
+            ValueError: As for ``_to_written_json()``, except for the depth.
+        """
+        return _checked_json(cls._to_json(value, conversion))
+
+    @classmethod
+    def _encode_value(cls, value: Any, conversion: AnalyzedType) -> Any:
+        """Convert a value and each item of it, as ``_to_json()`` does.
 
         Args:
             value: Python value to serialize.
@@ -4767,9 +4975,11 @@ class JSONObject:
             JSON-serializable representation of ``value``.
 
         Raises:
-            TypeError: If ``conversion`` is a collection type and ``value`` is
-                not a collection, or a mapping type and ``value`` is not a
-                mapping with string keys.
+            TypeError: As for ``_to_json()``.
+            RecursionError: If ``value`` holds itself, or nests more deeply
+                than the stack takes, or a conversion's own code raises it. The
+                error of a conversion's code carries the mark that
+                ``_to_json()`` looks for.
         """
         if value is None:
             return None
@@ -4782,7 +4992,7 @@ class JSONObject:
             return _checked_json(value)
         match conversion:
             case OptionalType(inner_type) | NewTypeType(_, inner_type):
-                return cls._to_json(value, inner_type)
+                return cls._encode_value(value, inner_type)
 
             case UnionType():
                 return _checked_json(value)
@@ -4797,7 +5007,9 @@ class JSONObject:
                     zip(items, item_types, strict=True)
                 ):
                     with _at_key(f"[{index}]"):
-                        written_items.append(cls._to_json(item, item_type))
+                        written_items.append(
+                            cls._encode_value(item, item_type)
+                        )
                 return written_items
 
             case NamedTupleType():
@@ -4808,7 +5020,9 @@ class JSONObject:
                     items, positions, strict=True
                 ):
                     with _at_key(f"[{name!r}]"):
-                        written_fields.append(cls._to_json(item, item_type))
+                        written_fields.append(
+                            cls._encode_value(item, item_type)
+                        )
                 return written_fields
 
             case DataclassType(dataclass_type):
@@ -4831,7 +5045,7 @@ class JSONObject:
                 written_data = {}
                 for field_name, item_type, _ in conversion.fields:
                     with _at_key(f"[{field_name!r}]"):
-                        written_data[field_name] = cls._to_json(
+                        written_data[field_name] = cls._encode_value(
                             getattr(value, field_name), item_type
                         )
                 return written_data
@@ -4843,7 +5057,7 @@ class JSONObject:
                 for key, item in value.items():
                     if key in keys:
                         with _at_key(f"[{key!r}]"):
-                            written[key] = cls._to_json(item, keys[key])
+                            written[key] = cls._encode_value(item, keys[key])
                     else:
                         # An undeclared key is written as it is, so it must
                         # already be JSON.
@@ -4856,7 +5070,7 @@ class JSONObject:
                 written = {}
                 for key, item in value.items():
                     with _at_key("[key]"):
-                        written[key] = cls._to_json(item, value_type)
+                        written[key] = cls._encode_value(item, value_type)
                 return written
 
             case CollectionType(collection_type, item_type):
@@ -4867,7 +5081,7 @@ class JSONObject:
                     )
                 if _READ_AS[collection_type] in (set, frozenset):
                     return _distinct_sorted(
-                        cls._to_json(arg, item_type) for arg in value
+                        cls._encode_value(arg, item_type) for arg in value
                     )
                 if isinstance(value, AbstractSet):
                     raise TypeError(
@@ -4875,7 +5089,7 @@ class JSONObject:
                         "list or a tuple, or declare the field as a set"
                     )
                 return _ordered_items(
-                    value, lambda arg: cls._to_json(arg, item_type)
+                    value, lambda arg: cls._encode_value(arg, item_type)
                 )
 
             case BaseType(base_type):
@@ -4892,29 +5106,6 @@ class JSONObject:
                 # A value that is not JSON must fail here, naming the field,
                 # rather than in json.dumps() when it is sent.
                 return _checked_json(value)
-
-    @classmethod
-    def _to_reduced_json(cls, value: Any, conversion: AnalyzedType) -> Any:
-        """Encode a value that a caller gives to be written, as plain JSON.
-
-        This is the one place that reduces what is written to plain types, so
-        that every check after it, and the JSON that an object stores, see
-        ``str``, ``int``, ``float``, ``bool``, and ``None`` only, in values and
-        in mapping keys.
-
-        Args:
-            value: Python value to serialize.
-            conversion: Analyzed type metadata that guides conversion.
-
-        Returns:
-            The encoding, with each scalar and key reduced to its plain type.
-
-        Raises:
-            TypeError: As for ``_to_json()``.
-            ValueError: If the encoding holds a float that is not finite, an
-                integer that Python cannot write as text, or itself.
-        """
-        return _checked_json(cls._to_json(value, conversion))
 
     def delete(
         self, *, request_options: Mapping[str, Any] | None = None
@@ -5244,9 +5435,14 @@ class JSONObject:
             name = descriptor.json_field
             if name == replacing:
                 continue
-            encoded = descriptor._encode_value(self, self._field_cache[field])
+            encoded = descriptor._encode_value(
+                self, self._field_cache[field], count_depth=False
+            )
             with _converting(type(self), field):
+                # A value that was read and not changed is not written,
+                # however deep it is, so only a change is counted.
                 if not _json_equal(snapshot, encoded):
+                    _check_write_depth(encoded, "")
                     changes[name] = _copy_json(encoded)
                     snapshots[field] = _copy_json(encoded)
         self._pending_updates.update(changes)
@@ -5304,7 +5500,9 @@ class JSONObject:
                     prop._admit(type(self))
                 with _reading(type(self), field, conversion):
                     payload[name] = self._to_json(
-                        self._from_json(current[name], conversion), conversion
+                        self._from_json(current[name], conversion),
+                        conversion,
+                        reading=True,
                     )
         return payload
 
@@ -5741,6 +5939,11 @@ class JSONObject:
             for field in cls._json_fields
             if not (descriptor := getattr(cls, field)).write_only
         }
+        # The payload can hold the caller's own containers, such as a dict
+        # field's value, and merge_response() may change what it is given, so
+        # it gets copies. The object copies the result again. The copy comes
+        # before the request, so that a value that cannot be copied is refused
+        # while no resource exists.
         sent = {
             name: _copy_json(value, collection_root=True)
             for name, value in payload.items()

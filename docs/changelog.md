@@ -251,6 +251,24 @@ the hook. `cls.api` continues to return the registered API.
   enum or a `Literal` with such a value raises `TypeError` when the class is
   decorated. `v1.0.0a5` queued the assignment, so that every later `save()`
   raised `requests.exceptions.InvalidJSONError`.
+- A value that nests more than 127 levels deep, or that holds itself, raises
+  `FieldConversionError` when it is assigned or given to `create()` or
+  `get_or_create()` as a field, and `ValueError` naming the value as `[key]`
+  when it is an extra. `encode_json()` raises `ValueError`. A body that holds
+  such a value nests one level more, and 128 levels is the default of
+  `API.max_json_depth`, so what is written can be read back from a server that
+  echoes the body. Nothing is sent. `v1.0.0a5` accepted such a value up to
+  about 500 levels, and raised a bare `RecursionError` for a deeper one, from
+  an assignment too and from `create()` after its `POST`. A read is bounded
+  only by `API.max_json_depth`, and by the stack for a field whose type
+  contains itself: a field that nests more than 127 levels reads from a
+  response whose limit was raised or removed, from `json=`, and from
+  `update_from_json()`, and raises `FieldConversionError` naming the field when
+  the stack gives out first.
+- A conversion's own `RecursionError`, and one from a dataclass's
+  `__post_init__`, propagates unchanged, as any other error of a conversion
+  that is no `TypeError` or `ValueError` does. Only the walk of a value reports
+  one as a value that holds itself or nests too deeply.
 - A field typed by a dataclass with an init-only field, of type
   `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
   the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every
