@@ -133,6 +133,18 @@ def test_a_suffix_that_compares_no_value_may_take_a_collection(
     assert query_of(server) == "title__w__contains=a&title__w__contains=b"
 
 
+def test_get_or_create_takes_a_python_name_that_holds_two_underscores(
+    server: Any,
+) -> None:
+    """A lookup of a field by its own name creates the field."""
+    server.get(URL + "docs/", json=[])
+    server.post(URL + "docs/", json={"id": 2})
+
+    Doc.get_or_create(title="a")
+
+    assert server.last_request.json() == {"title__w": "a"}
+
+
 def test_a_name_with_no_field_is_sent_as_given(server: Any) -> None:
     """A name that starts with no key of a field is not read as one."""
     list(Doc.filter(titles=["a", "b"], title_x__gt=["a", "b"]))

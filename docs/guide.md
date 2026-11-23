@@ -508,12 +508,6 @@ the one that the request sent, as `save()` does. A response that names no key
 takes the key that was sent. The resource may exist in each case, so the
 response is the only record of it.
 
-The name `pk` and the primary key's read and write names also supply the key on
-creation. The POST uses its write name, and the returned object keeps it under
-its read name. Give the key once. A Python field name takes precedence. If a
-wire name identifies the primary key and another field, use their Python names
-instead.
-
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary
@@ -1422,12 +1416,6 @@ to a field's own parameter. Another parameter that the server reads as a joined
 value, such as DRF's `ordering`, is yours to join, as in
 `Todo.filter(ordering="due,-priority")`.
 
-Creation encodes declared fields with the same conversion used by assignment.
-Pass them by their Python names. The POST uses their write keys. For example,
-creating a task with `owner=user` sends the related user's key. An extra key
-and its JSON value pass through to the POST. Two names that map to the same
-JSON key raise `TypeError` before the request.
-
 The keyword arguments `api`, `prefetch`, `defaults`, `request_options`,
 `params`, and `url` of the query methods are their own options, not query
 parameters. Each query method reserves the ones that it does not take, so
@@ -1444,6 +1432,25 @@ todo = Todo.create(fields={"api": "v2"}, title="Write docs")
 
 Other keywords can accompany either mapping. Giving one name both ways raises
 `TypeError`.
+
+`create()` and `get_or_create()` take the primary key under its field's Python
+name, as `pk`, or under the key's JSON key or write key, such as `postId` for a
+field `id` with `field_map={"id": "postId"}`. Each name is the key, so the key
+field's read-only policy applies to it, the key is built as every key is, and
+it is sent under its write key and kept under its JSON key for the response
+merge. A Python name of a field comes first, and a name that is the key's JSON
+or write key and also another field's raises `TypeError`, naming the fields,
+before any request, as do two names of one field, such as
+`create(id=7, postId=8)`. The JSON key of another field sets that field without
+a conversion, so the value is sent under the field's write key and kept as the
+field's JSON is. Any other name that is no field is sent as it is, and `_pk`,
+another name of the key's property, is such a name. A JSON key or write key
+that holds `__`, as `doc__id` for a field `id` or `the__title` for a field
+`title`, is no lookup of `get_or_create()`, which would read it as a field and
+a suffix, so the call raises `ValueError` naming the parameter before any
+request. Look the field up by its name, as `title`, and the key as `id` or
+`pk`. A key whose field name holds `__`, as `doc__id` for `pk="doc__id"`, is
+looked up and created by that name.
 
 A new object's key cannot be `None`. `create(id=None)`, `create(pk=None)`, the
 key under its JSON or write key, in `fields=`, or in the `defaults` of

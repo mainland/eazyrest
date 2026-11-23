@@ -10036,6 +10036,26 @@ class JSONObject:
         return None if found is None else found[1]
 
     @classmethod
+    def _key_text(cls, named: _Name) -> str:
+        """Return the text of the key that a resolved name starts with.
+
+        Args:
+            named: The result of ``_resolve_name()``.
+
+        Returns:
+            The field's Python name, ``pk``, or the field's JSON key or write
+            key, by the kind of key that the name starts with.
+        """
+        descriptor: JSONProperty = getattr(cls, named.field)
+        keys: dict[str, str] = {
+            "python": named.field,
+            "pk": "pk",
+            "json": descriptor.json_field,
+            "write": descriptor.write_field,
+        }
+        return keys[named.by]
+
+    @classmethod
     def _field_parameter(
         cls,
         field: str,
@@ -11909,7 +11929,10 @@ class JSONObject:
 
         As in Django, a key that contains ``__`` and does not name a field,
         such as ``name__iexact`` or ``created__gte``, is a lookup rather than a
-        field value. It is sent in the query but not in the creation payload.
+        field value. It is sent in the query but not in the creation payload. A
+        field's JSON key or write key that holds ``__`` is neither, since the
+        lookup would read it as a field and a suffix, so it raises. Pass the
+        field by its name.
 
         As in ``get()``, the server must apply every lookup parameter. If it
         ignores one, this method can return an object that does not match it,
@@ -11961,7 +11984,9 @@ class JSONObject:
 
             MultipleObjectsReturned: If lookup matches multiple objects.
             ValueError: If a lookup parameter has a value that requests would
-                not send intact.
+                not send intact, or is the JSON key or write key of a field,
+                which differs from the field's name, and holds ``__``, as the
+                key's JSON name ``doc__id`` does.
             FieldConversionError: If a field's value cannot be converted, as
                 when a field that holds a collection is given a single item, or
                 if the creation's key is ``None``. Also if a lookup value is of
@@ -12001,29 +12026,64 @@ class JSONObject:
         if defaults is not None:
             _check_names_mapping(defaults, "defaults")
         query = _query_params(params, kwargs)
-        # The lookup and the creation each iterate a collection value, so read
-        # a single-pass iterable, such as a generator, only once.
+        key_property = _pk_property_of(cls)
+        # Each name is resolved once, as the lookup reads it.
+        names = {name: cls._resolve_name(name) for name in query}
+        for name, named in names.items():
+            if (
+                named is not None
+                and named.by in ("json", "write")
+                and named.suffix is None
+                and "__" in cls._key_text(named)
+            ):
+                # The lookup would read the name as a field and a suffix, and
+                # the creation would not send it as the field.
+                if key_property is not None and (
+                    named.field == key_property.field
+                ):
+                    advice = f"the key up as {key_property.field} or pk"
+                    subject = "the key's"
+                else:
+                    advice = f"{named.field} up as {named.field}"
+                    subject = f"{named.field}'s"
+                raise _parameter_refusal(
+                    cls,
+                    name,
+                    f"is {subject} "
+                    f"{'JSON' if named.by == 'json' else 'write'} name, "
+                    "which holds '__', so a lookup would read it as a field "
+                    f"and a suffix. Look {advice}",
+                )
 
+        def sets_field(name: str) -> bool:
+            """Return whether a name is a field of the creation.
+
+            It is if it is a whole key of a field, or it is no field's and
+            holds no ``__``, which a lookup would read as a field and a suffix.
+            """
+            named = names[name]
+            return "__" not in name if named is None else named.suffix is None
+
+        # The lookup and the creation each iterate a collection value, so read
+        # a single-pass iterable, such as a generator, only once. A value that
+        # the field's conversion takes whole is no collection of values, and
+        # the query reads it itself.
         def read_once(
             values: Mapping[str, Any], *, creates: bool = False
         ) -> dict[str, Any]:
             """Return ``values`` with each single-pass iterable read.
 
-            A value that the field's conversion takes whole is no collection of
-            values, and the query reads it itself. A value under a name that
-            the creation sends as an extra, a name that is no field's, is left
-            as it is, so that the creation refuses it as ``create()`` does. A
-            name that only the lookup reads is not sent, so the lookup's
-            reading of it is the only one.
+            A single-pass iterable under a name that the creation sends as an
+            extra, a name that is no field's Python name and does not set the
+            key, is left as it is, so that the creation refuses it as
+            ``create()`` does. A name that only the lookup reads is not sent,
+            so the lookup's reading of it is the only one.
             """
 
             def sent_as_an_extra(name: str) -> bool:
-                if not creates and "__" in name:
+                if not creates and not sets_field(name):
                     return False
-                return (
-                    cls._created_field(name, _pk_property_of(cls))
-                    not in cls._json_fields
-                )
+                return not cls._creation_names_field(name, key_property)
 
             return {
                 name: list(value)
@@ -12038,10 +12098,8 @@ class JSONObject:
         query = read_once(query)
         if defaults is not None:
             defaults = read_once(defaults, creates=True)
-        # A name that holds ``__`` is a lookup, which constrains the query and
-        # is not a field of the creation.
         creation = {
-            name: value for name, value in query.items() if "__" not in name
+            name: value for name, value in query.items() if sets_field(name)
         }
         if defaults is not None:
             creation.update(defaults)

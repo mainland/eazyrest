@@ -1,11 +1,15 @@
-"""The private alias of the key is no field name.
+"""A query parameter's name is resolved once, and a creation reads names once.
 
-The key's private alias ``_pk`` is another name of the key's property. A query,
-a creation, and an upload send it as given.
+A query resolves each name to a field, the kind of key that it starts with, and
+a suffix. Whether a parameter takes one value, several, or the two of a range
+follows from that result, and the name's text is read only for a name of no
+field. A creation sets a field for a field's Python name, and the key for
+``pk`` and the key's JSON and write keys. Any other name is an extra.
 """
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -15,6 +19,7 @@ import requests_mock
 
 from eazyrest import (
     API,
+    DoesNotExist,
     FieldConversionError,
     JSONObject,
     json_object,
@@ -50,6 +55,14 @@ class Keyed(Base):
     tags: list[str]
     opt__in: str
     opt__range: str
+
+
+@json_object(field_map={"id": "doc__id"})
+class DK(Base):
+    """A key whose JSON name holds ``__``."""
+
+    class_url = "/dk/"
+    id: int
 
 
 @json_object
@@ -113,6 +126,117 @@ def seen() -> Iterator[Seen]:
         )
         mocker.patch(requests_mock.ANY, json={})
         yield Seen(mocker)
+
+
+def lookup(call: Callable[[], Any]) -> None:
+    """Run a lookup, ignoring that it found nothing."""
+    with contextlib.suppress(DoesNotExist):
+        call()
+
+
+def as_results(call: Callable[[], Any]) -> Callable[[], Any]:
+    """Return a call that reads the results of a query to the end."""
+    return lambda: list(call())
+
+
+# The entry points that look objects up, each given the parameters by keyword
+# and by ``params=``.
+LOOKUPS: dict[str, Callable[[dict[str, Any]], Callable[[], Any]]] = {
+    "filter": lambda kw: as_results(lambda: Keyed.filter(**kw)),
+    "filter params": lambda kw: as_results(lambda: Keyed.filter(params=kw)),
+    "get": lambda kw: lambda: lookup(lambda: Keyed.get(**kw)),
+    "get params": lambda kw: lambda: lookup(lambda: Keyed.get(params=kw)),
+    "get_page": lambda kw: lambda: Keyed.get_page(**kw),
+    "get_page params": lambda kw: lambda: Keyed.get_page(params=kw),
+    "get_or_create": lambda kw: lambda: Keyed.get_or_create(**kw),
+    "get_or_create params": lambda kw: lambda: Keyed.get_or_create(params=kw),
+}
+
+# Each parameter, the query that every lookup sends for it, or the text that
+# the refusal holds. The kinds of name are a field's Python name, ``pk``, a
+# JSON key and a write key that end in a lookup, a key that holds ``__``, a
+# Python name that ends in a lookup, and a name of no field. The suffixes are
+# none, a lookup of one value, ``in``, ``range``, and one that compares no
+# value.
+QUERIES: list[tuple[str, Any, str | None, str | None]] = [
+    ("title", "a", "t__in=a", None),
+    ("title__in", ["a", "b"], "t__in__in=a,b", None),
+    ("t__in", "a", "t__in=a", None),
+    ("t__in", ["a"], None, "compares one value"),
+    ("t__in__exact", "a", "t__in__exact=a", None),
+    ("t__in__exact", ["a"], None, "compares one value"),
+    ("t__in__in", ["a", "b"], "t__in__in=a,b", None),
+    ("t__in__in", "a", None, "takes several values"),
+    ("t__range", "a", "t__range=a", None),
+    ("t__range", ["a", "b"], None, "compares one value"),
+    ("t__range__range", ["a", "b"], "t__range__range=a,b", None),
+    ("t__range__range", ["a"], None, "holds 1 items"),
+    ("t__range__range", "a", None, "takes several values"),
+    ("d__range", "a", "d__range=a", None),
+    ("d__range", ["a", "b"], None, "compares one value"),
+    ("d__range__range", ["a", "b"], "d__range__range=a,b", None),
+    ("stamp__range", ["a", "b"], "d__range__range=a,b", None),
+    ("stamp__range", ["a"], None, "holds 1 items"),
+    ("opt__in", "a", "opt__in=a", None),
+    ("opt__in", ["a"], None, "compares one value"),
+    ("opt__in__in", ["a", "b"], "opt__in__in=a,b", None),
+    ("opt__range", "a", "opt__range=a", None),
+    ("opt__range__range", ["a", "b"], "opt__range__range=a,b", None),
+    ("opt__range__range", ["a"], None, "holds 1 items"),
+    ("pk", 3, "pk=3", None),
+    ("pk__in", [3, 4], "pk__in=3,4", None),
+    ("id__range", [1, 2], "id__range=1,2", None),
+    ("id__range", [1], None, "holds 1 items"),
+    ("a__b", "x", "a__b=x", None),
+    ("a__b", ["x"], None, "compares one value"),
+    ("a__b__in", ["x", "y"], "a__b__in=x,y", None),
+    ("Tags", ["x", "y"], "Tags=x&Tags=y", None),
+    ("tags__in", ["x", "y"], "Tags__in=x,y", None),
+    ("x", "a", "x=a", None),
+    ("x__y", "a", "x__y=a", None),
+    ("x__in", ["a", "b"], "x__in=a,b", None),
+    ("x__in", "a", None, "takes several values"),
+    ("x__range", ["a"], None, "holds 1 items"),
+    ("x__icontains", "a", "x__icontains=a", None),
+    ("title__iexact", "a", "t__in__iexact=a", None),
+]
+
+
+# The JSON keys and write keys that hold ``__``, which a lookup of
+# ``get_or_create()`` would read as a field and a suffix.
+HOLDING_KEYS = {"t__in", "t__range", "d__range", "a__b"}
+
+
+@pytest.mark.parametrize("entry", LOOKUPS)
+@pytest.mark.parametrize(
+    ("name", "value", "query", "refusal"),
+    QUERIES,
+    ids=[f"{name}={value!r}" for name, value, *_ in QUERIES],
+)
+def test_a_parameter_is_sent_or_refused_as_its_resolution_says(
+    seen: Seen,
+    entry: str,
+    name: str,
+    value: Any,
+    query: str | None,
+    refusal: str | None,
+) -> None:
+    """Every entry point sends the same query, or refuses before a request."""
+    call = LOOKUPS[entry]({name: value})
+    if entry.startswith("get_or_create") and name in HOLDING_KEYS:
+        # A creation could not send the key that the lookup reads as a field
+        # and a suffix.
+        with pytest.raises(ValueError, match="holds '__'"):
+            call()
+        assert seen.requests == []
+        return
+    if refusal is not None:
+        with pytest.raises(ValueError, match=refusal):
+            call()
+        assert seen.requests == []
+        return
+    call()
+    assert seen.queries()[0] == query
 
 
 # The names that are no field's Python name and that the creation reads as the
@@ -303,4 +427,55 @@ def test_a_generator_under_an_extra_is_refused_before_any_request(
     }
     with pytest.raises((TypeError, ValueError)):
         calls[entry]()
+    assert seen.requests == []
+
+
+@pytest.mark.parametrize("entry", ["kwargs", "params", "defaults"])
+def test_a_generator_under_a_field_name_is_read_once(
+    seen: Seen, entry: str
+) -> None:
+    """The field's conversion reads it, so the lookup and the body match."""
+    if entry == "defaults":
+        Keyed.get_or_create(id=1, defaults={"tags": single_pass()})
+    elif entry == "params":
+        Keyed.get_or_create(params={"id": 1, "tags": single_pass()})
+    else:
+        Keyed.get_or_create(id=1, tags=single_pass())
+    assert seen.requests[-1].json()["Tags"] == ["a", "b"]
+
+
+def test_a_generator_under_a_name_that_only_the_lookup_reads_is_read_once(
+    seen: Seen,
+) -> None:
+    """A lookup of several values is not sent by the creation."""
+    Keyed.get_or_create(id=1, tags__in=single_pass())
+    assert seen.queries() == ["id=1&Tags__in=a,b"]
+
+
+def test_a_generator_under_a_json_key_in_a_defaults_lookup_name(
+    seen: Seen,
+) -> None:
+    """A name with a suffix is no field of the creation.
+
+    A generator under one in ``defaults=`` is refused.
+    """
+    with pytest.raises(TypeError, match="generator"):
+        Keyed.get_or_create(id=1, defaults={"tags__in": single_pass()})
+    assert seen.requests == []
+
+
+@pytest.mark.parametrize(
+    ("model", "name", "advice"),
+    [
+        (Keyed, "a__b", "Look deep up as deep"),
+        (DK, "doc__id", "Look the key up as id or pk"),
+    ],
+)
+def test_the_refusal_of_a_json_key_with_underscores_says_to_look_it_up(
+    seen: Seen, model: type[JSONObject], name: str, advice: str
+) -> None:
+    """The advice reads as a sentence."""
+    kw: dict[str, Any] = {name: 1}
+    with pytest.raises(ValueError, match=advice):
+        model.get_or_create(**kw)
     assert seen.requests == []
