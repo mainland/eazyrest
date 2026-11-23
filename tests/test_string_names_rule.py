@@ -12,7 +12,7 @@ import pytest
 from typing_extensions import TypeAliasType
 
 from eazyrest import API, JSONObject, json_object
-from eazyrest._models import _names_by_string
+from eazyrest._aliases import _names_by_string
 
 api = API("https://string-names.example/")
 
