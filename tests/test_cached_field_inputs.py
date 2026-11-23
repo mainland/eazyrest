@@ -155,6 +155,78 @@ def test_stored_unordered_carriers_compare_by_key(
     assert all(members[child.pk] is child for child in parent.members)
 
 
+@pytest.mark.parametrize("source", ["patch"])
+@pytest.mark.parametrize("use_subclass", [True])
+@pytest.mark.parametrize("read_first", [False, True])
+@pytest.mark.parametrize("change", ["remove"])
+def test_set_retains_members_distinguished_by_prefetch(
+    source: str, use_subclass: bool, read_first: bool, change: str
+) -> None:
+    """A prefetched subclass and an embedding can share a key in a set."""
+
+    @json_object
+    class BulkChild(Child):
+        """A related model that can prefetch a subclass for a bare key."""
+
+        @classmethod
+        def bulk_get_by_pks(
+            cls, pks: set[Any], *, api: Client, **kwargs: Any
+        ) -> dict[Any, "BulkChild"]:
+            return {
+                key: (Subclass if use_subclass and key == 7 else cls)(
+                    json={"id": key, "name": "bulk"}, api=api
+                )
+                for key in pks
+            }
+
+    @json_object
+    class Subclass(BulkChild):
+        """The prefetched result for key 7 in the mixed-class set."""
+
+    @json_object
+    class SetParent(Parent):
+        """Use the bulk hook for the set relation."""
+
+        members: set[BulkChild]  # type: ignore[assignment]
+
+    embedded = {"id": 7, "name": "embedded"}
+    updated = [7, 8, embedded] if change == "reorder" else [7, 8]
+    with requests_mock.Mocker() as http:
+        http.get(
+            f"{ROOT}parents/",
+            json=[{"id": 1, "name": "old", "members": [7, embedded, 8]}],
+        )
+        parent = next(SetParent.filter(api=API(ROOT), prefetch="members"))
+        before = parent.members if read_first else None
+        if before is not None:
+            assert len(before) == (3 if use_subclass else 2)
+        if source == "direct":
+            parent.update_from_json({"members": updated})
+        else:
+            http.patch(URL, json={"members": updated})
+            parent.name = "new"
+            parent.save()
+            assert http.last_request.json() == {"name": "new"}
+
+        after = parent.members
+        expected_members = {(BulkChild, 7), (BulkChild, 8)}
+        if use_subclass and change == "reorder":
+            expected_members.add((Subclass, 7))
+        assert {
+            (type(member), member.pk) for member in after
+        } == expected_members
+        if use_subclass and change == "remove":
+            if before is not None:
+                assert all(old is not new for old in before for new in after)
+        else:
+            if before is not None:
+                assert after is before
+            assert {member.name for member in after} == (
+                {"bulk", "embedded"} if use_subclass else {"bulk"}
+            )
+        assert http.call_count == (1 if source == "direct" else 2)
+
+
 def test_set_rechecks_reordering_with_custom_prefetched_equality() -> None:
     """Custom equality can make distinct keys represent one set member."""
 

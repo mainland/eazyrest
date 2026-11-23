@@ -7652,7 +7652,9 @@ class JSONObject:
             prop: JSONProperty = getattr(type(self), field)
             old = before.get(prop.json_field, _MISSING)
             new = after.get(prop.json_field, _MISSING)
-            if not prop._same_cached_input(old, new):
+            if not prop._same_cached_input(
+                old, new, prefetched=self._prefetched_related.get(field)
+            ):
                 stale.append(field)
 
         keep_assigned = True
