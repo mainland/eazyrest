@@ -9754,34 +9754,73 @@ class JSONObject:
         return value
 
     @classmethod
-    def _created_field(cls, name: str) -> str:
-        """Return the field or extra member named in a creation request.
+    def _creation_names_field(
+        cls, name: str, key_property: JSONProperty | None
+    ) -> bool:
+        """Return whether a name given to ``create()`` sets a field.
 
-        A field's Python name takes precedence. The primary key also accepts
-        its JSON key, write key, and the name ``pk``.
+        Args:
+            name: The name, as a keyword argument or a key of ``fields``.
+            key_property: The model's key field, if it has one.
+
+        Returns:
+            Whether the name is a field's Python name, or ``pk`` or the JSON or
+            write key of the key field. Any other name is an extra, which the
+            creation sends as it is.
         """
-        fields = getattr(cls, "_json_fields", ())
-        key: JSONProperty | None = getattr(cls, "_pk", None)
-        if name in fields or key is None:
+        return _field_named(cls, name) is not None or (
+            key_property is not None
+            and name
+            in ("pk", key_property.json_field, key_property.write_field)
+        )
+
+    @classmethod
+    def _created_field(
+        cls, name: str, key_property: JSONProperty | None
+    ) -> str:
+        """Return the field that a name given to ``create()`` sets.
+
+        A field's Python name sets that field, and comes first. ``pk`` and the
+        key's JSON and write keys set the key, whose read-only policy and
+        builder then apply, as they do to the key field's own name. Any other
+        name is an extra, sent as it is.
+
+        Args:
+            name: The name, as a keyword argument or a key of ``fields``.
+            key_property: The model's key field, if it has one.
+
+        Returns:
+            The Python name of the field, or ``name`` for an extra.
+
+        Raises:
+            TypeError: If the name is the key's JSON or write key and also the
+                JSON or write key of another field, so that it names no one
+                field.
+        """
+        if _field_named(
+            cls, name
+        ) is not None or not cls._creation_names_field(name, key_property):
             return name
+        assert key_property is not None
         if name == "pk":
-            return key.field
-        if name not in (key.json_field, key.write_field):
-            return name
+            return key_property.field
         others = sorted(
             field
-            for field in fields
-            if field != key.field
+            for field in getattr(cls, "_json_fields", ())
+            if field != key_property.field
             and name
-            in ((prop := getattr(cls, field)).json_field, prop.write_field)
+            in (
+                (descriptor := getattr(cls, field)).json_field,
+                descriptor.write_field,
+            )
         )
         if others:
             raise TypeError(
                 f"{cls.__name__}.create() was given {name}, which names the "
-                f"key {key.field} and also {', '.join(others)}. Pass each "
-                "by its Python name."
+                f"key {key_property.field} and also "
+                f"{', '.join(others)}. Pass each by its Python name."
             )
-        return key.field
+        return key_property.field
 
     @classmethod
     def _json_keys(cls) -> set[str]:
@@ -10485,8 +10524,9 @@ class JSONObject:
         # the server supplies an identity for the returned object.
         reader = cls._before_creation(query.api)
         payload: dict[str, Any] = {}
+        key_property = _pk_property_of(cls)
         for given, value in values.items():
-            name = cls._created_field(given)
+            name = cls._created_field(given, key_property)
             if name in cls._json_fields:
                 descriptor: JSONProperty = getattr(cls, name)
                 key = descriptor.json_field
@@ -11980,7 +12020,10 @@ class JSONObject:
             def sent_as_an_extra(name: str) -> bool:
                 if not creates and "__" in name:
                     return False
-                return cls._created_field(name) not in cls._json_fields
+                return (
+                    cls._created_field(name, _pk_property_of(cls))
+                    not in cls._json_fields
+                )
 
             return {
                 name: list(value)

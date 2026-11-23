@@ -2210,6 +2210,13 @@ def a_key_of_the_wrong_type_is_refused_on_create(world: World) -> None:
 
 
 @row(CREATE)
+def a_json_name_is_posted_as_given(world: World) -> None:
+    world.mocker.post(requests_mock.ANY, json={"postId": 7})
+    for body in posted(world, Post, postId=7):
+        assert body == {"postId": 7}
+
+
+@row(CREATE)
 def a_uuid_key_is_posted_in_its_canonical_form(world: World) -> None:
     for body in posted(world, Doc, id=UP):
         assert body == {"id": LOWER}

@@ -115,6 +115,12 @@ def seen() -> Iterator[Seen]:
         yield Seen(mocker)
 
 
+# The names that are no field's Python name and that the creation reads as the
+# key, and those that it sends as extras.
+KEY_NAMES = ["pk", "id"]
+EXTRA_NAMES = ["_pk", "t__range", "d__range", "a__b", "Tags", "x"]
+
+
 CREATIONS: dict[str, Callable[[dict[str, Any]], Callable[[], Any]]] = {
     "create": lambda kw: lambda: Keyed.create(**kw),
     "create fields": lambda kw: lambda: Keyed.create(fields=kw),
@@ -122,6 +128,45 @@ CREATIONS: dict[str, Callable[[dict[str, Any]], Callable[[], Any]]] = {
         lambda: Keyed.get_or_create(defaults=kw)
     ),
 }
+
+
+@pytest.mark.parametrize("entry", CREATIONS)
+@pytest.mark.parametrize("name", KEY_NAMES)
+def test_the_key_is_set_by_pk_and_by_its_name(
+    seen: Seen, entry: str, name: str
+) -> None:
+    """``pk`` and the key's field name both send the key."""
+    CREATIONS[entry]({name: 7})()
+    assert seen.requests[-1].json() == {"id": 7}
+
+
+@pytest.mark.parametrize("entry", CREATIONS)
+@pytest.mark.parametrize("name", EXTRA_NAMES)
+def test_any_other_name_is_sent_as_an_extra(
+    seen: Seen, entry: str, name: str
+) -> None:
+    """A name that is no field's Python name and sets no key is not a field."""
+    CREATIONS[entry]({name: 7})()
+    assert seen.requests[-1].json()[name] == 7
+
+
+@pytest.mark.parametrize("name", ["pk", "id", "postId", "postId_w"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda kw: Posted.create(**kw),
+        lambda kw: Posted.create(fields=kw),
+        lambda kw: Posted.get_or_create(**kw),
+        lambda kw: Posted.get_or_create(defaults=kw),
+    ],
+    ids=["create", "create fields", "get_or_create", "get_or_create defaults"],
+)
+def test_the_key_is_set_by_each_of_its_names(
+    seen: Seen, call: Callable[[dict[str, Any]], Any], name: str
+) -> None:
+    """The key's field name, JSON key, write key, and ``pk`` all name it."""
+    call({name: 7})
+    assert seen.requests[-1].json() == {"postId_w": 7}
 
 
 @pytest.mark.parametrize("name", ["pk", "id", "postId", "postId_w"])
@@ -201,6 +246,17 @@ def test_the_private_alias_of_the_key_is_no_upload_name(seen: Seen) -> None:
     obj = Keyed(json={"id": 1, "title": "a"})
     obj.save(files={"_pk": b"x"})
     assert b'name="_pk"' in seen.requests[-1].body
+
+
+@pytest.mark.parametrize("name", ["_pk", "pk", "id"])
+def test_a_creation_with_files_sends_each_name_by_the_same_rule(
+    seen: Seen, name: str
+) -> None:
+    """The form field of an extra or of the key is named as in a body."""
+    seen.mocker.post(requests_mock.ANY, json={"id": 7})
+    Keyed.create(fields={name: 7}, files={"f": b"x"})
+    sent = "_pk" if name == "_pk" else "id"
+    assert f'name="{sent}"'.encode() in seen.requests[-1].body
 
 
 @pytest.mark.parametrize("name", ["_pk", "pk", "id"])
