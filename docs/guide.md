@@ -1533,8 +1533,9 @@ convert by a model's table instead, as that model's fields would, such as
 declare their own `conversions`. A value that does not encode to JSON raises an
 error that names its key: a `TypeError` for a type that JSON lacks, such as a
 model under a key annotated `int`, and a `ValueError` for a float that is not
-finite or an integer of more than 4300 digits. A set, a frozenset, or a view of
-a dict's keys given for a sequence annotation such as `list[str]` raises
+finite or an integer of more than 4300 digits. A value that nests more than 127
+levels deep raises a `ValueError` too. A set, a frozenset, or a view of a
+dict's keys given for a sequence annotation such as `list[str]` raises
 `TypeError` saying that a set has no order to write, as an assignment does.
 Under `set[str]` it returns the items sorted.
 

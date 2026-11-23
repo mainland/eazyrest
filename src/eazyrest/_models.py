@@ -3390,8 +3390,9 @@ def encode_json(
             declared key, field, or position where the value is, shows a
             mapping's own keys as ``[key]``, and does not quote the value.
         ValueError: If a value cannot be encoded, as for a field, or is a float
-            that is not finite, which JSON cannot write, or an integer of more
-            than ``sys.get_int_max_str_digits()`` digits, or holds itself.
+            that is not finite, which JSON cannot write, or holds itself, or
+            nests more than 127 levels deep, so that a body that holds it nests
+            no more than 128.
     """
     if model is None:
         model = JSONObject
@@ -3401,7 +3402,7 @@ def encode_json(
         )
     analyzed = analyze_type(annotation)
     _check_analyzed(analyzed, _table_of(model), late=True)
-    return model._to_reduced_json(value, analyzed)
+    return model._to_written_json(value, analyzed)
 
 
 _MAX_WRITE_DEPTH = _DEFAULT_MAX_JSON_DEPTH - 1
@@ -5404,7 +5405,7 @@ class JSONObject:
 
     @classmethod
     def _to_json(cls, value: Any, conversion: AnalyzedType) -> Any:
-        """Convert a typed Python value to a JSON-serializable value.
+        """Convert a typed Python value to JSON.
 
         Args:
             value: Python value to serialize.
@@ -5583,11 +5584,11 @@ class JSONObject:
 
         Returns:
             The encoding, with each scalar and key reduced to its plain type.
+            It may nest more deeply than ``_MAX_WRITE_DEPTH``.
 
         Raises:
             TypeError: As for ``_to_json()``.
-            ValueError: If the encoding holds a float that is not finite, an
-                integer that Python cannot write as text, or itself.
+            ValueError: As for ``_to_written_json()``, except for the depth.
         """
         return _checked_json(cls._to_json(value, conversion))
 

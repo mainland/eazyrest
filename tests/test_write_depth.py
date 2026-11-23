@@ -11,13 +11,19 @@ written can be read back from a server that echoes it.
 from __future__ import annotations
 
 import dataclasses
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 import requests_mock
 from typing_extensions import TypedDict
 
-from eazyrest import API, FieldConversionError, JSONObject, json_object
+from eazyrest import (
+    API,
+    FieldConversionError,
+    JSONObject,
+    encode_json,
+    json_object,
+)
 
 BASE = "https://write-depth.example/"
 api = API(BASE)
@@ -76,6 +82,13 @@ class Doc(JSONObject):
 Doc.register_api(api)
 
 FIELDS = ["anything", "rows", "table", "typed", "box"]
+ANNOTATIONS: dict[str, Any] = {
+    "anything": Any,
+    "rows": list[Any],
+    "table": dict[str, Any],
+    "typed": Payload,
+    "box": Box,
+}
 START = {
     "id": 1,
     "anything": [],
@@ -84,6 +97,25 @@ START = {
     "typed": {"inner": 0},
     "box": {"inner": 0},
 }
+
+
+class Chain(TypedDict, total=False):
+    """A recursive ``TypedDict``."""
+
+    next: Chain | None
+
+
+@dataclasses.dataclass
+class Link:
+    """A recursive dataclass."""
+
+    next: Link | None = None
+
+
+class Node(NamedTuple):
+    """A recursive ``NamedTuple``."""
+
+    next: Node | None = None
 
 
 def nested(depth: int) -> Any:
@@ -148,6 +180,11 @@ def change_in_place(field: str, value: Any) -> Doc:
             current.inner = value.inner
     obj.save()
     return obj
+
+
+def holder() -> Holder:
+    """Return a holder that has read its value."""
+    return Holder(json={"id": 1, "value": 0})
 
 
 # Each writes a value to a field of ``Doc`` and returns what the request held,
@@ -217,6 +254,16 @@ def test_an_extra_takes_127_levels_and_refuses_128(write: Any) -> None:
         assert mocker.call_count == 0
 
 
+@pytest.mark.parametrize("field", FIELDS)
+def test_encode_json_takes_127_levels_and_refuses_128(field: str) -> None:
+    """The value may become a field of a body, so it has the field's bound."""
+    annotation = ANNOTATIONS[field]
+    value = value_of(field, 127)
+    assert encode_json(value, annotation) is not None
+    with pytest.raises(ValueError, match="nests too deeply"):
+        encode_json(value_of(field, 128), annotation)
+
+
 def test_a_save_ignores_an_unchanged_value_too_deep_to_write() -> None:
     """A value that was read and not changed is not written."""
     deep = API(BASE + "unlimited/")
@@ -239,6 +286,14 @@ def test_a_save_ignores_an_unchanged_value_too_deep_to_write() -> None:
         mocker.patch(BASE + "unlimited/wide/1/", json={})
         obj.save()
     assert mocker.last_request.json() == {"name": "b"}
+
+
+@pytest.mark.parametrize("depth", [129, 300, 500, 990, 5000])
+def test_a_deeper_value_is_refused_by_encode_json(depth: int) -> None:
+    """The error is a ``ValueError``, whatever the recursion limit is."""
+    with pytest.raises(ValueError, match="nests too deeply") as caught:
+        encode_json(nested(depth), Any)
+    assert not isinstance(caught.value, RecursionError)
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
@@ -295,6 +350,19 @@ def test_create_copies_its_payload_before_the_request() -> None:
         assert mocker.call_count == 0
 
 
+@pytest.mark.parametrize("kind", [Chain, Link, Node])
+@pytest.mark.parametrize("depth", [129, 200, 400])
+def test_a_deep_chain_of_each_recursive_structure_is_refused(
+    kind: Any, depth: int
+) -> None:
+    """A chain with no cycle is refused by its depth."""
+    value: Any = None
+    for _ in range(depth):
+        value = {"next": value} if kind is Chain else kind(next=value)
+    with pytest.raises(ValueError, match="nests too deeply"):
+        encode_json(value, kind | None)
+
+
 def test_a_write_only_field_takes_127_levels_and_refuses_128() -> None:
     """A write-only field has the bound of every other field."""
     vault = Vault(json={"id": 1})
@@ -302,3 +370,13 @@ def test_a_write_only_field_takes_127_levels_and_refuses_128() -> None:
     with pytest.raises(FieldConversionError, match=r"Vault\.secret"):
         vault.secret = nested(128)
     assert vault._pending_updates == {"secret": nested(127)}
+
+
+def test_a_container_that_a_value_holds_twice_is_no_cycle() -> None:
+    """Sharing a list is not holding oneself."""
+    shared = [1]
+    value = [shared, shared, {"again": shared}]
+    assert encode_json(value, Any) == [[1], [1], {"again": [1]}]
+    obj = holder()
+    obj.value = value
+    assert obj.value == [[1], [1], {"again": [1]}]
