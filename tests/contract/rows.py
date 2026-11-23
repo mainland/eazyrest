@@ -1727,7 +1727,7 @@ OWN = "queries-on-the-models-own-key"
 
 @row(OWN)
 def a_key_of_the_wrong_type_is_refused_in_a_query(world: World) -> None:
-    for kw in ({"id": "7"}, {"id__gt": "7"}, {"id": True}):
+    for kw in ({"id": "7"}, {"pk": "7"}, {"id__gt": "7"}, {"id": True}):
         refuses_query(world, Post, FieldConversionError, "Post.id", **kw)
 
 
@@ -1784,12 +1784,30 @@ def an_object_of_another_model_is_refused_in_a_query(world: World) -> None:
 def an_object_of_a_base_class_is_refused_as_the_key_of_a_subclass(
     world: World,
 ) -> None:
-    for call in lookups(Admin, id=User(id=7)):
-        error = raises(
-            world, FieldConversionError, call, "Admin.id", "Admin", "User"
-        )
-        assert "relation" not in str(error)
-        assert "key" in str(error)
+    for name in ("id", "pk"):
+        for call in lookups(Admin, **{name: User(id=7)}):
+            error = raises(
+                world, FieldConversionError, call, "Admin.id", "Admin", "User"
+            )
+            assert "relation" not in str(error)
+            assert "key" in str(error)
+
+
+@row(OWN)
+def a_collection_for_a_lookup_of_one_value_is_refused(world: World) -> None:
+    for name in (
+        "id",
+        "id__exact",
+        "id__gt",
+        "id__gte",
+        "id__lt",
+        "id__lte",
+        "pk",
+        "pk__exact",
+        "pk__gt",
+    ):
+        for value in ([7, 8], (7, 8), {7, 8}):
+            refuses_query(world, Post, ValueError, name, **{name: value})
 
 
 @row(OWN)
@@ -1924,6 +1942,13 @@ def a_collection_relation_takes_a_key_or_an_object(world: World) -> None:
 @row(REL)
 def a_list_of_keys_repeats_the_parameter(world: World) -> None:
     sends_query(world, Post, "tags=a&tags=b", tags=["a", "b"])
+
+
+@row(REL)
+def a_list_of_keys_for_an_exact_lookup_is_refused(world: World) -> None:
+    refuses_query(
+        world, Post, ValueError, "tags__exact", tags__exact=["a", "b"]
+    )
 
 
 THROUGH = "queries-through-a-relation"

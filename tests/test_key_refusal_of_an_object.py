@@ -55,7 +55,7 @@ CALLS: dict[str, Callable[..., Any]] = {
 
 
 @pytest.mark.parametrize("call", CALLS)
-@pytest.mark.parametrize("name", ["id", "id__gt"])
+@pytest.mark.parametrize("name", ["id", "pk", "id__gt"])
 def test_a_base_class_object_for_a_subclass_key_names_the_key(
     call: str, name: str
 ) -> None:

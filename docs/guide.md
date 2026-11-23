@@ -212,8 +212,8 @@ The canonical key is built from the key that the program or the server gives,
 as it is, before any conversion of the field: the text of a `str` key, the
 integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
 subclass of `str`, `int`, or `UUID` gives the plain value. The canonical key is
-what `create()`, a relation, a query by the key field's name, and a full save
-send for the key, so it is the key as the server names the resource.
+what `create()`, a relation, a query, and a full save send for the key, so it
+is the key as the server names the resource.
 
 ### What a key may be
 
@@ -225,18 +225,16 @@ way:
 - A `str` key is the text as given, with its case and its leading zeros, so
   `"A"` and `"a"` are two keys.
 - An `int` key is an integer that is not a `bool`. A key given as `"7"`, `7.0`,
-  or `True` raises `FieldConversionError`, except that a query sends its `pk`
-  parameter, with or without a suffix, as it is given.
+  or `True` raises `FieldConversionError`.
 - A `UUID` key is the 128-bit value, given as a `uuid.UUID` or as a string in
   one of four forms, in ASCII hex of either case: the hyphenated form, the
   compact form without hyphens, the hyphenated form in braces, and the
   hyphenated form after `urn:uuid:`. It is written in its lowercase hyphenated
-  form, except that a query sends its `pk` parameter, with or without a suffix,
-  as it was given. Any other string raises `FieldConversionError`, though
-  `uuid.UUID` reads it, as a `0x` prefix, a sign, an underscore, hyphens in
-  other places, surrounding whitespace, and digits that are not ASCII are, so
-  that two texts never name one key by accident. Declare a `str` key for a
-  service that tells two spellings of one UUID apart.
+  form. Any other string raises `FieldConversionError`, though `uuid.UUID`
+  reads it, as a `0x` prefix, a sign, an underscore, hyphens in other places,
+  surrounding whitespace, and digits that are not ASCII are, so that two texts
+  never name one key by accident. Declare a `str` key for a service that tells
+  two spellings of one UUID apart.
 
 Any other key raises `TypeError` when the class is decorated, naming the field
 and the types that a key may be. That includes an enum, a `Literal`, a
@@ -1348,12 +1346,11 @@ last value, so the call raises `ValueError` naming the parameter before any
 request. Use a lookup that takes several values, such as `id__in`. A value that
 the field's conversion takes whole, such as an iterable class that
 `conversions` registers, is one value and is sent. The name of a field that is
-a collection, or a lookup on it with one of these suffixes, takes a collection,
-and sends each item, and a set field sends its distinct items in sorted order.
-A path through a relation that compares one value takes no collection either:
-one that ends with `exact`, `gt`, `gte`, `lt`, or `lte`, or names the related
-model's key, as `owner__id` and `owner__id__gt` do, raises `ValueError` naming
-the parameter.
+a collection takes a collection, and sends each item, and a set field sends its
+distinct items in sorted order. A path through a relation that compares one
+value takes no collection either: one that ends with `exact`, `gt`, `gte`,
+`lt`, or `lte`, or names the related model's key, as `owner__id` and
+`owner__id__gt` do, raises `ValueError` naming the parameter.
 
 A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
 field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,

@@ -3113,6 +3113,27 @@ _VALUE_LOOKUPS = frozenset(("exact", "in", "range", "gt", "gte", "lt", "lte"))
 _ONE_VALUE_LOOKUPS = frozenset(("exact", "gt", "gte", "lt", "lte"))
 
 
+# The kinds of key that a query parameter's name can start with, in the order
+# in which one wins over another of the same length.
+_KeyKind = typing.Literal["python", "pk"]
+_KEY_KINDS = typing.get_args(_KeyKind)
+
+
+@dataclass(frozen=True)
+class _Name:
+    """The field that a query parameter's name names, and by which key."""
+
+    field: str
+    """The Python name of the field."""
+
+    by: _KeyKind
+    """The key that the name starts with: the field's Python name, or ``pk``
+    for the model's key."""
+
+    suffix: str | None
+    """What follows the key and ``__``, or ``None`` if the name is the key."""
+
+
 @dataclass(frozen=True)
 class _Parameter:
     """What a query parameter's name means, resolved once."""
@@ -3146,6 +3167,9 @@ class _Parameter:
     one_value: bool = False
     """Whether it is a path through a relation that compares one value, so
     that a collection is refused as for a field's own one-value lookups."""
+
+    named: _Name | None = None
+    """The field that the name names, or ``None`` for a name of no field."""
 
 
 def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
@@ -9926,23 +9950,66 @@ class JSONObject:
         )
 
     @classmethod
+    def _resolve_name(cls, name: str) -> _Name | None:
+        """Resolve a query parameter's name to the field that it names.
+
+        A name starts with a key of a field, either the whole name or followed
+        by ``__`` and a suffix. The keys of a field are its Python name, and
+        ``pk`` is a key of the model's key field. Of the keys that the name
+        starts with, the longest wins, so that a key that holds ``__`` is found
+        whole. Of equal length, the Python name wins over ``pk``. Every check
+        of a parameter's name reads this result.
+
+        Args:
+            name: Name of the parameter.
+
+        Returns:
+            The field, the kind of key, and the suffix after it, or ``None`` if
+            the name starts with no key of a field. A field named ``type_``
+            gives ``type___in`` as ``type_`` and ``in``.
+        """
+        keys: list[tuple[str, _Name]] = []
+        for field in getattr(cls, "_json_fields", ()):
+            keys.append((field, _Name(field, "python", None)))
+        key_field = _pk_property_of(cls)
+        if key_field is not None:
+            keys.append(("pk", _Name(key_field.field, "pk", None)))
+        found: tuple[tuple[int, int], _Name] | None = None
+        for key, candidate in keys:
+            if name == key:
+                suffix = None
+            elif name.startswith(f"{key}__"):
+                suffix = name[len(key) + 2 :]
+            else:
+                continue
+            rank = (len(key), -_KEY_KINDS.index(candidate.by))
+            if found is None or rank > found[0]:
+                found = (rank, dataclasses.replace(candidate, suffix=suffix))
+        return None if found is None else found[1]
+
+    @classmethod
     def _field_parameter(
         cls,
         field: str,
         wire: str,
-        several: bool = False,
-        ranged: bool = False,
+        *,
+        own: bool,
+        suffix: str = "",
     ) -> _Parameter:
         """Resolve a parameter that compares the values of a field.
 
         Args:
             field: Python name of the field.
             wire: The name that the parameter is sent under.
-            several: Whether it is a lookup that takes several values.
-            ranged: Whether it is a ``__range``, which takes two values.
+            own: Whether it is the field's own parameter.
+            suffix: The lookup suffix after the field's name, empty for the
+                field's own parameter. A lookup of several values is a suffix
+                of ``in`` or ``range``.
 
         Returns:
-            The parameter.
+            The parameter. The model's key field builds each operand that is no
+            model with the key constructor, in its own parameter and in a
+            lookup on it.
 
         Raises:
             FieldConversionError: If the field's type cannot be resolved.
@@ -9963,10 +10030,10 @@ class JSONObject:
             wire,
             field,
             analyzed,
-            collection,
+            collection if own else None,
             structured,
-            several,
-            ranged,
+            suffix in ("in", "range"),
+            suffix == "range",
             key=key,
         )
 
@@ -9974,16 +10041,11 @@ class JSONObject:
     def _parameter(cls, name: str) -> _Parameter:
         """Resolve a query parameter's name, once, to what its operands are.
 
-        A name starts with the Python name of a field, either whole or followed
-        by ``__`` and a suffix, and of the fields that it starts with the
-        longest wins, so that ``type___in`` is on a field ``type_`` and not on
-        ``type``. The field's own name and a suffix that compares values of the
-        field, which is one of ``_VALUE_LOOKUPS``, compare the field's values,
-        and their operands are encoded as the field encodes them. Any other
-        suffix compares something else, and its operands are sent as given, a
-        model as its key. A parameter that starts with a field's name is sent
-        under the field's JSON key. A name that starts with no field's is sent
-        as given.
+        A field's own name compares the field's values. A lookup on a field,
+        ``<field>__<suffix>``, compares the field's values if the suffix is a
+        value suffix. Any other name, such as a path through a relation, or a
+        suffix that does not compare values, compares something else, and its
+        operands are sent as given, a model as its key.
 
         Args:
             name: Name of the parameter.
@@ -9995,16 +10057,7 @@ class JSONObject:
             FieldConversionError: If the type of the field that the parameter
                 compares cannot be resolved.
         """
-        named: tuple[str, str | None] | None = None
-        for field in getattr(cls, "_json_fields", ()):
-            if name == field:
-                suffix = None
-            elif name.startswith(f"{field}__"):
-                suffix = name[len(field) + 2 :]
-            else:
-                continue
-            if named is None or len(field) > len(named[0]):
-                named = (field, suffix)
+        named = cls._resolve_name(name)
         if named is None:
             # Only a name of no field is read as text.
             return _Parameter(
@@ -10016,27 +10069,67 @@ class JSONObject:
                 name.endswith(("__in", "__range")),
                 name.endswith("__range"),
             )
-        field, suffix = named
-        key = getattr(cls, field).json_field
-        if suffix is None:
-            return cls._field_parameter(field, key)
-        wire = f"{key}__{suffix}"
-        if suffix in _VALUE_LOOKUPS:
-            return cls._field_parameter(
-                field, wire, suffix in ("in", "range"), suffix == "range"
-            )
+        descriptor = getattr(cls, named.field)
+        suffix = named.suffix
         # A path through a relation ends with its own lookup, as in
         # ``owner__id__in``.
-        last = suffix.rpartition("__")[2]
+        last = None if suffix is None else suffix.rpartition("__")[2]
+        several = last in ("in", "range")
+        ranged = last == "range"
+        compares = suffix is None or suffix in _VALUE_LOOKUPS
+        if named.by == "python":
+            wire = (
+                descriptor.json_field
+                if suffix is None
+                else f"{descriptor.json_field}__{suffix}"
+            )
+            if compares:
+                return dataclasses.replace(
+                    cls._compared_parameter(named, wire), named=named
+                )
+        elif named.by == "pk":
+            if compares:
+                return dataclasses.replace(
+                    cls._compared_parameter(named, name), named=named
+                )
+            wire = name
+        if suffix is None:
+            one = False
+        else:
+            one = cls._compares_one_value_through(named.field, suffix)
         return _Parameter(
             wire,
             None,
             None,
             None,
             False,
-            last in ("in", "range"),
-            last == "range",
-            one_value=cls._compares_one_value_through(field, suffix),
+            several,
+            ranged,
+            one_value=one,
+            named=named,
+        )
+
+    @classmethod
+    def _compared_parameter(cls, named: _Name, wire: str) -> _Parameter:
+        """Return the parameter that compares a field's values by a name.
+
+        Args:
+            named: The field and the suffix, which is a value suffix or none.
+            wire: The name that the parameter is sent under.
+
+        Returns:
+            The parameter that the field's Python name, or ``pk`` for its key,
+            gives with that suffix, whatever key named the field.
+
+        Raises:
+            FieldConversionError: If the field's type cannot be resolved.
+        """
+        own = named.suffix is None and named.by != "pk"
+        return cls._field_parameter(
+            named.field,
+            wire,
+            own=own,
+            suffix=named.suffix or "",
         )
 
     @classmethod
@@ -10165,7 +10258,13 @@ class JSONObject:
             # the others, so a query for several would change its meaning.
             raise _one_value_refusal(cls, name, parameter.field)
         if parameter.one_value and _is_collection_value(value) and not whole:
-            last = name.rpartition("__")[2]
+            named = parameter.named
+            assert named is not None
+            last = (
+                ""
+                if named.suffix is None
+                else named.suffix.rpartition("__")[2]
+            )
             # A lookup of one value gives way to ``in``, and any other name
             # takes ``__in`` after it.
             several_name = (
