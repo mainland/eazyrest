@@ -10,7 +10,13 @@ import math
 import typing
 import uuid
 from collections import deque
-from collections.abc import Collection, Iterable, MutableSequence, Sequence
+from collections.abc import (
+    Collection,
+    Iterable,
+    Mapping,
+    MutableSequence,
+    Sequence,
+)
 from http.cookiejar import CookieJar
 from typing import Any, ClassVar, Optional, cast
 
@@ -2601,6 +2607,56 @@ def test_create_with_full_body_is_not_partial(requests_mock: Any) -> None:
 
     assert todo.completed is False
     assert requests_mock.call_count == 1
+
+
+def test_merge_response_can_be_overridden(requests_mock: Any) -> None:
+    """An API with status bodies can ignore them."""
+
+    class StatusModel(JSONObject):
+        """Base model for an API whose writes answer with a status."""
+
+        def merge_response(
+            self,
+            resp: requests.Response,
+            current: Mapping[str, Any],
+            sent: Mapping[str, Any],
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            """Ignore the status body.
+
+            Args:
+                resp: Response to the write, whose body is a status.
+                current: JSON of the object before the write.
+                sent: Fields that the write sent.
+                **kwargs: Other arguments, which are ignored.
+
+            Returns:
+                ``current`` updated with ``sent``.
+            """
+            assert resp.json() == {"status": "ok"}
+            return {**current, **sent}
+
+    StatusModel.register_api(API("https://example.com/v1/"))
+
+    @json_object
+    class Note(StatusModel):
+        """Model whose writes answer with a status."""
+
+        class_url = "/notes/"
+
+        id: int
+        text: str
+
+    requests_mock.post("https://example.com/v1/notes/", json={"status": "ok"})
+    requests_mock.patch(
+        "https://example.com/v1/notes/1/", json={"status": "ok"}
+    )
+
+    note = Note.create(id=1, text="a")
+    note.text = "b"
+    note.save()
+
+    assert note.json == {"id": 1, "text": "b"}
 
 
 @pytest.mark.parametrize("body", ["null", '"ok"', "3", "[3]"])

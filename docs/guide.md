@@ -414,6 +414,20 @@ some fields, such as only the changed ones, therefore leave the other fields as
 they were. A field that the server computes, such as a modification time, keeps
 its old value unless the body holds it. Call `refresh()` to reload it.
 
+`merge_response()` computes the new JSON, and an API whose write responses hold
+something else, such as a status message, can override it on a shared base
+model:
+
+```python
+from eazyrest import JSONObject
+
+
+class StatusObject(JSONObject):
+    def merge_response(self, resp, current, sent, **kwargs):
+        # The body is {"status": "ok"}, not the object.
+        return {**current, **sent}
+```
+
 ## API client
 
 The `API` class wraps a `requests.Session`, resolves request URLs relative to

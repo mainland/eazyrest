@@ -1623,7 +1623,9 @@ class JSONObject:
     def _patch_fields(self, changes: dict[str, Any]) -> None:
         """Replace the local state after a successful update."""
         resp = self._request_api().patch(self.url, json=changes)
-        result = self._write_response_json(resp, self.json, changes)
+        current = copy.deepcopy(self.json)
+        sent = copy.deepcopy(changes)
+        result = self._merged_response(resp, current, sent)
         self._replace_json(result)
         self._pending_updates.clear()
 
@@ -1914,19 +1916,59 @@ class JSONObject:
             )
         return dict(value)
 
-    @classmethod
-    def _write_response_json(
-        cls,
+    def merge_response(
+        self,
         resp: requests.Response,
         current: Mapping[str, Any],
         sent: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Apply sent fields and then any fields returned by the server."""
+        """Return the state to install after a successful write.
+
+        The object keeps a copy of an override's result, with any container
+        that two of its values share copied once, so the hook may keep what it
+        returns and change it during a later write. A model object in an
+        override's result raises ``TypeError`` before the object changes, as
+        one in ``json=`` does, and a write's updates stay pending.
+
+        Override this hook for an API whose write responses hold something
+        other than the object, such as a status message. Raise before changing
+        any state if the response is unusable. ``save()`` then keeps its
+        pending updates, although the server may have applied them.
+
+        Args:
+            resp: Successful response to the write.
+            current: The object's JSON before the write. It is empty for
+                ``create()``.
+            sent: JSON fields that the write sent. For ``create()``, these are
+                only the JSON-backed fields, so that an extra key such as a
+                write-only password is not kept in the object's JSON.
+
+        Returns:
+            The previous fields with sent values applied, followed by any
+            fields in the response. Override this method for other formats.
+        """
         json = {**current, **sent}
         if resp.content:
-            json.update(cls._object_from_response(resp.json()))
+            json.update(self._object_from_response(resp.json()))
 
         return json
+
+    def _merged_response(
+        self,
+        resp: requests.Response,
+        current: Mapping[str, Any],
+        sent: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Check the hook's result before installing its fields."""
+        result: object = self.merge_response(resp, current, sent)
+        if not isinstance(result, Mapping) or not all(
+            isinstance(name, str) for name in result
+        ):
+            raise TypeError(
+                f"{type(self).__name__}.merge_response() must return a "
+                "mapping with string keys"
+            )
+        return dict(result)
 
     @classmethod
     def create(cls: type[Self], **kwargs: Any) -> Self:
@@ -1939,10 +1981,18 @@ class JSONObject:
             Newly created object instance.
         """
         _check_api_attribute(cls, UsageError)
-        resp = cls.api.post(cls.class_url, json=kwargs)
         names = {getattr(cls, field).json_field for field in cls._json_fields}
-        sent = {name: value for name, value in kwargs.items() if name in names}
-        result = cls._write_response_json(resp, {}, sent)
+        sent = {
+            name: copy.deepcopy(value)
+            for name, value in kwargs.items()
+            if name in names
+        }
+        resp = cls.api.post(cls.class_url, json=kwargs)
+        # The response identifies the new object. Run the hook before calling
+        # its constructor with the returned identity.
+        reader = object.__new__(cls)
+        JSONObject.__init__(reader, json={})
+        result = reader._merged_response(resp, {}, sent)
         obj = cls(json=result)
         obj._json_is_partial = not names.issubset(result)
         return obj
