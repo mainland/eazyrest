@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import NewType
+import datetime
+from typing import NamedTuple, NewType
 
 import requests_mock
 
@@ -79,3 +80,30 @@ def test_a_newtype_of_a_model_is_prefetched_in_one_request() -> None:
         (obj,) = Post.filter(prefetch=["tags", "first", "tagset"])
     assert mocker.call_count == 1
     assert obj.first.json == {"slug": "a"}
+
+
+class Point(NamedTuple):
+    """A tuple class with fields."""
+
+    x: int
+    when: datetime.date
+
+
+class Moved(Point):
+    """A subclass that inherits the fields and declares none."""
+
+
+def test_a_named_tuple_that_inherits_its_fields_is_admitted() -> None:
+    """The subclass reads as its own class, with the inherited fields."""
+
+    @json_object
+    class Holder(JSONObject):
+        """A model with a field of the subclass."""
+
+        class_url = "/holders/"
+        id: int
+        value: Moved
+
+    value = Holder(json={"id": 1, "value": [1, "2024-01-02"]}).value
+    assert value == Moved(1, datetime.date(2024, 1, 2))
+    assert type(value) is Moved

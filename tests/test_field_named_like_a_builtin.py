@@ -7,9 +7,18 @@ builtin, not to the field's default or to a name that the class defines.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from typing_extensions import TypedDict
 
 from eazyrest import JSONObject, json_object
+
+
+class Page(NamedTuple):
+    """A named tuple with a field named like the type of its annotation."""
+
+    list: list[int]
+    total: int = 0
 
 
 class Shelf(TypedDict):
@@ -25,7 +34,14 @@ class Doc(JSONObject):
 
     class_url = "/docs/"
     id: int
+    page: Page
     shelf: Shelf
+
+
+def test_a_named_tuple_with_a_field_named_like_a_builtin_is_read() -> None:
+    """The field reads as a list of integers."""
+    doc = Doc(json={"id": 1, "page": [[1, 2], 2], "shelf": {}})
+    assert doc.page == Page(list=[1, 2], total=2)
 
 
 def test_a_typed_dict_with_keys_named_like_builtins_is_read() -> None:
@@ -33,7 +49,18 @@ def test_a_typed_dict_with_keys_named_like_builtins_is_read() -> None:
     doc = Doc(
         json={
             "id": 1,
+            "page": [[1], 0],
             "shelf": {"list": [1, 2], "dict": {"a": 1}},
         }
     )
     assert doc.shelf == {"list": [1, 2], "dict": {"a": 1}}
+
+
+def test_a_named_tuple_with_a_field_named_like_a_builtin_is_written() -> None:
+    """The field is written back as a list of integers."""
+    doc = Doc(
+        json={"id": 1, "page": [[1], 0], "shelf": {}},
+        write_mode="lazy",
+    )
+    doc.page = Page(list=[3, 4], total=1)
+    assert doc.json["page"] == [[3, 4], 1]
