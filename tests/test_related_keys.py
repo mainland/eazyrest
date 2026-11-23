@@ -153,3 +153,39 @@ def test_a_saved_list_is_not_sent_with_the_next_save(
         {"staff": [1, 2, 4]},
         {"title": "z"},
     ]
+
+
+def test_a_set_member_removed_and_added_again_is_not_a_change(
+    requests_mock: Any,
+) -> None:
+    """A set is compared without order, so a new order sends nothing."""
+    roster = _roster(requests_mock)
+
+    for key in (5, 6):
+        roster.crew.discard(User(id=key))
+        roster.crew.add(User(id=key))
+    roster.save()
+
+    assert _sent_bodies(requests_mock) == []
+
+
+def test_a_refused_save_of_a_list_names_the_item_and_a_later_save_sends_it(
+    requests_mock: Any,
+) -> None:
+    """The position of a bad item is named, and a mended list is one PATCH."""
+    patch = requests_mock.patch("https://related.example/posts/1/", json={})
+    post = Post(
+        json={"id": 1, "owner": 1, "readers": [2, 3]}, write_mode="lazy"
+    )
+    post.readers.append("4")  # type: ignore[arg-type]
+
+    with pytest.raises(FieldConversionError, match=r"Post\.readers: \[2\]"):
+        post.save()
+    assert not patch.called
+
+    post.readers[2] = User(id=4)
+    post.save()
+
+    assert [call.json() for call in patch.request_history] == [
+        {"readers": [2, 3, 4]}
+    ]

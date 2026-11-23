@@ -590,6 +590,11 @@ the hook. `cls.api` continues to return the registered API.
   read, and before any request when a `None` item is assigned, added in place
   and saved, or given to `create()`. `v1.0.0a5` read it as `None`, kept it in a
   set, and sent it as `null`.
+- `save()` and `save(full=True)` raise `FieldConversionError` before any
+  request, naming the field and, for a sequence, the item's position, when a
+  bare key was added in place to a collection of related objects, as in
+  `post.tags.append("b")`. `v1.0.0a5` sent the key and kept the bare value in
+  the list. Add the related object, or assign the keys.
 
 ## New features
 

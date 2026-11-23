@@ -3150,6 +3150,11 @@ _NULL_ITEM = (
     "the item out"
 )
 
+_BARE_ITEM = (
+    "A collection of relations holds related objects, so an item that is "
+    "added in place is an object, not a bare key. Add the related object"
+)
+
 
 def _declaration_error(message: str) -> TypeError:
     """Return the error for a field's declaration that is refused.
@@ -4892,6 +4897,45 @@ def _require_item_key(item: Any, model: type[JSONObject]) -> None:
             ". Declare items that have no key as a TypedDict or a "
             "dataclass, which need none",
         )
+
+
+def _refuse_bare_items(value: Any, conversion: AnalyzedType) -> None:
+    """Refuse a bare key that was added in place to a collection of relations.
+
+    A collection of relations that a field returns holds related objects, so an
+    item that a caller adds to it in place must be one. An assignment takes a
+    bare key and reads it back as an object, but a change in place would leave
+    the key in the collection.
+
+    Args:
+        value: The value that the field returned and the caller may have
+            changed in place.
+        conversion: The field's analyzed type.
+
+    Raises:
+        ValueError: If the field holds a collection of relations and an item is
+            not a related object. A sequence's error names the item's position.
+            A ``None`` item is refused when the value is encoded.
+    """
+    relation = _relation_of(conversion)
+    if (
+        relation is None
+        or relation.collection is None
+        or not isinstance(value, Collection)
+    ):
+        return
+    analyzed = relation.collection
+
+    def check(item: Any) -> Any:
+        if item is not None and not isinstance(item, JSONObject):
+            raise ValueError(_BARE_ITEM)
+        return item
+
+    if _READ_AS[analyzed.collection_type] in (set, frozenset):
+        for item in value:
+            check(item)
+    else:
+        _ordered_items(value, check)
 
 
 def _relation_item_key(stored: Any, model: type[JSONObject]) -> Any:
@@ -6895,6 +6939,10 @@ class JSONObject:
             name = descriptor.json_field
             if name == replacing:
                 continue
+            with _converting(type(self), field):
+                _refuse_bare_items(
+                    self._field_cache[field], descriptor.analyzed_type
+                )
             encoded = descriptor._encode_value(
                 self, self._field_cache[field], count_depth=False
             )
@@ -7074,6 +7122,7 @@ class JSONObject:
         try:
             with _converting(type(self), field):
                 current = self._field_cache[field]
+                _refuse_bare_items(current, prop.analyzed_type)
                 encoded = self._to_json(current, prop.analyzed_type)
         except (NameError, AttributeError, TypeError):
             return False

@@ -1113,6 +1113,75 @@ def a_new_object_of_the_same_key_sends_nothing(world: World) -> None:
 
 
 @row(COLL)
+def a_bare_key_added_in_place_is_refused_at_save(world: World) -> None:
+    cases: list[tuple[str, Callable[[Post], Any], str]] = [
+        ("tags", lambda p: p.tags.append("b"), "[1]"),  # type: ignore[arg-type]
+        ("readers", lambda p: p.readers.append(8), "[1]"),  # type: ignore[arg-type]
+        ("tagq", lambda p: p.tagq.append("b"), "[1]"),  # type: ignore[arg-type]
+    ]
+    for field, add, position in cases:
+        for full in (False, True):
+            obj = post()
+            add(obj)
+            raises(
+                world,
+                FieldConversionError,
+                lambda: obj.save(full=full),
+                f"Post.{field}",
+                position,
+            )
+
+
+@row(COLL)
+def an_appended_item_is_sent(world: World) -> None:
+    for field in CHANGED_IN_PLACE:
+        obj = post()
+        sent = patch_after(
+            world, obj, lambda p: getattr(p, field).append(tag("b"))
+        )
+        assert sent == {field: ["a", "b"]}
+
+
+@row(COLL)
+def a_replaced_item_is_sent(world: World) -> None:
+    for field in CHANGED_IN_PLACE:
+        obj = post()
+
+        def change(p: Post) -> None:
+            getattr(p, field)[0] = tag("b")
+
+        assert patch_after(world, obj, change) == {field: ["b"]}
+
+
+@row(COLL)
+def a_reordered_collection_is_sent(world: World) -> None:
+    for field in CHANGED_IN_PLACE:
+        obj = post(**{field: ["a", "b"]})
+        sent = patch_after(world, obj, lambda p: getattr(p, field).reverse())
+        assert sent == {field: ["b", "a"]}
+
+
+@row(COLL)
+def an_item_added_to_the_left_of_a_deque_is_sent(world: World) -> None:
+    obj = post(tagq=["a"])
+    assert patch_after(world, obj, lambda p: p.tagq.appendleft(tag("b"))) == {
+        "tagq": ["b", "a"]
+    }
+
+
+@row(COLL)
+def a_full_save_refuses_a_collection_without_keys(world: World) -> None:
+    for field in SEQUENCES:
+        obj = post(**{field: [{"x": 1}]})
+        raises(
+            world,
+            FieldConversionError,
+            lambda: obj.save(full=True),
+            f"Post.{field}",
+        )
+
+
+@row(COLL)
 def a_subclass_object_of_the_same_key_sends_nothing(world: World) -> None:
     obj = post()
 
@@ -1248,6 +1317,37 @@ def a_repeated_stored_key_is_not_a_change(world: World) -> None:
 
 
 @row(SET)
+def an_added_member_is_sent_sorted(world: World) -> None:
+    obj = post()
+    assert patch_after(world, obj, lambda p: p.tagset.add(tag("c"))) == {
+        "tagset": ["a", "b", "c"]
+    }
+
+
+@row(SET)
+def a_bare_key_added_to_a_set_in_place_is_refused_at_save(
+    world: World,
+) -> None:
+    for full in (False, True):
+        obj = post()
+        obj.tagset.add("c")  # type: ignore[arg-type]
+        raises(
+            world,
+            FieldConversionError,
+            lambda: obj.save(full=full),
+            "Post.tagset",
+        )
+
+
+@row(SET)
+def a_full_save_sends_sets_sorted(world: World) -> None:
+    obj = post()
+    body = world.body(lambda: obj.save(full=True), "PUT")
+    assert body["tagset"] == ["a", "b"]
+    assert body["tagfs"] == ["a", "b"]
+
+
+@row(SET)
 def sets_are_read_as_the_declared_type(world: World) -> None:
     obj = post()
     for field in SETS:
@@ -1287,6 +1387,28 @@ def replacing_a_member_by_a_subclass_object_sends_nothing(
         p.watchers.add(Admin(id=7))
 
     assert patch_after(world, obj, change) is None
+
+
+@row(FULL)
+def a_full_save_answered_with_204_replaces_an_embedded_owner_by_its_key(
+    world: World,
+) -> None:
+    obj = post(owner={"ID": 7, "name": "a"})
+    held = obj.owner
+    assert held is not None
+    held.name = "b"
+    world.mocker.put(requests_mock.ANY, status_code=204)
+    body = world.body(lambda: obj.save(full=True), "PUT")
+    assert body["owner"] == 7
+    assert obj.json["owner"] == 7
+    # The field's JSON changed from an embedded object to its key, so the field
+    # reads a new object, without the unsaved change.
+    assert obj.owner is not held
+    assert obj.owner is not None
+    assert obj.owner.pk == 7
+    sent = world.count
+    obj.owner.save()
+    assert world.count == sent
 
 
 @row(OWNER)
