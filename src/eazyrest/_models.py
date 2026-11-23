@@ -2729,14 +2729,18 @@ def _expand_aliases(
     if not args or origin is Literal:
         return ty
 
+    if origin is Annotated:
+        annotated_type = _expand_aliases(args[0], substitutions, expanding)
+        if annotated_type is args[0]:
+            return ty
+        params = (annotated_type, *args[1:])
+        return Annotated[params]
+
     new_args = tuple(
         _expand_aliases(arg, substitutions, expanding) for arg in args
     )
     if all(new is old for new, old in zip(new_args, args, strict=True)):
         return ty
-    if origin is Annotated:
-        params = new_args
-        return Annotated[params]
     if origin is types.UnionType:
         origin = Union
 

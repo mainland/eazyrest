@@ -3557,6 +3557,22 @@ def test_string_metadata_of_a_quoted_alias_is_not_a_reference() -> None:
     assert noted.dates == [datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)]
 
 
+def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
+    """Only the first argument of an Annotated type is expanded."""
+
+    @json_object
+    class Noted(JSONObject):
+        id: int
+        dates: Annotated[Dates, ListOf]
+
+    text = "2024-01-01T00:00:00+00:00"
+    when = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+    obj = Noted(json={"id": 1, "dates": [text]})
+    assert obj.dates == [when]
+    obj.dates = [when]
+    assert obj.json["dates"] == [text]
+
+
 def test_get_raises_does_not_exist(requests_mock: Any) -> None:
     """``get()`` should raise when no object matches."""
     requests_mock.get("https://example.com/v1/todos/", json=[])
