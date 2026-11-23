@@ -34,6 +34,7 @@ from typing import Annotated, Any, NamedTuple
 
 import isodate
 
+from ._aliases import _expand_aliases, _names_by_string
 from .dateparse import parse_datetime, parse_duration
 
 
@@ -744,9 +745,6 @@ def _supertype(ty: Any) -> Any:
         TypeError: If the supertype names a type by a string, or an alias in it
             cannot be expanded.
     """
-    # The module of the models imports this one, so it is read at use.
-    from ._models import _expand_aliases
-
     supertype = _annotated_supertype(ty)
     # Aliases and Annotated can wrap one another to any depth.
     while typing.get_origin(supertype) is Annotated:
@@ -773,9 +771,6 @@ def _annotated_supertype(ty: Any) -> Any:
     """
     if isinstance(ty, type):
         return None
-    # The module of the models imports this one, so it is read at use.
-    from ._models import _expand_aliases, _names_by_string
-
     supertype = getattr(ty, "__supertype__", None)
     if supertype is not None and _names_by_string(supertype):
         raise TypeError(
