@@ -1,7 +1,8 @@
-"""A query sends a name that names no field as it is given.
+"""A query reads each parameter's name as the field that it names, once.
 
-A name that starts with no field's Python name is sent as given. A JSON key
-needs no type, and a model is sent as its key, whatever it iterates as.
+A name starts with a key of a field, which is its Python name, its JSON key, or
+its write key. The longest key that is the whole name or is followed by ``__``
+wins, so a key that holds ``__`` is found whole.
 """
 
 from __future__ import annotations
@@ -86,6 +87,50 @@ def server() -> Iterator[Any]:
 def query_of(mocker: Any) -> str:
     """Return the decoded query string of the last request."""
     return unquote(urlsplit(mocker.last_request.url).query)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "owner__ref",
+        "owner__ref__exact",
+        "owner__ref__gt",
+        "title__r",
+        "title__r__exact",
+        "title__w",
+        "title__w__gte",
+        "label__w",
+    ],
+)
+def test_a_key_that_holds_two_underscores_refuses_a_collection(
+    name: str, server: Any
+) -> None:
+    """A JSON key or write key is found whole, whatever it holds."""
+    with pytest.raises(ValueError, match=name):
+        list(Doc.filter(params={name: ["a", "b"]}))
+
+    assert server.call_count == 0
+
+
+@pytest.mark.parametrize("name", ["owner__ref", "title__r", "title__w"])
+def test_a_key_that_holds_two_underscores_is_sent_as_given(
+    name: str, server: Any
+) -> None:
+    """A JSON key or write key is an ordinary name, sent as it is."""
+    list(Doc.filter(params={name: "a"}))
+    assert query_of(server) == f"{name}=a"
+
+    list(Doc.filter(params={f"{name}__in": ["a", "b"]}))
+    assert query_of(server) == f"{name}__in=a,b"
+
+
+def test_a_suffix_that_compares_no_value_may_take_a_collection(
+    server: Any,
+) -> None:
+    """A lookup that compares no one value takes what it is given."""
+    list(Doc.filter(title__w__contains=["a", "b"]))
+
+    assert query_of(server) == "title__w__contains=a&title__w__contains=b"
 
 
 def test_a_name_with_no_field_is_sent_as_given(server: Any) -> None:

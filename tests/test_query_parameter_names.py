@@ -15,6 +15,7 @@ import requests_mock
 
 from eazyrest import (
     API,
+    FieldConversionError,
     JSONObject,
     json_object,
 )
@@ -49,6 +50,26 @@ class Keyed(Base):
     tags: list[str]
     opt__in: str
     opt__range: str
+
+
+@json_object
+class User(Base):
+    """A model that a relation names."""
+
+    class_url = "/users/"
+    id: int
+
+
+@json_object(
+    field_map={"id": "postId", "owner": "ownerId"},
+    write_map={"id": "postId_w"},
+)
+class Posted(Base):
+    """A key whose JSON key, write key, and field name all differ."""
+
+    class_url = "/posted/"
+    id: int
+    owner: User
 
 
 class Seen:
@@ -103,6 +124,55 @@ CREATIONS: dict[str, Callable[[dict[str, Any]], Callable[[], Any]]] = {
 }
 
 
+@pytest.mark.parametrize("name", ["pk", "id", "postId", "postId_w"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda kw: Posted.create(**kw),
+        lambda kw: Posted.get_or_create(**kw),
+        lambda kw: Posted.get_or_create(defaults=kw),
+    ],
+    ids=["create", "get_or_create", "get_or_create defaults"],
+)
+def test_a_key_of_another_type_is_refused_under_each_of_its_names(
+    seen: Seen, call: Callable[[dict[str, Any]], Any], name: str
+) -> None:
+    """The key is built as every key is, whatever name it was given by."""
+    with pytest.raises(FieldConversionError, match=r"Posted\.id"):
+        call({name: "7"})
+    assert seen.requests == []
+
+
+# A refused collection advises the lookup of several values, which replaces the
+# suffix that compares one value and follows a name that has none.
+ADVICE = [
+    ("t__in", "t__in__in"),
+    ("t__in__exact", "t__in__in"),
+    ("t__range__gt", "t__range__in"),
+    ("a__b__lt", "a__b__in"),
+    ("opt__in", "opt__in__in"),
+    ("opt__in__exact", "opt__in__in"),
+    ("stamp", "stamp__in"),
+    ("ownerId", "ownerId__in"),
+    ("ownerId__id", "ownerId__id__in"),
+    ("ownerId__id__gt", "ownerId__id__in"),
+    ("ownerId__pk__lte", "ownerId__pk__in"),
+]
+
+
+@pytest.mark.parametrize(("name", "advice"), ADVICE)
+@pytest.mark.parametrize("entry", ["filter", "get", "get_page"])
+def test_a_refused_collection_advises_the_lookup_of_several_values(
+    seen: Seen, entry: str, name: str, advice: str
+) -> None:
+    """The advised name is built from the name's resolution."""
+    model = Posted if name.startswith("owner") else Keyed
+    call = getattr(model, entry)
+    with pytest.raises(ValueError, match=rf"such as {advice}$"):
+        call(**{name: [3, 4]})
+    assert seen.requests == []
+
+
 @pytest.mark.parametrize("entry", CREATIONS)
 def test_the_private_alias_of_the_key_is_no_field(
     seen: Seen, entry: str
@@ -142,4 +212,39 @@ def test_a_field_prefetched_is_named_by_its_python_name(
     call = getattr(Keyed, entry)
     with pytest.raises(ValueError, match="not a "):
         call(prefetch=[name])
+    assert seen.requests == []
+
+
+def single_pass() -> Iterator[str]:
+    """Return a generator of two names."""
+    return (item for item in ("a", "b"))
+
+
+@pytest.mark.parametrize("name", ["t__in", "t__range", "Tags", "_pk", "x"])
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "create",
+        "get_or_create kwargs",
+        "get_or_create params",
+        "get_or_create defaults",
+    ],
+)
+def test_a_generator_under_an_extra_is_refused_before_any_request(
+    seen: Seen, entry: str, name: str
+) -> None:
+    """The creation cannot send a generator, whichever way it is given."""
+    kw: dict[str, Any] = {"id": 1, name: single_pass()}
+    calls: dict[str, Callable[[], Any]] = {
+        "create": lambda: Keyed.create(**kw),
+        "get_or_create kwargs": lambda: Keyed.get_or_create(**kw),
+        "get_or_create params": lambda: Keyed.get_or_create(
+            params={"id": 1, name: single_pass()}
+        ),
+        "get_or_create defaults": lambda: Keyed.get_or_create(
+            id=1, defaults={name: single_pass()}
+        ),
+    }
+    with pytest.raises((TypeError, ValueError)):
+        calls[entry]()
     assert seen.requests == []

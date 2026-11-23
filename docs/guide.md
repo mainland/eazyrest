@@ -1350,7 +1350,18 @@ a collection takes a collection, and sends each item, and a set field sends its
 distinct items in sorted order. A path through a relation that compares one
 value takes no collection either: one that ends with `exact`, `gt`, `gte`,
 `lt`, or `lte`, or names the related model's key, as `owner__id` and
-`owner__id__gt` do, raises `ValueError` naming the parameter.
+`owner__id__gt` do, raises `ValueError` naming the parameter. Use
+`owner__id__in`. So does any field by its JSON key or its write key, alone or
+with such a suffix, as `Title` and `Title__gt` for a field `title` with
+`field_map={"title": "Title"}`, `postId` for a key `id`, and `userId` for a
+relation `user`, and a path through a relation by the relation's JSON key, as
+`userId__id`. A name is read as the longest key of a field that it starts with,
+so a key that holds `__`, as `doc__id` for a key `id` or `the__title` for a
+field `title`, refuses a collection too. A field that is a collection takes a
+collection by its JSON key alone, as by its name. A name is resolved once, to
+the field, the kind of key, and the suffix after it, and what the parameter
+takes follows from that. A JSON key that ends in `__in` or `__range`, as
+`opt__in` for a field `opt`, takes one value, and `opt__in__in` takes several.
 
 A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
 field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,

@@ -3115,7 +3115,7 @@ _ONE_VALUE_LOOKUPS = frozenset(("exact", "gt", "gte", "lt", "lte"))
 
 # The kinds of key that a query parameter's name can start with, in the order
 # in which one wins over another of the same length.
-_KeyKind = typing.Literal["python", "pk"]
+_KeyKind = typing.Literal["python", "pk", "json", "write"]
 _KEY_KINDS = typing.get_args(_KeyKind)
 
 
@@ -3127,8 +3127,8 @@ class _Name:
     """The Python name of the field."""
 
     by: _KeyKind
-    """The key that the name starts with: the field's Python name, or ``pk``
-    for the model's key."""
+    """The key that the name starts with: the field's Python name, ``pk`` for
+    the model's key, or the field's JSON key or write key."""
 
     suffix: str | None
     """What follows the key and ``__``, or ``None`` if the name is the key."""
@@ -9954,11 +9954,12 @@ class JSONObject:
         """Resolve a query parameter's name to the field that it names.
 
         A name starts with a key of a field, either the whole name or followed
-        by ``__`` and a suffix. The keys of a field are its Python name, and
-        ``pk`` is a key of the model's key field. Of the keys that the name
-        starts with, the longest wins, so that a key that holds ``__`` is found
-        whole. Of equal length, the Python name wins over ``pk``. Every check
-        of a parameter's name reads this result.
+        by ``__`` and a suffix. The keys of a field are its Python name, its
+        JSON key, and its write key, and ``pk`` is a key of the model's key
+        field. Of the keys that the name starts with, the longest wins, so that
+        a key that holds ``__`` is found whole. Of equal length, the Python
+        name wins over ``pk``, ``pk`` over a JSON key, and a JSON key over a
+        write key. Every check of a parameter's name reads this result.
 
         Args:
             name: Name of the parameter.
@@ -9970,7 +9971,10 @@ class JSONObject:
         """
         keys: list[tuple[str, _Name]] = []
         for field in getattr(cls, "_json_fields", ()):
+            descriptor = getattr(cls, field)
             keys.append((field, _Name(field, "python", None)))
+            keys.append((descriptor.json_field, _Name(field, "json", None)))
+            keys.append((descriptor.write_field, _Name(field, "write", None)))
         key_field = _pk_property_of(cls)
         if key_field is not None:
             keys.append(("pk", _Name(key_field.field, "pk", None)))
@@ -10045,7 +10049,10 @@ class JSONObject:
         ``<field>__<suffix>``, compares the field's values if the suffix is a
         value suffix. Any other name, such as a path through a relation, or a
         suffix that does not compare values, compares something else, and its
-        operands are sent as given, a model as its key.
+        operands are sent as given, a model as its key. A field's JSON key and
+        write key are ordinary names, sent as given, but a collection for one
+        that compares one value is refused as it is for the field's Python
+        name.
 
         Args:
             name: Name of the parameter.
@@ -10093,10 +10100,17 @@ class JSONObject:
                     cls._compared_parameter(named, name), named=named
                 )
             wire = name
-        if suffix is None:
-            one = False
         else:
-            one = cls._compares_one_value_through(named.field, suffix)
+            # A JSON key and a write key are sent as given.
+            wire = name
+        if suffix is None:
+            one = named.by in ("json", "write") and not cls._holds_items(
+                descriptor
+            )
+        else:
+            one = (
+                named.by in ("json", "write") and suffix in _ONE_VALUE_LOOKUPS
+            ) or cls._compares_one_value_through(named.field, suffix)
         return _Parameter(
             wire,
             None,
@@ -10131,6 +10145,23 @@ class JSONObject:
             own=own,
             suffix=named.suffix or "",
         )
+
+    @classmethod
+    def _holds_items(cls, descriptor: JSONProperty) -> bool:
+        """Return whether a field is a collection of items.
+
+        Args:
+            descriptor: The field.
+
+        Returns:
+            Whether the field's type is a collection of items, whose own
+            parameter takes a collection. ``False`` for a field whose type
+            cannot be resolved yet, which a name sent as given does not need.
+        """
+        try:
+            return cls._query_collection(descriptor) is not None
+        except (FieldConversionError, NameError):
+            return False
 
     @classmethod
     def _compares_one_value_through(cls, field: str, rest: str) -> bool:
