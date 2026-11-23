@@ -121,3 +121,44 @@ clears cached fields, as does a successful PATCH.
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, assign the edited container back
 to the field.
+
+An attribute annotated with `ClassVar` belongs to the model class. The
+decorator leaves it available under its declared name.
+
+Reading a field resolves its own annotation. A type imported only for type
+checking can remain undefined until a field annotated with it is read.
+
+Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
+`all()` to load their keys together. Implement `bulk_get_by_pks(pks, *, api)`
+on the related model and return a mapping of the loaded objects. Its values are
+matched by their own primary keys. Parents in the same batch share the loaded
+object for a common key. Embedded objects already have their data.
+
+For example, a service that accepts one query parameter for each member key can
+implement the related model's hook as follows.
+
+```python
+@classmethod
+def bulk_get_by_pks(cls, pks, *, api, **kwargs):
+    response = api.get(cls.class_url, params={"slug": sorted(pks)})
+    return {item["slug"]: cls(json=item, api=api) for item in response.json()}
+```
+
+The lookup receives distinct keys from the parent response. A value of the
+wrong JSON type for an integer or text key raises before the lookup. Reading an
+embedded member sends no bulk request for it. If the lookup omits a key, that
+member loads on demand.
+
+Give `prefetch=` one field name or a sequence of distinct names. For example,
+`Group.filter(prefetch="lead")` and `Group.filter(prefetch=["lead"])` request
+the same field. Duplicate names raise `ValueError`. A mapping, bytes, a
+generator, or a sequence containing a non-string raises `TypeError` before the
+query sends a request.
+
+Set `Group.prefetch_batch_size` to the number of parents to read before each
+bulk lookup. The default is 100. Use `None` to read the whole collection as one
+batch. A nonempty prefetch rejects booleans and other non-integers with
+`TypeError` and integers below one with `ValueError` before sending a request.
+
+A shared child takes the parents' write mode when its batch loads. Changing one
+parent's mode later leaves the child's mode intact.

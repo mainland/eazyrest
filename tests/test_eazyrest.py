@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import typing
 from collections.abc import Sequence
 from http.cookiejar import CookieJar
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
 import pytest
 import requests
@@ -21,6 +22,9 @@ from eazyrest import (
     json_object,
 )
 from eazyrest.dateparse import parse_datetime, parse_duration
+
+if TYPE_CHECKING:
+    from fractions import Fraction
 
 ROOT = "https://example.com/"
 URL = ROOT + "users/"
@@ -766,3 +770,35 @@ def test_mutating_an_assigned_list_preserves_the_queued_patch(
     profile.contacts = contacts
     profile.save()
     assert patch.last_request.json() == {"contacts": [{"n": 3}]}
+
+
+def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
+    """Only the field being read needs its annotation at runtime."""
+
+    @json_object(exclude={"excluded_ratio"})
+    class Measurement(JSONObject):
+        id: int
+        name: str
+        excluded_ratio: Fraction
+        ratio: Fraction
+
+    measurement = Measurement(json={"id": 1, "name": "x", "ratio": "1/2"})
+    assert measurement.id == 1
+    assert measurement.name == "x"
+    with pytest.raises(NameError, match="Fraction"):
+        _ = measurement.ratio
+
+
+def test_class_var_annotations_remain_class_attributes() -> None:
+    """Decoration preserves class attributes and defers field types."""
+
+    @json_object
+    class Item(JSONObject):
+        class_url: ClassVar[str] = "/items/"
+        kind: typing.ClassVar[str] = "item"
+        id: int
+        weight: Fraction
+
+    assert Item._json_fields == {"id", "weight"}
+    assert Item.kind == "item"
+    assert Item(json={"id": 7}).url == "/items/7/"

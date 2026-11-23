@@ -15,3 +15,7 @@ class MultipleObjectsReturned(EazyrestError):
 
 class UsageError(EazyrestError, RuntimeError):
     """Raised when eazyrest is used in a way it does not support."""
+
+
+class PrefetchNotSupported(EazyrestError):
+    """Raised when a related model does not support bulk lookup."""

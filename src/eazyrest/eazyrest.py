@@ -5,10 +5,14 @@ from __future__ import annotations
 import copy
 import datetime
 import inspect
+import itertools
+import re
+import sys
 import typing
 from collections.abc import Callable, Iterable, Mapping, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
 from functools import cached_property
+from threading import local
 from typing import (
     Any,
     ClassVar,
@@ -22,12 +26,26 @@ from urllib.parse import quote
 
 import requests
 
-from ._errors import DoesNotExist, MultipleObjectsReturned, UsageError
+from ._errors import (
+    DoesNotExist,
+    MultipleObjectsReturned,
+    PrefetchNotSupported,
+    UsageError,
+)
 from .api import API
 from .dateparse import parse_duration
 from .write_mode import WriteMode, validate_write_mode
 
 _api_registry: dict[type[JSONObject], API] = {}
+
+
+class _FieldRead(local):
+    """The model and field whose synchronous conversion is in progress."""
+
+    current: tuple[JSONObject, str] | None = None
+
+
+_field_read = _FieldRead()
 
 
 class APIDescriptor:
@@ -144,6 +162,78 @@ def _copy_json(value: Any) -> Any:
     return copy.deepcopy(value) if isinstance(value, (dict, list)) else value
 
 
+def _related_key(model: type[JSONObject], value: Any) -> Any:
+    """Read an integer or text key using the related model's declaration."""
+    key_type = model._pk.ty
+    if key_type is int:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return int.__index__(value)
+    elif key_type is str:
+        if isinstance(value, str):
+            return str.__str__(value)
+    else:
+        return value
+    raise TypeError(
+        f"The key must be a JSON {key_type.__name__}, "
+        f"not a {type(value).__name__}"
+    )
+
+
+def _prefetch_type_error(prefetch: object) -> TypeError:
+    """Return the error for a ``prefetch=`` that names no field."""
+    return TypeError(
+        "prefetch= must be a field name or a sequence of field names, "
+        f"got {type(prefetch).__name__}"
+    )
+
+
+def _normalize_prefetch(
+    prefetch: str | Sequence[str] | None,
+) -> tuple[str, ...]:
+    """Return prefetch field names as a tuple.
+
+    Args:
+        prefetch: One field name, a sequence of field names, or ``None``.
+
+    Returns:
+        The field names, or an empty tuple if ``prefetch`` is ``None``.
+
+    Raises:
+        TypeError: If ``prefetch`` is neither a ``str`` nor a sequence of
+            ``str``, so that a mapping does not prefetch its keys, and bytes
+            are not read as integers.
+        ValueError: If a name is given more than once, since the field would be
+            bulk-loaded once for each copy.
+    """
+    if prefetch is None:
+        return ()
+    if isinstance(prefetch, str):
+        return (prefetch,)
+
+    # The caller's value may be of any type, whatever the annotation says.
+    given: object = prefetch
+    # Bytes-like values are sequences of integers, whatever their length.
+    if isinstance(given, (bytes, bytearray, memoryview, Mapping)) or not (
+        isinstance(given, Sequence)
+    ):
+        raise _prefetch_type_error(prefetch)
+
+    # Read the sequence once, so that the names checked are the names used,
+    # even if the sequence changes as it is read.
+    names: list[str] = []
+    for name in given:
+        if not isinstance(name, str):
+            raise _prefetch_type_error(prefetch)
+        names.append(name)
+    for position, name in enumerate(names):
+        if name in names[:position]:
+            raise ValueError(
+                f"prefetch names {name!r} twice. Name each field once"
+            )
+
+    return tuple(names)
+
+
 def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
     """Return the read type of a homogeneous collection of related objects."""
     if origin is tuple:
@@ -154,6 +244,31 @@ def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
     if not lenient_issubclass(args[0], JSONObject):
         return None
     return tuple if origin is Sequence else cast(type[Any], origin)
+
+
+# An unevaluated ClassVar annotation, such as "ClassVar[int]" or
+# "typing.ClassVar[int]". Like dataclasses, this recognizes ClassVar by name
+# instead of evaluating the annotation.
+_CLASS_VAR_RE = re.compile(r"\s*(?:\w+\s*\.\s*)*ClassVar\b")
+
+
+def _is_class_var(annotation: Any) -> bool:
+    """Return whether an annotation, evaluated or not, is a ``ClassVar``.
+
+    Args:
+        annotation: Annotation to test, as a type, a string, or a
+            ``typing.ForwardRef``.
+
+    Returns:
+        Whether ``annotation`` is ``ClassVar`` or a parameterized ``ClassVar``.
+    """
+    if isinstance(annotation, typing.ForwardRef):
+        annotation = annotation.__forward_arg__
+
+    if isinstance(annotation, str):
+        return _CLASS_VAR_RE.match(annotation) is not None
+
+    return annotation is ClassVar or typing.get_origin(annotation) is ClassVar
 
 
 def get_annotations(obj: Any) -> dict[str, type]:
@@ -230,7 +345,7 @@ def json_object(
         # to delay resolving references, whereas typing.get_type_hints *does*
         # resolve references.
         for field, ty in get_annotations(cls).items():
-            if field not in exclude:
+            if field not in exclude and not _is_class_var(ty):
                 json_field = field_map.get(field, field)
 
                 is_primary_key = field == pk
@@ -336,8 +451,24 @@ class JSONProperty:
         Returns:
             Resolved Python type for the owning class attribute.
         """
-        # Resolve type using typing.get_type_hints
-        return typing.get_type_hints(self.cls)[self.field]
+        # An unrelated field can name a type that exists only for type checks.
+        holder = type(
+            self.cls.__name__,
+            (),
+            {
+                "__module__": self.cls.__module__,
+                "__annotations__": {self.field: self._ty},
+            },
+        )
+        module = sys.modules.get(self.cls.__module__)
+        module_names = vars(module) if module is not None else {}
+        localns = {
+            name: value
+            for name, value in vars(self.cls).items()
+            if name not in module_names and not isinstance(value, JSONProperty)
+        }
+        localns[self.cls.__name__] = self.cls
+        return typing.get_type_hints(holder, localns=localns)[self.field]
 
     def __get__(
         self,
@@ -369,9 +500,15 @@ class JSONProperty:
         else:
             assert self.ty is not None
             if self.field not in obj._field_cache:
-                obj._field_cache[self.field] = obj.from_json(
-                    obj.json[self.json_field], self.ty
-                )
+                raw = obj.json[self.json_field]
+                # Keep both conversion hooks' call signatures. A nested read
+                # gets its own field and restores this one before returning.
+                previous = _field_read.current
+                _field_read.current = (obj, self.field)
+                try:
+                    obj._field_cache[self.field] = obj.from_json(raw, self.ty)
+                finally:
+                    _field_read.current = previous
             return obj._field_cache[self.field]
 
     def __set__(self, obj: JSONObject, value: Any) -> None:
@@ -398,6 +535,7 @@ class JSONProperty:
             ):
                 obj._update_json_field(self.json_field, _copy_json(new_value))
                 obj._field_cache.pop(self.field, None)
+                obj._prefetched.pop(self.field, None)
 
 
 class JSONObject:
@@ -429,6 +567,9 @@ class JSONObject:
 
     _json_fields: ClassVar[AbstractSet[str]]
     """All JSON fields."""
+
+    prefetch_batch_size: ClassVar[int | None] = 100
+    """Maximum parents per prefetch batch. None reads the whole collection."""
 
     _api_override: API | None
     """The API passed to this instance."""
@@ -466,6 +607,7 @@ class JSONObject:
             except UsageError:
                 write_mode = "lazy"
         self._write_mode = validate_write_mode(write_mode)
+        self._prefetched: dict[str, dict[Any, JSONObject]] = {}
         self._field_cache: dict[str, Any] = {}
         self._pending_updates: dict[str, Any] = {}
         self._json = json
@@ -494,8 +636,16 @@ class JSONObject:
                 json=arg, api=self._api_override, write_mode=self.write_mode
             )
         else:
+            key = _related_key(ty, arg)
+            reading = _field_read.current
+            if reading is not None and reading[0] is self:
+                found = self._prefetched.get(reading[1], {}).get(key)
+                if isinstance(found, ty):
+                    return found
             return ty(
-                pk=arg, api=self._api_override, write_mode=self.write_mode
+                pk=key,
+                api=self._api_override,
+                write_mode=self.write_mode,
             )
 
     def from_json(self, value: Any, ty: type[Any]) -> Any:
@@ -608,6 +758,7 @@ class JSONObject:
         self._json = self._object_from_response(resp.json())
         self._pending_updates.clear()
         self._field_cache.clear()
+        self._prefetched.clear()
 
     def save(self) -> None:
         """Send pending fields in one PATCH if the object has changes."""
@@ -620,6 +771,7 @@ class JSONObject:
         self._pk_value = self.pk
         self._pending_updates.clear()
         self._field_cache.clear()
+        self._prefetched.clear()
         # Clear JSON
         self._json = None
 
@@ -825,13 +977,139 @@ class JSONObject:
         return cls(json=item)
 
     @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: API, **kwargs: Any
+    ) -> Mapping[Any, Self]:
+        """Return the objects named by these keys using the supplied API."""
+        raise PrefetchNotSupported(f"{cls.__name__} does not support prefetch")
+
+    @classmethod
+    def _prefetch_field(
+        cls, name: str
+    ) -> tuple[JSONProperty, type[JSONObject], bool]:
+        """Find the related model and whether the field holds a collection."""
+        prop = getattr(cls, name, None)
+        if not isinstance(prop, JSONProperty):
+            # The name supplied by the caller is invalid.
+            raise ValueError(  # noqa: TRY004
+                f"{cls.__name__}.{name} is not a JSON field"
+            )
+        ty = prop.ty
+        args = typing.get_args(ty)
+        origin = typing.get_origin(ty)
+        if origin is Union and len(args) == 2 and args[1] is type(None):
+            ty = args[0]
+            args = typing.get_args(ty)
+            origin = typing.get_origin(ty)
+        many = _related_container(origin, args) is not None
+        model = args[0] if many else ty
+        if not lenient_issubclass(model, JSONObject):
+            raise ValueError(
+                f"{cls.__name__}.{name} is not a related-object field"
+            )
+        owner = next(
+            base for base in model.__mro__ if "bulk_get_by_pks" in vars(base)
+        )
+        if owner is JSONObject:
+            raise PrefetchNotSupported(
+                f"{cls.__name__}.{name} cannot be prefetched because "
+                f"{model.__name__} does not implement bulk_get_by_pks()"
+            )
+        if model._pk.ty not in (int, str):
+            raise PrefetchNotSupported(
+                f"{cls.__name__}.{name} needs an integer or text key"
+            )
+        return prop, model, many
+
+    @classmethod
+    def _checked_prefetch_batch_size(cls) -> int | None:
+        """Return the checked batch size for a query, or refuse the setting.
+
+        Returns:
+            The size, or ``None`` to read the collection as one batch. No
+            collection has more items than ``sys.maxsize``, which is all that
+            ``islice()`` takes, so a larger size is that size.
+
+        Raises:
+            TypeError: If the size is neither an ``int`` nor ``None``. A
+                ``bool`` is not a size.
+            ValueError: If the size is below 1, which reads no object.
+        """
+        size = cls.prefetch_batch_size
+        if size is None:
+            return None
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError(
+                f"The prefetch_batch_size of {cls.__name__} must be an int or "
+                f"None, got {type(size).__name__}"
+            )
+        if size < 1:
+            raise ValueError(
+                f"The prefetch_batch_size of {cls.__name__} must be at least "
+                "1, or None to read the collection as one batch"
+            )
+        return min(size, sys.maxsize)
+
+    @classmethod
+    def _prefetch_objects(
+        cls,
+        objects: Iterable[Self],
+        fields: Sequence[tuple[JSONProperty, type[JSONObject], bool]],
+        api: API,
+        batch_size: int | None,
+    ) -> Iterable[Self]:
+        """Read distinct related keys once per field in each batch.
+
+        The query passes the size it checked before its request, so a change to
+        the model's setting does not alter a query in flight.
+        """
+        iterator = iter(objects)
+        while batch := list(itertools.islice(iterator, batch_size)):
+            for prop, model, many in fields:
+                keys: set[Any] = set()
+                for parent in batch:
+                    raw = parent.json.get(prop.json_field)
+                    if many and (
+                        not isinstance(raw, (Sequence, AbstractSet))
+                        or isinstance(raw, (str, bytes, bytearray, memoryview))
+                    ):
+                        continue
+                    for value in raw if many else (raw,):
+                        if value is not None and not isinstance(
+                            value, Mapping
+                        ):
+                            keys.add(_related_key(model, value))
+                if not keys:
+                    continue
+                children = model.bulk_get_by_pks(keys, api=api)
+                by_key: dict[Any, JSONObject] = {}
+                for child in children.values():
+                    if not isinstance(child, model):
+                        raise TypeError(
+                            f"{model.__name__}.bulk_get_by_pks() returned an "
+                            f"object of {type(child).__name__} for "
+                            f"{cls.__name__}.{prop.field}"
+                        )
+                    by_key[_related_key(model, child.pk)] = child
+                for child in by_key.values():
+                    child.set_write_mode(batch[0].write_mode)
+                for parent in batch:
+                    parent._prefetched[prop.field] = by_key
+            yield from batch
+
+    @classmethod
     def filter(
-        cls: type[Self], url: str | None = None, **kwargs: Any
+        cls: type[Self],
+        url: str | None = None,
+        *,
+        prefetch: str | Sequence[str] | None = None,
+        **kwargs: Any,
     ) -> Iterable[Self]:
         """Query objects matching request parameters.
 
         Args:
             url: Optional endpoint override. Defaults to ``class_url``.
+            prefetch: Related fields to bulk-load.
             **kwargs: Query string parameters.
 
         Returns:
@@ -841,24 +1119,47 @@ class JSONObject:
             url = cls.class_url
 
         _check_api_attribute(cls, UsageError)
-        resp = cls.api.get(url, params=kwargs)
+        fields = [
+            cls._prefetch_field(name) for name in _normalize_prefetch(prefetch)
+        ]
+        batch_size = cls._checked_prefetch_batch_size() if fields else None
+        api = cls.api
+        resp = api.get(url, params=kwargs)
         items = cls.collection_items_from_response(resp)
-        return cls._collection_objects(items)
+        objects = cls._collection_objects(items)
+        return (
+            cls._prefetch_objects(objects, fields, api, batch_size)
+            if fields
+            else objects
+        )
 
     @classmethod
-    def all(cls: type[Self]) -> Iterable[Self]:
+    def all(
+        cls: type[Self], *, prefetch: str | Sequence[str] | None = None
+    ) -> Iterable[Self]:
         """Return all objects for this resource type.
+
+        Args:
+            prefetch: Related fields to bulk-load.
 
         Returns:
             Iterable of all objects.
         """
+        if prefetch is not None:
+            return cls.filter(prefetch=prefetch)
         return cls.filter()
 
     @classmethod
-    def get(cls: type[Self], **kwargs: Any) -> Self:
+    def get(
+        cls: type[Self],
+        *,
+        prefetch: str | Sequence[str] | None = None,
+        **kwargs: Any,
+    ) -> Self:
         """Fetch exactly one object matching query parameters.
 
         Args:
+            prefetch: Related fields to bulk-load.
             **kwargs: Query string parameters.
 
         Returns:
@@ -868,6 +1169,8 @@ class JSONObject:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
         """
+        if prefetch is not None:
+            kwargs["prefetch"] = prefetch
         results = iter(cls.filter(**kwargs))
         first = next(results, None)
         if first is None:
