@@ -224,6 +224,20 @@ def test_a_saved_list_is_not_sent_with_the_next_save(
     ]
 
 
+def test_a_set_member_removed_and_added_again_is_not_a_change(
+    requests_mock: Any,
+) -> None:
+    """A set is compared without order, so a new order sends nothing."""
+    roster = _roster(requests_mock)
+
+    for key in (5, 6):
+        roster.crew.discard(User(id=key))
+        roster.crew.add(User(id=key))
+    roster.save()
+
+    assert _sent_bodies(requests_mock) == []
+
+
 @pytest.mark.parametrize(
     "annotation",
     [

@@ -926,6 +926,43 @@ def embedded_items_assigned_their_own_collection_send_nothing(
 
 
 @row(COLL)
+def an_appended_item_is_sent(world: World) -> None:
+    for field in CHANGED_IN_PLACE:
+        obj = post()
+        sent = patch_after(
+            world, obj, lambda p: getattr(p, field).append(tag("b"))
+        )
+        assert sent == {field: ["a", "b"]}
+
+
+@row(COLL)
+def a_replaced_item_is_sent(world: World) -> None:
+    for field in CHANGED_IN_PLACE:
+        obj = post()
+
+        def change(p: Post) -> None:
+            getattr(p, field)[0] = tag("b")
+
+        assert patch_after(world, obj, change) == {field: ["b"]}
+
+
+@row(COLL)
+def a_reordered_collection_is_sent(world: World) -> None:
+    for field in CHANGED_IN_PLACE:
+        obj = post(**{field: ["a", "b"]})
+        sent = patch_after(world, obj, lambda p: getattr(p, field).reverse())
+        assert sent == {field: ["b", "a"]}
+
+
+@row(COLL)
+def an_item_added_to_the_left_of_a_deque_is_sent(world: World) -> None:
+    obj = post(tagq=["a"])
+    assert patch_after(world, obj, lambda p: p.tagq.appendleft(tag("b"))) == {
+        "tagq": ["b", "a"]
+    }
+
+
+@row(COLL)
 def a_new_object_of_the_same_key_sends_nothing(world: World) -> None:
     for field in CHANGED_IN_PLACE:
         obj = post()
@@ -976,6 +1013,18 @@ def an_unread_collection_without_keys_is_not_sent(world: World) -> None:
             p.title = "x"
 
         assert patch_after(world, obj, change) == {"title": "x"}
+
+
+@row(COLL)
+def a_full_save_refuses_a_collection_without_keys(world: World) -> None:
+    for field in SEQUENCES:
+        obj = post(**{field: [{"x": 1}]})
+        raises(
+            world,
+            FieldConversionError,
+            lambda: obj.save(full=True),
+            f"Post.{field}",
+        )
 
 
 @row(COLL)
@@ -1069,6 +1118,14 @@ def a_tuple_assigned_to_a_set_field_reads_as_the_declared_type(
 
 
 @row(SET)
+def an_added_member_is_sent_sorted(world: World) -> None:
+    obj = post()
+    assert patch_after(world, obj, lambda p: p.tagset.add(tag("c"))) == {
+        "tagset": ["a", "b", "c"]
+    }
+
+
+@row(SET)
 def a_repeated_stored_key_is_not_a_change(world: World) -> None:
     for field in SETS:
         obj = post(**{field: ["a", "a"]})
@@ -1113,6 +1170,14 @@ def an_assigned_set_is_copied(world: World) -> None:
     assert patch_after(world, second, lambda p: None) is None
 
 
+@row(SET)
+def a_full_save_sends_sets_sorted(world: World) -> None:
+    obj = post()
+    body = world.body(lambda: obj.save(full=True), "PUT")
+    assert body["tagset"] == ["a", "b"]
+    assert body["tagfs"] == ["a", "b"]
+
+
 CREATE = "creating"
 
 
@@ -1153,6 +1218,28 @@ def a_query_item_that_is_no_object_is_refused(world: World) -> None:
             raises(world, ResponseShapeError, call, "[1]", requests=1)
         world.mocker.get(requests_mock.ANY, json=[item])
         raises(world, ResponseShapeError, User.get, "[0]", requests=1)
+
+
+@row(FULL)
+def a_full_save_answered_with_204_replaces_an_embedded_owner_by_its_key(
+    world: World,
+) -> None:
+    obj = post(owner={"id": 7, "name": "a"})
+    held = obj.owner
+    assert held is not None
+    held.name = "b"
+    world.mocker.put(requests_mock.ANY, status_code=204)
+    body = world.body(lambda: obj.save(full=True), "PUT")
+    assert body["owner"] == 7
+    assert obj.json["owner"] == 7
+    # The field's JSON changed from an embedded object to its key, so the field
+    # reads a new object, without the unsaved change.
+    assert obj.owner is not held
+    assert obj.owner is not None
+    assert obj.owner.pk == 7
+    sent = world.count
+    obj.owner.save()
+    assert world.count == sent
 
 
 @row(FULL)

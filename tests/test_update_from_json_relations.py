@@ -94,6 +94,17 @@ def test_a_list_and_a_set_keep_their_objects() -> None:
     assert guest.name == "edited"
 
 
+def test_a_change_in_place_to_a_collection_is_discarded() -> None:
+    """The list is read again from the payload, without the added item."""
+    obj = team()
+    obj.members.append(Member(json={"id": 10, "name": "d"}))
+    obj.update_from_json({"members": BODY["members"]})
+    assert [m.pk for m in obj.members] == [7, 8]
+    with requests_mock.Mocker() as mocker:
+        obj.save()
+        assert mocker.call_count == 0
+
+
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
 def test_a_single_relation_assigned_its_key_keeps_the_loaded_child(
     mode: Literal["lazy", "eager"],
