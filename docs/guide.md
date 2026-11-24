@@ -835,15 +835,24 @@ requests prepares it, and the check and the message use that reading. A link
 that requests cannot prepare or send raises `PaginationError`, which has no
 `__cause__` or `__context__`, since the error that rejected the link can quote
 it. This holds also with `allow_other_origins=True`, and for the link to a
-previous page.
+previous page. A message names the request for a link by its position and shows
+the link's origin alone, as [Error messages](#error-messages) says, and the
+whole link is on `Page.next_url` or `Page.previous_url`. The URL that you give
+for the first page is yours, so a message shows it as it shows any URL that you
+gave.
 
 The same origin check applies to every redirect from a next-page request,
 before the redirect is followed, and reads the target as the check of any other
-redirect does. The error names the request for the page by its position, shows
-the origin of the link alone, and says only that the redirect leads to a
-different origin. With `allow_other_origins=True`, a redirect is checked as for
-every other request: it must lead to the origin of the page request or to one
-of the API's `redirect_origins`.
+redirect does. The error names the request for the page, as
+[Error messages](#error-messages) says, and says only that the redirect leads
+to a different origin. A target that requests cannot prepare raises
+`RedirectError`, which quotes none of it. Existing session response hooks still
+run. With `allow_other_origins=True`, a redirect is checked as for every other
+request: it must lead to the origin of the page request or to one of the API's
+`redirect_origins`. A query's client that does not follow redirects, because of
+`request_options={"allow_redirects": False}`, skips the check, since nothing is
+followed, and raises `RedirectError` for a redirect from a next-page request,
+whichever origin it names.
 
 The redirect checks apply to requests that go through the API's request
 methods. An override of `get()` or another request method keeps them only if it
@@ -1153,6 +1162,28 @@ code that caught that for a bad entry must catch `ValueError`. A port, a path,
 and an IPv6 host such as `"http://[::1]:8080"` are fine, and the path is
 ignored.
 
+These checks guard the redirects that requests follows. A raw `GET` sent with
+`allow_redirects=False` follows none, so it returns the 3xx response as it is,
+and the caller decides what to do with it. Requests does prepare
+`Response.next` even then, and raises its own `ValueError` or `UnicodeError`
+when it cannot. The request raises `RedirectError` instead, whether or not it
+follows redirects. Any other exception that requests raises there, such as
+`requests.TooManyRedirects` when `session.max_redirects` is 0, comes through
+unchanged. A `Location` that requests prepares without error is returned.
+Requests cannot prepare a `Location` with a byte that is not UTF-8, or a host
+such as `http://[bad/`. It cannot prepare one with a port that is out of range
+either, when it reads the port while it prepares the next request. Whether it
+does depends on the request. It reads the port, for example, when the request
+carries an `Authorization` header and the redirect keeps the host, or when a
+no-proxy list applies, from `NO_PROXY` or from a `no_proxy` entry in `proxies`,
+and the redirect names a host that is not an IPv4 address. It consults neither
+`NO_PROXY` nor a `no_proxy` entry in `proxies` when `session.trust_env` is
+false. When it does not read the port, the response is returned. The message of
+the `RedirectError` quotes no part of a `Location`, as
+[Error messages](#error-messages) says. The error's `response` holds the
+header. A model write, a query, and a next-page request expect a final
+response, so they raise `RedirectError` for any unfollowed 3xx.
+
 `API` has `get()`, `post()`, `patch()`, `put()`, and `delete()`, and sends no
 `HEAD` request. A `HEAD` sent with `api.session.head()` skips these checks,
 and, if it is told to follow redirects, follows one to another origin with the
@@ -1247,25 +1278,6 @@ Supported methods:
 - `put()`
 - `delete()`
 
-### API registration
-
-An `API` instance can be bound to a model hierarchy with `register_api()`:
-
-```python
-BaseModel.register_api(api)
-```
-
-Registering the API on a shared base class is the cleanest pattern. The API can
-be overridden per instance by passing `api=` when creating an object, and per
-query by passing `api=` to `filter()`, `all()`, `get()`, `create()`, or
-`get_or_create()`. Objects that a query returns keep its API, so their later
-requests, such as loading or saving, use it too. This suits an application that
-sends requests with different credentials, for example one `API` per user:
-
-```python
-todos = Todo.filter(api=user_api, completed=False)
-```
-
 ### Limits
 
 A server can send more than a client should accept, by mistake or on purpose.
@@ -1318,17 +1330,24 @@ cannot read the body of a challenge past the limits either. Custom adapters and
 application hooks control their own work. Use `api.json(response)` in hooks to
 decode JSON with the client's depth limit and response-shape policy.
 
-## Redirects
+### API registration
 
-A raw GET with `allow_redirects=False` can return a redirect. A model query
-requires a collection. It raises `RedirectError` for any final status from 300
-through 399 before reading the response as a collection. The error holds the
-response.
+An `API` instance can be bound to a model hierarchy with `register_api()`:
 
-If requests cannot prepare the next request for an unfollowed redirect, the
-client raises `RedirectError`. The message names the initiating request and
-omits the Location. The response retains the header. A response hook that
-raises its own error passes that error to the caller.
+```python
+BaseModel.register_api(api)
+```
+
+Registering the API on a shared base class is the cleanest pattern. The API can
+be overridden per instance by passing `api=` when creating an object, and per
+query by passing `api=` to `filter()`, `all()`, `get()`, `create()`, or
+`get_or_create()`. Objects that a query returns keep its API, so their later
+requests, such as loading or saving, use it too. This suits an application that
+sends requests with different credentials, for example one `API` per user:
+
+```python
+todos = Todo.filter(api=user_api, completed=False)
+```
 
 ## HTTP errors
 
@@ -1374,10 +1393,6 @@ class DRFAPI(API):
             raise DRFAPIError(str(err), response=resp, data=err.data) from None
 ```
 
-The message of an HTTP error names the request's URL. A URL that the caller
-gave shows the origin and path, with `?...` if it has a query, and without
-credentials or a fragment. A URL that a server gave shows only the origin.
-
 ## Errors
 
 eazyrest raises a subclass of `EazyrestError` for each condition in the list
@@ -1417,6 +1432,63 @@ too:
   JSON in a hook such as `object_json()`, so test it before use.
 - `LimitExceeded`, for a response or traversal that exceeds one of the API's
   [limits](#limits).
+
+### Error messages
+
+The messages of eazyrest's errors name models, fields, and query parameters,
+but they do not quote values, which can be secrets that the server sent or that
+the code assigned. The exceptions are URLs. An HTTP error (`APIError` and
+`NotFound`), `RedirectError`, `LimitExceeded` for a size, time, or depth limit,
+and `ResponseShapeError` for a body that is not JSON name the request involved
+by its method and a URL. A `PaginationError` names the page and the origin of
+its link, if the link can be read. `LimitExceeded` for the page and item limits
+names no request. What a message, an exception's `args`, and a `repr()` show of
+a URL depends on where the URL came from, and is never its user, password, or
+fragment. The error's `request` and `response` keep the real URL.
+
+- A URL that you gave, such as the one that you pass to `get()` or an object's
+  URL resolved against `base_url`, shows its origin and path, and `?...` in
+  place of its query, which can hold a secret. A 500 for `api.get("items?k=v")`
+  reads
+  `500 Server Error: Internal Server Error for GET https://api.example.com/items?...`.
+  Send a secret in a header or the body, not in the query.
+- A configured URL, `base_url`, shows its origin and path, as in
+  `'https://api.example.com/v1/'`.
+- A URL that a response supplied, such as a `Location`, the URL that a followed
+  redirect reached, a URL that a response hook chose, or a next-page link,
+  shows its origin alone, and only where a message must name it. A message
+  about a redirect says what happened, as that a request "was redirected to
+  another origin", and the URL stays on the error's `response`. A request for a
+  next-page link is named by its position, as in
+  `GET page 3 of https://api.example.com`, and a refusal names it as
+  `The request for page 3 of 'https://api.example.com'`. The whole link is on
+  `Page.next_url` and the error's `request`.
+- A URL that requests cannot prepare, or that is not an HTTP or HTTPS URL,
+  shows as `<unreadable URL>`, whatever its text. A request that you send to
+  one that requests cannot prepare, or to a URL that the session has no adapter
+  for, raises the class that requests raises,
+  `requests.exceptions.MissingSchema`, `InvalidURL`, or `InvalidSchema`, before
+  anything is sent, with a message that quotes none of the URL and no
+  `__cause__` or `__context__`. Code that catches them, or `ValueError`, keeps
+  working. `get_page(url=...)` reads its URL first, so a `url=` that it cannot
+  parse, such as one whose port is out of range or whose bracketed host is
+  invalid, raises `PaginationError` instead, which is a `ValueError`, also
+  before anything is sent. A URL of another scheme, such as `mock:/a`, is sent
+  if you mounted an adapter for its scheme on `api.session`. It has no origin,
+  so under a base URL of that scheme, and for a redirect of a request to such a
+  URL, a next-page link or a redirect is refused, one to the URL's own host
+  included. `allow_other_origins=True` lets a next-page link go, and the
+  redirects of that request are still refused.
+
+The `repr()` of a `Page` shows the URL that it was asked for by the same rules,
+and not the one that a redirect chose. An exception that requests raises while
+it sends, such as `requests.ConnectionError`, passes unchanged, and quotes the
+URL as requests does, with its path and query, also for the host that a
+redirect reached. A conversion error says which field and which position of it
+is invalid, and why, without the input. The error that eazyrest replaced
+remains the `__cause__`, and it can quote the value, so a logged traceback can
+still expose it. A message that your own conversion code or validator writes
+appears as written.
 
 ## Threads
 
