@@ -29,6 +29,8 @@ def test_bytes_are_read_as_requests_reads_them() -> None:
 @pytest.mark.parametrize(
     ("text", "error"),
     [
+        ("user:SECRET@h.test/x", requests.exceptions.InvalidSchema),
+        ("ftp://user:SECRET@h.test/x", requests.exceptions.InvalidSchema),
         ("//user:SECRET@h.test/x", requests.exceptions.MissingSchema),
         ("https://user:SECRET@h.test:99999/", requests.exceptions.InvalidURL),
         (
@@ -42,7 +44,7 @@ def test_unreadable_url_raises_the_class_that_requests_raises(
     text: str, error: type[Exception]
 ) -> None:
     """The error has requests' class, quotes no URL, and has no chain."""
-    err = _unreadable_error(text)
+    err = _unreadable_error(text, requests.Session())
 
     assert type(err) is error
     assert "SECRET" not in str(err)
@@ -54,10 +56,10 @@ def test_unreadable_url_raises_the_class_that_requests_raises(
 def test_unreadable_errors_match_the_classes_of_a_real_request() -> None:
     """For each text, requests raises the class that the error has."""
     session = requests.Session()
-    for text in ["//h.test/x", "https://h.test:99999/"]:
+    for text in ["user:x@h.test/x", "//h.test/x", "https://h.test:99999/"]:
         with pytest.raises(requests.RequestException) as real:
             session.get(text)
-        assert type(_unreadable_error(text)) is type(real.value)
+        assert type(_unreadable_error(text, session)) is type(real.value)
 
 
 def test_origin_of_a_url_is_the_one_that_requests_connects_to() -> None:
@@ -167,12 +169,13 @@ def test_server_url_is_read_as_requests_prepares_it(
         prepared: The URL after requests prepares it.
         origin: Scheme, host, and port of the prepared URL.
     """
-    result = _read_url(url)
+    result = _read_url(url, requests.Session())
 
     assert result is not None
     assert result.url == prepared
     assert result.origin == origin
     assert result.is_http
+    assert result.sendable
 
 
 @pytest.mark.parametrize(
@@ -192,17 +195,24 @@ def test_server_url_with_another_scheme_has_no_host(url: str) -> None:
     Args:
         url: URL that the server supplied.
     """
-    result = _read_url(url)
+    result = _read_url(url, requests.Session())
 
     assert result is not None
     assert result.scheme == urlsplit(url).scheme.lower()
     assert result.origin is None
     assert not result.is_http
+    assert not result.sendable
 
 
 @pytest.mark.parametrize(
     "url",
     [
+        # Requests leaves a URL that does not begin with http unprepared, so it
+        # has no adapter, but urlsplit() ignores the control character and
+        # reads an HTTP URL.
+        "\x01http://alice:hunter2#@h.test/",
+        "\x01http://alice:hunter2\\@h.test/",
+        "\x08http://alice:hunter2@h.test/",
         "https://h.test:hunter2/",
         "https://alice:hunter2#@h.test:hunter2/",
         "https://alice:hunter2\u2215@api.test/p2",
@@ -213,9 +223,83 @@ def test_server_url_with_another_scheme_has_no_host(url: str) -> None:
     ],
 )
 def test_server_url_that_requests_cannot_prepare_is_refused(url: str) -> None:
-    """A URL that requests cannot prepare has no reading.
+    """A URL that requests cannot prepare or send has no reading.
 
     Args:
         url: URL that the server supplied.
     """
-    assert _read_url(url) is None
+    assert _read_url(url, requests.Session()) is None
+
+
+def test_server_url_needs_an_adapter_for_an_http_url() -> None:
+    """A session with no adapter for HTTP cannot send an HTTP URL."""
+    session = requests.Session()
+    session.adapters.clear()
+
+    assert _read_url("https://h.test/", session) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:SECRET@h.test:99999/x",
+        "ftp://user:SECRET@h.test/x",
+        "user:SECRET@h.test/x",
+    ],
+)
+def test_request_to_a_url_that_requests_cannot_send_is_refused_before_it_goes(
+    requests_mock: Any, url: str
+) -> None:
+    """The error keeps requests' class, and quotes none of the URL."""
+    api = API("https://h.test/")
+
+    with pytest.raises(
+        (
+            requests.exceptions.InvalidURL,
+            requests.exceptions.InvalidSchema,
+            requests.exceptions.MissingSchema,
+        )
+    ) as raised:
+        api.get(url)
+
+    assert "SECRET" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert requests_mock.call_count == 0
+
+
+def test_server_url_is_sendable_when_the_session_has_an_adapter() -> None:
+    """A URL of another scheme is sendable if an adapter is mounted for it."""
+    session = requests.Session()
+    session.mount("ftp://", requests.adapters.HTTPAdapter())
+
+    result = _read_url("ftp://h.test/x", session)
+
+    assert result is not None
+    assert not result.is_http
+    assert result.sendable
+
+
+def test_session_without_an_adapter_makes_an_http_url_unreadable() -> None:
+    """A URL that begins with a control character has no adapter."""
+    session = requests.Session()
+
+    assert _read_url("\x01https://h.test/", session) is None
+
+
+def test_other_scheme_with_an_adapter_is_sendable() -> None:
+    """A scheme other than HTTP is readable, and sendable if mounted."""
+    session = requests.Session()
+    bare = _read_url("ftp://h.test/x", session)
+    session.mount("ftp://", requests.adapters.HTTPAdapter())
+    mounted = _read_url("ftp://h.test/x", session)
+
+    assert bare is not None
+    assert not bare.sendable
+    assert mounted is not None
+    assert mounted.sendable
+
+
+def test_reading_without_a_session_skips_the_adapter_check() -> None:
+    """A reading with no session checks only what requests prepares."""
+    assert _read_url("ftp://h.test/x") is not None

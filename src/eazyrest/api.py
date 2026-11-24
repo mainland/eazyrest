@@ -69,6 +69,7 @@ class _ServerURL(NamedTuple):
     scheme: str
     host: str | None
     port: int | None
+    sendable: bool
 
     @property
     def is_http(self) -> bool:
@@ -85,6 +86,7 @@ class _ServerURL(NamedTuple):
 
 def _attempt(
     text: str | bytes,
+    session: requests.Session | None,
 ) -> tuple[_ServerURL | None, type[requests.RequestException] | None]:
     """Prepare the URL and its credentials without sending a request."""
     request = requests.PreparedRequest()
@@ -105,7 +107,15 @@ def _attempt(
                 if parts.port is not None
                 else _DEFAULT_PORTS[scheme]
             )
-        return _ServerURL(request.url, scheme, host, port), None
+        sendable = True
+        if session is not None:
+            try:
+                session.get_adapter(request.url)
+            except requests.exceptions.InvalidSchema:
+                if scheme in _DEFAULT_PORTS:
+                    return None, requests.exceptions.InvalidSchema
+                sendable = False
+        return _ServerURL(request.url, scheme, host, port, sendable), None
     except requests.exceptions.MissingSchema:
         return None, requests.exceptions.MissingSchema
     except requests.exceptions.InvalidSchema:
@@ -114,14 +124,20 @@ def _attempt(
         return None, requests.exceptions.InvalidURL
 
 
-def _read_url(text: str | bytes) -> _ServerURL | None:
+def _read_url(
+    text: str | bytes, session: requests.Session | None = None
+) -> _ServerURL | None:
     """Return the prepared URL, or ``None`` if requests cannot prepare it."""
-    return _attempt(text)[0]
+    return _attempt(text, session)[0]
 
 
-def _unreadable_error(text: str | bytes) -> requests.RequestException:
+def _unreadable_error(
+    text: str | bytes, session: requests.Session | None = None
+) -> requests.RequestException:
     """Describe a refused URL without including it or the parser's error."""
-    _, failure = _attempt(text)
+    reading, failure = _attempt(text, session)
+    if reading is not None and not reading.sendable:
+        failure = requests.exceptions.InvalidSchema
     if failure is requests.exceptions.MissingSchema:
         return failure("Invalid URL: no scheme was supplied")
     if failure is requests.exceptions.InvalidSchema:
@@ -711,8 +727,9 @@ class API:
         if headers and isinstance(self.session.headers, Mapping):
             _remove_session_header_aliases(headers, self.session.headers)
         url = self.resolve_url(uri)
-        if _read_url(url) is None:
-            raise _unreadable_error(url)
+        reading = _read_url(url, self.session)
+        if reading is None or not reading.sendable:
+            raise _unreadable_error(url, self.session)
         hooks = options.get("hooks")
         if hooks is not None:
             callbacks = _response_hooks(hooks.get("response"))

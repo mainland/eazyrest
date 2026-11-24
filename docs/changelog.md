@@ -16,6 +16,9 @@ the hook. `cls.api` continues to return the registered API.
   malformed JSON raise `ResponseShapeError`. A detail load or write also raises
   it for an empty list or a list of several objects. Inspect the refused
   response through the exception's `response` attribute.
+- A request to a URL without a matching session adapter raises
+  `requests.exceptions.InvalidSchema` before sending. Its message omits the
+  URL.
 - A request URI that cannot be prepared raises a requests URL exception before
   the request is sent. Its message omits the URI.
 - JSON responses use UTF-8 unless they declare UTF-16 or UTF-32, including
