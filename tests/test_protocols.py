@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from typing import Any, Self, cast
 
 import pytest
 from requests.structures import CaseInsensitiveDict
@@ -143,6 +143,44 @@ def test_api_is_a_client() -> None:
     client: Client = API("https://example.com/v1/")
 
     assert client.resolve_url("items/") == "https://example.com/v1/items/"
+
+
+@json_object
+class _BulkItem(JSONObject):
+    """Model whose bulk hooks are annotated as a downstream override would."""
+
+    class_url = "/items/"
+
+    id: int
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client, **kwargs: Any
+    ) -> dict[Any, Self]:
+        """Load objects by key, returning a ``dict`` of this class.
+
+        Args:
+            pks: Primary keys to load.
+            api: The client to load them with.
+            **kwargs: Context for later releases.
+
+        Returns:
+            The objects, by primary key.
+        """
+        return {pk: cls(id=pk, api=api) for pk in pks}
+
+
+def test_bulk_hooks_may_return_a_dict_of_their_class() -> None:
+    """An override may narrow the ``Mapping`` of its model to a ``dict``.
+
+    The hooks return ``Mapping[..., Self]``, whose values are covariant, so
+    the overrides above type-check under mypy, which checks this file, and
+    under Pyright, whose override check compares the return types.
+    """
+    api = API("https://example.com/v1/")
+    items: Mapping[Any, _BulkItem] = _BulkItem.bulk_get_by_pks({1}, api=api)
+
+    assert items[1].pk == 1
 
 
 def test_hooks_receive_a_client_they_can_pass_back(requests_mock: Any) -> None:

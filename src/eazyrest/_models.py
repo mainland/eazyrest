@@ -655,6 +655,9 @@ class _MemberResult:
 
 
 _MEMBER_RESULTS: dict[str, _MemberResult] = {
+    "bulk_get_by_pks": _MemberResult(
+        Mapping, "the related objects by key, as a mapping"
+    ),
     "collection_items": _MemberResult(
         Iterable, "an iterable of JSON objects", items=True
     ),
@@ -4176,8 +4179,10 @@ class JSONObject:
             keys: set[Any] = set()
             for value in raw_keys.values():
                 keys.add(_related_key(model_type, value))
-            related_objects = model_type.bulk_get_by_pks(
-                keys, api=query.client
+            related_objects = _hook_result(
+                model_type,
+                "bulk_get_by_pks",
+                model_type.bulk_get_by_pks(keys, api=query.client),
             )
             for obj in related_objects.values():
                 _check_prefetched_class(

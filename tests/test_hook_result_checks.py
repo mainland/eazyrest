@@ -34,6 +34,25 @@ def _result(*args: Any, **kwargs: Any) -> Any:
 
 
 @json_object
+class Member(JSONObject):
+    """A related model whose bulk lookup gives the chosen result."""
+
+    class_url = "/members/"
+    id: int
+
+    bulk_get_by_pks = classmethod(_result)
+
+
+@json_object
+class Team(JSONObject):
+    """A model with a prefetched relation."""
+
+    class_url = "/teams/"
+    id: int
+    lead: Member
+
+
+@json_object
 class ByItems(JSONObject):
     """A model whose collection hook gives the chosen result."""
 
@@ -53,7 +72,7 @@ class ByResponse(JSONObject):
     collection_items_from_response = classmethod(_result)
 
 
-for model in (ByItems, ByResponse):
+for model in (Member, Team, ByItems, ByResponse):
     model.register_api(api)
 
 WRONG: dict[str, Callable[[], Any]] = {
@@ -69,6 +88,7 @@ def mocked() -> Iterator[requests_mock.Mocker]:
     """Serve every resource, and reset the chosen result afterwards."""
     global RESULT
     with requests_mock.Mocker() as mocker:
+        mocker.get(BASE + "teams/", json=[{"id": 1, "lead": 7}])
         mocker.get(BASE + "by-items/", json=[{"id": 1}])
         mocker.get(BASE + "by-response/", json=[{"id": 1}])
         mocker.get(BASE + "wrapped/1/", json={"id": 1, "name": "a"})
@@ -81,6 +101,21 @@ def choose(result: Any) -> None:
     """Choose what the hooks return."""
     global RESULT
     RESULT = result
+
+
+@pytest.mark.parametrize("wrong", sorted(WRONG))
+@pytest.mark.parametrize(
+    "query",
+    [lambda: list(Team.filter(prefetch="lead"))],
+    ids=["filter"],
+)
+def test_a_bulk_lookup_must_return_a_mapping(
+    query: Callable[[], Any], wrong: str
+) -> None:
+    """A list, a generator, or ``None`` from the bulk lookup is refused."""
+    choose(WRONG[wrong]())
+    with pytest.raises(TypeError, match=r"Member\.bulk_get_by_pks\(\) must"):
+        query()
 
 
 @pytest.mark.parametrize(

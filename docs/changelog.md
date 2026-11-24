@@ -198,7 +198,8 @@ the hook. `cls.api` continues to return the registered API.
   response to use requests' other members, such as `ok` or `links`.
 - A hook that returns the wrong kind of result raises an error that names the
   hook and what it must return. A collection hook must return a collection of
-  items, not a mapping, a string, or bytes, or the query raises `TypeError`.
+  items, not a mapping, a string, or bytes, and `bulk_get_by_pks()` a mapping,
+  or the query raises `TypeError`.
 - `register_api()` requires an `API`. An `api=` argument accepts an `API` or
   the scoped client passed to a query hook. A test double that implements only
   the `Client` protocol raises `TypeError`.
