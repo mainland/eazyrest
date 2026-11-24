@@ -29,6 +29,7 @@ from eazyrest import (
     JSONObject,
     LimitExceeded,
     RedirectError,
+    Response,
     ResponseShapeError,
 )
 from eazyrest._urls import _read_url, _redirect_destination
@@ -987,9 +988,7 @@ def test_api_uses_raise_for_response_hook_in_requests(
     """Request methods should route response validation through the hook."""
 
     class HookedAPI(API):
-        def raise_for_response(
-            self, resp: requests.Response, **kwargs: Any
-        ) -> None:
+        def raise_for_response(self, resp: Response, **kwargs: Any) -> None:
             if resp.status_code == 418:
                 raise RuntimeError("teapot")
 
@@ -1008,9 +1007,7 @@ def test_api_skips_raise_for_response_hook_for_successes(
     """Successful request paths should return before calling the hook."""
 
     class HookedAPI(API):
-        def raise_for_response(
-            self, resp: requests.Response, **kwargs: Any
-        ) -> None:
+        def raise_for_response(self, resp: Response, **kwargs: Any) -> None:
             raise AssertionError("raise_for_response() should not be called")
 
     api = HookedAPI("https://example.com/")
@@ -1197,9 +1194,7 @@ def test_errors_name_the_original_request_after_response_substitution(
         headers={"Location": "https://else.test/"},
     )
 
-    def substitute(
-        response: requests.Response, **kwargs: Any
-    ) -> requests.Response:
+    def substitute(response: Response, **kwargs: Any) -> Response:
         return api.session.head(metadata, allow_redirects=False)
 
     with pytest.raises(error, match=r"GET https://example\.com/items"):
@@ -1259,9 +1254,7 @@ def test_raise_for_response_override_may_accept_a_failure(
     """An override that returns lets the failed response through."""
 
     class LenientAPI(API):
-        def raise_for_response(
-            self, resp: requests.Response, **kwargs: Any
-        ) -> None:
+        def raise_for_response(self, resp: Response, **kwargs: Any) -> None:
             if resp.status_code != 404:
                 super().raise_for_response(resp)
 
@@ -1591,6 +1584,35 @@ def test_redirect_error_of_a_write_leaves_out_the_location() -> None:
     assert "forged" not in message
     assert info.value.response is not None
     assert info.value.response.headers["Location"] == location
+
+
+def test_raise_for_response_without_kwargs_is_refused() -> None:
+    """An override of ``raise_for_response()`` must accept ``**kwargs``."""
+    with pytest.raises(TypeError, match=r"must accept \*\*kwargs"):
+
+        class Strict(API):
+            def raise_for_response(self, resp: Response) -> None:  # type: ignore[override]
+                pass
+
+    class ErrorsMixin:
+        def raise_for_response(self, resp: Response) -> None:
+            pass
+
+    with pytest.raises(TypeError, match=r"ErrorsMixin\.raise_for_response"):
+
+        class Mixed(ErrorsMixin, API):  # type: ignore[misc]
+            pass
+
+
+def test_raise_for_response_may_be_a_classmethod() -> None:
+    """A ``classmethod`` override that accepts ``**kwargs`` is valid."""
+
+    class ClassLevel(API):
+        @classmethod
+        def raise_for_response(cls, resp: Response, **kwargs: Any) -> None:
+            pass
+
+    assert ClassLevel("https://example.com/") is not None
 
 
 def test_requests_accept_json(requests_mock: Any) -> None:

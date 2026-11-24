@@ -306,6 +306,10 @@ api.trailing_slash = False
 ```
 
 The `url` property appends the percent-encoded primary key as one path segment.
+An override of `url` must return a `str`. Any other result raises `TypeError`
+naming the class and `url` from the request that reads it, not an
+`AttributeError`, which `hasattr()` and `getattr()` with a default would
+swallow.
 
 ## Field conversion
 
@@ -639,6 +643,32 @@ generator that a hook returns. A hook sends its requests through its `api`
 argument, which is the query's `api=` or its scoped client. A hook that sends
 them through `cls.api` ignores the query's `api=` and `request_options=`.
 
+The hooks are typed by two protocols rather than by requests' classes, so that
+a later 1.x release can send requests with another HTTP library without
+changing them. `api` is a `Client`, which has the request methods, `base_url`,
+`resolve_url()`, `json()`, and the limits, and a response is a `Response`. At
+run time `api` is an `API`, or a view of one if the query has
+`request_options=`, and a response is a `requests.Response`. Annotate an
+override's parameters with the protocols, because an override that annotates
+them `API` or `requests.Response` fails type checking. Cast them to use
+anything else. The query methods, `create()`, and the model constructor take a
+`Client` as `api=`, so a hook can pass its `api` on.
+
+For example, an API that returns singleton responses in a "result" field and
+collection responses in a "results" field should define a new base class
+derived from `JSONObject` with the following overrides:
+
+```python
+@classmethod
+def collection_items(cls, payload, *, api, **kwargs):
+    return payload["results"]
+
+
+@classmethod
+def object_json(cls, payload, **kwargs):
+    return payload["result"]
+```
+
 Each item must be a mapping with string keys.
 
 ## Write modes
@@ -939,10 +969,10 @@ Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
 to set headers, a timeout, or other transport options for the query. The
 collection request, requests sent by collection and bulk hooks through their
 `api`, and the POST after an empty lookup use these options. Returned objects
-use their original API on subsequent requests. The hooks' `api` is a view of
-the original API that adds these options. A query builds its own parameters and
-reads its response, so its options cannot supply a body or parameters, or
-enable streaming.
+use their original API on subsequent requests. Hooks can call the view's
+request methods, which send through the original API. A query builds its own
+parameters and reads its response, so its options cannot supply a body or
+parameters, or enable streaming.
 
 Direct creation accepts `request_options=` for its POST. It accepts `params` in
 those options because the creation fields go in the JSON body. Pass a wire

@@ -14,6 +14,7 @@ from requests_mock import ANY as requests_mock_ANY
 from eazyrest import (
     API,
     APIError,
+    Client,
     FieldConversionError,
     JSONObject,
     LimitExceeded,
@@ -25,8 +26,6 @@ from eazyrest import (
 
 if TYPE_CHECKING:
     from builtins import int as FutureAmount
-
-    from eazyrest._models import _Client
 
 
 class MockedBase(JSONObject):
@@ -47,7 +46,7 @@ class MockedUser(MockedBase):
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: _Client | None = None, **kwargs: Any
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
     ) -> dict[Any, MockedUser]:
         """Return loaded users for the requested keys.
 
@@ -701,7 +700,7 @@ class CountingUser(MockedBase):
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: _Client | None = None, **kwargs: Any
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
     ) -> dict[Any, CountingUser]:
         """Return loaded users for every key except 99.
 
@@ -730,7 +729,7 @@ class Profile(MockedBase):
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: _Client | None = None, **kwargs: Any
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
     ) -> dict[Any, Profile]:
         """Return loaded profiles for the requested keys.
 
