@@ -321,6 +321,26 @@ CONFIG_CASES = {
         unreadable=True,
         mocked=False,
     ),
+    "config-redirect-origin-without-scheme": Case(
+        _config_unpreparable(
+            "https://h.test/",
+            redirect_origins=[f"//{USER}:{PASSWORD}@{HOST}/"],
+        ),
+        shows=("it has no scheme",),
+        hides=(HOST,),
+        unreadable=True,
+        mocked=False,
+    ),
+    "config-redirect-origin-port-out-of-range": Case(
+        _config_unpreparable(
+            "https://h.test/",
+            redirect_origins=[_url(f"{HOST}:99999", "x")],
+        ),
+        shows=("requests cannot parse it",),
+        hides=(HOST,),
+        unreadable=True,
+        mocked=False,
+    ),
 }
 
 CASES: dict[str, tuple[str, Case]] = {

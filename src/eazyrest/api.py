@@ -26,6 +26,7 @@ from ._urls import (
     _is_absolute,
     _Origin,
     _read_url,
+    _redirect_origin,
     _shown,
     _unreadable_error,
     _uri_text,
@@ -85,13 +86,16 @@ def _permitted_origins(
         redirect_origins: Further origins that the API allows, as URLs.
 
     Returns:
-        The origin of ``base_url``, if its scheme is ``http`` or ``https``.
+        The origin of ``base_url``, if its scheme is ``http`` or ``https``, and
+        the origins of ``redirect_origins``.
 
     Raises:
         TypeError: If ``redirect_origins`` is not a tuple, a list, or a
             frozenset, or holds anything but strings. A string or bytes would
             be read as a collection of its characters or its integers, and a
             type checker takes a string for a collection of strings.
+        ValueError: If a string in ``redirect_origins`` is no absolute ``http``
+            or ``https`` URL with a host.
     """
     if not isinstance(redirect_origins, (tuple, list, frozenset)):
         raise TypeError(
@@ -107,7 +111,16 @@ def _permitted_origins(
                 f'as "https://cdn.example.com", but it holds a '
                 f"{type(origin).__name__}"
             )
-    return _base_origins(base_url)
+    return {
+        *_base_origins(base_url),
+        *(
+            _redirect_origin(
+                None if isinstance(redirect_origins, frozenset) else index,
+                entry,
+            )
+            for index, entry in enumerate(redirect_origins)
+        ),
+    }
 
 
 def _drop_response_hooks(resp: Any, request: Any = None) -> None:

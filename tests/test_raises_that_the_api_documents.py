@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Callable
+from typing import Any
 
 import pytest
+import requests
 from requests.exceptions import InvalidURL, MissingSchema
 
 from eazyrest import API
@@ -35,3 +38,30 @@ def test_the_constructor_documents_both_classes() -> None:
     doc = inspect.getdoc(API.__init__) or ""
     assert "MissingSchema" in doc
     assert "InvalidURL" in doc
+
+
+METHODS: dict[str, Callable[[API, str], Any]] = {
+    "get": lambda api, uri: api.get(uri),
+    "post": lambda api, uri: api.post(uri),
+    "patch": lambda api, uri: api.patch(uri),
+    "put": lambda api, uri: api.put(uri),
+    "delete": lambda api, uri: api.delete(uri),
+}
+
+
+@pytest.mark.parametrize("method", METHODS.values(), ids=METHODS)
+def test_a_redirect_origin_that_is_no_url_raises_value_error_before_sending(
+    method: Callable[[API, str], Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every request method raises it, and documents it."""
+    api = API(BASE)
+    api.redirect_origins = ("not a url",)
+    sent: list[requests.PreparedRequest] = []
+    monkeypatch.setattr(
+        api.session, "send", lambda request, **_: sent.append(request)
+    )
+
+    with pytest.raises(ValueError, match="redirect_origins"):
+        method(api, "things/")
+
+    assert not sent

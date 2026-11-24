@@ -9,6 +9,7 @@ from eazyrest._urls import (
     _origin,
     _origin_matches,
     _read_url,
+    _redirect_origin,
 )
 
 
@@ -43,6 +44,12 @@ def test_no_origin_matches_anything() -> None:
     assert not _origin_matches(None, {origin})
     assert not _origin_matches(None, set())
     assert not _origin_matches(None, {None})  # type: ignore[arg-type]
+
+
+def test_a_redirect_origin_of_another_scheme_is_refused() -> None:
+    """An entry of the allowed origins needs an http or https scheme."""
+    with pytest.raises(ValueError, match="scheme is not http or https"):
+        _redirect_origin(0, "mock://cdn.test")
 
 
 @pytest.mark.parametrize(
