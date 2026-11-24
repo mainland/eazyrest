@@ -77,7 +77,10 @@ with a slash. For example, a client based at `https://example.com/v1/` requests
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
 The `url` property appends the percent-encoded primary key as one path segment.
-The `absolute_url` property resolves it against the object's API.
+The `absolute_url` property resolves it against the object's API. An override
+of `url` must return a `str`. Any other result raises `TypeError` naming the
+class and `url` from the request that reads it, not an `AttributeError`, which
+`hasattr()` and `getattr()` with a default would swallow.
 
 Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
 service that expects an object path such as `/users/1`.
@@ -529,6 +532,17 @@ calling the corresponding base hook. The class checks an override when it is
 defined, including one inherited from a mixin. The error names the owner and
 the hook. The collection and bulk lookup hooks also receive the query client as
 `api=`.
+
+The hooks are typed by two protocols rather than by requests' classes, so that
+a later 1.x release can send requests with another HTTP library without
+changing them. `api` is a `Client`, which has the request methods, `base_url`,
+`resolve_url()`, `json()`, and the limits, and a response is a `Response`. At
+run time `api` is an `API`, or a view of one if the query has
+`request_options=`, and a response is a `requests.Response`. Annotate an
+override's parameters with the protocols, because an override that annotates
+them `API` or `requests.Response` fails type checking. Cast them to use
+anything else. The query methods, `create()`, and the model constructor take a
+`Client` as `api=`, so a hook can pass its `api` on.
 
 A model field may name the model itself, including a model declared inside a
 function. In a string annotation, other names resolve in the model's module and

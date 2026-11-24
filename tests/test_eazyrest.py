@@ -20,11 +20,14 @@ import requests
 
 from eazyrest import (
     API,
+    Client,
     DoesNotExist,
     EazyrestError,
     FieldConversionError,
     JSONObject,
     MultipleObjectsReturned,
+    PrefetchNotSupported,
+    Response,
     ResponseShapeError,
     UsageError,
     WriteMode,
@@ -35,7 +38,6 @@ if TYPE_CHECKING:
     from builtins import int as LaterOwner
     from fractions import Fraction
 
-    from eazyrest._models import _Client
 
 ROOT = "https://example.com/"
 URL = ROOT + "users/"
@@ -452,7 +454,7 @@ def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
     class Wrapped(User):
         @classmethod
         def collection_items_from_response(
-            cls, resp: requests.Response, **kwargs: Any
+            cls, resp: Response, **kwargs: Any
         ) -> list[Any]:
             return list(resp.json()[resp.headers["Items"]])
 
@@ -470,12 +472,12 @@ def test_class_api_is_the_registered_api_inside_a_hook(
     """Both collection hooks receive the selected client."""
     registered = API(ROOT)
     selected = API("https://tenant.example.com/") if explicit else registered
-    seen: list[tuple[str, API, _Client]] = []
+    seen: list[tuple[str, API, Client]] = []
 
     class Probe(User):
         @classmethod
         def collection_items_from_response(
-            cls, resp: requests.Response, *, api: _Client, **kwargs: Any
+            cls, resp: Response, *, api: Client, **kwargs: Any
         ) -> Iterable[Any]:
             seen.append(("response", cls.api, api))
             return super().collection_items_from_response(
@@ -484,7 +486,7 @@ def test_class_api_is_the_registered_api_inside_a_hook(
 
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: _Client, **kwargs: Any
+            cls, payload: Any, *, api: Client, **kwargs: Any
         ) -> Iterable[Any]:
             seen.append(("items", cls.api, api))
             return super().collection_items(payload, api=api, **kwargs)
@@ -506,12 +508,12 @@ def test_class_api_is_the_registered_api_in_a_lazy_hook(
     """A generator can use the query's client after the hook returns."""
     registered = API(ROOT)
     selected = API("https://tenant.example.com/")
-    seen: list[tuple[API, _Client]] = []
+    seen: list[tuple[API, Client]] = []
 
     class Probe(User):
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: _Client, **kwargs: Any
+            cls, payload: Any, *, api: Client, **kwargs: Any
         ) -> Iterable[Any]:
             for item in payload:
                 seen.append((cls.api, api))
@@ -523,6 +525,42 @@ def test_class_api_is_the_registered_api_in_a_lazy_hook(
     assert not seen
     assert [obj.pk for obj in objects] == [1]
     assert seen == [(registered, selected)]
+
+
+def test_default_hooks_accept_and_pass_on_keyword_arguments(
+    requests_mock: Any,
+) -> None:
+    """Context that a later release passes reaches overrides through ``super``.
+
+    The default hooks accept keyword arguments they do not know, and
+    ``collection_items_from_response()`` passes them to
+    ``collection_items()``.
+    """
+    seen: list[dict[str, Any]] = []
+    api = API(ROOT)
+
+    @json_object
+    class Probe(JSONObject):
+        class_url = "/probes/"
+
+        id: int
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            seen.append(kwargs)
+            return super().collection_items(payload, api=api, **kwargs)
+
+    requests_mock.get(ROOT + "probes/", json=[{"id": 1}])
+    resp = api.get(Probe.class_url)
+
+    items = Probe.collection_items_from_response(resp, api=api, hint=1)
+
+    assert list(items) == [{"id": 1}]
+    assert seen == [{"hint": 1}]
+    with pytest.raises(PrefetchNotSupported):
+        Probe.bulk_get_by_pks({1}, api=api, hint=1)
 
 
 def test_an_item_after_a_good_one_is_refused_at_its_own_position(
@@ -558,7 +596,7 @@ def test_collection_hook_requires_items(
 
     Wrapped.register_api(API(ROOT))
     requests_mock.get(URL, json={})
-    with pytest.raises(TypeError, match="iterable of items"):
+    with pytest.raises(TypeError, match="must return an iterable of JSON"):
         list(Wrapped.filter())
     User.register_api(API(ROOT))
     with pytest.raises(TypeError, match="expected a list"):
