@@ -708,6 +708,22 @@ class _OwnedJSON(dict[str, Any]):
     response or a parent's JSON wraps the mapping in this class instead.
     """
 
+    def __init__(self, value: Mapping[str, Any]) -> None:
+        """Validate an object response before taking ownership of it.
+
+        Args:
+            value: JSON object from a response or collection hook.
+
+        Raises:
+            ResponseShapeError: If the value is not a mapping.
+        """
+        if not isinstance(value, Mapping):
+            raise ResponseShapeError(
+                "Collection items must be JSON objects, "
+                f"got {type(value).__name__}"
+            )
+        super().__init__(value)
+
 
 _UNCHANGEABLE_VALUES = (
     str,
@@ -749,16 +765,32 @@ def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
     return distinct
 
 
-def _check_names_mapping(values: Any, argument: str) -> None:
+def _check_names_mapping(
+    values: Any,
+    argument: str,
+    *,
+    message: str | None = None,
+    refuse: Callable[[str], Exception] = TypeError,
+) -> None:
     """Refuse an argument that is no mapping of names to values.
 
+    This is the one rule that every name of a JSON object is a string, whether
+    a caller or a hook gave the object. A name that is no string cannot be a
+    field of an object, and the message does not quote it, which can be a
+    secret.
+
     Args:
-        values: What the caller gave for ``argument``.
+        values: What the caller or the hook gave for ``argument``.
         argument: Name of the argument, for the error message.
+        message: The message for a name that is no string, in place of the one
+            that names ``argument``.
+        refuse: Builds the exception to raise from a message.
 
     Raises:
-        TypeError: If ``values`` is not a mapping, or has a name that is not a
-            string.
+        TypeError: If ``values`` is not a mapping, or, with the default
+            ``refuse``, has a name that is not a string.
+        Exception: What ``refuse`` builds, if ``values`` has a name that is not
+            a string.
     """
     if not isinstance(values, Mapping):
         raise TypeError(
@@ -766,8 +798,9 @@ def _check_names_mapping(values: Any, argument: str) -> None:
         )
     for name in values:
         if not isinstance(name, str):
-            raise TypeError(
-                f"A name in {argument}= must be a string, got "
+            raise refuse(
+                message
+                or f"A name in {argument}= must be a string, got "
                 f"{type(name).__name__}"
             )
 
@@ -3961,13 +3994,19 @@ class JSONObject:
         cls, index: int, item: object, api: Client | None
     ) -> Self:
         """Construct the model at a position in the collection."""
-        if not isinstance(item, Mapping) or not all(
-            isinstance(name, str) for name in item
-        ):
+        if not isinstance(item, Mapping):
             raise ResponseShapeError(
-                f"Item [{index}] of {cls.__name__} must be an object "
-                "whose names are all strings"
+                f"Item [{index}] of the {cls.__name__} collection must be a "
+                f"JSON object, got {type(item).__name__}"
             )
+        place = f"Item [{index}] of the {cls.__name__} collection"
+        _check_names_mapping(
+            item,
+            place,
+            message=f"{place} must be a JSON object whose names are all "
+            "strings",
+            refuse=ResponseShapeError,
+        )
         payload = _OwnedJSON(item)
         return cls(json=payload) if api is None else cls(json=payload, api=api)
 
