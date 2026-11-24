@@ -9,6 +9,7 @@ what is shown of one.
 from __future__ import annotations
 
 import enum
+from collections.abc import Collection
 from typing import NamedTuple
 from urllib.parse import SplitResult, unquote_to_bytes, urlparse, urlsplit
 
@@ -267,6 +268,44 @@ def _origin(text: str) -> _Origin | None:
     if reading is None:
         raise _unreadable_error(text)
     return reading.origin
+
+
+def _base_origins(base_url: str) -> set[_Origin]:
+    """Return the origins that a request to a base URL may reach by itself.
+
+    Args:
+        base_url: Absolute URL of a request, or an API's base URL.
+
+    Returns:
+        A set of the URL's origin, or an empty set if its scheme is not
+        ``http`` or ``https``, since such a URL has no origin to allow.
+
+    Raises:
+        requests.RequestException: If requests cannot prepare the URL, as for
+            ``_origin()``.
+    """
+    origin = _origin(base_url)
+    return set() if origin is None else {origin}
+
+
+def _origin_matches(
+    origin: _Origin | None, allowed: Collection[_Origin]
+) -> bool:
+    """Return whether an origin is one of those allowed.
+
+    This is the one comparison of origins. A URL with no origin matches
+    nothing, not even another URL with none, so that a base URL of another
+    scheme never allows a link or a redirect to another host.
+
+    Args:
+        origin: A reading's origin, which is ``None`` for a URL of a scheme
+            other than ``http`` and ``https``.
+        allowed: The origins that are allowed.
+
+    Returns:
+        Whether ``origin`` is in ``allowed``.
+    """
+    return origin is not None and origin in allowed
 
 
 def _check_uri_type(uri: object, name: str) -> None:

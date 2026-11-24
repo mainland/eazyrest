@@ -21,8 +21,10 @@ from requests.structures import CaseInsensitiveDict
 from ._errors import RedirectError, _api_error, _is_failure
 from ._urls import (
     Source,
+    _base_origins,
     _check_uri_type,
     _is_absolute,
+    _Origin,
     _read_url,
     _shown,
     _unreadable_error,
@@ -68,6 +70,44 @@ _REQUEST_OPTION_NAMES = frozenset(
         "verify",
     }
 )
+
+
+def _permitted_origins(
+    base_url: str,
+    redirect_origins: tuple[str, ...] | list[str] | frozenset[str],
+) -> set[_Origin]:
+    """Return the origins that a request starting at ``base_url`` may reach.
+
+    Every request reads ``API.redirect_origins`` here and nowhere else.
+
+    Args:
+        base_url: Absolute URL of the request, or an API's base URL.
+        redirect_origins: Further origins that the API allows, as URLs.
+
+    Returns:
+        The origin of ``base_url``, if its scheme is ``http`` or ``https``.
+
+    Raises:
+        TypeError: If ``redirect_origins`` is not a tuple, a list, or a
+            frozenset, or holds anything but strings. A string or bytes would
+            be read as a collection of its characters or its integers, and a
+            type checker takes a string for a collection of strings.
+    """
+    if not isinstance(redirect_origins, (tuple, list, frozenset)):
+        raise TypeError(
+            "API.redirect_origins must be a collection of origins, a tuple, "
+            "list, or frozenset of URLs such as "
+            '["https://cdn.example.com"], not a '
+            f"{type(redirect_origins).__name__}"
+        )
+    for origin in redirect_origins:
+        if not isinstance(origin, str):
+            raise TypeError(
+                "API.redirect_origins must be a collection of origins, such "
+                f'as "https://cdn.example.com", but it holds a '
+                f"{type(origin).__name__}"
+            )
+    return _base_origins(base_url)
 
 
 def _drop_response_hooks(resp: Any, request: Any = None) -> None:
@@ -366,6 +406,9 @@ class API:
     have none, as in ``/users/1``.
     """
 
+    redirect_origins: tuple[str, ...] | list[str] | frozenset[str] = ()
+    """Additional HTTP or HTTPS origins, read at the start of each request."""
+
     default_write_mode: WriteMode
     """Default write mode inherited by newly created model instances."""
 
@@ -640,8 +683,10 @@ class API:
                 adapter for it, so that nothing was sent. Its message quotes
                 none of the URL, and it has no ``__cause__`` or
                 ``__context__``.
-            TypeError: If ``headers`` or ``hooks`` in ``kwargs`` is no mapping.
-                The request is not sent.
+            TypeError: If ``uri`` is neither ``str`` nor ``bytes``, ``headers``
+                or ``hooks`` is no mapping, or ``redirect_origins`` is not a
+                tuple, a list, or a frozenset of strings. The request is not
+                sent.
         """
         # The API's own settings stand where a session's would, so a request
         # that passes None for one leaves it in force. The session's verify and
@@ -665,6 +710,7 @@ class API:
         reading = _read_url(url, self.session)
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
+        _permitted_origins(url, self.redirect_origins)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         hooks = kwargs.get("hooks")
         if hooks is not None:
@@ -705,6 +751,10 @@ class API:
                 404, as ``raise_for_response()`` raises them.
             requests.RequestException: If the request fails to send, as
                 ``requests.ConnectionError`` does.
+            TypeError: If ``uri`` is neither ``str`` nor ``bytes``, ``headers``
+                or ``hooks`` is no mapping, or ``redirect_origins`` is not a
+                tuple, a list, or a frozenset of strings. The request is not
+                sent.
         """
         return self._send("GET", self.session.get, uri, *args, **kwargs)
 
@@ -722,6 +772,7 @@ class API:
         Raises:
             APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
+            TypeError: As for ``get()``.
         """
         return self._send("POST", self.session.post, uri, *args, **kwargs)
 
@@ -741,6 +792,7 @@ class API:
         Raises:
             APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
+            TypeError: As for ``get()``.
         """
         return self._send("PATCH", self.session.patch, uri, *args, **kwargs)
 
@@ -758,6 +810,7 @@ class API:
         Raises:
             APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
+            TypeError: As for ``get()``.
         """
         return self._send("PUT", self.session.put, uri, *args, **kwargs)
 
@@ -777,6 +830,7 @@ class API:
         Raises:
             APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
+            TypeError: As for ``get()``.
         """
         return self._send("DELETE", self.session.delete, uri, *args, **kwargs)
 
