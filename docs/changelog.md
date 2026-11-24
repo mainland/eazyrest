@@ -243,10 +243,11 @@ the hook. `cls.api` continues to return the registered API.
   `v1.0.0a5` sent Python's `str()` of such a value in a form field, as
   `Level.HIGH` for `3`.
 - An integer of more than 4300 digits, which Python cannot write as text,
-  raises `FieldConversionError` when it is assigned, and `ValueError` from
-  `encode_json()`. An enum or a `Literal` with such a value raises `TypeError`
-  when the class is decorated. `v1.0.0a5` queued the assignment, so that every
-  later `save()` raised `requests.exceptions.InvalidJSONError`.
+  raises `FieldConversionError` when it is assigned or given to `create()` or
+  `get_or_create()`, and `ValueError` from `encode_json()` and from a query. An
+  enum or a `Literal` with such a value raises `TypeError` when the class is
+  decorated. `v1.0.0a5` queued the assignment, so that every later `save()`
+  raised `requests.exceptions.InvalidJSONError`.
 - A field typed by a dataclass with an init-only field, of type
   `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
   the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every

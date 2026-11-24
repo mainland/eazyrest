@@ -389,6 +389,33 @@ def test_a_form_field_holds_the_plain_value(
 HUGE = 10**4300
 
 
+def decorated(annotation: Any) -> type[Any]:
+    """Decorate a model whose one field has a given annotation."""
+    return json_object(
+        type(
+            "Holder",
+            (JSONObject,),
+            {
+                "__annotations__": {"id": int, "size": annotation},
+                "class_url": "/holders/",
+            },
+        )
+    )
+
+
+def test_an_enum_with_a_huge_integer_is_refused_when_decorated() -> None:
+    """An enum whose value Python cannot write as text cannot be a field."""
+    huge_enum = enum.Enum("huge_enum", {"HUGE": HUGE})
+    with pytest.raises(TypeError, match="digits"):
+        decorated(huge_enum).json_schema()
+
+
+def test_a_literal_with_a_huge_integer_is_refused_when_decorated() -> None:
+    """A ``Literal`` of such a value cannot be a field either."""
+    with pytest.raises(TypeError, match="digits"):
+        decorated(Literal.__getitem__(HUGE)).json_schema()
+
+
 def test_the_longest_integer_that_python_writes_is_taken() -> None:
     """An integer of 4300 digits is written, and one of 4301 is refused."""
     longest = 10**4300 - 1

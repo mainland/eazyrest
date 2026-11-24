@@ -377,6 +377,18 @@ Python types are converted automatically:
   a decimal whose exponent is below -4300 or, unless it is zero, above 4300,
   such as `"1E+20000000"`, whose positional form would be megabytes long, or
   `"0E-20000"`, which writes each zero after the point.
+- `enum.Enum` values decode from their JSON values and encode back to their
+  enum values. An enum or a `Literal` whose values are not JSON scalars, a
+  string, an integer of no more than 4300 digits, a finite float, or a `bool`,
+  such as bytes, a tuple, or `math.inf`, raises `TypeError` when the class is
+  decorated, since JSON could neither give nor take such a value. So does an
+  enum with a member whose value is `None`, and so does a `Literal` that holds
+  such a member, which every field reads as no value, so the member would never
+  be read. A `Literal` may hold `None` itself. An enum is checked while
+  eazyrest's own conversion of enums converts it. An enum with an entry of its
+  own in `conversions`, whether the entry is keyed by `enum.Enum` or by the
+  enum, is not checked, and a `Literal` of its members is not either, even for
+  a member that the entry writes as `None`.
 - `JSONObject` subclasses decode from embedded objects or primary keys.
 
 Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
@@ -401,14 +413,6 @@ is its `__cause__`. It is both a `TypeError` and a `ValueError`, so code that
 catches either one keeps working. Assigning a string or a number to a field of
 another scalar type, such as `"x"` to a `datetime.date` field, does not raise.
 The value is sent as it is.
-
-An enum field reads a JSON scalar as a member and writes the member's value. A
-boolean and a number name different values.
-
-Enum members must have values that JSON can carry. A member whose value is
-`None` would never be read because every field reads JSON null as `None`.
-Declaring a field of such an enum raises `TypeError`, unless the model's
-`conversions` has an entry for the enum.
 
 A JSON value that an enum lacks, such as a status that the server added after
 the client was written, raises `FieldConversionError`. Python calls an enum's

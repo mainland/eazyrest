@@ -66,7 +66,6 @@ from ._aliases import (
 from ._conversion import (
     DEFAULT_CONVERSIONS,
     Conversion,
-    _check_member_values,
     _conversion_of,
     _final_supertype,
     _Found,
@@ -1344,6 +1343,51 @@ def _refuse_unconverted_class(ty: Any) -> None:
         "collection its items, as set[Any], or register a Conversion for "
         f"{name} in the model's conversions."
     )
+
+
+def _check_json_scalars(name: str, values: Iterable[Any]) -> None:
+    """Refuse a ``Literal`` or an enum with a value that JSON cannot carry.
+
+    A value that is not a string, a number, a ``bool``, or ``None``, such as
+    bytes or a tuple, has no reading from JSON and cannot be written to it, so
+    a field of the type could neither be read nor be given a value. A float
+    that is not finite is no JSON number either, and the schema that holds it
+    is no JSON. Neither is an integer of more digits than Python writes as
+    text.
+
+    Args:
+        name: What to call the type in the message.
+        values: The JSON values that the type's members stand for.
+
+    Raises:
+        TypeError: If a value is not a JSON scalar, is a float that is not
+            finite, or is an integer that Python cannot write as text.
+    """
+    for value in values:
+        try:
+            _check_json_leaf(value, "")
+        except (TypeError, ValueError) as err:
+            # The leaf check says which values JSON cannot carry. Only its
+            # words differ, since this one refuses a declaration.
+            if isinstance(value, float):
+                problem = (
+                    "a float that is not finite, which JSON cannot carry, so "
+                    "its JSON could not be read or written. Use finite "
+                    "numbers."
+                )
+            elif isinstance(value, int):
+                problem = (
+                    f"an integer of more than {sys.get_int_max_str_digits()} "
+                    "digits, which Python cannot write as JSON, so its JSON "
+                    "could not be written. Use a smaller number."
+                )
+            else:
+                problem = (
+                    f"a value of type {type(value).__name__}, which is not a "
+                    "JSON scalar, so its JSON could not be read or written. "
+                    "Use strings, integers, floats, bools, or None."
+                )
+            raise TypeError(f"{name} has {problem}") from err
 
 
 def _literal_of(ty: Any) -> Any | None:
@@ -3753,7 +3797,7 @@ def _check_analyzed(
             if (literal := _literal_of(base_type)) is not None:
                 # As for an enum, a conversion of its own decides what a member
                 # writes, so only eazyrest's conversion of enums is checked.
-                _check_member_values(
+                _check_json_scalars(
                     "A Literal",
                     (
                         _literal_json(member, table)
@@ -3784,7 +3828,7 @@ def _check_analyzed(
             found = _conversion_of(base_type, table)
             if _is_default_enum_entry(found):
                 assert found is not None
-                _check_member_values(
+                _check_json_scalars(
                     found.declared.__name__,
                     (
                         found.entry.encode(member, found.declared)

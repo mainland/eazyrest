@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import enum
 import math
-import sys
 from typing import Any, Literal
 
 import pytest
@@ -84,16 +83,3 @@ def test_finite_floats_are_admitted(annotation: Any) -> None:
         1.5,
         Level.LOW,
     )
-
-
-def test_an_enum_integer_must_have_a_json_spelling() -> None:
-    """The decimal digit limit of the interpreter applies to members."""
-    limit = sys.get_int_max_str_digits()
-    if limit == 0:
-        pytest.skip("Python permits unlimited integer digits")
-
-    class Count(enum.Enum):
-        LARGE = 10**limit
-
-    with pytest.raises(TypeError, match="digits"):
-        declare(Count)
