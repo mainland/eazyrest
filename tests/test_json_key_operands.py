@@ -228,6 +228,19 @@ def test_none_is_refused_by_a_key_as_by_the_fields_name(
     assert requests_seen.call_count == 0
 
 
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_collection_under_the_key_of_a_field_not_defined_yet_is_one_value(
+    requests_seen: requests_mock.Mocker, entry: str
+) -> None:
+    """The type is not needed to send a name as given.
+
+    A collection is refused as a lookup of one value.
+    """
+    with pytest.raises(ValueError, match="compares one value"):
+        query_calls(Task, {"Later": ["a", "b"]})[entry]()
+    assert requests_seen.call_count == 0
+
+
 @pytest.mark.parametrize("count", [True, False, "3", 3.0, None])
 def test_a_count_that_is_no_integer_is_none(count: Any) -> None:
     """A boolean is an ``int`` but no collection size."""

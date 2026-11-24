@@ -10001,8 +10001,13 @@ class JSONObject:
         parameter = cls._parameter(name)
         if parameter.conversion is None:
             # A name that is no field sends a model as its key, so a model that
-            # can be iterated is still one operand.
-            return isinstance(value, JSONObject)
+            # can be iterated is still one operand. A JSON key or write key
+            # sends no conversion, but its value is one operand if the field's
+            # Python name would convert it whole, and the query then refuses
+            # it.
+            return isinstance(value, JSONObject) or (
+                cls._converts_by_python_name(parameter, name, value)
+            )
         return cls._takes_whole(
             parameter.conversion,
             value,
@@ -10212,6 +10217,48 @@ class JSONObject:
         )
 
     @classmethod
+    def _converts_by_python_name(
+        cls, parameter: _Parameter, name: str, value: Any
+    ) -> bool:
+        """Return whether the field's Python name would convert a value whole.
+
+        A JSON key or write key sends no conversion, so it would read an
+        iterable value that the Python name takes whole as its items.
+
+        Args:
+            parameter: The parameter that the name resolves to.
+            name: Name of the parameter.
+            value: Query value.
+
+        Returns:
+            Whether the parameter is a field's JSON key or write key, alone or
+            with a suffix that compares values, and the Python name takes the
+            value, an iterable that is no model, as one operand because a
+            conversion encodes it. ``False`` for a field whose type cannot be
+            resolved yet, which a name sent as given does not need, and for a
+            structured field, whose collection is one value that a lookup of
+            one value refuses.
+        """
+        named = parameter.named
+        if (
+            named is None
+            or named.by not in ("json", "write")
+            or not (named.suffix is None or named.suffix in _VALUE_LOOKUPS)
+            or isinstance(value, JSONObject)
+            or not _is_collection_value(value)
+        ):
+            return False
+        try:
+            equivalent = cls._compared_parameter(named, name)
+        except (FieldConversionError, NameError):
+            return False
+        if equivalent.conversion is None or equivalent.structured:
+            # A structured field's collection is one value of a lookup of one
+            # value, which that lookup refuses.
+            return False
+        return cls._takes_whole(equivalent.conversion, value, structured=False)
+
+    @classmethod
     def _sends_no_conversion(cls, parameter: _Parameter) -> bool:
         """Return whether a parameter compares a field by a key sent as given.
 
@@ -10415,6 +10462,8 @@ class JSONObject:
                 f"it as {python_name}",
             )
 
+        if unconverted and whole and not isinstance(value, JSONObject):
+            refuse_unconverted()
         if several and (
             isinstance(value, JSONObject)
             or not _is_collection_value(value)

@@ -16,6 +16,7 @@ from collections.abc import (
     Collection,
     Iterable,
     Iterator,
+    Mapping,
     MutableSequence,
     MutableSet,
     Sequence,
@@ -26,6 +27,7 @@ from decimal import Decimal
 from typing import (
     Annotated,
     Any,
+    ClassVar,
     Literal,
     NewType,
     Optional,
@@ -183,6 +185,34 @@ class WK(Base):
 
     class_url = "/wk/"
     id: int
+
+
+class Span:
+    """An iterable class that a conversion writes as one text."""
+
+    def __init__(self, lo: int, hi: int) -> None:
+        self.lo, self.hi = lo, hi
+
+    def __iter__(self) -> Iterator[int]:
+        """Return the two ends."""
+        return iter((self.lo, self.hi))
+
+
+@json_object(field_map={"span": "Span", "spans": "Spans"})
+class Spanned(Base):
+    """Fields whose conversion takes an iterable value whole."""
+
+    class_url = "/spanned/"
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Span: Conversion(
+            decode=lambda text, declared: Span(*map(int, text.split("-"))),
+            encode=lambda span, declared: f"{span.lo}-{span.hi}",
+            schema={"type": "string"},
+        )
+    }
+    id: int
+    span: Span
+    spans: list[Span]
 
 
 class Color(enum.Enum):
@@ -2228,6 +2258,16 @@ def a_lookup_of_several_values_or_one_value_by_json_name_is_sent(
     sends_query(world, Titled, "Title__in=a,b", Title__in=["a", "b"])
     sends_query(world, Task, "userId__in=3,4", userId__in=[3, 4])
     sends_query(world, Titled, "Title=a", Title="a")
+
+
+@row(JSON_NAME)
+def a_value_that_a_conversion_takes_whole_is_refused_by_json_name(
+    world: World,
+) -> None:
+    span = Span(1, 2)
+    for name in ("Span__in", "Spans", "span__in"):
+        refuses_query(world, Spanned, ValueError, name, **{name: span})
+    assert world.query(lambda: list(Spanned.filter(spans=span))) == "Spans=1-2"
 
 
 @row(JSON_NAME)
