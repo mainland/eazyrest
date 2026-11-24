@@ -233,6 +233,83 @@ def test_an_iterable_model_given_by_a_json_key_is_one_value(
 MOMENT = datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
+@pytest.mark.parametrize(
+    ("name", "value", "advice"),
+    [
+        ("Color", Color.RED, "color"),
+        ("Color__exact", Color.RED, "color__exact"),
+        ("Color__in", [Color.RED], "color__in"),
+        ("When", MOMENT, "when"),
+        ("When_w", MOMENT, "when"),
+        ("When__gt", MOMENT, "when__gt"),
+        ("When__range", [MOMENT, MOMENT], "when__range"),
+        ("Length", timedelta(hours=1), "length"),
+        ("Price", Decimal("1.5"), "price"),
+        ("Day", date(2024, 1, 2), "day"),
+        ("Ref", UUID(int=7), "ref"),
+        ("Data", b"abc", "data"),
+        ("Flag", True, "flag"),
+        ("Flag__exact", False, "flag__exact"),
+        ("Flag__in", [True, False], "flag__in"),
+        ("Color", False, "color"),
+        ("When_w", True, "when"),
+        ("ownerId", Color.RED, "owner"),
+        ("owner_w__in", [Color.RED], "owner__in"),
+    ],
+)
+def test_a_json_key_refuses_a_value_that_is_no_json_scalar(
+    name: str, value: Any, advice: str, server: Any
+) -> None:
+    """A key that sends no conversion sends only text, numbers, and None."""
+    with pytest.raises(ValueError, match=name) as raised:
+        list(Colored.filter(params={name: value}))
+
+    assert f"Pass it as {advice}" in str(raised.value)
+    assert server.call_count == 0
+
+
+def test_a_json_key_refuses_each_operand_that_is_no_json_scalar(
+    server: Any,
+) -> None:
+    """A lookup of several values checks every item, a generator's too."""
+    with pytest.raises(ValueError, match="Color__in"):
+        list(Colored.filter(Color__in=iter(["red", Color.RED])))
+
+    assert server.call_count == 0
+
+
+@pytest.mark.parametrize("name", ["Color", "Color__in"])
+def test_get_or_create_refuses_a_json_key_given_no_json_scalar(
+    name: str, server: Any
+) -> None:
+    """The lookup is refused before any request, as the creation would be."""
+    value: Any = Color.RED if name == "Color" else [Color.RED]
+    with pytest.raises(ValueError, match=name):
+        Colored.get_or_create(params={name: value})
+
+    assert server.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("Color", "JSON key"),
+        ("When_w", "write key"),
+        ("When_w__gt", "write key"),
+    ],
+)
+def test_the_refusal_says_whether_the_name_is_a_json_key_or_a_write_key(
+    name: str, kind: str
+) -> None:
+    """A write key is not called a JSON key."""
+    with pytest.raises(ValueError, match=name) as raised:
+        list(Colored.filter(params={name: Color.RED}))
+
+    message = str(raised.value)
+    assert f"the {kind} of" in message
+    assert ("JSON name" in message) is False
+
+
 def test_a_json_key_sends_a_json_scalar_as_given(server: Any) -> None:
     """A string, number, or boolean is sent, the field's type aside."""
     list(Colored.filter(Color="red", Length=3, Price=1.5))
@@ -247,7 +324,19 @@ def test_a_json_key_sends_a_json_scalar_as_given(server: Any) -> None:
 def test_the_python_name_sends_a_boolean_as_json_writes_it(
     server: Any,
 ) -> None:
-    """The Python name sends a boolean as JSON writes it."""
+    """The JSON key would send ``True``, which is why it refuses it."""
     list(Colored.filter(flag=True))
 
     assert query_of(server) == "Flag=true"
+
+
+def test_a_json_key_refuses_none_as_before() -> None:
+    """None is no operand that requests would send."""
+    with pytest.raises(ValueError, match="None"):
+        list(Colored.filter(Color=None))
+
+
+def test_a_field_not_defined_yet_refuses_a_value_that_is_no_scalar() -> None:
+    """The refusal of a value needs no type."""
+    with pytest.raises(ValueError, match="Later"):
+        list(Late.filter(Later=MOMENT))

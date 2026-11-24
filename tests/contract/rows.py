@@ -185,6 +185,10 @@ class WK(Base):
     id: int
 
 
+class Color(enum.Enum):
+    RED = "red"
+
+
 class Level(int, enum.Enum):
     """An enum that mixes in a plain type."""
 
@@ -192,12 +196,26 @@ class Level(int, enum.Enum):
     HIGH = 3
 
 
-@json_object(field_map={"level": "Level"})
+W = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
+
+
+@json_object(
+    field_map={
+        "color": "Color",
+        "when": "When",
+        "flag": "Flag",
+        "level": "Level",
+    },
+    write_map={"when": "When_w"},
+)
 class Colored(Base):
-    """A model that takes an integer as a form field."""
+    """Fields whose conversion writes other text than ``str()``."""
 
     class_url = "/colored/"
     id: int
+    color: Color
+    when: datetime.datetime
+    flag: bool
     level: int
 
 
@@ -2201,6 +2219,74 @@ def a_collection_for_the_json_name_of_a_relation_is_refused(
     for name in ("user", "userId", "userId__exact"):
         for value in ([3, 4], (3, 4), {3, 4}):
             refuses_query(world, Task, ValueError, name, **{name: value})
+
+
+@row(JSON_NAME)
+def a_lookup_of_several_values_or_one_value_by_json_name_is_sent(
+    world: World,
+) -> None:
+    sends_query(world, Titled, "Title__in=a,b", Title__in=["a", "b"])
+    sends_query(world, Task, "userId__in=3,4", userId__in=[3, 4])
+    sends_query(world, Titled, "Title=a", Title="a")
+
+
+@row(JSON_NAME)
+def a_value_that_is_no_json_scalar_is_refused_by_json_name(
+    world: World,
+) -> None:
+    for name, advice, value in (
+        ("Color", "color", Color.RED),
+        ("Color__exact", "color__exact", Color.RED),
+        ("Color__in", "color__in", [Color.RED]),
+        ("When", "when", W),
+        ("When_w__gt", "when__gt", W),
+        ("When__range", "when__range", [W, W]),
+    ):
+        refuses_query(
+            world, Colored, ValueError, name, advice, **{name: value}
+        )
+
+
+@row(JSON_NAME)
+def a_boolean_is_refused_by_json_name(world: World) -> None:
+    for name, advice, value in (
+        ("Flag", "flag", True),
+        ("Flag__in", "flag__in", [True, False]),
+        ("Color", "color", False),
+    ):
+        refuses_query(
+            world, Colored, ValueError, name, advice, **{name: value}
+        )
+
+
+@row(JSON_NAME)
+def a_json_scalar_is_sent_by_json_name_as_given(world: World) -> None:
+    sends_query(world, Colored, "Color=red", Color="red")
+    sends_query(
+        world, Colored, "Color__in=red,blue", Color__in=["red", "blue"]
+    )
+    sends_query(
+        world,
+        Colored,
+        "When=2024-01-02T03:04:05Z",
+        When="2024-01-02T03:04:05Z",
+    )
+    for call in queries(Task, userId=User(id=3)):
+        assert world.query(call) == "userId=3"
+
+
+@row(JSON_NAME)
+def a_member_of_a_mixed_in_enum_is_refused_by_json_name(
+    world: World,
+) -> None:
+    for name, advice, value in (
+        ("Level", "level", Level.HIGH),
+        ("Level__in", "level__in", [Level.HIGH]),
+        ("Color", "color", Level.HIGH),
+    ):
+        refuses_query(
+            world, Colored, ValueError, name, advice, **{name: value}
+        )
 
 
 STRUCT = "value-suffix-lookups-on-a-structured-field"

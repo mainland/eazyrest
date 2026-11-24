@@ -147,6 +147,39 @@ def query_calls(
 
 ENTRIES = list(query_calls(Painted, {}))
 
+# The operands that no JSON key or write key sends. Each is a pair of the key
+# that it is given to and the Python name that the refusal advises.
+REFUSED = [
+    pytest.param("Hue", "hue", Hue.RED, id="str enum"),
+    pytest.param("Hue_w", "hue", Hue.RED, id="str enum by write key"),
+    pytest.param("Level", "level", Level.HIGH, id="int enum"),
+    pytest.param("Level_w", "level", Level.HIGH, id="int enum by write key"),
+    pytest.param("Weight", "weight", Weight.HEAVY, id="float enum"),
+    pytest.param("Label", "label", Label("a"), id="str subclass"),
+    pytest.param("Text", "text", Hue.RED, id="enum for a plain field"),
+    pytest.param("Text", "text", Level.HIGH, id="int enum for a plain field"),
+    pytest.param("Text", "text", Plain.RED, id="plain enum"),
+    pytest.param("Text", "text", True, id="boolean"),
+]
+
+
+@pytest.mark.parametrize("suffix", ["", "__exact", "__gt"])
+@pytest.mark.parametrize(("key", "advice", "value"), REFUSED)
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_an_operand_that_is_no_plain_value_is_refused_by_a_key(
+    requests_seen: requests_mock.Mocker,
+    entry: str,
+    key: str,
+    advice: str,
+    value: Any,
+    suffix: str,
+) -> None:
+    """The refusal names the parameter, and advises the Python name."""
+    name = key + suffix
+    with pytest.raises(ValueError, match=rf"\b{name}\b.*Pass it as {advice}"):
+        query_calls(Painted, {name: value})[entry]()
+    assert requests_seen.call_count == 0
+
 
 @pytest.mark.parametrize("entry", ENTRIES)
 @pytest.mark.parametrize(

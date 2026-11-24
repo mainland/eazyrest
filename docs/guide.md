@@ -1384,7 +1384,10 @@ fields' names fit, the longer one is the field. Any other keyword argument, and
 a lookup whose suffix does not compare values of its field, such as `ordering`,
 `title__iexact`, `due__isnull`, or `created__date__gte`, is sent unchanged, a
 `str` or `bytes` as its text and any other value as its `str()`, except that a
-model instance, also as an item of a collection, is sent as its primary key. A
+model instance, also as an item of a collection, is sent as its primary key.
+Under a JSON key or write key that is not the field's name, the value, or each
+item of a collection where the parameter takes one, must be a model or have
+exactly the type `str`, `int`, or `float`, and any other raises `ValueError`. A
 collection repeats the parameter, so `Todo.filter(tag=[a, b])` sends
 `tag=a&tag=b`, which a view that calls Django's `QueryDict.getlist()` reads, as
 django-filter does for a filter on a many-to-many field. A set, which is any
