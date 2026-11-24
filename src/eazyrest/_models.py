@@ -3827,6 +3827,33 @@ def _checked_json(value: Any, path: str = "") -> Any:
     return value
 
 
+def _checked_payload(
+    cls: type[JSONObject], payload: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Check that each member of a request's JSON body can be written.
+
+    Args:
+        cls: The model whose fields the body writes.
+        payload: The body, keyed by the fields' JSON keys and the names of
+            extras.
+
+    Returns:
+        ``payload`` in which each member is as ``_checked_json()`` returns it.
+
+    Raises:
+        TypeError: If a member holds a value of another type, as an extra can,
+            or a mapping key that is not a string, or if two members are
+            written under one key.
+        ValueError: If a member holds a float that is not finite, an integer
+            that Python cannot write as text, or holds itself. The message
+            names the member as ``[key]``, since its name can be a secret.
+    """
+    cls._to_wire(payload)
+    return {
+        key: _checked_json(value, "[key]") for key, value in payload.items()
+    }
+
+
 def _at(path: str) -> str:
     """Return where a value is, for a message.
 
@@ -6401,6 +6428,11 @@ class JSONObject:
             if key in payload:
                 raise TypeError(f"Multiple fields use the JSON key {key}")
             payload[key] = value
+        if not files:
+            # The body is JSON, as _write_body() decides. An extra has no
+            # annotation, so eazyrest cannot say how a tuple, or a mapping with
+            # a key that is not a string, reads back as JSON.
+            payload = _checked_payload(cls, payload)
         # The object keeps neither a write-only field nor an extra key.
         json_keys = cls._json_keys() - cls._write_only_keys()
         sent = {

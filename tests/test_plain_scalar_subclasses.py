@@ -21,7 +21,14 @@ import pytest
 import requests_mock
 from typing_extensions import TypedDict
 
-from eazyrest import API, Conversion, JSONObject, encode_json, json_object
+from eazyrest import (
+    API,
+    Conversion,
+    FieldConversionError,
+    JSONObject,
+    encode_json,
+    json_object,
+)
 
 BASE = "https://plain-scalars.example/"
 
@@ -221,6 +228,18 @@ def saved_in_full(member: Any, field: str) -> Any:
     return comma.bodies[-1]
 
 
+def created_as_an_extra(member: Any, field: str) -> Any:
+    """Create with a member as an extra, and return the body."""
+    Ticket.create(extra=member)
+    return comma.bodies[-1]
+
+
+def created_by_default_as_an_extra(member: Any, field: str) -> Any:
+    """Create by ``defaults=`` with an extra, and return the body sent."""
+    Ticket.get_or_create(id=1, defaults={"extra": member})
+    return comma.bodies[-1]
+
+
 def encoded(member: Any, field: str) -> Any:
     """Return what ``encode_json()`` gives for a member."""
     annotation = {"text": str, "count": int, "weight": float}[field]
@@ -233,6 +252,8 @@ BODIES: dict[str, Callable[[Any, str], Any]] = {
     "get_or_create defaults": created_by_default,
     "get_or_create lookup": created_by_lookup,
     "save(full=True)": saved_in_full,
+    "create extra": created_as_an_extra,
+    "get_or_create extra": created_by_default_as_an_extra,
 }
 
 
@@ -246,8 +267,9 @@ def test_a_body_holds_the_plain_value(
         answering(mocker)
         body = write(member, field)
     assert is_plain(body)
-    assert body[field] == plain
-    assert type(body[field]) is type(plain)
+    if write not in (created_as_an_extra, created_by_default_as_an_extra):
+        assert body[field] == plain
+        assert type(body[field]) is type(plain)
 
 
 def test_encode_json_returns_the_plain_value() -> None:
@@ -364,6 +386,9 @@ def test_a_form_field_holds_the_plain_value(
     assert f'name="extra"\r\n\r\n{text}\r\n'.encode() in body
 
 
+HUGE = 10**4300
+
+
 def test_the_longest_integer_that_python_writes_is_taken() -> None:
     """An integer of 4300 digits is written, and one of 4301 is refused."""
     longest = 10**4300 - 1
@@ -373,3 +398,29 @@ def test_the_longest_integer_that_python_writes_is_taken() -> None:
         encode_json(longest + 1, int)
     with pytest.raises(ValueError, match="digits"):
         encode_json(-longest - 1, int)
+
+
+def test_a_huge_integer_is_refused_where_it_is_written() -> None:
+    """An integer that Python cannot write as text is no JSON value.
+
+    An assignment queues nothing, so no later ``save()`` fails for it.
+    """
+    obj = Ticket(json=stored("count"))
+    with pytest.raises(FieldConversionError, match=r"Ticket.count"):
+        obj.count = HUGE
+    assert obj._pending_updates == {}
+    with requests_mock.Mocker() as mocker:
+        answering(mocker)
+        obj.save()
+        assert mocker.call_count == 0
+        with pytest.raises(FieldConversionError, match=r"Ticket.count"):
+            Ticket.create(count=HUGE)
+        with pytest.raises(ValueError, match="digits"):
+            Ticket.filter(count=HUGE)
+        with pytest.raises(ValueError, match="digits"):
+            Ticket.create(extra=[HUGE])
+        assert mocker.call_count == 0
+    with pytest.raises(ValueError, match="digits"):
+        encode_json(HUGE, int)
+    with pytest.raises(FieldConversionError, match=r"Ticket.anything"):
+        obj.anything = [HUGE]

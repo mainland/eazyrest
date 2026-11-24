@@ -204,3 +204,25 @@ def test_a_mapping_key_of_a_subclass_changed_in_place_is_queued_as_text() -> (
         doc.save()
         assert mocker.last_request.json() == {"table": {"red": 1}}
     assert all(type(key) is str for key in doc.json["table"])
+
+
+EXTRAS: dict[str, Any] = {
+    "an enum member of too many digits": Mixed.LARGEST,
+    "an integer with its own str()": Named(10**LIMIT),
+    "an integer with its own bit_length()": Short(10**LIMIT),
+}
+
+
+@pytest.mark.parametrize("extra", EXTRAS.values(), ids=EXTRAS)
+@pytest.mark.parametrize(
+    "files", [None, {"upload": b"x"}], ids=["json", "form"]
+)
+def test_an_extra_that_json_cannot_write_is_refused_whatever_its_class(
+    extra: Any, files: Any
+) -> None:
+    """An extra of a subclass is read as its plain value, as a field is."""
+    with requests_mock.Mocker() as mocker:
+        mocker.post(BASE + "docs/", json={"id": 5})
+        with pytest.raises(ValueError, match=r"\[key\]"):
+            Doc.create(extra=extra, files=files)
+        assert mocker.call_count == 0
