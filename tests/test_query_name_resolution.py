@@ -8,8 +8,12 @@ wins, so a key that holds ``__`` is found whole.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from enum import Enum
 from typing import Any
 from urllib.parse import unquote, urlsplit
+from uuid import UUID
 
 import pytest
 import requests_mock as requests_mock_module
@@ -74,6 +78,42 @@ class Task(Base):
     class_url = "/tasks/"
     id: int
     user: User
+
+
+class Color(Enum):
+    """An enum that a field writes as its value."""
+
+    RED = "red"
+
+
+@json_object(
+    field_map={
+        "color": "Color",
+        "when": "When",
+        "length": "Length",
+        "price": "Price",
+        "day": "Day",
+        "ref": "Ref",
+        "data": "Data",
+        "flag": "Flag",
+        "owner": "ownerId",
+    },
+    write_map={"when": "When_w", "owner": "owner_w"},
+)
+class Colored(Base):
+    """Fields whose conversion writes other text than ``str()``."""
+
+    class_url = "/colored/"
+    id: int
+    color: Color
+    when: datetime
+    length: timedelta
+    price: Decimal
+    day: date
+    ref: UUID
+    data: Any
+    flag: bool
+    owner: User
 
 
 @pytest.fixture
@@ -188,3 +228,26 @@ def test_an_iterable_model_given_by_a_json_key_is_one_value(
 
     list(Task.filter(userId__in=[crew]))
     assert query_of(server) == "userId__in=5"
+
+
+MOMENT = datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
+def test_a_json_key_sends_a_json_scalar_as_given(server: Any) -> None:
+    """A string, number, or boolean is sent, the field's type aside."""
+    list(Colored.filter(Color="red", Length=3, Price=1.5))
+    assert query_of(server) == "Color=red&Length=3&Price=1.5"
+
+    list(
+        Colored.filter(Color__in=["red", "blue"], When="2024-01-02T03:04:05Z")
+    )
+    assert query_of(server) == "Color__in=red,blue&When=2024-01-02T03:04:05Z"
+
+
+def test_the_python_name_sends_a_boolean_as_json_writes_it(
+    server: Any,
+) -> None:
+    """The Python name sends a boolean as JSON writes it."""
+    list(Colored.filter(flag=True))
+
+    assert query_of(server) == "Flag=true"

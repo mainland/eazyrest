@@ -1,0 +1,204 @@
+"""How a field's JSON key or write key sends an operand.
+
+The key sends no conversion, so an operand whose type is not exactly ``str``,
+``int``, ``float``, or ``None`` would go out as its ``str()``, which is not
+what the field's Python name sends.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import enum
+from collections.abc import Callable, Iterator
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+import pytest
+import requests_mock
+
+from eazyrest import (
+    API,
+    DoesNotExist,
+    JSONObject,
+    json_object,
+)
+from eazyrest.pagination import follow_next_links
+
+URL = "https://operands.example/"
+
+
+class Base(JSONObject):
+    """Models served by the mocked API."""
+
+
+Base.register_api(API(URL))
+
+
+class Hue(str, enum.Enum):  # noqa: UP042
+    """An enum that mixes in ``str``."""
+
+    RED = "red"
+
+
+class Level(int, enum.Enum):
+    """An enum that mixes in ``int``."""
+
+    HIGH = 3
+
+
+class Weight(float, enum.Enum):
+    """An enum that mixes in ``float``."""
+
+    HEAVY = 2.5
+
+
+class Label(str):
+    """A subclass of ``str`` that is no enum."""
+
+
+class Plain(enum.Enum):
+    """An enum that mixes in nothing."""
+
+    RED = "red"
+
+
+@json_object(
+    field_map={
+        "hue": "Hue",
+        "level": "Level",
+        "weight": "Weight",
+        "label": "Label",
+        "text": "Text",
+    },
+    write_map={"hue": "Hue_w", "level": "Level_w"},
+)
+class Painted(Base):
+    """Fields of an enum type, and of plain types."""
+
+    class_url = "/painted/"
+    id: int
+    hue: Hue
+    level: Level
+    weight: float
+    label: str
+    text: str
+
+
+@json_object
+class User(Base):
+    """A model that relations name."""
+
+    class_url = "/users/"
+    id: int
+
+
+@json_object(pk="slug")
+class Tag(Base):
+    """A model keyed by a string."""
+
+    class_url = "/tags/"
+    slug: str
+
+
+@json_object(
+    field_map={"user": "userId", "tags": "tagIds", "later": "Later"},
+    write_map={"user": "userId_w", "tags": "tagIds_w"},
+)
+class Task(Base):
+    """Relations whose JSON keys and write keys differ from their names."""
+
+    class_url = "/tasks/"
+    id: int
+    user: User
+    tags: list[Tag]
+    later: NotDefinedYet  # type: ignore[name-defined]  # noqa: F821
+
+
+@pytest.fixture
+def requests_seen() -> Iterator[requests_mock.Mocker]:
+    """Serve an empty collection."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(requests_mock.ANY, json=[])
+        mocker.post(requests_mock.ANY, json={"id": 9})
+        yield mocker
+
+
+def looked_up(call: Callable[[], Any]) -> None:
+    """Run a lookup, ignoring that ``get()`` found nothing."""
+    with contextlib.suppress(DoesNotExist):
+        call()
+
+
+def query_calls(
+    model: Any, kw: dict[str, Any]
+) -> dict[str, Callable[[], Any]]:
+    """Return the calls that look up with a query, by entry point."""
+    return {
+        "filter": lambda: list(model.filter(**kw)),
+        "filter params": lambda: list(model.filter(params=kw)),
+        "get": lambda: looked_up(lambda: model.get(**kw)),
+        "get params": lambda: looked_up(lambda: model.get(params=kw)),
+        "get_page": lambda: model.get_page(**kw),
+        "get_page params": lambda: model.get_page(params=kw),
+        "get_or_create": lambda: model.get_or_create(**kw),
+        "get_or_create params": lambda: model.get_or_create(params=kw),
+    }
+
+
+ENTRIES = list(query_calls(Painted, {}))
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize(
+    ("name", "value", "query"),
+    [
+        ("Hue", "red", "Hue=red"),
+        ("Hue_w", "red", "Hue_w=red"),
+        ("Level", 3, "Level=3"),
+        ("Weight", 2.5, "Weight=2.5"),
+        ("Level__in", [1, 3], "Level__in=1,3"),
+    ],
+)
+def test_a_plain_operand_is_sent_by_a_key_as_given(
+    requests_seen: requests_mock.Mocker,
+    entry: str,
+    name: str,
+    value: Any,
+    query: str,
+) -> None:
+    """A field declared as an enum takes the plain value of the member."""
+    query_calls(Painted, {name: value})[entry]()
+    first = requests_seen.request_history[0]
+    assert unquote(urlsplit(first.url).query).startswith(query)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize(
+    ("name", "value", "problem"),
+    [
+        ("Level", None, "is None"),
+        ("Level_w", None, "is None"),
+        ("Level__in", [1, None], "contains None"),
+        ("Level__range", [None, 3], "contains None"),
+    ],
+)
+def test_none_is_refused_by_a_key_as_by_the_fields_name(
+    requests_seen: requests_mock.Mocker,
+    entry: str,
+    name: str,
+    value: Any,
+    problem: str,
+) -> None:
+    """``None`` is a plain value of the key, and requests would omit it."""
+    with pytest.raises(ValueError, match=rf"because its value {problem}\b"):
+        query_calls(Painted, {name: value})[entry]()
+    assert requests_seen.call_count == 0
+
+
+@pytest.mark.parametrize("count", [True, False, "3", 3.0, None])
+def test_a_count_that_is_no_integer_is_none(count: Any) -> None:
+    """A boolean is an ``int`` but no collection size."""
+    api = API(URL)
+    assert (
+        follow_next_links(api, {"count": count, "results": []}).count is None
+    )
