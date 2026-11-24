@@ -3038,6 +3038,37 @@ def test_query_rejects_unsendable_iterables(
 
 
 @pytest.mark.parametrize(
+    "make",
+    [
+        lambda: iter([1, 2]),
+        lambda: deque([1, 2]),
+        lambda: range(1, 3),
+        lambda: iter(()),
+        deque,
+    ],
+)
+@pytest.mark.parametrize("name", ["user", "userId", "userId__exact"])
+def test_query_refuses_an_iterable_for_the_json_name_of_a_relation(
+    requests_mock: Any, make: Any, name: str
+) -> None:
+    """A relation compares one value, by its JSON name as by its own.
+
+    requests would send the name repeated, and a server applies only one of the
+    values.
+
+    Args:
+        make: Callable that returns a fresh iterable.
+        name: Name of the relation, by its JSON name or its own.
+    """
+    requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(ValueError, match="compares one value"):
+        list(Todo.filter(**{name: make()}))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
     "make", [lambda: iter([1, 2]), lambda: deque([1, 2]), lambda: range(1, 3)]
 )
 def test_query_sends_every_item_of_an_iterable(

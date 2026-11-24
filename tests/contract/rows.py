@@ -15,6 +15,8 @@ from collections.abc import (
     Callable,
     Collection,
     Iterable,
+    Iterator,
+    Mapping,
     MutableSequence,
     MutableSet,
     Sequence,
@@ -26,6 +28,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    ClassVar,
     Literal,
     NewType,
     Optional,
@@ -143,6 +146,58 @@ class DU(Base):
 
     class_url = "/du/"
     doc__id: int
+
+
+@json_object(field_map={"title": "Title"})
+class Titled(Base):
+    """A field that is not the key, with a JSON name of its own."""
+
+    class_url = "/titled/"
+    id: int
+    title: str
+
+
+@json_object(write_map={"id": "ident"})
+class WK(Base):
+    """A key with a write key of its own."""
+
+    class_url = "/wk/"
+    id: int
+
+
+class Span:
+    """An iterable class that a conversion writes as one text."""
+
+    def __init__(self, lo: int, hi: int) -> None:
+        self.lo, self.hi = lo, hi
+
+    def __iter__(self) -> Iterator[int]:
+        """Return the two ends."""
+        return iter((self.lo, self.hi))
+
+
+@json_object(field_map={"span": "Span", "spans": "Spans"})
+class Spanned(Base):
+    """Fields whose conversion takes an iterable value whole."""
+
+    class_url = "/spanned/"
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Span: Conversion(
+            decode=lambda text, declared: Span(*map(int, text.split("-"))),
+            encode=lambda span, declared: f"{span.lo}-{span.hi}",
+            schema={"type": "string"},
+        )
+    }
+    id: int
+    span: Span
+    spans: list[Span]
+
+
+class Color(enum.Enum):
+    RED = "red"
+
+
+W = datetime.datetime(2024, 1, 2, 3, 4, 5, tzinfo=datetime.UTC)
 
 
 @json_object
@@ -819,12 +874,23 @@ class Level(int, enum.Enum):
     HIGH = 3
 
 
-@json_object(field_map={"level": "Level"})
+@json_object(
+    field_map={
+        "color": "Color",
+        "when": "When",
+        "flag": "Flag",
+        "level": "Level",
+    },
+    write_map={"when": "When_w"},
+)
 class Colored(Base):
-    """A model that takes an integer as a form field."""
+    """Fields whose conversion writes other text than ``str()``."""
 
     class_url = "/colored/"
     id: int
+    color: Color
+    when: datetime.datetime
+    flag: bool
     level: int
 
 
@@ -2342,6 +2408,71 @@ def an_object_of_a_base_class_is_refused_as_the_key_of_a_subclass(
 
 
 @row(OWN)
+def two_parameters_naming_the_key_are_refused(world: World) -> None:
+    world.mocker.get(requests_mock.ANY, json=[{"ID": 1}])
+    refuses_query(world, User, ValueError, "pk", "id", pk=7, id=8)
+    refuses_query(
+        world, User, ValueError, "pk__exact", "id", pk__exact=7, id=8
+    )
+    refuses_query(
+        world, User, ValueError, "id__exact", "pk", id__exact=7, pk=8
+    )
+    refuses_query(world, User, ValueError, "pk", "ID", pk=7, ID=8)
+    refuses_query(
+        world, User, ValueError, "pk__gt", "ID__gt", pk__gt=7, ID__gt=8
+    )
+    refuses_query(
+        world,
+        User,
+        ValueError,
+        "id__in",
+        "ID__in",
+        id__in=[1],
+        ID__in=[2],
+    )
+    sends_query(world, User, "pk=7&ID__icontains=8", pk=7, ID__icontains="8")
+    refuses_query(world, User, ValueError, "ID", "pk", ID=7, pk=8)
+    refuses_query(
+        world,
+        User,
+        ValueError,
+        "pk__exact",
+        "ID",
+        pk__exact=7,
+        ID=8,
+    )
+
+
+@row(OWN)
+def a_collection_for_the_json_name_of_the_key_is_refused(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[{"ID": 1}])
+    for name in ("ID", "ID__exact", "ID__gt"):
+        for value in ([7, 8], (7, 8), {7, 8}):
+            refuses_query(world, User, ValueError, name, **{name: value})
+    sends_query(world, User, "ID__in=7,8", ID__in=[7, 8])
+
+
+@row(OWN)
+def two_parameters_naming_the_key_by_its_write_key_are_refused(
+    world: World,
+) -> None:
+    world.mocker.get(requests_mock.ANY, json=[{"id": 1}])
+    refuses_query(world, WK, ValueError, "pk", "ident", pk=7, ident=8)
+    refuses_query(world, WK, ValueError, "id", "ident", id=7, ident=8)
+    refuses_query(
+        world, WK, ValueError, "pk__gt", "ident__gt", pk__gt=7, ident__gt=8
+    )
+    sends_query(world, WK, "ident=8", ident=8)
+
+
+@row(OWN)
+def two_parameters_sending_one_name_are_refused(world: World) -> None:
+    refuses_query(world, User, ValueError, "ID", id=7, ID=8)
+
+
+@row(OWN)
 def a_uuid_key_is_sent_in_its_canonical_form(world: World) -> None:
     sends_query(world, Doc, f"id={LOWER}", id=UP)
     sends_query(world, Doc, f"id={LOWER}", id=U)
@@ -2434,6 +2565,135 @@ def the_first_segment_of_a_path_is_sent_under_the_json_name(
 ) -> None:
     sends_query(world, Task, "userId__id=3", user__id=3)
     sends_query(world, Task, "userId__name=x", user__name="x")
+
+
+@row(THROUGH)
+def a_collection_through_the_json_name_of_a_relation_is_refused(
+    world: World,
+) -> None:
+    for name in ("userId__id", "userId__id__gt", "userId__pk"):
+        for value in ([3, 4], (3, 4), {3, 4}):
+            refuses_query(world, Task, ValueError, name, **{name: value})
+    sends_query(world, Task, "userId__id__in=3,4", userId__id__in=[3, 4])
+
+
+JSON_NAME = "queries-by-a-fields-json-name"
+
+
+@row(JSON_NAME)
+def a_collection_for_the_json_name_of_a_field_is_refused(
+    world: World,
+) -> None:
+    for name in ("title", "Title", "Title__exact", "Title__gt"):
+        for value in (["a", "b"], ("a", "b"), {"a", "b"}):
+            refuses_query(world, Titled, ValueError, name, **{name: value})
+
+
+@row(JSON_NAME)
+def a_collection_for_the_json_name_of_a_relation_is_refused(
+    world: World,
+) -> None:
+    for name in ("user", "userId", "userId__exact"):
+        for value in ([3, 4], (3, 4), {3, 4}):
+            refuses_query(world, Task, ValueError, name, **{name: value})
+
+
+@row(JSON_NAME)
+def a_lookup_of_several_values_or_one_value_by_json_name_is_sent(
+    world: World,
+) -> None:
+    sends_query(world, Titled, "Title__in=a,b", Title__in=["a", "b"])
+    sends_query(world, Task, "userId__in=3,4", userId__in=[3, 4])
+    sends_query(world, Titled, "Title=a", Title="a")
+
+
+@row(JSON_NAME)
+def a_value_that_a_conversion_takes_whole_is_refused_by_json_name(
+    world: World,
+) -> None:
+    span = Span(1, 2)
+    for name in ("Span__in", "Spans", "span__in"):
+        refuses_query(world, Spanned, ValueError, name, **{name: span})
+    assert world.query(lambda: list(Spanned.filter(spans=span))) == "Spans=1-2"
+
+
+@row(JSON_NAME)
+def a_value_that_is_no_json_scalar_is_refused_by_json_name(
+    world: World,
+) -> None:
+    for name, advice, value in (
+        ("Color", "color", Color.RED),
+        ("Color__exact", "color__exact", Color.RED),
+        ("Color__in", "color__in", [Color.RED]),
+        ("When", "when", W),
+        ("When_w__gt", "when__gt", W),
+        ("When__range", "when__range", [W, W]),
+        ("Color", "color", User(id=3)),
+    ):
+        refuses_query(
+            world, Colored, ValueError, name, advice, **{name: value}
+        )
+
+
+@row(JSON_NAME)
+def a_boolean_is_refused_by_json_name(world: World) -> None:
+    for name, advice, value in (
+        ("Flag", "flag", True),
+        ("Flag__in", "flag__in", [True, False]),
+        ("Color", "color", False),
+    ):
+        refuses_query(
+            world, Colored, ValueError, name, advice, **{name: value}
+        )
+
+
+@row(JSON_NAME)
+def a_json_scalar_is_sent_by_json_name_as_given(world: World) -> None:
+    sends_query(world, Colored, "Color=red", Color="red")
+    sends_query(
+        world, Colored, "Color__in=red,blue", Color__in=["red", "blue"]
+    )
+    sends_query(
+        world,
+        Colored,
+        "When=2024-01-02T03:04:05Z",
+        When="2024-01-02T03:04:05Z",
+    )
+    for call in queries(Task, userId=User(id=3)):
+        assert world.query(call) == "userId=3"
+
+
+@row(JSON_NAME)
+def a_member_of_a_mixed_in_enum_is_refused_by_json_name(
+    world: World,
+) -> None:
+    for name, advice, value in (
+        ("Level", "level", Level.HIGH),
+        ("Level__in", "level__in", [Level.HIGH]),
+        ("Color", "color", Level.HIGH),
+    ):
+        refuses_query(
+            world, Colored, ValueError, name, advice, **{name: value}
+        )
+
+
+@row(JSON_NAME)
+def a_model_of_another_class_is_refused_by_the_json_name_of_a_relation(
+    world: World,
+) -> None:
+    for name, value in (
+        ("userId", Other(id=3)),
+        ("userId__in", [Other(id=3)]),
+    ):
+        refuses_query(
+            world,
+            Task,
+            FieldConversionError,
+            "Task.user",
+            "User",
+            "Other",
+            **{name: value},
+        )
 
 
 CREATE = "creating"

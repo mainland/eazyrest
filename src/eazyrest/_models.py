@@ -1704,6 +1704,22 @@ value of it reads as. An abstract type reads as an immutable one where it
 can."""
 
 
+def _is_sent_as_given(value: Any) -> bool:
+    """Return whether a key that sends no conversion sends a value as given.
+
+    Args:
+        value: Value to test.
+
+    Returns:
+        Whether the value's type is exactly ``str``, ``int``, ``float``, or
+        ``NoneType``. A boolean is not, since a field's Python name sends it as
+        ``true`` where ``str()`` gives ``True``, though a ``bool`` is an
+        ``int``. Neither is a member of an enum that mixes in one of those
+        types, nor any other subclass, whose ``str()`` is not its value.
+    """
+    return type(value) in (str, int, float, type(None))
+
+
 def _is_collection_value(value: object) -> typing.TypeGuard[Iterable[Any]]:
     """Return whether a value supplies collection items."""
     return isinstance(value, Iterable) and not isinstance(
@@ -2060,8 +2076,12 @@ def _ordered_items(
             error = _at_position(err, index)
             raise error from error.__cause__
         except TypeError as err:
+            if getattr(err, _RAISED_AS_IS, False):
+                raise
             raise TypeError(f"[{index}]: {err}") from err
         except ValueError as err:
+            if getattr(err, _RAISED_AS_IS, False):
+                raise
             raise ValueError(f"[{index}]: {err}") from err
         result.append(item)
     return result
@@ -3946,13 +3966,18 @@ def _check_assignment_name(obj: JSONObject, name: str) -> None:
 
 
 _RAISED_AS_IS = "_eazyrest_raised_as_is"
+"""Attribute that marks an error that is raised as it is, with no field or
+position added. It marks a ``TypeError`` that refuses a model's declaration,
+which is no conversion of a value, and a refusal of a query parameter that
+names its own item."""
 
 
 def _passes_through(err: Exception) -> bool:
     """Tell whether a conversion error keeps its own type.
 
     An error that carries the ``_RAISED_AS_IS`` marker keeps its type. That is
-    a refusal of a model's declaration, which is no conversion of a value. An
+    a refusal of a model's declaration, which is no conversion of a value, and
+    a refusal of a query parameter that names its own item. An
     ``EazyrestError`` other than ``FieldConversionError``, such as the
     ``ResponseShapeError`` or ``PaginationError`` that a conversion's own code
     raises, reports something other than a value that a field cannot convert.
@@ -9132,8 +9157,13 @@ class JSONObject:
         parameter = cls._parameter(name)
         if parameter.conversion is None:
             # A name that is no field sends a model as its key, so a model that
-            # can be iterated is still one operand.
-            return isinstance(value, JSONObject)
+            # can be iterated is still one operand. A JSON key or write key
+            # sends no conversion, but its value is one operand if the field's
+            # Python name would convert it whole, and the query then refuses
+            # it.
+            return isinstance(value, JSONObject) or (
+                cls._converts_by_python_name(parameter, name, value)
+            )
         return cls._takes_whole(
             parameter.conversion,
             value,
@@ -9344,6 +9374,91 @@ class JSONObject:
         )
 
     @classmethod
+    def _converts_by_python_name(
+        cls, parameter: _Parameter, name: str, value: Any
+    ) -> bool:
+        """Return whether the field's Python name would convert a value whole.
+
+        A JSON key or write key sends no conversion, so it would read an
+        iterable value that the Python name takes whole as its items.
+
+        Args:
+            parameter: The parameter that the name resolves to.
+            name: Name of the parameter.
+            value: Query value.
+
+        Returns:
+            Whether the parameter is a field's JSON key or write key, alone or
+            with a suffix that compares values, and the Python name takes the
+            value, an iterable that is no model, as one operand because a
+            conversion encodes it. ``False`` for a field whose type cannot be
+            resolved yet, which a name sent as given does not need, and for a
+            structured field, whose collection is one value that a lookup of
+            one value refuses.
+        """
+        named = parameter.named
+        if (
+            named is None
+            or named.by not in ("json", "write")
+            or not (named.suffix is None or named.suffix in _VALUE_LOOKUPS)
+            or isinstance(value, JSONObject)
+            or not _is_collection_value(value)
+        ):
+            return False
+        try:
+            equivalent = cls._compared_parameter(named, name)
+        except (FieldConversionError, NameError):
+            return False
+        if equivalent.conversion is None or equivalent.structured:
+            # A structured field's collection is one value of a lookup of one
+            # value, which that lookup refuses.
+            return False
+        return cls._takes_whole(equivalent.conversion, value, structured=False)
+
+    @classmethod
+    def _sends_no_conversion(cls, parameter: _Parameter) -> bool:
+        """Return whether a parameter compares a field by a key sent as given.
+
+        Args:
+            parameter: The parameter that a name resolves to.
+
+        Returns:
+            Whether the parameter is a field's JSON key or write key, alone or
+            with a suffix that compares values, so that its operands are sent
+            with no conversion.
+        """
+        named = parameter.named
+        return (
+            parameter.conversion is None
+            and named is not None
+            and named.by in ("json", "write")
+            and (named.suffix is None or named.suffix in _VALUE_LOOKUPS)
+        )
+
+    @classmethod
+    def _related_model(cls, parameter: _Parameter) -> type[Any] | None:
+        """Return the model that a parameter's field is a relation to.
+
+        Args:
+            parameter: A parameter that resolves to a field.
+
+        Returns:
+            The model of the relation, or of each item of a collection of
+            relations, which takes a model object as its key. ``None`` for a
+            field that is no relation, and for a field whose type cannot be
+            resolved yet, which a name sent as given needs no type for, but a
+            model given for it is then refused.
+        """
+        assert parameter.named is not None
+        try:
+            relation = _relation_of(
+                getattr(cls, parameter.named.field).analyzed_type
+            )
+        except (FieldConversionError, NameError):
+            return None
+        return None if relation is None else relation.related.model_type
+
+    @classmethod
     def _compared_parameter(cls, named: _Name, wire: str) -> _Parameter:
         """Return the parameter that compares a field's values by a name.
 
@@ -9444,17 +9559,24 @@ class JSONObject:
                 one value of a field, as the bare name, ``exact``, ``gt``,
                 ``gte``, ``lt``, and ``lte`` do, unless the field's conversion
                 takes it whole or it is a collection field's own parameter.
-                Also if the value is a mapping or ``None``, an empty
-                collection, or holds ``None`` or another collection, which
-                requests would omit, flatten, or send as its keys, or is one
-                value that its field's conversion writes as a list, which
-                requests would send as separate values, so the query would
-                ignore or change its constraint. Also if a lookup that takes
-                several values is given anything but a collection, a
+                Also if the parameter is a field's JSON key or write key, alone
+                or with a suffix that compares values, and an operand's type is
+                not exactly ``str``, ``int``, ``float``, or ``None``, which a
+                boolean and a member of a mixed-in enum are not, except a model
+                given for a relation, since the key sends no conversion and the
+                field's name would send one. The message names an item's
+                position after the parameter. Also if the value is a mapping or
+                ``None``, an empty collection, or holds ``None`` or another
+                collection, which requests would omit, flatten, or send as its
+                keys, or is one value that its field's conversion writes as a
+                list, which requests would send as separate values, so the
+                query would ignore or change its constraint. Also if a lookup
+                that takes several values is given anything but a collection, a
                 ``__range`` is given other than two operands, or an operand's
                 text is empty, or holds a comma under ``"comma"``.
             FieldConversionError: If the parameter's conversion refuses an
-                operand.
+                operand, or the parameter is the JSON key or write key of a
+                relation and an operand is a model of another class.
         """
         parameter = cls._parameter(name)
         guard = (
@@ -9462,28 +9584,6 @@ class JSONObject:
             if parameter.field is None
             else _converting(cls, parameter.field)
         )
-
-        def convert(item: Any) -> Any:
-            conversion = parameter.conversion
-            if conversion is not None:
-                if parameter.key is not None:
-                    if isinstance(item, JSONObject):
-                        # An object gives the key that its class builds, or is
-                        # refused as another model.
-                        _check_own_key_object(item, cls)
-                        conversion = parameter.key
-                    elif (
-                        item is not None
-                        and not isinstance(item, Mapping)
-                        and not _is_collection_value(item)
-                    ):
-                        # A value that no key could be is left to the checks of
-                        # what a query can send.
-                        conversion = parameter.key
-                return cls._to_json(item, conversion)
-            if not isinstance(item, JSONObject):
-                return item
-            return item._key
 
         whole = cls._takes_whole_value(name, value)
         if (
@@ -9518,6 +9618,39 @@ class JSONObject:
             )
             raise _one_value_refusal(cls, name, several_name)
         several = parameter.several
+        unconverted = cls._sends_no_conversion(parameter)
+
+        def refuse_unconverted(position: int | None) -> NoReturn:
+            """Raise the refusal of a value that is sent as given by no key.
+
+            Args:
+                position: The position of the refused item, or ``None`` for a
+                    value that is no item of a collection or that has no stable
+                    position.
+            """
+            named = parameter.named
+            assert named is not None
+            python_name = (
+                named.field
+                if named.suffix is None
+                else f"{named.field}__{named.suffix}"
+            )
+            kind = "JSON" if named.by == "json" else "write"
+            where = "" if position is None else f"[{position}]"
+            error = _unsendable_parameter(
+                cls,
+                f"{name}{where}",
+                f"it is the {kind} key of {named.field}, which sends no "
+                "conversion, so a value other than a string, number, or None "
+                "would go out other than as the field's name sends it. Pass "
+                f"it as {python_name}",
+            )
+            # The message names the position, so the item loop adds none.
+            setattr(error, _RAISED_AS_IS, True)
+            raise error
+
+        if unconverted and whole and not isinstance(value, JSONObject):
+            refuse_unconverted(None)
         if several and (
             isinstance(value, JSONObject)
             or not _is_collection_value(value)
@@ -9529,10 +9662,60 @@ class JSONObject:
                 "it takes several values and its value is not a collection "
                 "of them. Pass a list",
             )
+
+        # The position of the item that convert() reads next, which stays None
+        # for a value that is one operand and for the items of a set, which
+        # have no order.
+        position: int | None = None
+
+        def convert(item: Any) -> Any:
+            nonlocal position
+            at = position
+            if position is not None:
+                position += 1
+            conversion = parameter.conversion
+            if conversion is not None:
+                if parameter.key is not None:
+                    if isinstance(item, JSONObject):
+                        # An object gives the key that its class builds, or is
+                        # refused as another model.
+                        _check_own_key_object(item, cls)
+                        conversion = parameter.key
+                    elif (
+                        item is not None
+                        and not isinstance(item, Mapping)
+                        and not _is_collection_value(item)
+                    ):
+                        # A value that no key could be is left to the checks of
+                        # what a query can send.
+                        conversion = parameter.key
+                return cls._to_json(item, conversion)
+            if unconverted and not _is_sent_as_given(item):
+                if isinstance(item, JSONObject):
+                    model_type = cls._related_model(parameter)
+                    if model_type is None:
+                        refuse_unconverted(at)
+                    # The field's Python name refuses an object of another
+                    # model or of a class keyed by another field, so its JSON
+                    # key and write key do too.
+                    assert parameter.named is not None
+                    with _converting(cls, parameter.named.field):
+                        _check_related_class(item, model_type)
+                        _check_related_key(item, model_type)
+                elif not isinstance(item, Mapping) and not (
+                    _is_collection_value(item)
+                ):
+                    refuse_unconverted(at)
+            if not isinstance(item, JSONObject):
+                return item
+            return item._key
+
         with guard:
             if whole or value is None or not _is_collection_value(value):
                 operands, repeated = [convert(value)], False
             else:
+                if not isinstance(value, AbstractSet):
+                    position = 0
                 operands, repeated = _ordered_items(value, convert), True
                 if parameter.collection is not None and _READ_AS[
                     parameter.collection.collection_type
