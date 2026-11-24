@@ -185,6 +185,11 @@ class FieldConversionError(EazyrestError, TypeError, ValueError):
 
 
 _RAISED_AS_IS = "_eazyrest_raised_as_is"
+"""Attribute that marks an error that is raised as it is, with no field or
+position added. It marks a ``TypeError`` that refuses a model's declaration,
+which is no conversion of a value, and a refusal of a query parameter that
+names its own item."""
+
 _CONVERSION_RECURSION = "_eazyrest_conversion_recursion"
 """Attribute that marks a ``RecursionError`` that a conversion's code raised.
 
@@ -261,7 +266,8 @@ def _passes_through(err: Exception) -> bool:
     """Tell whether a conversion error keeps its own type.
 
     An error that carries the ``_RAISED_AS_IS`` marker keeps its type. That is
-    a refusal of a model's declaration, which is no conversion of a value. An
+    a refusal of a model's declaration, which is no conversion of a value, and
+    a refusal of a query parameter that names its own item. An
     ``EazyrestError`` other than ``FieldConversionError``, such as the
     ``ResponseShapeError`` or ``PaginationError`` that a conversion's own code
     raises, reports something other than a value that a field cannot convert.
@@ -10389,8 +10395,9 @@ class JSONObject:
                 or with a suffix that compares values, and an operand's type is
                 not exactly ``str``, ``int``, ``float``, or ``None``, which a
                 boolean and a member of a mixed-in enum are not, since the key
-                sends no conversion and the field's name would send one. Also
-                if the value given for the parameter is itself a mapping or
+                sends no conversion and the field's name would send one. The
+                message names an item's position after the parameter. Also if
+                the value given for the parameter is itself a mapping or
                 ``None``, an empty collection, or holds ``None`` or another
                 collection, which requests would omit, flatten, or send as its
                 keys, or is one value that its field's conversion writes as a
@@ -10443,8 +10450,14 @@ class JSONObject:
             raise _one_value_refusal(cls, name, several_name)
         unconverted = cls._sends_no_conversion(parameter)
 
-        def refuse_unconverted() -> NoReturn:
-            """Raise the refusal of a value that is sent as given by no key."""
+        def refuse_unconverted(position: int | None) -> NoReturn:
+            """Raise the refusal of a value that is sent as given by no key.
+
+            Args:
+                position: The position of the refused item, or ``None`` for a
+                    value that is no item of a collection or that has no stable
+                    position.
+            """
             named = parameter.named
             assert named is not None
             python_name = (
@@ -10453,17 +10466,21 @@ class JSONObject:
                 else f"{named.field}__{named.suffix}"
             )
             kind = "JSON" if named.by == "json" else "write"
-            raise _unsendable_parameter(
+            where = "" if position is None else f"[{position}]"
+            error = _unsendable_parameter(
                 cls,
-                name,
+                f"{name}{where}",
                 f"it is the {kind} key of {named.field}, which sends no "
                 "conversion, so a value other than a string, number, or None "
                 "would go out other than as the field's name sends it. Pass "
                 f"it as {python_name}",
             )
+            # The message names the position, so the item loop adds none.
+            setattr(error, _RAISED_AS_IS, True)
+            raise error
 
         if unconverted and whole and not isinstance(value, JSONObject):
-            refuse_unconverted()
+            refuse_unconverted(None)
         if several and (
             isinstance(value, JSONObject)
             or not _is_collection_value(value)
@@ -10476,7 +10493,16 @@ class JSONObject:
                 "of them. Pass a list",
             )
 
+        # The position of the item that convert() reads next, which stays None
+        # for a value that is one operand and for the items of a set, which
+        # have no order.
+        position: int | None = None
+
         def convert(item: Any) -> Any:
+            nonlocal position
+            at = position
+            if position is not None:
+                position += 1
             conversion = parameter.conversion
             if conversion is not None:
                 if parameter.key is not None:
@@ -10501,7 +10527,7 @@ class JSONObject:
                 and not isinstance(item, Mapping)
                 and not _is_collection_value(item)
             ):
-                refuse_unconverted()
+                refuse_unconverted(at)
             if not isinstance(item, JSONObject):
                 return item
             return item._key
@@ -10510,6 +10536,8 @@ class JSONObject:
             if whole or value is None or not _is_collection_value(value):
                 operands, repeated = [convert(value)], False
             else:
+                if not isinstance(value, AbstractSet):
+                    position = 0
                 operands, repeated = _each_item(convert, value), True
                 if parameter.collection is not None and _READ_AS[
                     parameter.collection.collection_type

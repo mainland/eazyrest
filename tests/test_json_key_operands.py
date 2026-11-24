@@ -181,6 +181,38 @@ def test_an_operand_that_is_no_plain_value_is_refused_by_a_key(
     assert requests_seen.call_count == 0
 
 
+@pytest.mark.parametrize("suffix", ["__in", "__range"])
+@pytest.mark.parametrize(("key", "advice", "value"), REFUSED)
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_an_item_that_is_no_plain_value_is_refused_by_a_key_with_position(
+    requests_seen: requests_mock.Mocker,
+    entry: str,
+    key: str,
+    advice: str,
+    value: Any,
+    suffix: str,
+) -> None:
+    """The refusal names the parameter first, and then the item's position."""
+    name = key + suffix
+    with pytest.raises(
+        ValueError, match=rf"^Query parameter {name}\[1\] for Painted"
+    ) as caught:
+        query_calls(Painted, {name: ["a" if key != "Level" else 1, value]})[
+            entry
+        ]()
+    assert f"Pass it as {advice}{suffix}" in str(caught.value)
+    assert requests_seen.call_count == 0
+
+
+def test_an_item_of_a_set_has_no_position(
+    requests_seen: requests_mock.Mocker,
+) -> None:
+    """A set's order varies, so the refusal names none."""
+    with pytest.raises(ValueError, match=r"^Query parameter Hue__in for "):
+        list(Painted.filter(Hue__in={Hue.RED}))
+    assert requests_seen.call_count == 0
+
+
 @pytest.mark.parametrize("entry", ENTRIES)
 @pytest.mark.parametrize(
     ("name", "value", "query"),
