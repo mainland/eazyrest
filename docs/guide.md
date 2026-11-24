@@ -965,10 +965,10 @@ Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
 to set headers, a timeout, or other transport options for the query. The
 collection request, requests sent by collection and bulk hooks through their
 `api`, and the POST after an empty lookup use these options. Returned objects
-use their original API on subsequent requests. The hooks' `api` is a view of
-the original API that adds these options. A query builds its own parameters and
-reads its response, so its options cannot supply a body or parameters, or
-enable streaming.
+use their original API on subsequent requests. Hooks can call the view's
+request methods, which send through the original API. A query builds its own
+parameters and reads its response, so its options cannot supply a body or
+parameters, or enable streaming.
 
 Direct creation accepts `request_options=` for its POST. It accepts `params` in
 those options because the creation fields go in the JSON body. Pass a wire

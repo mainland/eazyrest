@@ -440,7 +440,7 @@ _READ_AS = {
 }
 
 
-def _is_collection_value(value: object) -> typing.TypeGuard[Iterable[Any]]:
+def _is_collection_value(value: Any) -> bool:
     """Return whether a value is a collection of items.
 
     A string, a bytes-like value, or a mapping is iterable but is not a
@@ -632,6 +632,69 @@ def _same_representation(roots: Iterable[tuple[Any, Any]]) -> bool:
         elif left is not right:
             return False
     return True
+
+
+@dataclass(frozen=True)
+class _MemberResult:
+    """The type that an overridable member must return.
+
+    Attributes:
+        kind: The class or classes that the result must be an instance of.
+        must: What the member must return, as the error says it.
+        call: Whether the member is a method, so the error writes ``()`` after
+            its name, as opposed to a property.
+        items: Whether the result must be a collection of items, as
+            ``_is_collection_value()`` says, so that a mapping, a string, or
+            bytes is refused though it is iterable.
+    """
+
+    kind: type | tuple[type, ...]
+    must: str
+    call: bool = True
+    items: bool = False
+
+
+_MEMBER_RESULTS: dict[str, _MemberResult] = {
+    "collection_items": _MemberResult(
+        Iterable, "an iterable of JSON objects", items=True
+    ),
+    "collection_items_from_response": _MemberResult(
+        Iterable, "an iterable of JSON objects", items=True
+    ),
+}
+"""What each overridable member that the library reads must return."""
+
+
+def _hook_result(model: type[Any], member: str, result: Any) -> Any:
+    """Return what an overridable member gave, if it is what it must give.
+
+    Every read of a member that a subclass may override goes through this
+    check, so that a wrong result names the member instead of failing later in
+    the library's own code. Which type each member must return is in one table,
+    so that every call that reads it checks the same type and says the same
+    words.
+
+    Args:
+        model: The model whose member was read.
+        member: Name of the member, which ``_MEMBER_RESULTS`` has.
+        result: The member's result.
+
+    Returns:
+        ``result``.
+
+    Raises:
+        TypeError: If ``result`` is not what the member must return.
+    """
+    expected = _MEMBER_RESULTS[member]
+    call = "()" if expected.call else ""
+    if not isinstance(result, expected.kind) or (
+        expected.items and not _is_collection_value(result)
+    ):
+        raise TypeError(
+            f"{model.__name__}.{member}{call} must return {expected.must}, "
+            f"got {type(result).__name__}"
+        )
+    return result
 
 
 class _OwnedJSON(dict[str, Any]):
@@ -3881,7 +3944,14 @@ class JSONObject:
         Returns:
             The items from the model's decoded-payload hook.
         """
-        return cls.collection_items(api.json(resp), api=api, **kwargs)
+        return cast(
+            "Iterable[Any]",
+            _hook_result(
+                cls,
+                "collection_items",
+                cls.collection_items(api.json(resp), api=api, **kwargs),
+            ),
+        )
 
     @classmethod
     def _collection_object(
@@ -4260,13 +4330,11 @@ class JSONObject:
             query.client.get(url, params=parameters),
             "the query has no collection to read",
         )
-        items: object = cls.collection_items_from_response(
-            resp, api=query.client
+        items = _hook_result(
+            cls,
+            "collection_items_from_response",
+            cls.collection_items_from_response(resp, api=query.client),
         )
-        if not _is_collection_value(items):
-            raise TypeError(
-                f"{cls.__name__} hook must return an iterable of items"
-            )
         # Treat an empty prefetch list the same as no prefetch at all.
         if len(prefetch_fields) == 0:
             return (
