@@ -1,8 +1,9 @@
-"""How a field's JSON key or write key sends an operand.
+"""A field's JSON key or write key sends an operand only as a plain value.
 
 The key sends no conversion, so an operand whose type is not exactly ``str``,
 ``int``, ``float``, or ``None`` would go out as its ``str()``, which is not
-what the field's Python name sends.
+what the field's Python name sends. A model is the exception when it is of the
+relation's own class, which both names send as its key.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import requests_mock
 from eazyrest import (
     API,
     DoesNotExist,
+    FieldConversionError,
     JSONObject,
     json_object,
 )
@@ -92,6 +94,22 @@ class User(Base):
     id: int
 
 
+@json_object
+class Other(Base):
+    """Another model keyed by a number."""
+
+    class_url = "/others/"
+    id: int
+
+
+@json_object(pk="code")
+class Chosen(User):
+    """A subclass of ``User`` that chose another key field."""
+
+    class_url = "/chosen/"
+    code: str
+
+
 @json_object(pk="slug")
 class Tag(Base):
     """A model keyed by a string."""
@@ -146,6 +164,10 @@ def query_calls(
 
 
 ENTRIES = list(query_calls(Painted, {}))
+
+# The entry points that only look up. A creation cannot send a model under a
+# name that is no field's Python name, so it refuses one.
+LOOKUPS = [entry for entry in ENTRIES if not entry.startswith("get_or_create")]
 
 # The operands that no JSON key or write key sends. Each is a pair of the key
 # that it is given to and the Python name that the refusal advises.
@@ -238,6 +260,42 @@ def test_a_plain_operand_is_sent_by_a_key_as_given(
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("name", ["userId", "userId__exact", "userId_w"])
+@pytest.mark.parametrize(
+    "other",
+    [Other(id=3), Tag(slug="a")],
+    ids=["a model with another key type", "a model keyed by a string"],
+)
+def test_a_model_of_another_class_is_refused_by_the_key_of_a_relation(
+    requests_seen: requests_mock.Mocker,
+    entry: str,
+    name: str,
+    other: JSONObject,
+) -> None:
+    """The refusal is the Python name's, and names both classes."""
+    with pytest.raises(FieldConversionError) as caught:
+        query_calls(Task, {name: other})[entry]()
+    message = str(caught.value)
+    assert "Task.user" in message
+    assert "User" in message
+    assert type(other).__name__ in message
+    assert requests_seen.call_count == 0
+
+
+@pytest.mark.parametrize("entry", LOOKUPS)
+@pytest.mark.parametrize("name", ["userId", "userId_w", "userId__in"])
+def test_an_object_keyed_by_another_field_is_refused_by_the_key_of_a_relation(
+    requests_seen: requests_mock.Mocker, entry: str, name: str
+) -> None:
+    """Its key is no key of the related model, as for the field's name."""
+    chosen = Chosen(json={"id": 1, "code": "a"})
+    value = [chosen] if name.endswith("__in") else chosen
+    with pytest.raises(FieldConversionError, match="another primary key"):
+        query_calls(Task, {name: value})[entry]()
+    assert requests_seen.call_count == 0
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
 @pytest.mark.parametrize(
     ("name", "value", "problem"),
     [
@@ -261,6 +319,53 @@ def test_none_is_refused_by_a_key_as_by_the_fields_name(
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
+def test_a_model_of_another_class_in_a_list_names_its_position(
+    requests_seen: requests_mock.Mocker, entry: str
+) -> None:
+    """A collection of operands is checked item by item."""
+    with pytest.raises(FieldConversionError, match=r"\[1\]"):
+        query_calls(Task, {"userId__in": [User(id=1), Other(id=3)]})[entry]()
+    assert requests_seen.call_count == 0
+
+
+@pytest.mark.parametrize("entry", LOOKUPS)
+def test_a_model_of_the_relations_own_class_is_sent_as_its_key(
+    requests_seen: requests_mock.Mocker, entry: str
+) -> None:
+    """Both names of the relation send the key."""
+    query_calls(Task, {"userId": User(id=3)})[entry]()
+    first = requests_seen.request_history[0]
+    assert unquote(urlsplit(first.url).query).startswith("userId=3")
+
+
+@pytest.mark.parametrize("entry", LOOKUPS)
+@pytest.mark.parametrize("name", ["tagIds", "tagIds_w"])
+def test_a_model_under_the_key_of_a_collection_of_relations_is_its_key(
+    requests_seen: requests_mock.Mocker, entry: str, name: str
+) -> None:
+    """A model, alone or in a list, is sent as its key."""
+    query_calls(Task, {name: Tag(slug="a")})[entry]()
+    assert (
+        unquote(urlsplit(requests_seen.request_history[0].url).query)[
+            : len(name) + 2
+        ]
+        == f"{name}=a"
+    )
+
+
+@pytest.mark.parametrize("entry", LOOKUPS)
+def test_a_list_of_models_under_the_key_of_a_collection_of_relations(
+    requests_seen: requests_mock.Mocker, entry: str
+) -> None:
+    """Each model is sent as its key, and a model of another class refused."""
+    query_calls(Task, {"tagIds": [Tag(slug="a"), Tag(slug="b")]})[entry]()
+    query = unquote(urlsplit(requests_seen.request_history[0].url).query)
+    assert query.startswith("tagIds=a&tagIds=b")
+    with pytest.raises(FieldConversionError, match=r"Task\.tags"):
+        query_calls(Task, {"tagIds": [Tag(slug="a"), User(id=1)]})[entry]()
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
 def test_a_collection_under_the_key_of_a_field_not_defined_yet_is_one_value(
     requests_seen: requests_mock.Mocker, entry: str
 ) -> None:
@@ -273,6 +378,16 @@ def test_a_collection_under_the_key_of_a_field_not_defined_yet_is_one_value(
     assert requests_seen.call_count == 0
 
 
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_model_under_the_key_of_a_field_not_defined_yet_is_refused(
+    requests_seen: requests_mock.Mocker, entry: str
+) -> None:
+    """Whether the field is a relation is not known, so a model is refused."""
+    with pytest.raises(ValueError, match="Pass it as later"):
+        query_calls(Task, {"Later": User(id=1)})[entry]()
+    assert requests_seen.call_count == 0
+
+
 @pytest.mark.parametrize("count", [True, False, "3", 3.0, None])
 def test_a_count_that_is_no_integer_is_none(count: Any) -> None:
     """A boolean is an ``int`` but no collection size."""
@@ -280,3 +395,13 @@ def test_a_count_that_is_no_integer_is_none(count: Any) -> None:
     assert (
         follow_next_links(api, {"count": count, "results": []}).count is None
     )
+
+
+@pytest.mark.parametrize("entry", ["get_or_create", "get_or_create params"])
+def test_a_creation_cannot_send_a_model_under_a_key(
+    requests_seen: requests_mock.Mocker, entry: str
+) -> None:
+    """The model is an extra of the creation, which a body cannot hold."""
+    with pytest.raises(TypeError, match="User"):
+        query_calls(Task, {"userId": User(id=3)})[entry]()
+    assert requests_seen.call_count == 0

@@ -305,6 +305,8 @@ MOMENT = datetime(2024, 1, 2, 3, 4, 5, tzinfo=UTC)
         ("Day", date(2024, 1, 2), "day"),
         ("Ref", UUID(int=7), "ref"),
         ("Data", b"abc", "data"),
+        ("Color", User(id=3), "color"),
+        ("Color__in", [User(id=3)], "color__in"),
         ("Flag", True, "flag"),
         ("Flag__exact", False, "flag__exact"),
         ("Flag__in", [True, False], "flag__in"),
@@ -395,10 +397,27 @@ def test_the_python_name_sends_a_boolean_as_json_writes_it(
     assert query_of(server) == "Flag=true"
 
 
+def test_a_json_key_sends_a_model_given_for_a_relation(server: Any) -> None:
+    """A relation takes a model by either key, as its name does."""
+    list(Colored.filter(ownerId=User(id=3), owner_w__in=[User(id=4)]))
+
+    assert query_of(server) == "ownerId=3&owner_w__in=4"
+
+
 def test_a_json_key_refuses_none_as_before() -> None:
     """None is no operand that requests would send."""
     with pytest.raises(ValueError, match="None"):
         list(Colored.filter(Color=None))
+
+
+def test_a_field_not_defined_yet_refuses_a_model_by_its_json_key(
+    server: Any,
+) -> None:
+    """The type is unknown, so a model is no relation's key and is refused."""
+    with pytest.raises(ValueError, match="Later"):
+        list(Late.filter(Later=User(id=3)))
+
+    assert not server.called
 
 
 def test_a_field_not_defined_yet_refuses_a_value_that_is_no_scalar() -> None:

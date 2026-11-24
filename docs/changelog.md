@@ -78,6 +78,20 @@ the hook. `cls.api` continues to return the registered API.
   key `id` or `the__title` for a field `title`, which the query now reads as
   that key and not as another field's name and a suffix. A field that is a
   collection still takes a collection by its JSON key.
+- A field's JSON key or write key sends no conversion, so it raises
+  `ValueError` naming the parameter and advising the field's name, as in
+  `filter(Span__in=Span(1, 2))` or `filter(Color=Color.RED)`, for a value that
+  is no string, number, or `None`, such as a boolean, an enum member, a
+  `datetime`, or an instance of a class that `conversions` registers, and for
+  each such item of a lookup that takes several values. `v1.0.0a5` sent the
+  value's `str()`, as `True` for a boolean, or its items. Pass it by the
+  field's name, which converts it. The value's type must be exactly `str`,
+  `int`, `float`, or `None`, so a member of an enum that mixes in one of them
+  is refused too, also for a field that is declared as the enum. A model object
+  given for a relation is still sent as its key, but one of another class
+  raises `FieldConversionError` naming the field and both classes, as the
+  field's name does, and one given for a field whose type is not defined yet is
+  refused.
 - A query that compares the model's own key under two names, as in
   `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`, `filter(pk=7, postId=8)`,
   `filter(pk__gt=7, postId__gt=8)`, or `filter(pk=7, ident=8)` for a key with

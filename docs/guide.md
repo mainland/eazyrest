@@ -729,10 +729,9 @@ the enum's rule decides what that method maps.
 Related-object writes send the key that the related model builds, as every key
 is built. An object whose class is neither the field's model nor a subclass of
 it raises `FieldConversionError`, naming the field, the expected model, and the
-given class, when it is assigned, given to `create()` or to a query by the
-field's Python name, or is an item of a collection of relations. Prefetch
-lookups and `update_from_json()` compare canonical keys, so equivalent UUID
-spellings identify the same object.
+given class, when it is assigned, given to `create()` or a query, or is an item
+of a collection of relations. Prefetch lookups and `update_from_json()` compare
+canonical keys, so equivalent UUID spellings identify the same object.
 
 Collection annotations are converted recursively, so item annotations are
 honored inside `list`, `tuple`, `set`, `frozenset`, and `deque` fields, and
@@ -1356,6 +1355,23 @@ collection by its JSON key alone, as by its name. A name is resolved once, to
 the field, the kind of key, and the suffix after it, and what the parameter
 takes follows from that. A JSON key that ends in `__in` or `__range`, as
 `opt__in` for a field `opt`, takes one value, and `opt__in__in` takes several.
+A JSON key and a write key send no conversion, so one given a value whose type
+is not exactly `str`, `int`, `float`, or `None`, such as a boolean, an enum
+member, also a member of an enum that mixes in `str`, `int`, or `float`, a
+subclass of those types, a `datetime`, a `Decimal`, or an instance of a class
+that `conversions` registers, raises `ValueError` naming the parameter and
+advising the field's name with the same suffix, as `span=Span(1, 2)`. So does
+each item of a lookup that takes several values, and the message names the
+item's position after the parameter, as `Hue__in[1]`, except for a set, whose
+items have no position. The name `flag` sends `true` for `True`, which its JSON
+key would send as `True`. A model object is the exception for a relation, which
+both names send as its key, but a model of another class raises
+`FieldConversionError` naming the field and both classes, as the field's name
+does, and one given for a field whose type is not defined yet is refused. A
+string, an integer, or a float is sent as given. An empty text in a parameter
+that takes one value is sent, as in `Todo.filter(title="")`, which sends
+`title=`, and django-filter reads it as no filter, so the query matches every
+object.
 
 A lookup on a field, such as `due__gte` or `status__in`, is a parameter of the
 field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
@@ -1384,10 +1400,7 @@ fields' names fit, the longer one is the field. Any other keyword argument, and
 a lookup whose suffix does not compare values of its field, such as `ordering`,
 `title__iexact`, `due__isnull`, or `created__date__gte`, is sent unchanged, a
 `str` or `bytes` as its text and any other value as its `str()`, except that a
-model instance, also as an item of a collection, is sent as its primary key.
-Under a JSON key or write key that is not the field's name, the value, or each
-item of a collection where the parameter takes one, must be a model or have
-exactly the type `str`, `int`, or `float`, and any other raises `ValueError`. A
+model instance, also as an item of a collection, is sent as its primary key. A
 collection repeats the parameter, so `Todo.filter(tag=[a, b])` sends
 `tag=a&tag=b`, which a view that calls Django's `QueryDict.getlist()` reads, as
 django-filter does for a filter on a many-to-many field. A set, which is any

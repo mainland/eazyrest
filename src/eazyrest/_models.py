@@ -10285,6 +10285,29 @@ class JSONObject:
         )
 
     @classmethod
+    def _related_model(cls, parameter: _Parameter) -> type[Any] | None:
+        """Return the model that a parameter's field is a relation to.
+
+        Args:
+            parameter: A parameter that resolves to a field.
+
+        Returns:
+            The model of the relation, or of each item of a collection of
+            relations, which takes a model object as its key. ``None`` for a
+            field that is no relation, and for a field whose type cannot be
+            resolved yet, which a name sent as given needs no type for, but a
+            model given for it is then refused.
+        """
+        assert parameter.named is not None
+        try:
+            relation = _relation_of(
+                getattr(cls, parameter.named.field).analyzed_type
+            )
+        except (FieldConversionError, NameError):
+            return None
+        return None if relation is None else relation.related.model_type
+
+    @classmethod
     def _compared_parameter(cls, named: _Name, wire: str) -> _Parameter:
         """Return the parameter that compares a field's values by a name.
 
@@ -10394,10 +10417,10 @@ class JSONObject:
                 Also if the parameter is a field's JSON key or write key, alone
                 or with a suffix that compares values, and an operand's type is
                 not exactly ``str``, ``int``, ``float``, or ``None``, which a
-                boolean and a member of a mixed-in enum are not, since the key
-                sends no conversion and the field's name would send one. The
-                message names an item's position after the parameter. Also if
-                the value given for the parameter is itself a mapping or
+                boolean and a member of a mixed-in enum are not, except a model
+                given for a relation, since the key sends no conversion and the
+                field's name would send one. The message names an item's
+                position after the parameter. Also if the value is a mapping or
                 ``None``, an empty collection, or holds ``None`` or another
                 collection, which requests would omit, flatten, or send as its
                 keys, or is one value that its field's conversion writes as a
@@ -10407,7 +10430,8 @@ class JSONObject:
                 ``__range`` is given other than two operands, or an operand's
                 text is empty, or holds a comma under ``"comma"``.
             FieldConversionError: If the parameter's conversion refuses an
-                operand.
+                operand, or the parameter is the JSON key or write key of a
+                relation and an operand is a model of another class.
         """
         parameter = cls._parameter(name)
         guard = (
@@ -10520,14 +10544,22 @@ class JSONObject:
                         # what a query can send.
                         conversion = parameter.key
                 return cls._to_json(item, conversion)
-            if (
-                unconverted
-                and not _is_sent_as_given(item)
-                and not isinstance(item, JSONObject)
-                and not isinstance(item, Mapping)
-                and not _is_collection_value(item)
-            ):
-                refuse_unconverted(at)
+            if unconverted and not _is_sent_as_given(item):
+                if isinstance(item, JSONObject):
+                    model_type = cls._related_model(parameter)
+                    if model_type is None:
+                        refuse_unconverted(at)
+                    # The field's Python name refuses an object of another
+                    # model or of a class keyed by another field, so its JSON
+                    # key and write key do too.
+                    assert parameter.named is not None
+                    with _converting(cls, parameter.named.field):
+                        _check_related_class(item, model_type)
+                        _check_related_key(item, model_type)
+                elif not isinstance(item, Mapping) and not (
+                    _is_collection_value(item)
+                ):
+                    refuse_unconverted(at)
             if not isinstance(item, JSONObject):
                 return item
             return item._key

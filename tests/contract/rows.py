@@ -2281,6 +2281,7 @@ def a_value_that_is_no_json_scalar_is_refused_by_json_name(
         ("When", "when", W),
         ("When_w__gt", "when__gt", W),
         ("When__range", "when__range", [W, W]),
+        ("Color", "color", User(id=3)),
     ):
         refuses_query(
             world, Colored, ValueError, name, advice, **{name: value}
@@ -2326,6 +2327,25 @@ def a_member_of_a_mixed_in_enum_is_refused_by_json_name(
     ):
         refuses_query(
             world, Colored, ValueError, name, advice, **{name: value}
+        )
+
+
+@row(JSON_NAME)
+def a_model_of_another_class_is_refused_by_the_json_name_of_a_relation(
+    world: World,
+) -> None:
+    for name, value in (
+        ("userId", Other(id=3)),
+        ("userId__in", [Other(id=3)]),
+    ):
+        refuses_query(
+            world,
+            Task,
+            FieldConversionError,
+            "Task.user",
+            "User",
+            "Other",
+            **{name: value},
         )
 
 
@@ -2996,11 +3016,8 @@ def a_load_answered_with_a_list_is_a_shape_error(world: World) -> None:
             lambda: User(id=7).json,
             lambda: refreshed().name,
         ):
-            before = world.count
-            with pytest.raises(ResponseShapeError) as caught:
-                read()
-            error = caught.value
-            assert world.count == before + 1
+            error = raises(world, ResponseShapeError, read, requests=1)
+            assert isinstance(error, ResponseShapeError)
             assert error.response is not None
             assert error.response.json() == body
 
