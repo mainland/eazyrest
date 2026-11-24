@@ -94,3 +94,5 @@ newer.
   default in the class body raises `TypeError`.
 - A decorated subclass keeps its inherited fields and primary key. Classes that
   inherit from separate decorated models raise `TypeError`.
+- A class attribute that hides an inherited field raises `TypeError` at
+  decoration, or on first use of an undecorated subclass.

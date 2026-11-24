@@ -1116,6 +1116,64 @@ def _declared_fields(
     ]
 
 
+_RAISED_AS_IS = "_eazyrest_raised_as_is"
+_USABLE_CLASSES: weakref.WeakSet[type] = weakref.WeakSet()
+
+
+def _check_inherited_fields(cls: type[JSONObject]) -> None:
+    """Check the inherited descriptors on first use of an undecorated model."""
+    if cls in _USABLE_CLASSES:
+        return
+    if "_json_fields" not in vars(cls):
+        _refuse_hidden_fields(
+            cls, getattr(cls, "_json_fields", ()), frozenset()
+        )
+    _USABLE_CLASSES.add(cls)
+
+
+def _refuse_hidden_fields(
+    cls: type, fields: Collection[str], redeclared: AbstractSet[str]
+) -> None:
+    """Refuse a class attribute that hides an inherited field.
+
+    A subclass can define a property, a method, or a plain value under the name
+    of an inherited field. The attribute then hides the field's descriptor,
+    which the library reads, so every use of the model would fail with an
+    ``AttributeError`` that names neither the class nor the field.
+
+    Args:
+        cls: The class that inherits the fields.
+        fields: The names of the fields that it inherits.
+        redeclared: The names that ``cls`` declares again as fields, which
+            replace the inherited descriptors.
+
+    Raises:
+        TypeError: If a class attribute of ``cls`` hides an inherited field.
+    """
+    for field in sorted(set(fields) - set(redeclared)):
+        if not isinstance(
+            inspect.getattr_static(cls, field, None), JSONProperty
+        ):
+            hider = next(
+                (
+                    base
+                    for base in cls.__mro__
+                    if field in vars(base)
+                    and not isinstance(vars(base)[field], JSONProperty)
+                ),
+                cls,
+            )
+            error = TypeError(
+                f"{cls.__name__}.{field} is a class attribute of "
+                f"{hider.__name__} that hides the inherited field of that "
+                "name, which eazyrest reads through its descriptor. Rename "
+                f"the attribute, or declare {field} again in "
+                f"{cls.__name__} with an annotation"
+            )
+            setattr(error, _RAISED_AS_IS, True)
+            raise error
+
+
 def _check_options(
     cls: type[JSONObject],
     pk: str | None,
@@ -1246,10 +1304,11 @@ def json_object(
             The same class after descriptor installation.
         """
         reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
+        fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
+        _refuse_hidden_fields(cls, fields, set(_declared_fields(cls, exclude)))
         _check_options(cls, pk, field_map, exclude)
         _check_json_keys(cls, field_map, exclude)
 
-        fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
         inherited_pk: JSONProperty | None = getattr(cls, "_pk", None)
         if pk is not None:
             pk_field = pk
@@ -1402,6 +1461,8 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
     except FieldConversionError:
         raise
     except (TypeError, ValueError) as err:
+        if getattr(err, _RAISED_AS_IS, False):
+            raise
         raise FieldConversionError(model, field, err) from err
 
 
@@ -1765,6 +1826,7 @@ class JSONObject:
             **kwargs: Field values, typically including the primary key.
         """
         # A class's api can be assigned after the class is defined.
+        _check_inherited_fields(type(self))
         _check_api_attribute(type(self), UsageError)
         self._api_override = api
         if write_mode is None:
@@ -2568,6 +2630,7 @@ class JSONObject:
         Returns:
             Newly created object instance.
         """
+        _check_inherited_fields(cls)
         _check_api_attribute(cls, UsageError)
         names = {getattr(cls, field).json_field for field in cls._json_fields}
         sent = {
@@ -2835,6 +2898,7 @@ class JSONObject:
         Returns:
             Iterable of objects built from the response payload.
         """
+        _check_inherited_fields(cls)
         if url is None:
             url = cls.class_url
 

@@ -64,6 +64,14 @@ class User(JSONObject):
     resource_url: str
 ```
 
+A class attribute of a subclass that has the name of an inherited field, such
+as a property, a method, a plain value, or `None`, hides the field's
+descriptor, which the library reads. A decorated subclass raises `TypeError`
+naming the class and the field when it is defined. An undecorated one raises it
+the first time it is used, by making an instance, a query, or `create()`,
+before any request. Declare the field again in the subclass with an annotation
+to replace it, or rename the attribute.
+
 Reading a field resolves its own annotation. A type imported only for type
 checking can remain undefined until a field annotated with it is read or
 assigned.
