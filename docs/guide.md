@@ -252,6 +252,21 @@ property. The module's own reference to its namespace is outside the payload. A
 slot that holds that dictionary is checked like any other slot. Other state
 hidden inside extension types is subject to normal Python copy behavior.
 
+An assignment converts the value for its field but does not otherwise check its
+type. A value that cannot be written as JSON, such as an object of a type that
+eazyrest does not convert, a float that is not finite, an integer of more than
+4300 digits, which is the interpreter's limit for writing an integer as text,
+or a value that holds itself, raises `FieldConversionError` at the assignment,
+which leaves the field unchanged and queues nothing.
+
+A field of a plain type writes a subclass's plain value. A member of an enum
+that mixes in `str`, `int`, or `float`, and any other subclass of those types
+except `bool`, is written as the `str`, `int`, or `float` that it holds,
+whatever its `__str__()` gives. That is so wherever a value is encoded: in a
+JSON body, in a form field of a write with `files=`, in a value inside `Any`,
+`list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
+from `encode_json()`. The caller's value is not changed.
+
 An object built from JSON, such as an item that `filter()` returns or a related
 object embedded in another object's JSON, counts as loaded. Reading a field
 that its JSON lacks raises `AttributeError` rather than sending a request. An

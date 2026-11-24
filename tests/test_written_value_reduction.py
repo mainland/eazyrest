@@ -1,4 +1,11 @@
-"""An integer of too many digits is refused wherever it is written."""
+"""What is written is plain JSON before anything checks or stores it.
+
+A value that a caller gives to be written, and each mapping key in it, is
+reduced to ``str``, ``int``, ``float``, ``bool``, or ``None`` once, where it is
+encoded. The checks of an integer's digits and of a float's finiteness then see
+the plain value, which no override of ``str()`` or ``bit_length()`` changes,
+and the JSON that an object keeps holds the plain keys.
+"""
 
 from __future__ import annotations
 
@@ -39,6 +46,12 @@ class Short(int):
     def bit_length(self) -> int:
         """Report no bits."""
         return 0
+
+
+class Color(str, enum.Enum):  # noqa: UP042
+    """An enum of text."""
+
+    RED = "red"
 
 
 class Entry(TypedDict, total=False):
@@ -145,3 +158,49 @@ def test_an_integer_of_the_most_digits_that_python_writes_is_accepted(
         mocker.patch(BASE + "docs/1/", json={})
         mocker.post(BASE + "docs/", json={"id": 5})
         entry(Mixed.FITS)
+
+
+KEYED: dict[str, Callable[[Any], Doc]] = {
+    "assignment to a mapping": lambda k: _assign("table", {k: 1}),
+    "assignment to a typed dict": lambda k: _assign("typed", {k: "x"}),
+    "assignment to Any": lambda k: _assign("anything", {k: 1}),
+    "create": lambda k: Doc.create(table={k: 1}, typed={k: "x"}),
+    "get_or_create defaults": lambda k: Doc.get_or_create(
+        id=5, defaults={"table": {k: 1}}
+    )[0],
+}
+
+
+@pytest.mark.parametrize("entry", KEYED.values(), ids=KEYED)
+def test_a_mapping_key_of_a_subclass_is_kept_as_the_plain_text(
+    entry: Callable[[Any], Doc],
+) -> None:
+    """The JSON that the object keeps holds ``str`` keys only."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(BASE + "docs/1/", json=BODY)
+        mocker.get(BASE + "docs/", json=[])
+        mocker.patch(BASE + "docs/1/", json={})
+        mocker.post(BASE + "docs/", json={"id": 5})
+        doc = entry(Color.RED)
+        stored = [
+            key
+            for field in ("table", "typed", "anything")
+            if isinstance(value := doc.json.get(field), dict)
+            for key in value
+        ]
+    assert stored
+    assert all(type(key) is str for key in stored)
+
+
+def test_a_mapping_key_of_a_subclass_changed_in_place_is_queued_as_text() -> (
+    None
+):
+    """A key added to a mapping that was read is stored as plain text."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(BASE + "docs/1/", json=BODY)
+        mocker.patch(BASE + "docs/1/", json={})
+        doc = Doc(id=1, write_mode="lazy")
+        doc.table[Color.RED] = 1
+        doc.save()
+        assert mocker.last_request.json() == {"table": {"red": 1}}
+    assert all(type(key) is str for key in doc.json["table"])
