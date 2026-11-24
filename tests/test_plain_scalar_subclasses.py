@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import json
 from collections.abc import Callable, Mapping
 from typing import Any, ClassVar, Literal
 
@@ -331,6 +332,36 @@ def test_a_deep_value_of_subclasses_reduces_without_recursion() -> None:
     for _ in range(126):
         value = [value]
     assert is_plain(encode_json(value, Any))
+
+
+@pytest.mark.parametrize(("member", "field", "plain"), MEMBERS, ids=IDS)
+def test_a_form_field_holds_the_plain_value(
+    member: Any, field: str, plain: Any
+) -> None:
+    """A write with files sends the plain value in each form field."""
+    text = json.dumps(plain).strip('"')
+    with requests_mock.Mocker() as mocker:
+        answering(mocker)
+        Ticket.create(**{field: member}, files={"doc": b"x"})
+        body = mocker.last_request.body
+    assert f'name="{field}"\r\n\r\n{text}\r\n'.encode() in body
+    obj = Ticket(json=stored(field))
+    setattr(obj, field, member)
+    with requests_mock.Mocker() as mocker:
+        answering(mocker)
+        obj.save(files={"doc": b"x"})
+        body = mocker.last_request.body
+    assert f'name="{field}"\r\n\r\n{text}\r\n'.encode() in body
+    with requests_mock.Mocker() as mocker:
+        answering(mocker)
+        Ticket.create(texts=[Status.OPEN, "b"], files={"doc": b"x"})
+        body = mocker.last_request.body
+    assert b'name="texts"\r\n\r\nopen\r\n' in body
+    with requests_mock.Mocker() as mocker:
+        answering(mocker)
+        Ticket.create(extra=member, files={"doc": b"x"})
+        body = mocker.last_request.body
+    assert f'name="extra"\r\n\r\n{text}\r\n'.encode() in body
 
 
 def test_the_longest_integer_that_python_writes_is_taken() -> None:
