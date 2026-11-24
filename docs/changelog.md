@@ -33,6 +33,13 @@ the hook. `cls.api` continues to return the registered API.
   `ResponseShapeError`. An error response with such a body has no JSON data.
 - Collection queries raise `RedirectError` on a final 3xx status, including
   when automatic redirects were disabled.
+- `filter(url=...)` is removed, and raises `TypeError`. Override `class_url`,
+  or call the API directly.
+- Each query method refuses the options of the query methods that it does not
+  take, `api`, `prefetch`, `defaults`, `request_options`, `params`, and `url`,
+  as keyword arguments. Pass a query parameter with one of these names in
+  `params=`. `create()` reserves `api`, `fields`, `files`, and
+  `request_options` and takes field values with those names in `fields=`.
 - A raw GET with `allow_redirects=False` returns a redirect unless requests
   fails to prepare its next request with a value error. Then it raises
   `RedirectError` with the response.
@@ -214,6 +221,15 @@ the hook. `cls.api` continues to return the registered API.
   the API's `redirect_origins`, as for every request. A link to a page that was
   already read raises `PaginationError`. An override of `collection_items()`
   that only read such pages can go.
+- A class that overrides only `collection_page()` now reads `filter()` and
+  `all()` through it, as it reads `get_page()`. The default
+  `collection_items_from_response()` reads the response with
+  `collection_page()` and the pages that it links to, where `v1.0.0a5` read
+  only Django REST Framework's page shape and a list, and a class for another
+  page shape had to override `collection_items_from_response()` too. A class
+  that overrides `collection_items()` or `collection_items_from_response()` is
+  read through it as before. A page that a hook builds with `Page(...)` and no
+  source ends `filter()` after its items.
 - A request for a next page does not go through `API.get()`, so an override of
   `get()` sees none of them. `v1.0.0a5` sent a next-page request through
   `get()`, so a subclass could count it, rewrite its URL, or add a credential
@@ -243,6 +259,52 @@ the hook. `cls.api` continues to return the registered API.
   `Page.next_url` and `Page.previous_url` hold the whole link. A link that is
   not an HTTP or HTTPS URL is not quoted, since its text can read as a user and
   password.
+- `get_page(url=...)` raises `PaginationError` for every `url=` that it cannot
+  parse, before anything is sent, and its message quotes none of the URL.
+  `v1.0.0a5` raised `ValueError` for a bracketed host that is no address, as in
+  `http://[bad/`, and for a bracket after a backslash, as in `//\[`, and
+  requests' `InvalidURL` for a port out of range. `follow_next_links(url=...)`
+  raises `PaginationError` for a URL that it cannot resolve, where it raised
+  `ValueError`.
+- A `count` below zero in a page is read as no count, as a `count` of another
+  type is, so `Page.count` and the `count` of a query's results are `None`.
+  `v1.0.0a5` passed the negative number on.
+- A redirect or a page link to port 0 of the request's host is refused as a
+  redirect or a link to another origin, where `v1.0.0a5` took it for the
+  scheme's default port, and the request then failed with a `ConnectionError`
+  for port 0.
+- A `url=` or a request's URI that is neither `str` nor `bytes` raises
+  `TypeError` naming the argument, before any request, from `get_page(url=)`,
+  `follow_next_links(url=)`, `resolve_url()`, and every request method of `API`
+  and of a view. It raised an `AttributeError` that named nothing. A relative
+  `bytes` URI is decoded as UTF-8 and resolved against the base URL, as an
+  absolute one is decoded and sent, where it raised `TypeError`.
+  `resolve_url()` returns `str` for either.
+- A next-page link is followed or refused by the `allow_other_origins` of the
+  page that holds it, in `filter()`, `all()`, and `next_page()` alike, as the
+  guide says. A `collection_page()` hook that allows other origins for some
+  pages only, such as those that its own host served, no longer lets `filter()`
+  follow a link from a page that refuses it, and `filter()` now follows a link
+  from a page that allows it when only a later page does.
+- A link is recorded as read by the URL that the response came from, and not by
+  the `url` of the `Page` that a hook returned, so `next_page()` finds a loop
+  after the same requests as `filter()` does.
+- A redirect is checked against the URL exactly as requests will send it, so a
+  `Location` such as `https://api.example.com\@evil.example/` cannot hide
+  another host from the origin check.
+- A URL whose scheme is not `http` or `https` has no origin, and no origin
+  matches anything, not even another URL with none. With an adapter mounted for
+  the scheme on `api.session`, a base URL without a host, as in `mock:/`,
+  followed every next-page link and redirect of its scheme, whatever host it
+  named. A caller's request URL without a host did the same for a redirect.
+  Both now refuse them. A base URL of another scheme that names a host, as in
+  `mock://api.test/`, refused every next-page link and redirect, its own host's
+  included, and still does. `allow_other_origins=True` still lets a next-page
+  link of another scheme go, but a redirect of that request is refused.
+- A collection size that a hook reports is kept only if it is an integer that
+  is no boolean and is not below zero. `filter().count` and `get_page().count`
+  are `None` for a hook's -1, `'5'`, `True`, or `5.0`. A `Page` or `Results`
+  that you build keeps the count that you give it.
 - A traversal reads at most `API.max_pages` pages, 1,000 by default, counting
   the first, and raises `LimitExceeded` rather than stop early, so a server
   that links new pages without end cannot keep a client reading. Set

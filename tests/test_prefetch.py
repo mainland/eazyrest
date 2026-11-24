@@ -224,11 +224,9 @@ def test_a_query_without_prefetch_keeps_the_existing_override_arguments(
 
     class CustomGroup(Group):
         @classmethod
-        def filter(
-            cls, url: str | None = None, **kwargs: Any
-        ) -> Results[CustomGroup]:
+        def filter(cls, **kwargs: Any) -> Results[CustomGroup]:
             assert kwargs == {}
-            return Results(list(super().filter(url)))
+            return Results(list(super().filter()))
 
         def from_json(self, value: Any, ty: type[Any]) -> Any:
             return super().from_json(value, ty)

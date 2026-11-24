@@ -47,6 +47,11 @@ QUERIES: dict[str, tuple[str, str, Callable[[], object]]] = {
         lambda: list(Note.filter(request_options=NO_FOLLOW)),
     ),
     "all": ("GET", URL, lambda: list(Note.all(request_options=NO_FOLLOW))),
+    "get_page": (
+        "GET",
+        URL,
+        lambda: Note.get_page(request_options=NO_FOLLOW),
+    ),
 }
 
 WRITES: dict[str, tuple[str, str, Callable[[], object]]] = {

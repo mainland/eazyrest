@@ -721,14 +721,22 @@ def test_caller_url_shows_a_marker_for_its_query_in_each_message(
     api = API("https://api.test/")
     requests_mock.get("https://api.test/a", status_code=403)
     requests_mock.get("https://api.test/b", content=b"not json")
+    requests_mock.get("https://api.test/c", content=b"0123456789")
 
     with pytest.raises(APIError) as failed:
         api.get("a?key=GIVEN")
     with pytest.raises(ResponseShapeError) as shaped:
         api.json(api.get("b?key=GIVEN"))
+    api.max_response_bytes = 4
+    with pytest.raises(LimitExceeded) as large:
+        api.get("c?key=GIVEN")
+
     assert str(failed.value).endswith("for GET https://api.test/a?...")
     assert str(shaped.value).startswith(
         "The response to GET https://api.test/b?..., with status 200"
+    )
+    assert str(large.value).startswith(
+        "The response to GET https://api.test/c?... is larger"
     )
 
 
@@ -934,6 +942,25 @@ def test_error_of_a_response_that_a_hook_substituted_names_the_url_asked_for(
     _assert_no_signature(raised.value)
 
 
+def test_messages_of_one_request_agree_on_a_url_that_a_hook_chose(
+    requests_mock: Any,
+) -> None:
+    """A size error and an HTTP error quote the same URL for one request."""
+    api = API("https://api.test/")
+    api.max_response_bytes = 10
+    api.session.hooks["response"] = [_answer_with_another_url]
+    requests_mock.get("https://api.test/h", status_code=200)
+    requests_mock.get("https://files.test/hooked", content=b"x" * 100)
+
+    with pytest.raises(LimitExceeded) as raised:
+        api.get("h?CALLERQ=1")
+
+    assert str(raised.value).startswith(
+        "The response to GET https://api.test/h?... is larger"
+    )
+    _assert_no_signature(raised.value)
+
+
 def test_error_of_a_response_whose_url_a_hook_rewrote_names_the_url_asked_for(
     requests_mock: Any,
 ) -> None:
@@ -978,6 +1005,36 @@ def test_response_that_no_api_request_returned_is_named_by_its_own_url(
     resp.request = requests.Request("GET", url).prepare()
 
     assert _response_name(resp) == f"GET {named}"
+
+
+def test_page_redirect_is_checked_however_the_subclasss_get_sends(
+    requests_mock: Any,
+) -> None:
+    """A get() that sends through the session does not exempt a page."""
+
+    class Direct(API):
+        def get(self, uri: str, *args: Any, **kwargs: Any) -> Any:
+            return self.session.get(self.resolve_url(uri), *args, **kwargs)
+
+    api = Direct("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://other.test/z"},
+    )
+    other = requests_mock.get(
+        "https://other.test/z", json={"results": [{"id": 1}]}
+    )
+
+    with pytest.raises(PaginationError, match="different origin"):
+        list(
+            follow_next_links(
+                api,
+                {"next": "https://api.test/p?cursor=KEPT", "results": []},
+            )
+        )
+
+    assert not other.called
 
 
 @pytest.mark.parametrize(

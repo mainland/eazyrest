@@ -231,6 +231,7 @@ def a_batch_size_that_no_batch_can_have_is_refused(world: World) -> None:
     calls: list[Callable[[], object]] = [
         lambda: PPost.filter(prefetch="owner"),
         lambda: PPost.all(prefetch="owner"),
+        lambda: PPost.get_page(prefetch="owner"),
         lambda: PPost.get(prefetch="owner"),
     ]
     saved = PPost.prefetch_batch_size

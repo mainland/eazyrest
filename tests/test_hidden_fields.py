@@ -74,6 +74,7 @@ UNDECORATED: dict[str, Callable[[type[Person]], Any]] = {
     "create": lambda cls: cls.create(email="e"),
     "filter": lambda cls: list(cls.filter()),
     "all": lambda cls: list(cls.all()),
+    "get_page": lambda cls: cls.get_page(),
     "get": lambda cls: cls.get(id=1),
     "get_or_create": lambda cls: cls.get_or_create(id=1),
 }

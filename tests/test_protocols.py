@@ -17,7 +17,11 @@ from eazyrest import (
     LimitExceeded,
     NotFound,
     Response,
+    follow_link_headers,
+    follow_next_links,
     json_object,
+    link_headers_page,
+    next_links_page,
 )
 
 
@@ -130,6 +134,52 @@ def test_json_reads_only_the_protocol() -> None:
         api.json(_Response([[1]], url="https://example.com/v1/"))
 
 
+def test_link_headers_read_only_the_protocol(requests_mock: Any) -> None:
+    """The Link-header helpers read a first page from the protocol."""
+    api = API("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/items/?page=2", json=[{"id": 2}])
+
+    def first() -> _Response:
+        """Return the first page, whose Link header names the second.
+
+        Returns:
+            The first page.
+        """
+        return _Response(
+            [{"id": 1}],
+            url="https://example.com/v1/items/?page=1",
+            headers={"link": '<?page=2>; rel="next"'},
+        )
+
+    page = link_headers_page(api, first())
+    assert page.next_url == "https://example.com/v1/items/?page=2"
+    second = page.next_page()
+    assert second is not None
+    assert second.items == [{"id": 2}]
+    assert list(follow_link_headers(api, first())) == [{"id": 1}, {"id": 2}]
+
+
+def test_next_links_read_only_the_protocol(requests_mock: Any) -> None:
+    """The next-link helpers read a first page from the protocol."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        json={"results": [{"id": 2}], "next": None, "previous": None},
+    )
+    resp = _Response(
+        {"results": [{"id": 1}], "next": "?page=2", "count": 2},
+        url="https://example.com/v1/items/",
+    )
+
+    page = next_links_page(api, resp)
+    assert page.count == 2
+    second = page.next_page()
+    assert second is not None
+    assert second.items == [{"id": 2}]
+    items = follow_next_links(api, api.json(resp), url=resp.url)
+    assert list(items) == [{"id": 1}, {"id": 2}]
+
+
 class _NotAnAPI:
     """A client that is not an ``API``, with the URL and limits of one."""
 
@@ -222,8 +272,13 @@ def test_only_an_api_sends_requests() -> None:
     with pytest.raises(TypeError, match="only through an API, not _NotAnAPI"):
         Item.filter(api=other)
     with pytest.raises(TypeError, match="only through an API, not _NotAnAPI"):
+        Item.get_page(api=other)
+    with pytest.raises(TypeError, match="only through an API, not _NotAnAPI"):
         Item.create(id=1, api=other)
     with pytest.raises(TypeError, match="only through an API, not _NotAnAPI"):
         Item.register_api(other)
     with pytest.raises(TypeError, match="only through an API, not NoneType"):
         Item.register_api(None)  # type: ignore[arg-type]
+    page = {"results": [], "next": "https://example.com/v1/items/?page=2"}
+    with pytest.raises(TypeError, match="only through an API, not _NotAnAPI"):
+        list(follow_next_links(other, page))
