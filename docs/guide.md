@@ -41,13 +41,6 @@ through 3.13, or when the decorator asks for the annotations on Python 3.14 and
 later. Quote the whole expression, `"datetime.date | None"`, or use
 `datetime.date | None` when the type is already defined.
 
-Override a collection, detail, merge, or bulk lookup hook with a method that
-accepts `**kwargs` so future keyword arguments can reach it. Forward them when
-calling the corresponding base hook. The class checks an override when it is
-defined, including one inherited from a mixin. The error names the owner and
-the hook. The collection and bulk lookup hooks also receive the query client as
-`api=`.
-
 A read checks the field's annotation before loading a missing field. If a name
 is undefined, the read raises `NameError`. If a module lacks an attribute named
 by an ordinary field, the read raises `FieldConversionError` with the
@@ -84,6 +77,11 @@ class User(JSONObject):
     id: int
     resource_url: str
 ```
+
+A minor release of eazyrest may add attributes to `JSONObject`, such as methods
+and hooks. A model with a field of the same name then raises `ValueError` when
+it is decorated, and `field_map=` keeps the field under another attribute name,
+as above.
 
 Use `write_map=` for a field that the API returns under one key and accepts
 under another, such as a related object returned nested under `user` and
@@ -536,8 +534,10 @@ admins = list(User.filter(role="admin"))
 ```
 
 The iterator is a `Results`, whose `count` is the size of the whole collection
-when the collection hooks report it, and `None` otherwise. It is known as soon
-as `filter()` returns, before any item is read:
+when the response reports it, as a page of Django REST Framework's
+`PageNumberPagination` or `LimitOffsetPagination` does, and `None` otherwise.
+It is known as soon as `filter()` returns, before any item or later page is
+read:
 
 ```python
 admins = User.filter(role="admin")
@@ -545,16 +545,32 @@ print(f"{admins.count} admins")
 ```
 
 `filter()` takes `count` from the iterable that the collection hooks return.
-The default `collection_items_from_response()` returns one with the page's
-`count` member, and a hook of your own can return any iterable with an integer
-`count` attribute. A size is an integer that is not negative, and anything else
-reads as `None`.
+The default `collection_items_from_response()`, which reads pages through
+`collection_page()`, returns one with the first page's `count` member, and a
+hook of your own can return any iterable with an integer `count` attribute.
 
 Creation encodes declared fields with the same conversion used by assignment.
 Pass them by their Python names. The POST uses their write keys. For example,
 creating a task with `owner=user` sends the related user's key. An extra key
 and its JSON value pass through to the POST. Two names that map to the same
 JSON key raise `TypeError` before the request.
+
+The keyword arguments `api`, `prefetch`, `defaults`, `request_options`,
+`params`, and `url` of the query methods are their own options, not query
+parameters. Each query method reserves the ones that it does not take, so
+`filter(url=...)` and `filter(defaults=...)` raise `TypeError`. Pass a query
+parameter of any name, including one of these, in the `params=` mapping, which
+`filter()`, `get()`, and `get_or_create()` encode as they encode keyword
+arguments. `create()` likewise takes field values in `fields=`, for a key such
+as `api`, `fields`, or `request_options`, which `create()` reserves for itself:
+
+```python
+todos = Todo.filter(params={"api": "v2"}, completed=False)
+todo = Todo.create(fields={"api": "v2"}, title="Write docs")
+```
+
+Other keywords can accompany either mapping. Giving one name both ways raises
+`TypeError`.
 
 `get()` queries the collection, as `filter()` does, and expects exactly one
 object, so `get()` without parameters requires a collection of one object. To
@@ -674,6 +690,16 @@ view raises `AttributeError`. Use it to send requests, not to configure, close,
 or compare the API, and do not check `isinstance(api, API)`, which is false for
 the view. A query without options passes its API itself.
 
+Every hook may receive more keyword arguments in later 1.x releases, to tell it
+more about the query or the write: those that take `api`, which are
+`collection_items()`, `collection_items_from_response()`, `collection_page()`,
+`bulk_get_by_pks()`, and also `object_json()`, `merge_response()`, and
+`API.raise_for_response()`. An override must therefore accept `**kwargs`, and
+pass them on when it calls another hook or `super()`, as the examples here do.
+A class that overrides a hook without `**kwargs`, also an undecorated base
+class, raises `TypeError` when it is defined, rather than when a query first
+calls the hook.
+
 The hooks are typed by two protocols rather than by requests' classes, so that
 a later 1.x release can send requests with another HTTP library without
 changing them. `api` is a `Client`, which has the request methods, `base_url`,
@@ -701,7 +727,82 @@ def object_json(cls, payload, **kwargs):
     return payload["result"]
 ```
 
-Each item must be a mapping with string keys.
+### Following pages
+
+When a collection endpoint splits its results into pages linked by a next-page
+URL, as Django REST Framework's paginators do, `filter()` and `all()` read
+every page by default. The default `collection_items_from_response()` reads the
+response with `collection_page()`, the same hook that `get_page()` calls, and
+yields its items, then those of each page that it links to. It requests the
+next page only when iteration reaches it, so `filter()` and `all()` stay lazy.
+A list payload is a single unpaginated page. With `prefetch=`, `filter()` and
+`all()` read up to `prefetch_batch_size` objects ahead of iteration to fill
+each batch, so they can request later pages early.
+
+To read another page shape, override `collection_page()`. `filter()`, `all()`,
+and `get_page()` all read through it. `next_links_page()` reads a page's items
+from `results` and the next page's URL from `next`, as Django REST Framework
+does, and takes other member names as `results_key=` and `next_key=`.
+`link_headers_page()` reads a page that is a JSON list and names the next page
+in a `Link` header with `rel="next"`, as GitHub's API does:
+
+```python
+from eazyrest import JSONObject, link_headers_page
+
+
+class GitHubObject(JSONObject):
+    @classmethod
+    def collection_page(cls, resp, *, api, **kwargs):
+        return link_headers_page(api, resp)
+```
+
+Each item that `collection_items()`, `collection_items_from_response()`, or
+`collection_page()` gives must be a JSON object whose names are all strings. An
+item that is not raises `ResponseShapeError` when the item is read, before any
+object is built from it. A hook that returns a string, bytes, a `bytearray`, a
+`memoryview`, or a mapping, which are iterable and hold no items, raises
+`TypeError` naming the hook.
+
+A page that a hook builds with `Page(...)` cannot read other pages, so
+`filter()` stops after its items. `max_pages` and `max_items` count the pages
+and items of the whole traversal, and the result's `count` is the first page's.
+
+`follow_next_links()` and `follow_link_headers()` are helpers for a class that
+overrides `collection_items_from_response()`, and for code that reads a
+collection itself. `follow_next_links()` also serves an override of
+`collection_items()`, and takes `results_key=` and `next_key=` as
+`next_links_page()` does:
+
+```python
+from eazyrest import JSONObject, follow_next_links
+
+
+class PagedObject(JSONObject):
+    @classmethod
+    def collection_items_from_response(cls, resp, *, api, **kwargs):
+        return follow_next_links(
+            api,
+            api.json(resp),
+            url=resp.url,
+            results_key="items",
+            next_key="next_page",
+        )
+```
+
+A page whose next link is null, empty, or absent is the last page. A next link
+to a page that was already read raises `PaginationError`, rather than reading
+the same pages forever. A page that is not JSON, or whose results are not a
+list, raises `ResponseShapeError`, as does a payload that is neither a list nor
+a page.
+
+A class that overrides `collection_items()` replaces this default: the default
+`collection_items_from_response()` then passes the decoded payload to it, and
+pages only if it does. A class that overrides
+`collection_items_from_response()` is read through it alone. In both cases
+`collection_page()` serves only `get_page()`. The default `collection_items()`
+accepts only a list, so code that reads a collection itself, such as a
+`bulk_get_by_pks()` hook, should call `filter()` rather than
+`collection_items()`.
 
 `max_items` counts the items that `filter()` yields, whatever hook gave them. A
 result with a size, such as a list, that holds more items than `max_items`
@@ -711,6 +812,108 @@ reads are counted whole, so a page that would pass the limit raises before any
 of its items is yielded. `max_pages` counts only the pages that eazyrest
 requests. A `collection_items()` that requests more pages through `api` is not
 bounded by it.
+
+A next-page URL is resolved against the URL of the page that holds it, as a
+browser resolves a link. An absolute URL, which is what Django REST Framework
+sends, is used as is. A path such as `/v1/items/?page=2` is resolved against
+the server's origin, and a query such as `?page=2` against the page's path. A
+call of `follow_next_links()` without `url=` resolves links in the first page
+against `base_url`, so pass the URL of the first page.
+
+`follow_next_links()` raises `PaginationError` for a next-page URL whose
+scheme, host, or port differs from `base_url`, because the session would send
+its headers and credentials there too. A server behind a misconfigured reverse
+proxy can send such links, for example `http://` links from a server that does
+not know that TLS ended at the proxy. Pass `allow_other_origins=True` for an
+API that serves pages from another host. A link is followed or refused by the
+setting of the page that holds it, in `filter()`, `all()`, and `next_page()`
+alike, so a `collection_page()` hook can allow other origins for some pages and
+not for others.
+
+A link from a `Link` header is checked the same way. Each link is read once, as
+requests prepares it, and the check and the message use that reading. A link
+that requests cannot prepare or send raises `PaginationError`, which has no
+`__cause__` or `__context__`, since the error that rejected the link can quote
+it. This holds also with `allow_other_origins=True`, and for the link to a
+previous page. A message names the request for a link by its position and shows
+the link's origin alone, as [Error messages](#error-messages) says, and the
+whole link is on `Page.next_url` or `Page.previous_url`. The URL that you give
+for the first page is yours, so a message shows it as it shows any URL that you
+gave.
+
+The same origin check applies to every redirect from a next-page request,
+before the redirect is followed, and reads the target as the check of any other
+redirect does. The error names the request for the page, as
+[Error messages](#error-messages) says, and says only that the redirect leads
+to a different origin. A target that requests cannot prepare raises
+`RedirectError`, which quotes none of it. Existing session response hooks still
+run. With `allow_other_origins=True`, a redirect is checked as for every other
+request: it must lead to the origin of the page request or to one of the API's
+`redirect_origins`. A query's client that does not follow redirects, because of
+`request_options={"allow_redirects": False}`, skips the check, since nothing is
+followed, and raises `RedirectError` for a redirect from a next-page request,
+whichever origin it names.
+
+The redirect checks apply to requests that go through the API's request
+methods. An override of `get()` or another request method keeps them only if it
+calls the API's method, as `super().get()` does. One that sends through the
+session directly skips them.
+
+A next-page request does not go through `get()`, and neither does a request
+from `get_page(url=...)`, `next_page()`, or `previous_page()`. Pagination sends
+it itself, with the session's headers, authentication, and hooks, the query's
+`request_options=`, and the API's limits, and checks the page link's origin and
+every redirect as above. An override of `get()` therefore sees no page request
+but a query's first, and cannot rewrite its URL, count it, or add a credential
+to it. Do that in the session's configuration, in its authentication handler,
+or in a session hook, which see a page request as they see any other.
+
+A class that overrides `collection_items_from_response()` for a `Link` header
+API can return `follow_link_headers()` from it. It resolves links and checks
+origins as `follow_next_links()` does.
+
+### Pages
+
+`filter()` iterates every page of a collection. To show one page at a time
+instead, as a paginated view does, call `get_page()`, which takes the same
+arguments as `filter()`, and `url=`, and returns a `Page` of objects. Its
+`count` is the size of the whole collection, if the page reports it as an
+integer that is not negative, and `next_url` and `previous_url` are the URLs of
+the pages around it. `next_page()` and `previous_page()` request those pages
+with the same API, request options, and prefetch, and return `None` at either
+end:
+
+```python
+page = Todo.get_page(completed=False)
+for todo in page:
+    print(todo.title)
+print(page.count, page.next_url)
+older = page.next_page()
+```
+
+`len(page)` is the number of items on the page, so a page without items is
+false, even when its `next_url` names another page. Loop over pages with
+`while page is not None:`, not `while page:`, which would stop at such a page.
+
+`get_page(url=...)` fetches a page by a URL saved from `next_url` or
+`previous_url`. The URL must have the origin of the API's base URL, and it
+cannot be combined with query parameters, because a page's URL holds its query.
+
+The `collection_page()` hook reads each page, for `filter()` and `all()` too,
+as "Following pages" describes. By default it returns
+`next_links_page(api, resp)`, which reads Django REST Framework's `results`,
+`next`, `previous`, and `count` members. Pass other member names to
+`next_links_page()`, or return `link_headers_page(api, resp)` for an API that
+links its pages in `Link` headers with `next` and `prev` relations.
+
+Links are checked as `follow_next_links()` checks them. A link to another
+origin raises `PaginationError` unless the helper was given
+`allow_other_origins=True`. A link back to a page already read in the same
+direction raises `PaginationError`, and reading more than `max_pages` pages in
+one direction raises `LimitExceeded`, while going forward and back again is
+allowed. A page with more items than `max_items` raises `LimitExceeded`. A page
+that a hook builds itself with `Page(...)` holds its items, but cannot read
+other pages.
 
 ## Write modes
 
@@ -852,6 +1055,14 @@ todos = Todo.filter(
 unfollowed final 3xx raises `RedirectError`, as for writes, and so does a
 collection request answered with one, such as a `304 Not Modified`.
 
+A request with explicit response callbacks runs them in place of the session's
+response hooks. An empty response-hook iterable leaves the session's hooks in
+effect. A response-hook iterator is read once for a query, `get_or_create()`,
+or a `write_options()` block. Each request covered by those options runs its
+hooks. Before reading the iterator, a query checks its collection URL and
+either validates its lookup parameters or resolves its page URL. The lookup in
+`get_or_create()` reads the iterator at the same point.
+
 ### Write responses
 
 After a successful write, the object's JSON holds the fields that were sent,
@@ -951,6 +1162,28 @@ code that caught that for a bad entry must catch `ValueError`. A port, a path,
 and an IPv6 host such as `"http://[::1]:8080"` are fine, and the path is
 ignored.
 
+These checks guard the redirects that requests follows. A raw `GET` sent with
+`allow_redirects=False` follows none, so it returns the 3xx response as it is,
+and the caller decides what to do with it. Requests does prepare
+`Response.next` even then, and raises its own `ValueError` or `UnicodeError`
+when it cannot. The request raises `RedirectError` instead, whether or not it
+follows redirects. Any other exception that requests raises there, such as
+`requests.TooManyRedirects` when `session.max_redirects` is 0, comes through
+unchanged. A `Location` that requests prepares without error is returned.
+Requests cannot prepare a `Location` with a byte that is not UTF-8, or a host
+such as `http://[bad/`. It cannot prepare one with a port that is out of range
+either, when it reads the port while it prepares the next request. Whether it
+does depends on the request. It reads the port, for example, when the request
+carries an `Authorization` header and the redirect keeps the host, or when a
+no-proxy list applies, from `NO_PROXY` or from a `no_proxy` entry in `proxies`,
+and the redirect names a host that is not an IPv4 address. It consults neither
+`NO_PROXY` nor a `no_proxy` entry in `proxies` when `session.trust_env` is
+false. When it does not read the port, the response is returned. The message of
+the `RedirectError` quotes no part of a `Location`, as
+[Error messages](#error-messages) says. The error's `response` holds the
+header. A model write, a query, and a next-page request expect a final
+response, so they raise `RedirectError` for any unfollowed 3xx.
+
 `API` has `get()`, `post()`, `patch()`, `put()`, and `delete()`, and sends no
 `HEAD` request. A `HEAD` sent with `api.session.head()` skips these checks,
 and, if it is told to follow redirects, follows one to another origin with the
@@ -1028,73 +1261,6 @@ with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
-A collection response may be a list or a page in Django REST Framework's shape,
-a `results` list with a `next` member. `filter()` and `all()` read it through
-`follow_next_links()`, which yields the items of a list, or of a page, then
-those of each page that it links to. It requests the next page only when
-iteration reaches it, so `filter()` and `all()` stay lazy. With `prefetch=`,
-`filter()` and `all()` read up to `prefetch_batch_size` objects ahead of
-iteration to fill each batch, so they can request later pages early. A page
-whose `next` member is null, empty, or absent is the last page. A page that has
-no `results` list, a `next` member that is not a string, and a payload that is
-neither a list nor a page raise `ResponseShapeError`. `follow_next_links()`
-takes other member names as `results_key=` and `next_key=`.
-
-A next-page URL is resolved against the URL of the page that holds it, as a
-browser resolves a link. An absolute URL, which is what Django REST Framework
-sends, is used as is. A path such as `/v1/items/?page=2` is resolved against
-the server's origin, and a query such as `?page=2` against the page's path. A
-call of `follow_next_links()` without `url=` resolves links in the first page
-against `base_url`, so pass the URL of the first page, as the default does. A
-next link to a page that was already read raises `PaginationError`, rather than
-reading the same pages forever. The default `collection_items_from_response()`
-passes the URL of the response, so a link back to the first page is a repeat.
-Without `url=`, the first page's URL is unknown, and the base URL is not a
-page.
-
-`follow_next_links()` raises `PaginationError` for a next-page URL whose
-scheme, host, or port differs from `base_url`, because the session would send
-its headers and credentials there too. A server behind a misconfigured reverse
-proxy can send such links, for example `http://` links from a server that does
-not know that TLS ended at the proxy. Pass `allow_other_origins=True` for an
-API that serves pages from another host. The same origin check applies to every
-redirect from a next-page request, before the redirect is followed, and reads
-the target as the check of any other redirect does. The error names the request
-for the page by its position, shows the origin of the link alone, and says only
-that the redirect leads to a different origin. With `allow_other_origins=True`,
-a redirect is checked as for every other request: it must lead to the origin of
-the page request or to one of the API's `redirect_origins`. A link that
-requests cannot prepare or send raises `PaginationError`, which has no
-`__cause__` or `__context__`, since the error that rejected the link can quote
-it. This holds also with `allow_other_origins=True`.
-
-A next-page request does not go through `get()`. Pagination sends it itself,
-with the session's headers, authentication, and hooks, the query's
-`request_options=`, and the API's limits, and checks the page link's origin and
-every redirect as above. An override of `get()` therefore sees no page request
-but a query's first, and cannot rewrite its URL, count it, or add a credential
-to it. Do that in the session's configuration, in its authentication handler,
-or in a session hook, which see a page request as they see any other.
-
-A class that overrides `collection_items_from_response()` for a `Link` header
-API can return `follow_link_headers()` from it. It resolves links and checks
-origins as `follow_next_links()` does.
-
-Supply response callbacks in `hooks={"response": callbacks}`. A request that
-supplies callbacks runs them in place of the session's response hooks. An empty
-iterable leaves the session hooks in effect. A query reads a response hook
-iterator once and uses its callbacks on each request, including the POST when
-`get_or_create()` creates an object. A lookup using the model's collection
-requires a string `class_url`. A missing or non-string declaration raises
-`UsageError` before the lookup reads the callbacks.
-
-Pass a mapping to `filter(params=...)`, `get(params=...)`, or
-`get_or_create(params=...)` to send a query parameter whose name is also a
-method argument. A name in the mapping goes to the server even when it is
-`prefetch`, `defaults`, or `url`. A positional URL still selects the endpoint
-for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
-can accompany either mapping. Giving one name both ways raises `TypeError`.
-
 Use the client as a context manager to ensure the session is closed:
 
 ```python
@@ -1111,6 +1277,58 @@ Supported methods:
 - `patch()`
 - `put()`
 - `delete()`
+
+### Limits
+
+A server can send more than a client should accept, by mistake or on purpose.
+Each `API` limits what one response or traversal can cost, and raises
+`LimitExceeded` when a limit is reached. Its `limit` attribute names the `API`
+attribute that sets it:
+
+| Attribute | Default | Limits |
+| --- | --- | --- |
+| `max_response_bytes` | 16 MiB | The decompressed size of all the response bodies that one request reads, those of its redirects and challenges included, checked as they are read. |
+| `total_timeout` | 300 seconds | The time of each request, including redirects, retries, retry delays, and reading response bodies. |
+| `max_json_depth` | 128 | The nesting depth of arrays and objects in a response's JSON. |
+| `max_pages` | 1,000 | The pages that eazyrest requests in one traversal, counting the first, by `filter()`, `all()`, `follow_next_links()`, `follow_link_headers()`, `next_page()`, or `previous_page()`. A hook that requests its own pages is not bounded by it. |
+| `max_items` | 100,000 | The items that one traversal yields, whichever hook gave them. |
+
+Set an attribute on an instance or in a subclass to change a limit, or set it
+to `None` to remove it:
+
+```python
+api = API("https://api.example.com/v1/")
+api.max_response_bytes = 64 * 1024 * 1024
+api.max_pages = None
+```
+
+A limit is never met by truncating. A traversal that would read too many pages
+raises rather than stopping early, so the items it yielded are never mistaken
+for the whole collection. `total_timeout` is checked between the reads of a
+body and between retry attempts. A server that sends a body's bytes no slower
+than `timeout` allows can therefore make a request overrun it by at most one
+`timeout`, but not one that sends the response's headers, a chunk's size, or a
+compressed body's header byte by byte, which `http.client` and urllib3 read in
+one call. So `total_timeout` bounds a slow body, not a hostile server, and
+`timeout` bounds each wait. It cannot interrupt your own code either, such as a
+validator or a hook. Each request of a traversal has its own `total_timeout`,
+because a traversal is lazy and the time between pages is yours. Requests keeps
+the body of each redirect that it follows, and of each 401 challenge that an
+authentication handler answers, so `max_response_bytes` covers all the bodies
+that one request reads, redirects and challenges included, and a request never
+holds more than that in total. A challenge and a final body that together
+exceed it raise `LimitExceeded`, though each is within it alone. The
+`Content-Length` of a response that has no body, such as a 304, or the response
+to a `HEAD` request, is not checked, though it may name the size of the entity
+that it describes. A raw `API` request that passes `stream=True` reads its own
+body, so `max_response_bytes` does not apply to a successful response, though
+it does to the bodies of redirects, followed or not, and of a failed response,
+which eazyrest reads, because requests reads a redirect's body itself to
+prepare `Response.next`. The adapter reads each body before any response hook
+runs, so an authentication handler such as `requests.auth.HTTPDigestAuth`
+cannot read the body of a challenge past the limits either. Custom adapters and
+application hooks control their own work. Use `api.json(response)` in hooks to
+decode JSON with the client's depth limit and response-shape policy.
 
 ### API registration
 
@@ -1130,68 +1348,6 @@ sends requests with different credentials, for example one `API` per user:
 ```python
 todos = Todo.filter(api=user_api, completed=False)
 ```
-
-## Response size
-
-The default adapters bound the decoded bytes of all bodies held by a request.
-The bodies of redirects and authentication challenges count toward the same
-limit as the final response. Set `API.max_response_bytes` to a byte count or to
-`None` to disable the 16 MiB default. A successful streamed response leaves its
-body to the caller. A size violation closes the response and raises
-`LimitExceeded`.
-
-## JSON depth
-
-`API.max_json_depth` limits the nesting of arrays and objects in a response's
-JSON to 128 levels by default. eazyrest's conversions recurse through nested
-values, so a deeper body raises `LimitExceeded` instead of exhausting Python's
-recursion limit, for a failed response as for a successful one. A body nested
-too deeply for Python's decoder raises it too. Set the attribute to `None` to
-remove the limit, so that JSON as deep as Python's decoder accepts reaches the
-conversions, whose recursion it can exceed. Use `api.json(response)` in hooks
-to decode JSON with the client's depth limit and response-shape policy.
-
-## Request deadlines
-
-`API.total_timeout` defaults to 300 seconds. Each request caps its socket
-timeout by the time remaining and raises `LimitExceeded` if its deadline
-expires. Set it to `None` to disable the deadline. A successful response with
-`stream=True` leaves the body for the caller. The default adapter reads the
-body before response hooks run, including an authentication challenge.
-
-The deadline is checked between body reads. It does not interrupt a custom
-callback.
-
-## Page and item limits
-
-`API.max_pages` limits the pages that eazyrest requests in one traversal,
-counting the first, by `filter()`, `all()`, and `follow_next_links()`, to 1,000
-by default. A hook that requests its own pages is not bounded by it.
-`API.max_items` limits the items that one traversal yields, whichever hook gave
-them, to 100,000 by default. Set either attribute on an instance or in a
-subclass to change the limit, or set it to `None` to remove it:
-
-```python
-api = API("https://api.example.com/v1/")
-api.max_pages = None
-api.max_items = None
-```
-
-A limit is never met by truncating. A traversal that would read too many pages
-or yield too many items raises `LimitExceeded` rather than stopping early, so
-the items it yielded are never mistaken for the whole collection.
-
-## Redirects
-
-A raw GET with `allow_redirects=False` can return a redirect. A model query
-requires a collection. It raises `RedirectError` for any final status from 300
-through 399 before reading the response as a collection. The error holds the
-response.
-
-If requests cannot prepare the next request for an unfollowed redirect, the
-client raises `RedirectError`. The message names the initiating request and
-omits the Location. The response retains the header. A response hook that
-raises its own error passes that error to the caller.
 
 ## HTTP errors
 
@@ -1237,10 +1393,6 @@ class DRFAPI(API):
             raise DRFAPIError(str(err), response=resp, data=err.data) from None
 ```
 
-The message of an HTTP error names the request's URL. A URL that the caller
-gave shows the origin and path, with `?...` if it has a query, and without
-credentials or a fragment. A URL that a server gave shows only the origin.
-
 ## Errors
 
 eazyrest raises a subclass of `EazyrestError` for each condition in the list
@@ -1278,6 +1430,65 @@ too:
   message does not quote the body. Its `response` is the response that is
   refused, and it may be `None`, as for an error that is raised from decoded
   JSON in a hook such as `object_json()`, so test it before use.
+- `LimitExceeded`, for a response or traversal that exceeds one of the API's
+  [limits](#limits).
+
+### Error messages
+
+The messages of eazyrest's errors name models, fields, and query parameters,
+but they do not quote values, which can be secrets that the server sent or that
+the code assigned. The exceptions are URLs. An HTTP error (`APIError` and
+`NotFound`), `RedirectError`, `LimitExceeded` for a size, time, or depth limit,
+and `ResponseShapeError` for a body that is not JSON name the request involved
+by its method and a URL. A `PaginationError` names the page and the origin of
+its link, if the link can be read. `LimitExceeded` for the page and item limits
+names no request. What a message, an exception's `args`, and a `repr()` show of
+a URL depends on where the URL came from, and is never its user, password, or
+fragment. The error's `request` and `response` keep the real URL.
+
+- A URL that you gave, such as the one that you pass to `get()` or an object's
+  URL resolved against `base_url`, shows its origin and path, and `?...` in
+  place of its query, which can hold a secret. A 500 for `api.get("items?k=v")`
+  reads
+  `500 Server Error: Internal Server Error for GET https://api.example.com/items?...`.
+  Send a secret in a header or the body, not in the query.
+- A configured URL, `base_url`, shows its origin and path, as in
+  `'https://api.example.com/v1/'`.
+- A URL that a response supplied, such as a `Location`, the URL that a followed
+  redirect reached, a URL that a response hook chose, or a next-page link,
+  shows its origin alone, and only where a message must name it. A message
+  about a redirect says what happened, as that a request "was redirected to
+  another origin", and the URL stays on the error's `response`. A request for a
+  next-page link is named by its position, as in
+  `GET page 3 of https://api.example.com`, and a refusal names it as
+  `The request for page 3 of 'https://api.example.com'`. The whole link is on
+  `Page.next_url` and the error's `request`.
+- A URL that requests cannot prepare, or that is not an HTTP or HTTPS URL,
+  shows as `<unreadable URL>`, whatever its text. A request that you send to
+  one that requests cannot prepare, or to a URL that the session has no adapter
+  for, raises the class that requests raises,
+  `requests.exceptions.MissingSchema`, `InvalidURL`, or `InvalidSchema`, before
+  anything is sent, with a message that quotes none of the URL and no
+  `__cause__` or `__context__`. Code that catches them, or `ValueError`, keeps
+  working. `get_page(url=...)` reads its URL first, so a `url=` that it cannot
+  parse, such as one whose port is out of range or whose bracketed host is
+  invalid, raises `PaginationError` instead, which is a `ValueError`, also
+  before anything is sent. A URL of another scheme, such as `mock:/a`, is sent
+  if you mounted an adapter for its scheme on `api.session`. It has no origin,
+  so under a base URL of that scheme, and for a redirect of a request to such a
+  URL, a next-page link or a redirect is refused, one to the URL's own host
+  included. `allow_other_origins=True` lets a next-page link go, and the
+  redirects of that request are still refused.
+
+The `repr()` of a `Page` shows the URL that it was asked for by the same rules,
+and not the one that a redirect chose. An exception that requests raises while
+it sends, such as `requests.ConnectionError`, passes unchanged, and quotes the
+URL as requests does, with its path and query, also for the host that a
+redirect reached. A conversion error says which field and which position of it
+is invalid, and why, without the input. The error that eazyrest replaced
+remains the `__cause__`, and it can quote the value, so a logged traceback can
+still expose it. A message that your own conversion code or validator writes
+appears as written.
 
 ## Threads
 

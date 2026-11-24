@@ -60,7 +60,7 @@ def test_a_huge_batch_size_reads_the_collection_as_one_batch(
     assert lookups == [{7, 8}]
 
 
-@pytest.mark.parametrize("method", ["filter", "all", "get"])
+@pytest.mark.parametrize("method", ["filter", "all", "get_page", "get"])
 @pytest.mark.parametrize("later", [0, 2])
 def test_prefetch_uses_the_size_checked_before_the_request(
     method: str, later: int, monkeypatch: pytest.MonkeyPatch
@@ -79,7 +79,9 @@ def test_prefetch_uses_the_size_checked_before_the_request(
     with requests_mock.Mocker() as mocker:
         mocker.get(BASE + "teams/", json=respond)
         result = getattr(Team, method)(prefetch="lead")
-        if method == "get":
+        if method == "get_page":
+            result = result.items
+        elif method == "get":
             result = [result]
         assert [team.pk for team in result] == [row["id"] for row in rows]
     assert lookups == [{row["lead"]} for row in rows]

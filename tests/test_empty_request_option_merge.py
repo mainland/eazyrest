@@ -18,7 +18,14 @@ from typing import Any, Self
 
 import pytest
 
-from eazyrest import API, JSONObject, Results, UsageError, json_object
+from eazyrest import (
+    API,
+    JSONObject,
+    PaginationError,
+    Results,
+    UsageError,
+    json_object,
+)
 from eazyrest.api import _merge_request_options
 
 BASE = "https://option-merge.example/v1/"
@@ -327,6 +334,7 @@ def test_refused_prefetch_leaves_response_hooks_unread(server: Any) -> None:
     """A valid retry can reuse the callbacks supplied to an invalid query."""
     hooks = iter([_ran])
     options = {"hooks": {"response": hooks}}
+    server.get(SBASE + "items/", json=[])
     with pytest.raises(ValueError, match="missing is not a JSON field"):
         list(Item.filter(prefetch="missing", request_options=options))
     assert not server.called
@@ -344,7 +352,13 @@ def server(requests_mock: Any) -> Any:
     """Serve the model's collection, object, and writes without a redirect."""
     RAN.clear()
     item = {"id": 1, "text": "a"}
-    requests_mock.get(SBASE + "items/", json=[item])
+    requests_mock.get(
+        SBASE + "items/",
+        json={"results": [item], "next": SBASE + "items/?page=2"},
+    )
+    requests_mock.get(
+        SBASE + "items/?page=2", json={"results": [], "next": None}
+    )
     requests_mock.post(SBASE + "items/", json=item)
     for method in ("get", "put", "patch", "post"):
         requests_mock.register_uri(method, SBASE + "items/1/", json=item)
@@ -412,6 +426,18 @@ def _get(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
     return mock.last_request
 
 
+def _get_page(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    Item.get_page(
+        url=SBASE + "items/?page=2", api=_view(lower), request_options=top
+    )
+    return mock.last_request
+
+
+def _next_page(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    Item.get_page(api=_view(lower), request_options=top).next_page()
+    return mock.last_request
+
+
 def _view_method(method: str) -> Merge:
     def send(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
         getattr(_view(lower), method)(SBASE + "items/1/", **top)
@@ -446,6 +472,8 @@ LAYERED: dict[str, Merge] = {
     "filter()": _filter,
     "all()": _all,
     "get()": _get,
+    "get_page(url=)": _get_page,
+    "next_page()": _next_page,
     "a view's get()": _view_method("get"),
     "a view's post()": _view_method("post"),
     "a view's put()": _view_method("put"),
@@ -556,8 +584,11 @@ READS: dict[str, Callable[[Any, dict[str, Any]], list[int]]] = {
     "get()": lambda api, top: [
         Item.get(id=1, api=api, request_options=top).id
     ],
+    "get_page()": lambda api, top: [
+        i.id for i in Item.get_page(api=api, request_options=top)
+    ],
     "a request of the API or a view": lambda api, top: [
-        o["id"] for o in api.get(SBASE + "items/", **top).json()
+        o["id"] for o in api.get(SBASE + "items/", **top).json()["results"]
     ],
 }
 
@@ -573,7 +604,9 @@ def test_none_for_allow_redirects_follows_a_redirect_as_omission_does(
     requests_mock.get(
         SBASE + "items/", status_code=302, headers={"Location": "/v1/final/"}
     )
-    requests_mock.get(SBASE + "final/", json=[{"id": 1, "text": "a"}])
+    requests_mock.get(
+        SBASE + "final/", json={"results": [{"id": 1, "text": "a"}]}
+    )
     none = {"allow_redirects": None}
 
     if under:
@@ -808,16 +841,15 @@ def test_a_false_valued_hooks_mapping_supplies_its_callbacks(
     assert ["ran"] * server.call_count == RAN
 
 
-@pytest.mark.parametrize(
-    "entry", ["direct", "save", "query", "create", "write block"]
-)
+@pytest.mark.parametrize("entry", ["direct", "save", "query", "write block"])
 @pytest.mark.parametrize(
     ("make_hooks", "expected"),
     [
-        pytest.param(list, "session", id="empty-list"),
-        pytest.param(lambda: iter(()), "session", id="empty-iterator"),
-        pytest.param(FalseResponseHooks, "ran", id="false-iterable"),
-        pytest.param(FalseResponseHook, "ran", id="false-callable"),
+        pytest.param(list, "session", id="empty list"),
+        pytest.param(lambda: iter(()), "session", id="empty iterator"),
+        pytest.param(lambda: [_ran], "ran", id="nonempty list"),
+        pytest.param(FalseResponseHooks, "ran", id="false-valued iterable"),
+        pytest.param(FalseResponseHook, "ran", id="false-valued callable"),
     ],
 )
 def test_response_hook_selection_uses_the_callbacks(
@@ -838,17 +870,32 @@ def test_response_hook_selection_uses_the_callbacks(
         SERVER.get(SBASE + "items/1/", **options)
     elif entry == "save":
         _lazy_item().save(request_options=options)
-    elif entry == "write block":
+    elif entry == "query":
+        Item.get_page(request_options=options)
+    else:
         item = _lazy_item()
         with item.write_options(**options):
             item.save()
-    elif entry == "query":
-        list(Item.filter(request_options=options))
-    else:
-        server.post(SBASE + "items/", json={"id": 1})
-        Item.create(id=1, request_options=options)
+
     assert server.call_count == 1
     assert [expected] == RAN
+
+
+def test_an_unreadable_page_leaves_its_response_hook_iterator_unread(
+    server: Any,
+) -> None:
+    """Resolving the page URL precedes capturing the query's callbacks."""
+    hooks = iter([_ran])
+    options = {"hooks": {"response": hooks}}
+    with pytest.raises(PaginationError, match="page URL cannot be parsed"):
+        Item.get_page(url="//\\[", request_options=options)
+
+    assert not server.called
+
+    Item.get_page(url="items/?page=2", request_options=options)
+
+    assert server.call_count == 1
+    assert RAN == ["ran"]
 
 
 def test_a_view_reuses_hooks_from_an_iterator(server: Any) -> None:
@@ -865,15 +912,6 @@ def test_a_query_reuses_hooks_from_an_iterator_on_later_pages(
     server: Any,
 ) -> None:
     """The separate next-page sender runs the query's hook too."""
-    server.get(
-        SBASE + "items/",
-        json={
-            "results": [{"id": 1, "text": "a"}],
-            "next": SBASE + "items/?page=2",
-        },
-    )
-    server.get(SBASE + "items/?page=2", json={"results": [], "next": None})
-
     list(Item.all(request_options={"hooks": {"response": iter([_ran])}}))
 
     assert server.call_count == len(RAN) == 2
@@ -883,8 +921,7 @@ def test_get_or_create_reuses_hooks_between_the_lookup_and_creation(
     server: Any,
 ) -> None:
     """The POST uses the hooks from the same options as the lookup."""
-    server.get(SBASE + "items/", json=[])
-    server.post(SBASE + "items/", json={"id": 1})
+    server.get(SBASE + "items/", json={"results": [], "next": None})
 
     _, created = Item.get_or_create(
         id=1, request_options={"hooks": {"response": iter([_ran])}}
@@ -925,12 +962,10 @@ def test_get_or_create_captures_hooks_after_checking_the_collection_url(
         text: str
 
         @classmethod
-        def filter(
-            cls, url: str | None = None, **kwargs: Any
-        ) -> Results[Self]:
+        def filter(cls, **kwargs: Any) -> Results[Self]:
             """Record the lookup before delegating to the model query."""
             calls.append("filter")
-            return super().filter(url, **kwargs)
+            return super().filter(**kwargs)
 
         @classmethod
         def create(cls, **kwargs: Any) -> Self:
@@ -953,8 +988,7 @@ def test_get_or_create_captures_hooks_after_checking_the_collection_url(
     options = {"hooks": {"response": source}}
     monkeypatch.setitem(SERVER.session.hooks, "response", [session_hook])
     results = [] if expect_creation else [{"id": 1, "text": "a"}]
-    server.get(SBASE + "items/", json=results)
-    server.post(SBASE + "items/", json={"id": 1})
+    server.get(SBASE + "items/", json={"results": results, "next": None})
     client = SERVER
     if scoped:
         client = _view({"headers": {"X-Outer": "outer"}})._scoped(

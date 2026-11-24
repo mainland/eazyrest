@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 import requests_mock
 
-from eazyrest import API
+from eazyrest import API, link_headers_page
 
 BASE = "https://api.example.com/"
 
@@ -42,9 +42,15 @@ ACCEPTED = {
 }
 
 
+def first_page(api: API) -> Any:
+    """Request the first page of a collection."""
+    return link_headers_page(api, api.get("/items/"))
+
+
 REQUESTS: dict[str, Callable[[API], Any]] = {
     "get": lambda api: api.get("/items/"),
     "post": lambda api: api.post("/items/", json={}),
+    "first page": first_page,
 }
 
 
@@ -76,6 +82,24 @@ def test_an_entry_of_any_collection_kind_is_refused(kind: type) -> None:
         with pytest.raises(ValueError, match="API\\.redirect_origins"):
             api.get("/items/")
         assert mocker.call_count == 0
+
+
+def test_a_next_page_refuses_an_entry_that_is_no_absolute_url() -> None:
+    """A page that has a link to follow reads the attribute as well."""
+    api = API(BASE)
+    with requests_mock.Mocker() as mocker:
+        mocker.register_uri(
+            requests_mock.ANY,
+            requests_mock.ANY,
+            json=[],
+            headers={"Link": f'<{BASE}items/?p=2>; rel="next"'},
+        )
+        page = first_page(api)
+        api.redirect_origins = ["files.example.com"]
+        before = mocker.call_count
+        with pytest.raises(ValueError, match="API\\.redirect_origins"):
+            page.next_page()
+        assert mocker.call_count == before
 
 
 SECRET = "s3cret"

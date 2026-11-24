@@ -42,6 +42,7 @@ QUERIES: dict[str, Call] = {
     "filter": lambda options: Note.filter(request_options=options),
     "all": lambda options: Note.all(request_options=options),
     "get": lambda options: Note.get(request_options=options),
+    "get_page": lambda options: Note.get_page(request_options=options),
     "get_or_create": lambda options: Note.get_or_create(
         id=1, request_options=options
     ),

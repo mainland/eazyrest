@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 import requests_mock
 
-from eazyrest import API, RedirectError
+from eazyrest import API, PaginationError, RedirectError, link_headers_page
 from eazyrest._urls import _ServerURL
 
 TARGETS = {
@@ -48,6 +48,21 @@ def test_a_redirect_to_the_default_port_is_followed() -> None:
         )
         mocker.get("http://a.test:80/z", json={"ok": True})
         assert api.get("/x").json() == {"ok": True}
+
+
+def test_a_next_link_to_port_zero_is_refused() -> None:
+    """A page link has another origin when its port is 0."""
+    api = API("http://a.test/")
+    with requests_mock.Mocker() as mocker:
+        mocker.get(
+            "http://a.test/items/",
+            json=[],
+            headers={"Link": '<http://a.test:0/items/?p=2>; rel="next"'},
+        )
+        page = link_headers_page(api, api.get("/items/"))
+        with pytest.raises(PaginationError, match="different origin"):
+            page.next_page()
+        assert mocker.call_count == 1
 
 
 def test_the_origin_of_a_url_that_names_port_zero_has_port_zero() -> None:

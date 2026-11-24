@@ -1,12 +1,26 @@
-"""Only HTTP and HTTPS URLs have an origin."""
+"""A URL whose scheme is not http or https has no origin.
 
+No origin matches anything, not even another URL with none, so a base URL or a
+request URL of another scheme with an adapter mounted for it refuses a link or
+a redirect to another host, and every refusal of a base URL with a host stays.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 import requests
 import requests_mock
 
-from eazyrest import API, RedirectError, follow_next_links
+from eazyrest import (
+    API,
+    PaginationError,
+    RedirectError,
+    follow_link_headers,
+    follow_next_links,
+)
 from eazyrest._urls import (
     _base_origins,
     _origin,
@@ -33,6 +47,25 @@ def _urls(adapter: Any) -> list[str]:
     return [request.url for request in adapter.request_history]
 
 
+def _next_links(api: API, adapter: Any, first: str, link: str) -> None:
+    """Follow a next-page link of a body from the page at first."""
+    page = {"results": [1], "next": link}
+    list(follow_next_links(api, page, url=first))
+
+
+def _link_headers(api: API, adapter: Any, first: str, link: str) -> None:
+    """Follow a Link header from the page at first."""
+    adapter.register_uri(
+        "GET", first, json=[1], headers={"Link": f'<{link}>; rel="next"'}
+    )
+    list(follow_link_headers(api, api.get(first)))
+
+
+FOLLOWERS: dict[str, Callable[[API, Any, str, str], None]] = {
+    "next links": _next_links,
+    "link headers": _link_headers,
+}
+
 BASES = {
     "hostless base": ("mock:/", "mock:/items/"),
     "hostless base with a path": ("mock:/v1/", "mock:/v1/items/"),
@@ -42,6 +75,37 @@ BASES = {
         "mock://api.test:8000/items/",
     ),
 }
+
+
+@pytest.mark.parametrize("follow", FOLLOWERS.values(), ids=FOLLOWERS)
+@pytest.mark.parametrize(("base", "first"), BASES.values(), ids=BASES)
+def test_a_base_of_another_scheme_refuses_a_link_to_another_host(
+    base: str, first: str, follow: Callable[[API, Any, str, str], None]
+) -> None:
+    """The link is refused and nothing is sent to the other host."""
+    api, adapter = _make(base)
+    adapter.register_uri("GET", EVIL, json=[2])
+
+    with pytest.raises(PaginationError, match="different origin"):
+        follow(api, adapter, first, EVIL)
+
+    assert not any("evil.test" in url for url in _urls(adapter))
+
+
+@pytest.mark.parametrize("follow", FOLLOWERS.values(), ids=FOLLOWERS)
+@pytest.mark.parametrize(("base", "first"), BASES.values(), ids=BASES)
+def test_a_base_of_another_scheme_refuses_a_link_to_its_own_host(
+    base: str, first: str, follow: Callable[[API, Any, str, str], None]
+) -> None:
+    """A URL with no origin matches nothing, its own base's included."""
+    link = first + "?page=2"
+    api, adapter = _make(base)
+    adapter.register_uri("GET", link, json=[2])
+
+    with pytest.raises(PaginationError, match="different origin"):
+        follow(api, adapter, first, link)
+
+    assert link not in _urls(adapter)
 
 
 @pytest.mark.parametrize(("base", "first"), BASES.values(), ids=BASES)
@@ -123,6 +187,24 @@ def test_a_redirect_of_a_page_link_of_another_scheme_is_refused() -> None:
         )
 
     assert not any("evil.test" in url for url in _urls(adapter))
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["mock://evil.test/items/?page=2", "mock:/items/?page=2"],
+    ids=["host", "hostless"],
+)
+def test_a_link_of_another_scheme_from_an_https_base_is_refused(
+    target: str,
+) -> None:
+    """A server's response alone never leaves the base URL's origin."""
+    api, adapter = _make("https://api.test/")
+    adapter.register_uri("GET", target, json={"results": [2]})
+
+    with pytest.raises(PaginationError, match="different origin"):
+        _next_links(api, adapter, "https://api.test/items/", target)
+
+    assert _urls(adapter) == []
 
 
 @pytest.mark.parametrize(

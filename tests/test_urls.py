@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ast
+import pathlib
+from typing import Any
+
 import pytest
 import requests
 
-from eazyrest import API
+import eazyrest
 from eazyrest._urls import (
     UNREADABLE,
     Source,
@@ -181,6 +185,15 @@ def test_unreadable_errors_match_the_classes_of_a_real_request() -> None:
         assert type(_unreadable_error(text, session)) is type(real.value)
 
 
+@pytest.mark.parametrize("source", list(Source))
+def test_host_is_the_one_that_requests_connects_to(source: Source) -> None:
+    """A backslash ends the authority, as requests reads it."""
+    url: Any = _read_url("https://a.test\\@b.test/x")
+
+    assert url.host == "a.test"
+    assert _shown(url, source).startswith("'https://a.test")
+
+
 def test_origin_of_a_url_is_the_one_that_requests_connects_to() -> None:
     """The origin is read from the prepared URL, with the default port."""
     assert _origin("https://User:x@H.test/p") == ("https", "h.test", 443)
@@ -216,7 +229,7 @@ def test_uri_that_urlparse_rejects_raises_an_error_without_a_chain() -> None:
     with pytest.raises(requests.exceptions.InvalidURL) as raised:
         _is_absolute(uri)
     with pytest.raises(requests.exceptions.InvalidURL) as configured:
-        API(uri)
+        eazyrest.API(uri)
 
     for error in (raised.value, configured.value):
         assert "SECRET" not in str(error)
@@ -292,3 +305,75 @@ def test_url_that_hides_its_user_and_password_shows_neither(
 
     assert "dummy" not in shown
     assert "user:" not in shown
+
+
+# Names that parse a URL, or ask a session how it would send one.
+PARSERS = frozenset(
+    {
+        "get_adapter",
+        "parse_qsl",
+        "prepare_url",
+        "requote_uri",
+        "urldefrag",
+        "urljoin",
+        "urlparse",
+        "urlsplit",
+    }
+)
+SOURCE_DIRECTORY = pathlib.Path(eazyrest.__file__).parent
+EXEMPT = frozenset({"_urls.py"})
+
+
+def _parsing_modules(
+    exempt: frozenset[str] = EXEMPT,
+) -> list[str]:
+    """Return where a module of the package calls or imports a URL parser.
+
+    Args:
+        exempt: Names of the modules that may parse a URL.
+
+    Returns:
+        One entry for each call or import, as ``module:line: name``.
+    """
+    found = []
+    for path in sorted(SOURCE_DIRECTORY.glob("*.py")):
+        if path.name in exempt:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Call):
+                function = node.func
+                if isinstance(function, ast.Name):
+                    names.append(function.id)
+                elif isinstance(function, ast.Attribute):
+                    names.append(function.attr)
+            elif isinstance(node, ast.ImportFrom):
+                names += [alias.name for alias in node.names]
+            line = getattr(node, "lineno", 0)
+            found += [
+                f"{path.name}:{line}: {name}"
+                for name in names
+                if name in PARSERS
+            ]
+    return found
+
+
+def test_only_the_urls_module_parses_a_url() -> None:
+    """No other module calls or imports a function that parses a URL.
+
+    A site that parses a URL on its own reads it as one parser does, not as
+    requests prepares it, and decides on its own what to show of it.
+    """
+    assert _parsing_modules() == []
+
+
+def test_the_check_for_a_parse_outside_the_urls_module_finds_one() -> None:
+    """With the module that parses exempted from nothing, the check fires."""
+    assert any("_urls.py" in entry for entry in _parsing_modules(frozenset()))
+
+
+def test_only_the_urls_module_is_exempt_from_the_check() -> None:
+    """No other module may be added to those that can parse a URL."""
+    assert sorted(EXEMPT) == ["_urls.py"]
+    assert all((SOURCE_DIRECTORY / name).is_file() for name in EXEMPT)

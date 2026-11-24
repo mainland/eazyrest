@@ -992,7 +992,7 @@ def test_failed_in_place_encoding_queues_nothing(
     assert diary._pending_updates == {}
 
 
-@pytest.mark.parametrize("method", ["filter", "all", "get"])
+@pytest.mark.parametrize("method", ["filter", "all", "get", "get_page"])
 @pytest.mark.parametrize(
     "make", [lambda: ["owner", "owner"], lambda: ("owner", "owner")]
 )

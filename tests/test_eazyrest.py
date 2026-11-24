@@ -7,6 +7,7 @@ import decimal
 import email
 import email.message
 import enum
+import inspect
 import json
 import math
 import re
@@ -43,7 +44,6 @@ from eazyrest import (
     RedirectError,
     Response,
     ResponseShapeError,
-    Results,
     UsageError,
     WriteMode,
     json_object,
@@ -538,7 +538,7 @@ def test_queries_and_creation(requests_mock: Any) -> None:
     user, created = User.get_or_create(name="Ada")
     assert not created
     assert user.pk == 1
-    assert next(iter(User.filter(URL))).pk == 1
+    assert next(iter(User.filter(name="Ada"))).pk == 1
     requests_mock.get(URL, json=[data, data])
     with pytest.raises(MultipleObjectsReturned):
         User.get()
@@ -697,6 +697,48 @@ def test_filter_returns_iterable_and_preserves_base_path_prefix(
     assert built == [1]
     assert [user.id for user in users] == [2]
     assert built == [1, 2]
+
+
+def test_default_filter_reads_every_page(requests_mock: Any) -> None:
+    """By default, ``filter()`` follows next links from the collection URL.
+
+    A query-only link resolves against the collection's URL, not the base URL,
+    so the default passes the response's URL to ``follow_next_links()``.
+    """
+    User.register_api(API(ROOT))
+    requests_mock.get(
+        URL,
+        complete_qs=True,
+        json={
+            "count": 2,
+            "next": "?page=2",
+            "results": [{"id": 1, "name": "a"}],
+        },
+    )
+    requests_mock.get(
+        URL + "?page=2",
+        json={"next": None, "results": [{"id": 2, "name": "b"}]},
+    )
+
+    users = User.filter()
+
+    assert users.count == 2
+    assert [user.id for user in users] == [1, 2]
+
+
+def test_default_filter_rejects_other_payloads(requests_mock: Any) -> None:
+    """A payload that is neither a list nor a page raises."""
+    User.register_api(API(ROOT))
+    requests_mock.get(URL, json={"items": []})
+
+    with pytest.raises(ResponseShapeError):
+        list(User.filter())
+
+
+def test_default_collection_items_does_not_page() -> None:
+    """The default ``collection_items()`` itself accepts only a list."""
+    with pytest.raises(ResponseShapeError, match="expected a list"):
+        User.collection_items({"results": []}, api=API(ROOT))
 
 
 def test_collection_and_object_hooks_support_envelope_responses(
@@ -3563,9 +3605,11 @@ def test_default_hooks_accept_and_pass_on_keyword_arguments(
     resp = api.get(Probe.class_url)
 
     items = Probe.collection_items_from_response(resp, api=api, hint=1)
+    page = Probe.collection_page(resp, api=api, hint=1)
 
     assert list(items) == [{"id": 1}]
     assert seen == [{"hint": 1}]
+    assert page.items == [{"id": 1}]
     with pytest.raises(PrefetchNotSupported):
         Probe.bulk_get_by_pks({1}, api=api, hint=1)
 
@@ -3574,6 +3618,7 @@ def test_default_hooks_accept_and_pass_on_keyword_arguments(
     "hook",
     [
         "bulk_get_by_pks",
+        "collection_page",
         "collection_items_from_response",
         "collection_items",
     ],
@@ -4058,142 +4103,6 @@ def test_create_and_load_reject_response_without_object(
     assert obj.name == "Ada"
 
 
-def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
-    """An envelope can be selected using a response header."""
-
-    class Wrapped(User):
-        @classmethod
-        def collection_items_from_response(
-            cls, resp: Response, **kwargs: Any
-        ) -> list[Any]:
-            return list(resp.json()[resp.headers["Items"]])
-
-    Wrapped.register_api(API(ROOT))
-    requests_mock.get(
-        URL, headers={"Items": "rows"}, json={"rows": [{"id": 2}]}
-    )
-    assert [u.pk for u in Wrapped.all()] == [2]
-
-
-@pytest.mark.parametrize("explicit", [False, True])
-def test_class_api_is_the_registered_api_inside_a_hook(
-    requests_mock: Any, explicit: bool
-) -> None:
-    """Both collection hooks receive the selected client."""
-    registered = API(ROOT)
-    selected = API("https://tenant.example.com/") if explicit else registered
-    seen: list[tuple[str, API, Client]] = []
-
-    class Probe(User):
-        @classmethod
-        def collection_items_from_response(
-            cls, resp: Response, *, api: Client, **kwargs: Any
-        ) -> Iterable[Any]:
-            seen.append(("response", cls.api, api))
-            return super().collection_items_from_response(
-                resp, api=api, **kwargs
-            )
-
-        @classmethod
-        def collection_items(
-            cls, payload: Any, *, api: Client, **kwargs: Any
-        ) -> Iterable[Any]:
-            seen.append(("items", cls.api, api))
-            return super().collection_items(payload, api=api, **kwargs)
-
-    Probe.register_api(registered)
-    url = "https://tenant.example.com/users/" if explicit else URL
-    requests_mock.get(url, json=[{"id": 1}])
-    objects = Probe.filter(api=selected) if explicit else Probe.filter()
-    assert [obj.pk for obj in objects] == [1]
-    assert seen == [
-        ("response", registered, selected),
-        ("items", registered, selected),
-    ]
-
-
-def test_class_api_is_the_registered_api_in_a_lazy_hook(
-    requests_mock: Any,
-) -> None:
-    """A generator can use the query's client after the hook returns."""
-    registered = API(ROOT)
-    selected = API("https://tenant.example.com/")
-    seen: list[tuple[API, Client]] = []
-
-    class Probe(User):
-        @classmethod
-        def collection_items(
-            cls, payload: Any, *, api: Client, **kwargs: Any
-        ) -> Iterable[Any]:
-            for item in payload:
-                seen.append((cls.api, api))
-                yield item
-
-    Probe.register_api(registered)
-    requests_mock.get("https://tenant.example.com/users/", json=[{"id": 1}])
-    objects = Probe.filter(api=selected)
-    assert not seen
-    assert [obj.pk for obj in objects] == [1]
-    assert seen == [(registered, selected)]
-
-
-def test_count_comes_from_a_custom_hook(requests_mock: Any) -> None:
-    """Any iterable with an integer ``count`` gives ``filter()`` its count."""
-
-    class Counted:
-        count = 42
-
-        def __init__(self, items: list[Any]) -> None:
-            self.items = items
-
-        def __iter__(self) -> Any:
-            return iter(self.items)
-
-    @json_object
-    class Custom(JSONObject):
-        class_url = "/custom/"
-
-        id: int
-
-        @classmethod
-        def collection_items(
-            cls, payload: Any, *, api: Client, **kwargs: Any
-        ) -> Any:
-            return Counted(payload["data"])
-
-    Custom.register_api(API(ROOT))
-    requests_mock.get(ROOT + "custom/", json={"data": [{"id": 1}]})
-
-    items = Custom.filter()
-
-    assert isinstance(items, Results)
-    assert items.count == 42
-    assert [item.id for item in items] == [1]
-    assert Custom.all().count == 42
-
-
-@pytest.mark.parametrize(
-    "value", ["", b"", bytearray(), memoryview(b""), {}, 3]
-)
-def test_collection_hook_requires_items(
-    requests_mock: Any, value: Any
-) -> None:
-    """Empty byte-like values, mappings and scalars are refused too."""
-
-    class Wrapped(User):
-        @classmethod
-        def collection_items(cls, payload: Any, **kwargs: Any) -> Any:
-            return value
-
-    Wrapped.register_api(API(ROOT))
-    requests_mock.get(URL, json={})
-    with pytest.raises(TypeError, match="must return an iterable of JSON"):
-        list(Wrapped.filter())
-    User.register_api(API(ROOT))
-    with pytest.raises(TypeError, match="no 'results' member"):
-        list(User.filter())
-
-
 def test_eager_write_accepts_empty_patch_response(
     requests_mock: Any,
 ) -> None:
@@ -4320,6 +4229,44 @@ def test_params_sends_reserved_names(requests_mock: Any) -> None:
         k: [v.lower()] for k, v in {**names, "name": "Ada"}.items()
     }
     assert names["url"] == "u"
+
+
+_QUERY_OPTIONS = (
+    "api",
+    "prefetch",
+    "defaults",
+    "request_options",
+    "params",
+    "url",
+)
+
+
+@pytest.mark.parametrize(
+    ("method", "name"),
+    [
+        (method, name)
+        for method in ("filter", "get", "get_or_create", "get_page")
+        for name in _QUERY_OPTIONS
+        if name not in inspect.signature(getattr(User, method)).parameters
+    ],
+)
+def test_query_methods_reserve_the_options_they_do_not_take(
+    requests_mock: Any, method: str, name: str
+) -> None:
+    """Every query method refuses each option that it does not take.
+
+    In 0.9.0, ``filter(url=...)`` queried another URL. Sending an option as
+    a query parameter would also change what a call sends once a later
+    release gives the option to that method.
+
+    Args:
+        method: Name of the query method.
+        name: Option that the method does not take.
+    """
+    with pytest.raises(TypeError, match=rf"^{name}= is reserved\. .*params="):
+        getattr(User, method)(**{name: "wire"})
+
+    assert requests_mock.call_count == 0
 
 
 @pytest.mark.parametrize("name", ["object_json", "merge_response"])
@@ -5408,6 +5355,42 @@ def test_save_rejects_unknown_request_option(requests_mock: Any) -> None:
 
     assert requests_mock.call_count == 0
     assert todo._pending_updates == {"title": "b"}
+
+
+def test_an_assigned_api_is_refused(requests_mock: Any) -> None:
+    """An API assigned to a class's ``api``, rather than registered, raises.
+
+    The assignment would replace what resolves each object's own API, so
+    every ``api=`` would be ignored.
+    """
+    with pytest.raises(TypeError, match=r"register_api"):
+
+        class Defining(JSONObject):
+            api = API("https://service.example.com")
+
+    class Base(JSONObject):
+        pass
+
+    @json_object
+    class Assigned(Base):
+        class_url = "/assigned/"
+
+        id: int
+
+    Base.api = API("https://service.example.com")
+
+    with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+        Assigned(id=1, api=API("https://alice.example.com"))
+    # Nothing is sent, so a create() is not repeated after the correction.
+    for call in (
+        lambda: Assigned.create(id=1),
+        lambda: list(Assigned.filter()),
+        lambda: Assigned.get(id=1),
+        lambda: Assigned.get_page(),
+    ):
+        with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+            call()
+    assert requests_mock.call_count == 0
 
 
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(
