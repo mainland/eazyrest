@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 import requests
 import urllib3
+from requests_mock import Adapter
 
 from eazyrest import API, RedirectError
 
@@ -50,26 +51,40 @@ def test_api_reset_session_keeps_client_configuration() -> None:
     assert api.session.cert == "/path/to/client.pem"
 
 
-def test_api_reset_session_that_fails_keeps_the_old_session() -> None:
+@pytest.mark.parametrize("invalid", ["base URL", "adapter argument"])
+def test_api_reset_session_that_fails_keeps_the_old_session(
+    invalid: str,
+) -> None:
     """The old session keeps its adapters, and the replacement is closed.
 
     So the caller can correct the configuration and keep using the client.
     """
-    api = API("https://example.com/")
-    old = api.session
-    adapter = requests.adapters.HTTPAdapter()
-    old.mount("https://example.com/", adapter)
-    replacement = requests.Session()
-    with (
-        patch.object(requests, "Session", return_value=replacement),
-        patch.object(replacement, "close", wraps=replacement.close) as discard,
-        patch.object(adapter, "close", wraps=adapter.close) as retire,
-    ):
-        with pytest.raises(TypeError):
-            api.reset_session(unknown_argument=True)
-        assert api.session is old
-        retire.assert_not_called()
-        discard.assert_called_once_with()
+    base = "https://example.test/"
+    with API(base) as api:
+        old = api.session
+        adapter = Adapter()
+        adapter.register_uri("GET", base + "items", json=[])
+        old.mount(base, adapter)
+        replacement = requests.Session()
+        with (
+            patch.object(requests, "Session", return_value=replacement),
+            patch.object(
+                replacement, "close", wraps=replacement.close
+            ) as discard,
+            patch.object(adapter, "close", wraps=adapter.close) as retire,
+        ):
+            if invalid == "base URL":
+                api.base_url = "missing-scheme"
+                with pytest.raises(requests.exceptions.MissingSchema):
+                    api.reset_session()
+                api.base_url = base
+            else:
+                with pytest.raises(TypeError):
+                    api.reset_session(unknown_argument=True)
+            assert api.session is old
+            retire.assert_not_called()
+            discard.assert_called_once_with()
+            assert api.get("items").json() == []
 
 
 def test_requests_accept_json(requests_mock: Any) -> None:

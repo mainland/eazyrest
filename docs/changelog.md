@@ -10,6 +10,12 @@ client for subsequent requests. Collection hooks receive that client as `api=`.
 Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
+- `API()` and `reset_session()` use the base URL scheme that requests reads
+  when mounting a configured adapter. A base URL that requests cannot prepare
+  raises `MissingSchema` or `InvalidURL`.
+- Set `API.redirect_origins` to a tuple, list, or frozenset of absolute HTTP or
+  HTTPS URLs. Each request checks the collection before sending. An invalid
+  entry raises `ValueError` and its text is omitted from the message.
 - Catch `APIError` for a failed request and read its JSON body from `data`. A
   404 raises `NotFound`, which also derives from `DoesNotExist`. Override
   `API.raise_for_response()` to translate failures. Model responses that hold

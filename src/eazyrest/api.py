@@ -12,7 +12,6 @@ from collections.abc import (
 from http.cookiejar import CookieJar
 from types import MappingProxyType
 from typing import Any, Self
-from urllib.parse import urlparse
 
 import requests
 from requests.structures import CaseInsensitiveDict
@@ -20,9 +19,12 @@ from requests.structures import CaseInsensitiveDict
 from ._errors import RedirectError, _api_error, _is_failure
 from ._urls import (
     Source,
+    _base_origins,
     _check_uri_type,
     _is_absolute,
+    _Origin,
     _read_url,
+    _redirect_origin,
     _shown,
     _unreadable_error,
     _uri_text,
@@ -310,12 +312,65 @@ def _merge_request_options(
     return merged
 
 
+def _permitted_origins(
+    base_url: str,
+    redirect_origins: tuple[str, ...] | list[str] | frozenset[str],
+) -> set[_Origin]:
+    """Return the origins that a request starting at ``base_url`` may reach.
+
+    Every request reads ``API.redirect_origins`` here and nowhere else.
+
+    Args:
+        base_url: Absolute URL of the request, or an API's base URL.
+        redirect_origins: Further origins that the API allows, as URLs.
+
+    Returns:
+        The origin of ``base_url``, if its scheme is ``http`` or ``https``, and
+        the origins of ``redirect_origins``.
+
+    Raises:
+        TypeError: If ``redirect_origins`` is not a tuple, a list, or a
+            frozenset, or holds anything but strings. A string or bytes would
+            be read as a collection of its characters or its integers, and a
+            type checker takes a string for a collection of strings.
+        ValueError: If a string in ``redirect_origins`` is no absolute ``http``
+            or ``https`` URL with a host.
+    """
+    if not isinstance(redirect_origins, (tuple, list, frozenset)):
+        raise TypeError(
+            "API.redirect_origins must be a collection of origins, a tuple, "
+            "list, or frozenset of URLs such as "
+            '["https://cdn.example.com"], not a '
+            f"{type(redirect_origins).__name__}"
+        )
+    for origin in redirect_origins:
+        if not isinstance(origin, str):
+            raise TypeError(
+                "API.redirect_origins must be a collection of origins, such "
+                f'as "https://cdn.example.com", but it holds a '
+                f"{type(origin).__name__}"
+            )
+    return {
+        *_base_origins(base_url),
+        *(
+            _redirect_origin(
+                None if isinstance(redirect_origins, frozenset) else index,
+                entry,
+            )
+            for index, entry in enumerate(redirect_origins)
+        ),
+    }
+
+
 class API:
     """HTTP client wrapper for REST APIs.
 
     The class wraps a ``requests.Session`` and automatically joins request
     paths against ``base_url`` while applying a default timeout.
     """
+
+    redirect_origins: tuple[str, ...] | list[str] | frozenset[str] = ()
+    """Additional HTTP or HTTPS origins, read at the start of each request."""
 
     trailing_slash: bool = True
     """Whether object URLs end with a slash, as in ``/users/1/``."""
@@ -360,6 +415,10 @@ class API:
                 e.g., ``pool_connections`` and ``pool_maxsize``, and retries,
                 with ``max_retries``. To change the request timeout, set the
                 ``timeout`` attribute instead.
+
+        Raises:
+            requests.RequestException: If requests cannot prepare the base URL,
+                as ``MissingSchema`` or ``InvalidURL``.
         """
         self.base_url = url
         self.default_write_mode = validate_write_mode(default_write_mode)
@@ -430,6 +489,8 @@ class API:
         Raises:
             TypeError: If ``kwargs`` name an argument that ``HTTPAdapter`` does
                 not take.
+            requests.RequestException: If requests cannot prepare the base URL,
+                as ``MissingSchema`` or ``InvalidURL``.
         """
         session = requests.Session()
 
@@ -446,12 +507,14 @@ class API:
             if verify is not None:
                 session.verify = verify
 
-            # Adapt session for multiple connections
-            if len(kwargs) != 0:
-                url = urlparse(self.base_url)
-
+            reading = _read_url(self.base_url)
+            if reading is None:
+                raise _unreadable_error(self.base_url)
+            if kwargs and reading.scheme in {"http", "https"}:
+                scheme = reading.scheme + "://"
                 adapter = requests.adapters.HTTPAdapter(**kwargs)
-                session.mount(url.scheme + "://", adapter)
+                session.adapters[scheme].close()
+                session.mount(scheme, adapter)
         except BaseException:
             session.close()
             raise
@@ -581,6 +644,7 @@ class API:
         reading = _read_url(url, self.session)
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
+        _permitted_origins(url, self.redirect_origins)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         hooks = options.get("hooks")
         if hooks is not None:
@@ -616,6 +680,10 @@ class API:
 
         Returns:
             Validated HTTP response.
+
+        Raises:
+            ValueError: If an entry of ``redirect_origins`` is no absolute
+                HTTP or HTTPS URL with a host.
         """
         return self._send("GET", self.session.get, uri, *args, **kwargs)
 
@@ -629,6 +697,10 @@ class API:
 
         Returns:
             Validated HTTP response.
+
+        Raises:
+            ValueError: If an entry of ``redirect_origins`` is no absolute
+                HTTP or HTTPS URL with a host.
         """
         return self._send("POST", self.session.post, uri, *args, **kwargs)
 
@@ -644,6 +716,10 @@ class API:
 
         Returns:
             Validated HTTP response.
+
+        Raises:
+            ValueError: If an entry of ``redirect_origins`` is no absolute
+                HTTP or HTTPS URL with a host.
         """
         return self._send("PATCH", self.session.patch, uri, *args, **kwargs)
 
@@ -659,6 +735,10 @@ class API:
 
         Returns:
             Validated HTTP response.
+
+        Raises:
+            ValueError: If an entry of ``redirect_origins`` is no absolute
+                HTTP or HTTPS URL with a host.
         """
         return self._send("PUT", self.session.put, uri, *args, **kwargs)
 
@@ -674,6 +754,10 @@ class API:
 
         Returns:
             Validated HTTP response.
+
+        Raises:
+            ValueError: If an entry of ``redirect_origins`` is no absolute
+                HTTP or HTTPS URL with a host.
         """
         return self._send("DELETE", self.session.delete, uri, *args, **kwargs)
 

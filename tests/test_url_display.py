@@ -267,7 +267,75 @@ def _config_failure(mock: Any) -> object:
     return _caught(lambda: _api(base).get("item"))
 
 
-CONFIG_CASES = {"config-failure": Case(_config_failure, shows=("CONFIGPATH",))}
+def _config_unpreparable(
+    base: str, **attributes: Any
+) -> Callable[[Any], object]:
+    """Return a case for a configured URL that requests cannot send.
+
+    Args:
+        base: Base URL.
+        **attributes: Attributes to set on the API before the request.
+
+    Returns:
+        The case's driver.
+    """
+
+    def run(mock: Any) -> object:
+        """Send a request relative to the base URL.
+
+        Args:
+            mock: The ``requests_mock`` fixture.
+
+        Returns:
+            The error.
+        """
+        del mock
+        return _caught(lambda: _api(base, **attributes).get("x"))
+
+    return run
+
+
+CONFIG_CASES = {
+    "config-failure": Case(_config_failure, shows=("CONFIGPATH",)),
+    "config-base-without-scheme": Case(
+        _config_unpreparable(f"{USER}:{PASSWORD}@{HOST}/"),
+        hides=(HOST,),
+        unreadable=True,
+        mocked=False,
+    ),
+    "config-base-port-out-of-range": Case(
+        _config_unpreparable(_url(f"{HOST}:99999", "x")),
+        hides=(HOST,),
+        unreadable=True,
+        mocked=False,
+    ),
+    "config-base-host-that-normalizes": Case(
+        _config_unpreparable(f"https://{USER}:{PASSWORD}@{HOST}{NORMALIZED}/"),
+        hides=(HOST,),
+        unreadable=True,
+        mocked=False,
+    ),
+    "config-redirect-origin-without-scheme": Case(
+        _config_unpreparable(
+            "https://h.test/",
+            redirect_origins=[f"//{USER}:{PASSWORD}@{HOST}/"],
+        ),
+        shows=("it has no scheme",),
+        hides=(HOST,),
+        unreadable=True,
+        mocked=False,
+    ),
+    "config-redirect-origin-port-out-of-range": Case(
+        _config_unpreparable(
+            "https://h.test/",
+            redirect_origins=[_url(f"{HOST}:99999", "x")],
+        ),
+        shows=("requests cannot parse it",),
+        hides=(HOST,),
+        unreadable=True,
+        mocked=False,
+    ),
+}
 
 
 CASES: dict[str, tuple[str, Case]] = {
