@@ -375,3 +375,10 @@ the subclass to choose another key. The former key then behaves as an ordinary
 field on instances of the subclass. A model can inherit from a chain of
 decorated classes and from undecorated mixins. A class that inherits from two
 independent decorated models raises `TypeError` at its definition.
+
+An inherited field must still be visible on the subclass. A property, method,
+plain value, or `None` under its name raises `TypeError` naming the class and
+field. A mixin earlier in the method resolution order can hide the field too.
+Decorating the subclass checks it immediately. For an undecorated subclass,
+construction or a query checks it before any request. To redeclare the field,
+annotate it on the subclass.
