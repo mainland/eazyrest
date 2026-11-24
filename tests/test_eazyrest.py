@@ -596,7 +596,7 @@ def test_collection_hook_requires_items(
 
     Wrapped.register_api(API(ROOT))
     requests_mock.get(URL, json={})
-    with pytest.raises(TypeError, match="iterable of items"):
+    with pytest.raises(TypeError, match="must return an iterable of JSON"):
         list(Wrapped.filter())
     User.register_api(API(ROOT))
     with pytest.raises(TypeError, match="expected a list"):

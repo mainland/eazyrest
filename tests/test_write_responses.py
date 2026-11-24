@@ -152,7 +152,8 @@ def test_invalid_merge_result_keeps_the_fields_and_queued_write(
     row.name = "new"
     patch = requests_mock.patch(URL, [{"json": []}, {"status_code": 204}])
     with pytest.raises(
-        TypeError, match=r"RetryRow.merge_response\(\).*mapping"
+        TypeError,
+        match=r"RetryRow.merge_response\(\) must return a JSON object",
     ):
         row.save()
     assert row.json["items"] == [1]

@@ -77,7 +77,10 @@ with a slash. For example, a client based at `https://example.com/v1/` requests
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
 The `url` property appends the percent-encoded primary key as one path segment.
-The `absolute_url` property resolves it against the object's API.
+The `absolute_url` property resolves it against the object's API. An override
+of `url` must return a `str`. Any other result raises `TypeError` naming the
+class and `url` from the request that reads it, not an `AttributeError`, which
+`hasattr()` and `getattr()` with a default would swallow.
 
 Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
 service that expects an object path such as `/users/1`.

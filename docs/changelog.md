@@ -199,6 +199,16 @@ the hook. `cls.api` continues to return the registered API.
   bulk lookup hooks receive. `API` still returns a `requests.Response`. An
   override annotated `requests.Response` or `API` fails type checking. Cast the
   response to use requests' other members, such as `ok` or `links`.
+- A hook that returns the wrong kind of result raises an error that names the
+  hook and what it must return. A collection hook must return a collection of
+  items, not a mapping, a string, or bytes, and `bulk_get_by_pks()` a mapping,
+  or the query raises `TypeError`. A result of `merge_response()` or
+  `object_json()` that is no JSON object, or has a name that is no string,
+  raises `ResponseShapeError` holding the response.
+- A class whose `url` returns anything but a `str` raises `TypeError` naming
+  the class and `url`, from a field read that loads, `delete()`, `save()`, an
+  eager assignment, and `absolute_url`, rather than an `AttributeError` that
+  `hasattr()` and `getattr()` with a default would swallow.
 - `register_api()` requires an `API`. An `api=` argument accepts an `API` or
   the scoped client passed to a query hook. A test double that implements only
   the `Client` protocol raises `TypeError`.

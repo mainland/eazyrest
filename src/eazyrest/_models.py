@@ -361,16 +361,47 @@ def _checked_request_options(
     return {name: value for name, value in options.items() if name != "stream"}
 
 
-def _check_names_mapping(values: Any, argument: str) -> None:
-    """Refuse an argument that is no mapping of names to values.
+def _refusal(resp: Response | None) -> Callable[[str], Exception]:
+    """Return what raises for a result that a hook or a response gave wrong.
 
     Args:
-        values: What the caller gave for ``argument``.
+        resp: The response that the result was read from, if there is one.
+
+    Returns:
+        ``ResponseShapeError`` holding ``resp`` if it is given, and
+        ``TypeError`` otherwise, since a caller's own argument is no response.
+    """
+    if resp is None:
+        return TypeError
+    return lambda message: ResponseShapeError(message, response=resp)
+
+
+def _check_names_mapping(
+    values: Any,
+    argument: str,
+    *,
+    message: str | None = None,
+    refuse: Callable[[str], Exception] = TypeError,
+) -> None:
+    """Refuse an argument that is no mapping of names to values.
+
+    This is the one rule that every name of a JSON object is a string, whether
+    a caller or a hook gave the object. A name that is no string cannot be a
+    field of an object, and the message does not quote it, which can be a
+    secret.
+
+    Args:
+        values: What the caller or the hook gave for ``argument``.
         argument: Name of the argument, for the error message.
+        message: The message for a name that is no string, in place of the one
+            that names ``argument``.
+        refuse: Builds the exception to raise from a message.
 
     Raises:
-        TypeError: If ``values`` is not a mapping, or has a name that is not a
-            string.
+        TypeError: If ``values`` is not a mapping, or, with the default
+            ``refuse``, has a name that is not a string.
+        Exception: What ``refuse`` builds, if ``values`` has a name that is not
+            a string.
     """
     if not isinstance(values, Mapping):
         raise TypeError(
@@ -378,10 +409,127 @@ def _check_names_mapping(values: Any, argument: str) -> None:
         )
     for name in values:
         if not isinstance(name, str):
-            raise TypeError(
-                f"A name in {argument}= must be a string, got "
+            raise refuse(
+                message
+                or f"A name in {argument}= must be a string, got "
                 f"{type(name).__name__}"
             )
+
+
+@dataclass(frozen=True)
+class _MemberResult:
+    """The type that an overridable member must return.
+
+    Attributes:
+        kind: The class or classes that the result must be an instance of.
+        must: What the member must return, as the error says it.
+        call: Whether the member is a method, so the error writes ``()`` after
+            its name, as opposed to a property.
+        items: Whether the result must be a collection of items, as
+            ``_is_collection_value()`` says, so that a mapping, a string, or
+            bytes is refused though it is iterable.
+        names: Whether the result is a JSON object, whose names must all be
+            strings.
+    """
+
+    kind: type | tuple[type, ...]
+    must: str
+    call: bool = True
+    items: bool = False
+    names: bool = False
+
+
+_MEMBER_RESULTS: dict[str, _MemberResult] = {
+    "bulk_get_by_pks": _MemberResult(
+        Mapping, "the related objects by key, as a mapping"
+    ),
+    "collection_items": _MemberResult(
+        Iterable, "an iterable of JSON objects", items=True
+    ),
+    "collection_items_from_response": _MemberResult(
+        Iterable, "an iterable of JSON objects", items=True
+    ),
+    "merge_response": _MemberResult(Mapping, "a JSON object", names=True),
+    "object_json": _MemberResult(Mapping, "a JSON object", names=True),
+    "url": _MemberResult(str, "a str", call=False),
+}
+"""What each overridable member that the library reads must return."""
+
+
+def _hook_result(
+    model: type[Any],
+    member: str,
+    result: Any,
+    *,
+    resp: Response | None = None,
+) -> Any:
+    """Return what an overridable member gave, if it is what it must give.
+
+    Every read of a member that a subclass may override goes through this
+    check, so that a wrong result names the member instead of failing later in
+    the library's own code. Which type each member must return is in one table,
+    so that every call that reads it checks the same type and says the same
+    words.
+
+    Args:
+        model: The model whose member was read.
+        member: Name of the member, which ``_MEMBER_RESULTS`` has.
+        result: The member's result.
+        resp: The response that the member read, if a write's or a load's
+            response is what it was given.
+
+    Returns:
+        ``result``.
+
+    Raises:
+        ResponseShapeError: If ``result`` is not what the member must return,
+            or is a JSON object with a name that is no string, and ``resp`` is
+            given. The error holds the response.
+        TypeError: If ``result`` is not what the member must return and no
+            response is given.
+    """
+    expected = _MEMBER_RESULTS[member]
+    call = "()" if expected.call else ""
+    refuse = _refusal(resp)
+    if not isinstance(result, expected.kind) or (
+        expected.items and not _is_collection_value(result)
+    ):
+        raise refuse(
+            f"{model.__name__}.{member}{call} must return {expected.must}, "
+            f"got {type(result).__name__}"
+        )
+    if expected.names:
+        _check_names_mapping(
+            result,
+            f"{model.__name__}.{member}{call}",
+            message=(
+                f"{model.__name__}.{member}{call} must return "
+                f"{expected.must} whose names are all strings"
+            ),
+            refuse=refuse,
+        )
+    return result
+
+
+def _object_url(obj: JSONObject) -> str:
+    """Return the URL that a request of an object goes to.
+
+    Every request of an object reads its ``url`` here, since a subclass may
+    override the property, and a wrong result must not fail later in the
+    library's own code as an ``AttributeError``, which ``hasattr()`` and
+    ``getattr()`` with a default swallow.
+
+    Args:
+        obj: The object.
+
+    Returns:
+        ``obj.url``.
+
+    Raises:
+        TypeError: If ``obj.url`` is not a string, naming the class and
+            ``url``.
+    """
+    return cast(str, _hook_result(type(obj), "url", obj.url))
 
 
 def _check_files(files: Any) -> None:
@@ -2422,7 +2570,7 @@ class JSONObject:
                 headers or query parameters.
         """
         options = self._write_request_options(request_options)
-        self._request_api().delete(self.url, **options)
+        self._request_api().delete(_object_url(self), **options)
 
     @property
     def write_mode(self) -> WriteMode:
@@ -2677,7 +2825,7 @@ class JSONObject:
     ) -> None:
         """Replace the local state after a successful update."""
         resp = self._request_api().patch(
-            self.url, **self._write_body(changes, files), **options
+            _object_url(self), **self._write_body(changes, files), **options
         )
         self._apply_write_response(resp, changes)
 
@@ -2775,7 +2923,9 @@ class JSONObject:
         if full:
             payload = self._full_payload()
             resp = self._request_api().put(
-                self.url, **self._write_body(payload, files), **options
+                _object_url(self),
+                **self._write_body(payload, files),
+                **options,
             )
             self._apply_write_response(resp, payload)
         elif self._pending_updates or files:
@@ -2931,6 +3081,9 @@ class JSONObject:
 
         Returns:
             Resource URL, ending in ``/`` unless the API omits it.
+
+        A subclass that overrides this property must return a ``str``. A
+        request that reads it raises ``TypeError`` for any other result.
         """
         _check_api_attribute(type(self), UsageError)
         pk = self.pk
@@ -2950,8 +3103,13 @@ class JSONObject:
 
     @property
     def absolute_url(self) -> str:
-        """Return the resource URL resolved against this object's API."""
-        return self._request_api().resolve_url(self.url)
+        """Return the resource URL resolved against this object's API.
+
+        Raises:
+            TypeError: If a subclass overrides ``url`` and it returns no
+                ``str``.
+        """
+        return self._request_api().resolve_url(_object_url(self))
 
     @property
     def json(self) -> Any:
@@ -2997,7 +3155,7 @@ class JSONObject:
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
         self._queue_in_place_changes()
-        resp = self._request_api().get(self.url)
+        resp = self._request_api().get(_object_url(self))
         result = self._object_from_response(self.api.json(resp), resp)
         prop = getattr(type(self), "_pk", None)
         if prop is not None and prop.json_field not in result:
@@ -3063,12 +3221,18 @@ class JSONObject:
                 f"The response for {cls.__name__} is not one object: {err}",
                 response=resp,
             ) from err
-        if not isinstance(value, Mapping):
+        if not cls._overrides_hook("object_json") and not isinstance(
+            value, Mapping
+        ):
+            # The default hook returns any payload that is no list, so the
+            # server's answer is what is wrong, and the program wrote no hook
+            # to blame.
             raise ResponseShapeError(
                 f"{cls.__name__} response is not a JSON object, "
                 f"but a {type(value).__name__}",
                 response=resp,
             )
+        value = _hook_result(cls, "object_json", value, resp=resp)
         if cls._overrides_hook("object_json"):
             # An override may keep what it returns and change it for a later
             # response, which would change this object's JSON under its cached
@@ -3076,20 +3240,6 @@ class JSONObject:
             # holds.
             return _copy_json_members(value)
         return dict(value)
-
-    @classmethod
-    def _overrides_hook(cls, name: str) -> bool:
-        """Return whether this class overrides one of ``JSONObject``'s hooks.
-
-        Args:
-            name: Name of the hook, such as ``"object_json"``.
-
-        Returns:
-            Whether the nearest class in the MRO that defines ``name`` is not
-            ``JSONObject``.
-        """
-        owner = next(base for base in cls.__mro__ if name in vars(base))
-        return owner is not JSONObject
 
     def merge_response(
         self,
@@ -3131,20 +3281,18 @@ class JSONObject:
         sent: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Check the hook's result before installing its fields."""
-        result: object = self.merge_response(resp, current, sent)
-        if not isinstance(result, Mapping) or not all(
-            isinstance(name, str) for name in result
-        ):
-            raise TypeError(
-                f"{type(self).__name__}.merge_response() must return a "
-                "mapping with string keys"
-            )
+        merged = _hook_result(
+            type(self),
+            "merge_response",
+            self.merge_response(resp, current, sent),
+            resp=resp,
+        )
         if type(self)._overrides_hook("merge_response"):
             # An override may keep what it returns and change it during a later
             # write, which would change this object's JSON under its cached
             # fields.
-            return _copy_json_members(result)
-        return dict(result)
+            return _copy_json_members(merged)
+        return dict(merged)
 
     @classmethod
     def _created_field(cls, name: str) -> str:
@@ -3283,17 +3431,20 @@ class JSONObject:
         Returns:
             The items from the model's decoded-payload hook.
         """
-        return cls.collection_items(api.json(resp), api=api, **kwargs)
+        return cast(
+            "Iterable[Any]",
+            _hook_result(
+                cls,
+                "collection_items",
+                cls.collection_items(api.json(resp), api=api, **kwargs),
+            ),
+        )
 
     @classmethod
     def _collection_objects(
-        cls, items: object, api: Client | None
+        cls, items: Iterable[Any], api: Client | None
     ) -> Iterable[Self]:
         """Construct each result after validating it as a JSON object."""
-        if not _is_collection_value(items):
-            raise TypeError(
-                f"{cls.__name__} hook must return an iterable of items"
-            )
         return (
             cls._collection_object(index, item, api)
             for index, item in enumerate(items)
@@ -3313,6 +3464,20 @@ class JSONObject:
             )
         payload = _OwnedJSON(item)
         return cls(json=payload) if api is None else cls(json=payload, api=api)
+
+    @classmethod
+    def _overrides_hook(cls, name: str) -> bool:
+        """Return whether this class overrides one of ``JSONObject``'s hooks.
+
+        Args:
+            name: Name of the hook, such as ``"bulk_get_by_pks"``.
+
+        Returns:
+            Whether the nearest class in the MRO that defines ``name`` is not
+            ``JSONObject``.
+        """
+        owner = next(base for base in cls.__mro__ if name in vars(base))
+        return owner is not JSONObject
 
     @classmethod
     def bulk_get_by_pks(
@@ -3412,7 +3577,11 @@ class JSONObject:
                             keys.add(_related_key(model, value))
                 if not keys:
                     continue
-                children = model.bulk_get_by_pks(keys, api=query.client)
+                children = _hook_result(
+                    model,
+                    "bulk_get_by_pks",
+                    model.bulk_get_by_pks(keys, api=query.client),
+                )
                 by_key: dict[Any, JSONObject] = {}
                 for child in children.values():
                     if not isinstance(child, model):
@@ -3471,7 +3640,11 @@ class JSONObject:
             query.client.get(url, params=parameters),
             "the query has no collection to read",
         )
-        items = cls.collection_items_from_response(resp, api=query.client)
+        items = _hook_result(
+            cls,
+            "collection_items_from_response",
+            cls.collection_items_from_response(resp, api=query.client),
+        )
         objects = cls._collection_objects(items, query.api)
         return (
             cls._prefetch_objects(objects, fields, query)
