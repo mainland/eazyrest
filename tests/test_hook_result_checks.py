@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, JSONObject, ResponseShapeError, json_object
 
 BASE = "https://hook-results.example/"
 api = API(BASE)
@@ -72,7 +72,29 @@ class ByResponse(JSONObject):
     collection_items_from_response = classmethod(_result)
 
 
-for model in (Member, Team, ByItems, ByResponse):
+@json_object
+class Merged(JSONObject):
+    """A model whose write hook gives the chosen result."""
+
+    class_url = "/merged/"
+    id: int
+    name: str
+
+    merge_response = _result
+
+
+@json_object
+class Wrapped(JSONObject):
+    """A model whose single-object hook gives the chosen result."""
+
+    class_url = "/wrapped/"
+    id: int
+    name: str
+
+    object_json = classmethod(_result)
+
+
+for model in (Member, Team, ByItems, ByResponse, Merged, Wrapped):
     model.register_api(api)
 
 WRONG: dict[str, Callable[[], Any]] = {
@@ -93,6 +115,7 @@ def mocked() -> Iterator[requests_mock.Mocker]:
         mocker.get(BASE + "by-response/", json=[{"id": 1}])
         mocker.get(BASE + "wrapped/1/", json={"id": 1, "name": "a"})
         mocker.patch(BASE + "merged/1/", json={"id": 1, "name": "b"})
+        mocker.post(BASE + "merged/", json={"id": 1, "name": "b"})
         yield mocker
     RESULT = None
 
@@ -152,6 +175,30 @@ def test_a_collection_hook_may_return_a_list_or_a_generator(
     assert query() == [1]
 
 
+@pytest.mark.parametrize("wrong", sorted(WRONG))
+def test_a_write_hook_must_return_a_mapping(wrong: str) -> None:
+    """A list, a generator, or ``None`` from the write hook is refused."""
+    choose(WRONG[wrong]())
+    obj = Merged(json={"id": 1, "name": "a"})
+    obj.name = "b"
+    with pytest.raises(
+        ResponseShapeError, match=r"Merged\.merge_response\(\) must"
+    ) as info:
+        obj.save()
+    assert info.value.response is not None
+
+
+@pytest.mark.parametrize("wrong", sorted(WRONG))
+def test_a_single_object_hook_must_return_a_mapping(wrong: str) -> None:
+    """A list, a generator, or ``None`` from ``object_json()`` is refused."""
+    choose(WRONG[wrong]())
+    with pytest.raises(
+        ResponseShapeError, match=r"Wrapped\.object_json\(\) must"
+    ) as info:
+        _ = Wrapped(id=1).name
+    assert info.value.response is not None
+
+
 NOT_COLLECTIONS: dict[str, Callable[[], Any]] = {
     "a mapping": lambda: {"results": [{"id": 1}]},
     "a string": lambda: "abc",
@@ -179,3 +226,39 @@ def test_a_collection_hook_must_return_a_collection_of_items(
     choose(NOT_COLLECTIONS[wrong]())
     with pytest.raises(TypeError, match=rf"\.{hook}\(\) must return"):
         query()
+
+
+BAD_NAMES: dict[str, Any] = {
+    "an integer": {"id": 1, 7: "x"},
+    "None": {"id": 1, None: "x"},
+}
+
+
+@pytest.mark.parametrize("names", sorted(BAD_NAMES))
+@pytest.mark.parametrize(
+    ("hook", "run"),
+    [
+        ("merge_response", lambda: Merged.create(name="n")),
+        ("merge_response", lambda: _saved()),
+        ("object_json", lambda: Wrapped(id=1).name),
+    ],
+    ids=["merge_response-create", "merge_response-save", "object_json-load"],
+)
+def test_a_hook_result_with_a_name_that_is_no_string_holds_the_response(
+    hook: str, run: Callable[[], Any], names: str
+) -> None:
+    """The error names the hook, and holds the response, as for any shape."""
+    choose(BAD_NAMES[names])
+    with pytest.raises(
+        ResponseShapeError, match=rf"\.{hook}\(\) must"
+    ) as info:
+        run()
+    assert info.value.response is not None
+    assert "json=" not in str(info.value)
+
+
+def _saved() -> None:
+    """Save a changed object."""
+    obj = Merged(json={"id": 1, "name": "a"})
+    obj.name = "b"
+    obj.save()

@@ -646,12 +646,15 @@ class _MemberResult:
         items: Whether the result must be a collection of items, as
             ``_is_collection_value()`` says, so that a mapping, a string, or
             bytes is refused though it is iterable.
+        names: Whether the result is a JSON object, whose names must all be
+            strings.
     """
 
     kind: type | tuple[type, ...]
     must: str
     call: bool = True
     items: bool = False
+    names: bool = False
 
 
 _MEMBER_RESULTS: dict[str, _MemberResult] = {
@@ -664,11 +667,19 @@ _MEMBER_RESULTS: dict[str, _MemberResult] = {
     "collection_items_from_response": _MemberResult(
         Iterable, "an iterable of JSON objects", items=True
     ),
+    "merge_response": _MemberResult(Mapping, "a JSON object", names=True),
+    "object_json": _MemberResult(Mapping, "a JSON object", names=True),
 }
 """What each overridable member that the library reads must return."""
 
 
-def _hook_result(model: type[Any], member: str, result: Any) -> Any:
+def _hook_result(
+    model: type[Any],
+    member: str,
+    result: Any,
+    *,
+    resp: Response | None = None,
+) -> Any:
     """Return what an overridable member gave, if it is what it must give.
 
     Every read of a member that a subclass may override goes through this
@@ -681,21 +692,38 @@ def _hook_result(model: type[Any], member: str, result: Any) -> Any:
         model: The model whose member was read.
         member: Name of the member, which ``_MEMBER_RESULTS`` has.
         result: The member's result.
+        resp: The response that the member read, if a write's or a load's
+            response is what it was given.
 
     Returns:
         ``result``.
 
     Raises:
-        TypeError: If ``result`` is not what the member must return.
+        ResponseShapeError: If ``result`` is not what the member must return,
+            or is a JSON object with a name that is no string, and ``resp`` is
+            given. The error holds the response.
+        TypeError: If ``result`` is not what the member must return and no
+            response is given.
     """
     expected = _MEMBER_RESULTS[member]
     call = "()" if expected.call else ""
+    refuse = _refusal(resp)
     if not isinstance(result, expected.kind) or (
         expected.items and not _is_collection_value(result)
     ):
-        raise TypeError(
+        raise refuse(
             f"{model.__name__}.{member}{call} must return {expected.must}, "
             f"got {type(result).__name__}"
+        )
+    if expected.names:
+        _check_names_mapping(
+            result,
+            f"{model.__name__}.{member}{call}",
+            message=(
+                f"{model.__name__}.{member}{call} must return "
+                f"{expected.must} whose names are all strings"
+            ),
+            refuse=refuse,
         )
     return result
 
@@ -763,6 +791,21 @@ def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
         if not distinct or not _json_equal(distinct[-1], item):
             distinct.append(item)
     return distinct
+
+
+def _refusal(resp: Response | None) -> Callable[[str], Exception]:
+    """Return what raises for a result that a hook or a response gave wrong.
+
+    Args:
+        resp: The response that the result was read from, if there is one.
+
+    Returns:
+        ``ResponseShapeError`` holding ``resp`` if it is given, and
+        ``TypeError`` otherwise, since a caller's own argument is no response.
+    """
+    if resp is None:
+        return TypeError
+    return lambda message: ResponseShapeError(message, response=resp)
 
 
 def _check_names_mapping(
@@ -3336,20 +3379,18 @@ class JSONObject:
         sent: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Check the hook's result before installing its fields."""
-        result: object = self.merge_response(resp, current, sent)
-        if not isinstance(result, Mapping) or not all(
-            isinstance(name, str) for name in result
-        ):
-            raise TypeError(
-                f"{type(self).__name__}.merge_response() must return a "
-                "mapping with string keys"
-            )
+        merged = _hook_result(
+            type(self),
+            "merge_response",
+            self.merge_response(resp, current, sent),
+            resp=resp,
+        )
         if type(self)._overrides_hook("merge_response"):
             # An override may keep what it returns and change it during a later
             # write, which would change this object's JSON under its cached
             # fields.
-            return _copy_json_members(result)
-        return dict(result)
+            return _copy_json_members(merged)
+        return dict(merged)
 
     def _replace_json(
         self,
@@ -4100,12 +4141,18 @@ class JSONObject:
                 f"The response for {cls.__name__} is not one object: {err}",
                 response=resp,
             ) from err
-        if not isinstance(value, Mapping):
+        if not cls._overrides_hook("object_json") and not isinstance(
+            value, Mapping
+        ):
+            # The default hook returns any payload that is no list, so the
+            # server's answer is what is wrong, and the program wrote no hook
+            # to blame.
             raise ResponseShapeError(
                 f"{cls.__name__} response is not a JSON object, "
                 f"but a {type(value).__name__}",
                 response=resp,
             )
+        value = _hook_result(cls, "object_json", value, resp=resp)
         if cls._overrides_hook("object_json"):
             # An override may keep what it returns and change it for a later
             # response, which would change this object's JSON under its cached
@@ -4150,7 +4197,7 @@ class JSONObject:
         """Return whether this class overrides one of ``JSONObject``'s hooks.
 
         Args:
-            name: Name of the hook, such as ``"object_json"``.
+            name: Name of the hook, such as ``"bulk_get_by_pks"``.
 
         Returns:
             Whether the nearest class in the MRO that defines ``name`` is not
