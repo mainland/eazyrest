@@ -12,7 +12,6 @@ from collections.abc import (
 from http.cookiejar import CookieJar
 from types import MappingProxyType
 from typing import Any, Self
-from urllib.parse import urlparse
 
 import requests
 import requests.adapters
@@ -398,6 +397,11 @@ class API:
                 e.g., ``pool_connections`` and ``pool_maxsize``, and retries,
                 with ``max_retries``. To change the request timeout, set the
                 ``timeout`` attribute instead.
+
+        Raises:
+            requests.RequestException: If requests cannot prepare ``url``, as
+                ``MissingSchema`` or ``InvalidURL``. The message quotes none of
+                it.
         """
         self.base_url = url
         self.default_write_mode = validate_write_mode(default_write_mode)
@@ -466,6 +470,9 @@ class API:
                 e.g., ``pool_connections`` and ``pool_maxsize``.
 
         Raises:
+            requests.RequestException: If requests cannot prepare
+                ``base_url``, as ``MissingSchema`` or ``InvalidURL``. The
+                message quotes none of it.
             TypeError: If ``kwargs`` name an argument that ``HTTPAdapter`` does
                 not take.
         """
@@ -484,12 +491,14 @@ class API:
             if verify is not None:
                 session.verify = verify
 
-            # Adapt session for multiple connections
-            if len(kwargs) != 0:
-                url = urlparse(self.base_url)
-
+            reading = _read_url(self.base_url)
+            if reading is None:
+                raise _unreadable_error(self.base_url)
+            if kwargs and reading.scheme in {"http", "https"}:
+                scheme = reading.scheme + "://"
                 adapter = requests.adapters.HTTPAdapter(**kwargs)
-                session.mount(url.scheme + "://", adapter)
+                session.adapters[scheme].close()
+                session.mount(scheme, adapter)
         except BaseException:
             session.close()
             raise
