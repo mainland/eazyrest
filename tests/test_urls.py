@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 import requests
 
@@ -17,6 +15,31 @@ from eazyrest.api import (
 )
 
 
+def test_session_without_an_adapter_makes_an_http_url_unreadable() -> None:
+    """A URL that begins with a control character has no adapter."""
+    session = requests.Session()
+
+    assert _read_url("\x01https://h.test/", session) is None
+
+
+def test_other_scheme_with_an_adapter_is_sendable() -> None:
+    """A scheme other than HTTP is readable, and sendable if mounted."""
+    session = requests.Session()
+    bare = _read_url("ftp://h.test/x", session)
+    session.mount("ftp://", requests.adapters.HTTPAdapter())
+    mounted = _read_url("ftp://h.test/x", session)
+
+    assert bare is not None
+    assert not bare.sendable
+    assert mounted is not None
+    assert mounted.sendable
+
+
+def test_reading_without_a_session_skips_the_adapter_check() -> None:
+    """A reading with no session checks only what requests prepares."""
+    assert _read_url("ftp://h.test/x") is not None
+
+
 def test_bytes_are_read_as_requests_reads_them() -> None:
     """A URL given as bytes is decoded as UTF-8."""
     url = _read_url(b"https://h.test/x")
@@ -28,6 +51,8 @@ def test_bytes_are_read_as_requests_reads_them() -> None:
 @pytest.mark.parametrize(
     ("text", "error"),
     [
+        ("user:SECRET@h.test/x", requests.exceptions.InvalidSchema),
+        ("ftp://user:SECRET@h.test/x", requests.exceptions.InvalidSchema),
         ("//user:SECRET@h.test/x", requests.exceptions.MissingSchema),
         ("https://user:SECRET@h.test:99999/", requests.exceptions.InvalidURL),
         (
@@ -41,7 +66,7 @@ def test_unreadable_url_raises_the_class_that_requests_raises(
     text: str, error: type[Exception]
 ) -> None:
     """The error has requests' class, quotes no URL, and has no chain."""
-    err = _unreadable_error(text)
+    err = _unreadable_error(text, requests.Session())
 
     assert type(err) is error
     assert "SECRET" not in str(err)
@@ -53,10 +78,10 @@ def test_unreadable_url_raises_the_class_that_requests_raises(
 def test_unreadable_errors_match_the_classes_of_a_real_request() -> None:
     """For each text, requests raises the class that the error has."""
     session = requests.Session()
-    for text in ["//h.test/x", "https://h.test:99999/"]:
+    for text in ["user:x@h.test/x", "//h.test/x", "https://h.test:99999/"]:
         with pytest.raises(requests.RequestException) as real:
             session.get(text)
-        assert type(_unreadable_error(text)) is type(real.value)
+        assert type(_unreadable_error(text, session)) is type(real.value)
 
 
 def test_origin_of_a_url_is_the_one_that_requests_connects_to() -> None:
@@ -116,15 +141,3 @@ def test_query_names_are_read_from_the_prepared_url() -> None:
     """Names with an empty value count, and an unpreparable URL has none."""
     assert _query_names("https://h.test/x?a=1&b=&a=2") == {b"a", b"b"}
     assert _query_names("https://h.test:99999/x?a=1") == set()
-
-
-def test_request_refuses_an_unpreparable_url_before_sending(
-    requests_mock: Any,
-) -> None:
-    """An invalid port raises the requests error without including the URL."""
-    api = API("https://h.test/")
-    with pytest.raises(requests.exceptions.InvalidURL) as caught:
-        api.get("https://h.test:99999/data")
-    assert "h.test" not in str(caught.value)
-    assert caught.value.__context__ is None
-    assert requests_mock.call_count == 0

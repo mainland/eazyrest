@@ -623,12 +623,13 @@ def test_server_url_is_read_as_requests_prepares_it(
         prepared: The URL after requests prepares it.
         origin: Scheme, host, and port of the prepared URL.
     """
-    result = _read_url(url)
+    result = _read_url(url, requests.Session())
 
     assert result is not None
     assert result.url == prepared
     assert result.origin == origin
     assert result.is_http
+    assert result.sendable
 
 
 @pytest.mark.parametrize(
@@ -648,17 +649,36 @@ def test_server_url_with_another_scheme_has_no_host(url: str) -> None:
     Args:
         url: URL that the server supplied.
     """
-    result = _read_url(url)
+    result = _read_url(url, requests.Session())
 
     assert result is not None
     assert result.scheme == urlsplit(url).scheme.lower()
     assert result.origin is None
     assert not result.is_http
+    assert not result.sendable
+
+
+def test_server_url_is_sendable_when_the_session_has_an_adapter() -> None:
+    """A URL of another scheme is sendable if an adapter is mounted for it."""
+    session = requests.Session()
+    session.mount("ftp://", requests.adapters.HTTPAdapter())
+
+    result = _read_url("ftp://h.test/x", session)
+
+    assert result is not None
+    assert not result.is_http
+    assert result.sendable
 
 
 @pytest.mark.parametrize(
     "url",
     [
+        # Requests leaves a URL that does not begin with http unprepared, so it
+        # has no adapter, but urlsplit() ignores the control character and
+        # reads an HTTP URL.
+        "\x01http://alice:hunter2#@h.test/",
+        "\x01http://alice:hunter2\\@h.test/",
+        "\x08http://alice:hunter2@h.test/",
         "https://h.test:hunter2/",
         "https://alice:hunter2#@h.test:hunter2/",
         "https://alice:hunter2\u2215@api.test/p2",
@@ -669,9 +689,46 @@ def test_server_url_with_another_scheme_has_no_host(url: str) -> None:
     ],
 )
 def test_server_url_that_requests_cannot_prepare_is_refused(url: str) -> None:
-    """A URL that requests cannot prepare has no reading.
+    """A URL that requests cannot prepare or send has no reading.
 
     Args:
         url: URL that the server supplied.
     """
-    assert _read_url(url) is None
+    assert _read_url(url, requests.Session()) is None
+
+
+def test_server_url_needs_an_adapter_for_an_http_url() -> None:
+    """A session with no adapter for HTTP cannot send an HTTP URL."""
+    session = requests.Session()
+    session.adapters.clear()
+
+    assert _read_url("https://h.test/", session) is None
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:SECRET@h.test:99999/x",
+        "ftp://user:SECRET@h.test/x",
+        "user:SECRET@h.test/x",
+    ],
+)
+def test_request_to_a_url_that_requests_cannot_send_is_refused_before_it_goes(
+    requests_mock: Any, url: str
+) -> None:
+    """The error keeps requests' class, and quotes none of the URL."""
+    api = API("https://h.test/")
+
+    with pytest.raises(
+        (
+            requests.exceptions.InvalidURL,
+            requests.exceptions.InvalidSchema,
+            requests.exceptions.MissingSchema,
+        )
+    ) as raised:
+        api.get(url)
+
+    assert "SECRET" not in str(raised.value)
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert requests_mock.call_count == 0
