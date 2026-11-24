@@ -669,6 +669,7 @@ _MEMBER_RESULTS: dict[str, _MemberResult] = {
     ),
     "merge_response": _MemberResult(Mapping, "a JSON object", names=True),
     "object_json": _MemberResult(Mapping, "a JSON object", names=True),
+    "url": _MemberResult(str, "a str", call=False),
 }
 """What each overridable member that the library reads must return."""
 
@@ -726,6 +727,27 @@ def _hook_result(
             refuse=refuse,
         )
     return result
+
+
+def _object_url(obj: JSONObject) -> str:
+    """Return the URL that a request of an object goes to.
+
+    Every request of an object reads its ``url`` here, since a subclass may
+    override the property, and a wrong result must not fail later in the
+    library's own code as an ``AttributeError``, which ``hasattr()`` and
+    ``getattr()`` with a default swallow.
+
+    Args:
+        obj: The object.
+
+    Returns:
+        ``obj.url``.
+
+    Raises:
+        TypeError: If ``obj.url`` is not a string, naming the class and
+            ``url``.
+    """
+    return cast(str, _hook_result(type(obj), "url", obj.url))
 
 
 class _OwnedJSON(dict[str, Any]):
@@ -3017,7 +3039,7 @@ class JSONObject:
                 block.
         """
         options = self._write_request_options(request_options)
-        self._request_api().delete(self.url, **options)
+        self._request_api().delete(_object_url(self), **options)
 
     def _write_request_options(
         self, request_options: Mapping[str, Any] | None = None
@@ -3170,7 +3192,7 @@ class JSONObject:
             payload = dict(self._pending_updates)
             payload[json_field] = value
             resp = self._request_api().patch(
-                self.url,
+                _object_url(self),
                 json=self._to_wire(payload),
                 **self._write_request_options(),
             )
@@ -3540,7 +3562,9 @@ class JSONObject:
         if full:
             payload = self._full_payload()
             body = self._write_body(payload, files)
-            resp = self._request_api().put(self.url, **body, **options)
+            resp = self._request_api().put(
+                _object_url(self), **body, **options
+            )
             self._apply_patch_response(resp, payload)
             return
         if len(self._pending_updates) == 0 and not files:
@@ -3548,7 +3572,7 @@ class JSONObject:
 
         payload = dict(self._pending_updates)
         body = self._write_body(payload, files)
-        resp = self._request_api().patch(self.url, **body, **options)
+        resp = self._request_api().patch(_object_url(self), **body, **options)
         self._apply_patch_response(resp, payload)
 
     def _full_payload(self) -> dict[str, Any]:
@@ -3705,6 +3729,9 @@ class JSONObject:
         Returns:
             Relative URL for this object. It ends with ``/`` unless the API's
             ``trailing_slash`` is ``False``.
+
+        A subclass that overrides this property must return a ``str``. A
+        request that reads it raises ``TypeError`` for any other result.
         """
         pk = self.pk
         pk_text = str(pk)
@@ -3738,8 +3765,10 @@ class JSONObject:
             ValueError: As for ``url``.
             UsageError: If the model has a key field and declares no
                 ``class_url``, or no API is registered for it.
+            TypeError: If a subclass overrides ``url`` and it returns no
+                ``str``.
         """
-        return self._request_api().resolve_url(self.url)
+        return self._request_api().resolve_url(_object_url(self))
 
     @property
     def json(self) -> Any:
@@ -3831,7 +3860,7 @@ class JSONObject:
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
         self._queue_in_place_changes()
-        resp = self._request_api().get(self.url)
+        resp = self._request_api().get(_object_url(self))
         result = self._object_from_response(self.api.json(resp), resp)
         prop = getattr(type(self), "_pk", None)
         if prop is not None and prop.json_field not in result:

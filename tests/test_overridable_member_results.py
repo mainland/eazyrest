@@ -1,7 +1,11 @@
 """A member that a subclass may override is read through one checked call.
 
-A result of the wrong type raises an error that names the class and the member,
-before the library's own code fails on it.
+The five hooks and the property ``url`` are overridable. A result of the wrong
+type raises an error that names the class and the member, before the library's
+own code fails on it, and the error is never an ``AttributeError``, which
+``hasattr()`` and ``getattr()`` with a default would swallow. A response that
+the default ``object_json()`` cannot read as an object is blamed on the
+response, not on a hook that the program never wrote.
 """
 
 from __future__ import annotations
@@ -24,6 +28,11 @@ RESULT: Any = None
 
 def _result(*args: Any, **kwargs: Any) -> Any:
     """Return the result that the current test chose."""
+    return RESULT
+
+
+def _property_result(self: Any) -> Any:
+    """Return the result that the current test chose, as a property does."""
     return RESULT
 
 
@@ -89,6 +98,17 @@ class Wrapped(JSONObject):
 
 
 @json_object
+class Located(JSONObject):
+    """A model whose ``url`` gives the chosen result."""
+
+    class_url = "/located/"
+    id: int
+    name: str
+
+    url = property(_property_result)
+
+
+@json_object
 class Plain(JSONObject):
     """A model that overrides no hook."""
 
@@ -99,6 +119,7 @@ class Plain(JSONObject):
 
 for model in (Member, Team, ByItems, ByResponse, Merged, Wrapped):
     model.register_api(api)
+Located.register_api(api)
 Plain.register_api(api)
 
 
@@ -173,6 +194,114 @@ def test_a_hook_that_gives_the_wrong_type_is_named(
     with pytest.raises(error, match=named) as caught:
         call()
     assert not isinstance(caught.value, AttributeError)
+
+
+def loaded(mode: str = "lazy") -> Located:
+    """Return an object that has read its fields, whose URL was valid."""
+    choose("/located/1/")
+    return Located(
+        json={"id": 1, "name": "a"},
+        write_mode=mode,  # type: ignore[arg-type]
+    )
+
+
+def unloaded(mode: str = "lazy") -> Located:
+    """Return an object that must request its fields."""
+    choose("/located/1/")
+    return Located(id=1, write_mode=mode)  # type: ignore[arg-type]
+
+
+def read_a_field(wrong: Any) -> Any:
+    """Read a field of an object that has not loaded."""
+    obj = unloaded()
+    choose(wrong)
+    return obj.name
+
+
+def delete(wrong: Any) -> None:
+    """Delete an object."""
+    obj = loaded()
+    choose(wrong)
+    obj.delete()
+
+
+def absolute_url(wrong: Any) -> Any:
+    """Read an object's absolute URL."""
+    obj = loaded()
+    choose(wrong)
+    return obj.absolute_url
+
+
+def save(wrong: Any) -> None:
+    """Save a field's change by ``PATCH``."""
+    obj = loaded()
+    obj.name = "b"
+    choose(wrong)
+    obj.save()
+
+
+def save_in_full(wrong: Any) -> None:
+    """Save every field by ``PUT``."""
+    obj = loaded()
+    choose(wrong)
+    obj.save(full=True)
+
+
+def assign_eagerly(wrong: Any) -> None:
+    """Assign a field of an object that writes at once."""
+    obj = loaded("eager")
+    choose(wrong)
+    obj.name = "b"
+
+
+# Each makes an object, makes its ``url`` wrong, and reads it through an entry
+# point of the library.
+URL_USES: dict[str, Callable[[Any], Any]] = {
+    "a field read": read_a_field,
+    "delete": delete,
+    "absolute_url": absolute_url,
+    "save": save,
+    "save(full=True)": save_in_full,
+    "an eager write": assign_eagerly,
+}
+
+
+@pytest.mark.parametrize("wrong", [None, 3, b"/located/1/"])
+@pytest.mark.parametrize("use", URL_USES.values(), ids=URL_USES.keys())
+def test_a_url_that_is_no_string_is_named(
+    use: Callable[[Any], Any], wrong: Any, served: requests_mock.Mocker
+) -> None:
+    """Every request of an object reads ``url`` through one check."""
+    with pytest.raises(
+        TypeError, match=r"Located\.url must return a str"
+    ) as e:
+        use(wrong)
+    assert not isinstance(e.value, AttributeError)
+    assert served.call_count == 0
+
+
+def test_a_url_that_is_a_string_is_read() -> None:
+    """The check refuses nothing that a string is."""
+    obj = loaded()
+    assert obj.absolute_url == BASE + "located/1/"
+    obj.delete()
+
+
+def test_a_wrong_url_is_not_swallowed_by_hasattr() -> None:
+    """A field read with a wrong ``url`` raises, and other names do not.
+
+    ``hasattr()`` does not report a field as missing, and ``getattr()`` with a
+    default does not give the default, for an error that is no
+    ``AttributeError``. A name that is no field is still missing.
+    """
+    obj = unloaded()
+    choose(None)
+    with pytest.raises(TypeError, match=r"Located\.url"):
+        hasattr(obj, "name")
+    with pytest.raises(TypeError, match=r"Located\.url"):
+        getattr(obj, "name", "default")
+    assert not hasattr(obj, "no_such_name")
+    assert getattr(obj, "no_such_name", "default") == "default"
 
 
 @pytest.mark.parametrize("body", [7, "text", None, True])

@@ -306,6 +306,10 @@ api.trailing_slash = False
 ```
 
 The `url` property appends the percent-encoded primary key as one path segment.
+An override of `url` must return a `str`. Any other result raises `TypeError`
+naming the class and `url` from the request that reads it, not an
+`AttributeError`, which `hasattr()` and `getattr()` with a default would
+swallow.
 
 ## Field conversion
 

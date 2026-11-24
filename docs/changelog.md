@@ -202,6 +202,10 @@ the hook. `cls.api` continues to return the registered API.
   or the query raises `TypeError`. A result of `merge_response()` or
   `object_json()` that is no JSON object, or has a name that is no string,
   raises `ResponseShapeError` holding the response.
+- A class whose `url` returns anything but a `str` raises `TypeError` naming
+  the class and `url`, from a field read that loads, `delete()`, `save()`, an
+  eager assignment, and `absolute_url`, rather than an `AttributeError` that
+  `hasattr()` and `getattr()` with a default would swallow.
 - `register_api()` requires an `API`. An `api=` argument accepts an `API` or
   the scoped client passed to a query hook. A test double that implements only
   the `Client` protocol raises `TypeError`.
