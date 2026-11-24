@@ -168,6 +168,23 @@ class Task(Base):
     user: User
 
 
+@json_object(field_map={"title": "Title"})
+class Titled(Base):
+    """A field that is not the key, with a JSON name of its own."""
+
+    class_url = "/titled/"
+    id: int
+    title: str
+
+
+@json_object(write_map={"id": "ident"})
+class WK(Base):
+    """A key with a write key of its own."""
+
+    class_url = "/wk/"
+    id: int
+
+
 class Level(int, enum.Enum):
     """An enum that mixes in a plain type."""
 
@@ -1854,6 +1871,43 @@ def an_object_of_a_base_class_is_refused_as_the_key_of_a_subclass(
 
 
 @row(OWN)
+def two_parameters_naming_the_key_are_refused(world: World) -> None:
+    refuses_query(world, Post, ValueError, "pk", "id", pk=7, id=8)
+    refuses_query(
+        world, Post, ValueError, "pk__exact", "id", pk__exact=7, id=8
+    )
+    refuses_query(
+        world, Post, ValueError, "id__exact", "pk", id__exact=7, pk=8
+    )
+    refuses_query(world, Post, ValueError, "pk", "postId", pk=7, postId=8)
+    refuses_query(
+        world, Post, ValueError, "pk__gt", "postId__gt", pk__gt=7, postId__gt=8
+    )
+    refuses_query(
+        world,
+        Post,
+        ValueError,
+        "id__in",
+        "postId__in",
+        id__in=[1],
+        postId__in=[2],
+    )
+    sends_query(
+        world, Post, "pk=7&postId__icontains=8", pk=7, postId__icontains="8"
+    )
+    refuses_query(world, Post, ValueError, "postId", "pk", postId=7, pk=8)
+    refuses_query(
+        world,
+        Post,
+        ValueError,
+        "pk__exact",
+        "postId",
+        pk__exact=7,
+        postId=8,
+    )
+
+
+@row(OWN)
 def a_collection_for_a_lookup_of_one_value_is_refused(world: World) -> None:
     for name in (
         "id",
@@ -1871,6 +1925,28 @@ def a_collection_for_a_lookup_of_one_value_is_refused(world: World) -> None:
 
 
 @row(OWN)
+def a_collection_for_the_json_name_of_the_key_is_refused(
+    world: World,
+) -> None:
+    for name in ("postId", "postId__exact", "postId__gt"):
+        for value in ([7, 8], (7, 8), {7, 8}):
+            refuses_query(world, Post, ValueError, name, **{name: value})
+    sends_query(world, Post, "postId__in=7,8", postId__in=[7, 8])
+
+
+@row(OWN)
+def two_parameters_naming_the_key_by_its_write_key_are_refused(
+    world: World,
+) -> None:
+    refuses_query(world, WK, ValueError, "pk", "ident", pk=7, ident=8)
+    refuses_query(world, WK, ValueError, "id", "ident", id=7, ident=8)
+    refuses_query(
+        world, WK, ValueError, "pk__gt", "ident__gt", pk__gt=7, ident__gt=8
+    )
+    sends_query(world, WK, "ident=8", ident=8)
+
+
+@row(OWN)
 def the_json_name_is_an_ordinary_name(world: World) -> None:
     sends_query(world, Post, "postId=7", postId=7)
 
@@ -1880,6 +1956,11 @@ def an_ordinary_name_is_sent_as_given(world: World) -> None:
     sends_query_but_refuses_creation(
         world, Post, "postId=7", FieldConversionError, "Post.id", postId="7"
     )
+
+
+@row(OWN)
+def two_parameters_sending_one_name_are_refused(world: World) -> None:
+    refuses_query(world, Post, ValueError, "postId", id=7, postId=8)
 
 
 @row(OWN)
@@ -2089,6 +2170,37 @@ def a_collection_for_a_lookup_of_one_value_through_a_relation_is_refused(
     for name in ("owner__id", "owner__id__gt", "owner__id__exact"):
         for value in ([7, 8], (7, 8), {7, 8}):
             refuses_query(world, Post, ValueError, name, **{name: value})
+
+
+@row(THROUGH)
+def a_collection_through_the_json_name_of_a_relation_is_refused(
+    world: World,
+) -> None:
+    for name in ("userId__id", "userId__id__gt", "userId__pk"):
+        for value in ([3, 4], (3, 4), {3, 4}):
+            refuses_query(world, Task, ValueError, name, **{name: value})
+    sends_query(world, Task, "userId__id__in=3,4", userId__id__in=[3, 4])
+
+
+JSON_NAME = "queries-by-a-fields-json-name"
+
+
+@row(JSON_NAME)
+def a_collection_for_the_json_name_of_a_field_is_refused(
+    world: World,
+) -> None:
+    for name in ("title", "Title", "Title__exact", "Title__gt"):
+        for value in (["a", "b"], ("a", "b"), {"a", "b"}):
+            refuses_query(world, Titled, ValueError, name, **{name: value})
+
+
+@row(JSON_NAME)
+def a_collection_for_the_json_name_of_a_relation_is_refused(
+    world: World,
+) -> None:
+    for name in ("user", "userId", "userId__exact"):
+        for value in ([3, 4], (3, 4), {3, 4}):
+            refuses_query(world, Task, ValueError, name, **{name: value})
 
 
 STRUCT = "value-suffix-lookups-on-a-structured-field"
