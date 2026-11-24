@@ -65,3 +65,9 @@ def test_a_redirect_origin_that_is_no_url_raises_value_error_before_sending(
         method(api, "things/")
 
     assert not sent
+
+
+@pytest.mark.parametrize("name", ["get", "post", "patch", "put", "delete"])
+def test_each_request_method_documents_value_error(name: str) -> None:
+    """``Raises:`` names ``ValueError``."""
+    assert "ValueError" in (inspect.getdoc(getattr(API, name)) or "")

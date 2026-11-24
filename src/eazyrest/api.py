@@ -700,6 +700,8 @@ class API:
                 or ``hooks`` is no mapping, or ``redirect_origins`` is not a
                 tuple, a list, or a frozenset of strings. The request is not
                 sent.
+            ValueError: If a string in ``redirect_origins`` is no absolute
+                ``http`` or ``https`` URL with a host. The request is not sent.
         """
         # The API's own settings stand where a session's would, so a request
         # that passes None for one leaves it in force. The session's verify and
@@ -768,6 +770,8 @@ class API:
                 or ``hooks`` is no mapping, or ``redirect_origins`` is not a
                 tuple, a list, or a frozenset of strings. The request is not
                 sent.
+            ValueError: If a string in ``redirect_origins`` is no absolute
+                ``http`` or ``https`` URL with a host. The request is not sent.
         """
         return self._send("GET", self.session.get, uri, *args, **kwargs)
 
@@ -786,6 +790,7 @@ class API:
             APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
+            ValueError: As for ``get()``.
         """
         return self._send("POST", self.session.post, uri, *args, **kwargs)
 
@@ -806,6 +811,7 @@ class API:
             APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
+            ValueError: As for ``get()``.
         """
         return self._send("PATCH", self.session.patch, uri, *args, **kwargs)
 
@@ -824,6 +830,7 @@ class API:
             APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
+            ValueError: As for ``get()``.
         """
         return self._send("PUT", self.session.put, uri, *args, **kwargs)
 
@@ -844,6 +851,7 @@ class API:
             APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
             TypeError: As for ``get()``.
+            ValueError: As for ``get()``.
         """
         return self._send("DELETE", self.session.delete, uri, *args, **kwargs)
 
