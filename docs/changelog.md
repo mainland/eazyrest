@@ -235,12 +235,22 @@ the hook. `cls.api` continues to return the registered API.
   the assignment. Inside a type that eazyrest does not convert, such as an
   `Any` field or a value of `dict[str, Any]`, a tuple, which reads back as a
   list, and a mapping whose keys are not strings are such values. Assign a list
-  instead of a tuple.
+  instead of a tuple. An extra of `create()` that is a float that is not
+  finite, or an integer of more than 4300 digits, raises `ValueError` naming
+  the value as `[key]`, or as `[key][2]` for the third item of a list, before
+  any request, also when `files=` sends it as a form field.
+- A field of a plain type writes the plain value of a subclass of `str`, `int`,
+  or `float`, such as a member of an enum that mixes in one of them, in a JSON
+  body, in a form field of a write with `files=`, and from `encode_json()`,
+  also inside `Any`, `list`, and `dict` values, a `TypedDict`, and a dataclass.
+  `v1.0.0a5` sent Python's `str()` of such a value in a form field, as
+  `Level.HIGH` for `3`.
 - An integer of more than 4300 digits, which Python cannot write as text,
-  raises `FieldConversionError` when it is assigned, and `ValueError` from
-  `encode_json()`. An enum or a `Literal` with such a value raises `TypeError`
-  when the class is decorated. `v1.0.0a5` queued the assignment, so that every
-  later `save()` raised `requests.exceptions.InvalidJSONError`.
+  raises `FieldConversionError` when it is assigned or given to `create()` or
+  `get_or_create()`, and `ValueError` from `encode_json()` and from a query. An
+  enum or a `Literal` with such a value raises `TypeError` when the class is
+  decorated. `v1.0.0a5` queued the assignment, so that every later `save()`
+  raised `requests.exceptions.InvalidJSONError`.
 - A field typed by a dataclass with an init-only field, of type
   `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
   the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every

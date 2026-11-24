@@ -18,6 +18,7 @@ from eazyrest import (
     FieldConversionError,
     JSONObject,
     ResponseShapeError,
+    encode_json,
     json_object,
 )
 
@@ -459,6 +460,26 @@ def a_form_field_holds_the_plain_value(world: World) -> None:
     world.mocker.post(requests_mock.ANY, json={"id": 9})
     Colored.create(level=Level.HIGH, files={"f": b"x"})
     assert b'name="Level"\r\n\r\n3\r\n' in world.mocker.last_request.body
+
+
+@row(SUBCLASS)
+def a_subclass_is_written_as_its_plain_value_in_a_body(
+    world: World,
+) -> None:
+    world.mocker.post(requests_mock.ANY, json={"id": 9, "Level": 3})
+    assert world.body(lambda: Colored.create(level=Level.HIGH), "POST") == {
+        "Level": 3
+    }
+    colored = Colored(json={"id": 1, "Level": 1})
+    colored.level = Level.HIGH
+    assert world.body(colored.save, "PATCH") == {"Level": 3}
+
+
+@row(SUBCLASS)
+def encode_json_returns_the_plain_value(world: World) -> None:
+    encoded = encode_json(Level.HIGH, int)
+    assert encoded == 3
+    assert type(encoded) is int
 
 
 FULL = "full-saves-and-server-state"

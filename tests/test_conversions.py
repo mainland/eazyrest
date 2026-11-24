@@ -667,6 +667,28 @@ def test_collection_errors_name_the_item() -> None:
         _ = host.allowed
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_floats_that_are_not_finite_raise_when_assigned(value: float) -> None:
+    """JSON has no NaN or infinity, so assigning one raises and keeps nothing.
+
+    Args:
+        value: Float that is not finite.
+    """
+
+    @json_object
+    class Reading(TableBase):
+        class_url = "/readings/"
+
+        id: int
+        level: float
+
+    reading = Reading(json={"id": 1, "level": 0.5})
+
+    with pytest.raises(FieldConversionError, match="not finite"):
+        reading.level = value
+    assert reading.json["level"] == 0.5
+
+
 def test_sets_write_their_items_in_order() -> None:
     """A set's items are written in one order, whatever order they iterate.
 

@@ -68,7 +68,6 @@ from ._aliases import (
 from ._conversion import (
     DEFAULT_CONVERSIONS,
     Conversion,
-    _check_member_values,
     _conversion_of,
     _decode_enum,
     _final_supertype,
@@ -2574,6 +2573,51 @@ def _literal_member(ty: Any, value: Any) -> Any:
     return _copy_json(value)
 
 
+def _check_json_scalars(name: str, values: Iterable[Any]) -> None:
+    """Refuse a ``Literal`` or an enum with a value that JSON cannot carry.
+
+    A value that is not a string, a number, a ``bool``, or ``None``, such as
+    bytes or a tuple, has no reading from JSON and cannot be written to it, so
+    a field of the type could neither be read nor be given a value. A float
+    that is not finite is no JSON number either, and the schema that holds it
+    is no JSON. Neither is an integer of more digits than Python writes as
+    text.
+
+    Args:
+        name: What to call the type in the message.
+        values: The JSON values that the type's members stand for.
+
+    Raises:
+        TypeError: If a value is not a JSON scalar, is a float that is not
+            finite, or is an integer that Python cannot write as text.
+    """
+    for value in values:
+        try:
+            _check_json_leaf(value, "")
+        except (TypeError, ValueError) as err:
+            # The leaf check says which values JSON cannot carry. Only its
+            # words differ, since this one refuses a declaration.
+            if isinstance(value, float):
+                problem = (
+                    "a float that is not finite, which JSON cannot carry, so "
+                    "its JSON could not be read or written. Use finite "
+                    "numbers."
+                )
+            elif isinstance(value, int):
+                problem = (
+                    f"an integer of more than {sys.get_int_max_str_digits()} "
+                    "digits, which Python cannot write as JSON, so its JSON "
+                    "could not be written. Use a smaller number."
+                )
+            else:
+                problem = (
+                    f"a value of type {type(value).__name__}, which is not a "
+                    "JSON scalar, so its JSON could not be read or written. "
+                    "Use strings, integers, floats, bools, or None."
+                )
+            raise TypeError(f"{name} has {problem}") from err
+
+
 def _literal_of(ty: Any) -> Any | None:
     """Return the ``Literal`` that a declared type is, or a ``NewType`` of.
 
@@ -2839,12 +2883,12 @@ def _check_analyzed(
                                 f"{option.name} in a Literal has the value "
                                 "None, which every field reads as no value"
                             )
-                    _check_member_values("A Literal", (value,))
+                    _check_json_scalars("A Literal", (value,))
                 return
             found = _conversion_of(scalar, table)
             if _is_default_enum_entry(found):
                 assert found is not None
-                _check_member_values(
+                _check_json_scalars(
                     found.declared.__name__,
                     (member.value for member in found.declared),
                 )
@@ -3181,10 +3225,10 @@ def encode_json(
         )
     analyzed = analyze_type(annotation)
     _check_analyzed(analyzed, _table_of(model), late=True)
-    return _checked_json(model._to_json(value, analyzed))
+    return model._to_reduced_json(value, analyzed)
 
 
-def _check_json(value: Any, path: str) -> None:
+def _check_json(value: Any, path: str) -> bool:
     """Check that a value is made only of JSON types.
 
     Args:
@@ -3194,6 +3238,10 @@ def _check_json(value: Any, path: str) -> None:
             input or an encoder, not declared, and can be a secret, so it is
             shown as ``[key]``.
 
+    Returns:
+        Whether ``value`` holds a string, an integer, or a float of a subclass,
+        which ``_reduced_json()`` writes as the plain value.
+
     Raises:
         TypeError: If ``value`` holds a value of another type, or a mapping
             key that is not a string.
@@ -3202,19 +3250,23 @@ def _check_json(value: Any, path: str) -> None:
             itself, or nests more deeply than Python can check.
     """
     try:
-        _walk_json(value, path)
+        return _walk_json(value, path)
     except RecursionError:
         raise ValueError(
             f"The value{_at(path)} holds itself or nests too deeply to be JSON"
         ) from None
 
 
-def _walk_json(value: Any, path: str) -> None:
+def _walk_json(value: Any, path: str) -> bool:
     """Check each part of a value, which may recurse without bound.
 
     Args:
         value: Value to check.
         path: Where ``value`` is, as ``_check_json()`` takes it.
+
+    Returns:
+        Whether a part of ``value`` is a string, an integer, or a float of a
+        subclass, or a mapping key that is a string of a subclass.
 
     Raises:
         TypeError: If ``value`` holds a value of another type, or a mapping key
@@ -3224,27 +3276,11 @@ def _walk_json(value: Any, path: str) -> None:
         RecursionError: If ``value`` holds itself, or nests more deeply than
             Python can check.
     """
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(
-                f"The value{_at(path)} is a float that is not finite, which "
-                "JSON cannot write"
-            )
-        return
-    if isinstance(value, int) and not isinstance(value, bool):
-        if not _is_writable_int(_plain_scalar(value)):
-            raise ValueError(
-                f"The value{_at(path)} is an integer of more than "
-                f"{sys.get_int_max_str_digits()} digits, which Python cannot "
-                "write as JSON"
-            )
-        return
-    if value is None or isinstance(value, (str, bool)):
-        return
+    reducible = False
     if isinstance(value, list):
         for index, item in enumerate(value):
-            _walk_json(item, f"{path}[{index}]")
-        return
+            reducible = _walk_json(item, f"{path}[{index}]") or reducible
+        return reducible
     if isinstance(value, dict):
         for key, item in value.items():
             if not isinstance(key, str):
@@ -3252,8 +3288,49 @@ def _walk_json(value: Any, path: str) -> None:
                     f"The value{_at(path)} has a key that is not a string, "
                     "which JSON objects cannot have"
                 )
-            _walk_json(item, f"{path}[key]")
-        return
+            reducible = type(key) is not str or reducible
+            reducible = _walk_json(item, f"{path}[key]") or reducible
+        return reducible
+    return _check_json_leaf(value, path)
+
+
+def _check_json_leaf(value: Any, path: str) -> bool:
+    """Check that a value that holds no other value is a JSON scalar.
+
+    Args:
+        value: Value to check.
+        path: Where ``value`` is, as ``_check_json()`` takes it.
+
+    Returns:
+        Whether ``value`` is a string, an integer, or a float of a subclass,
+        such as a member of an enum that mixes in ``str``.
+
+    Raises:
+        TypeError: If ``value`` is of another type.
+        ValueError: If ``value`` is a float that is not finite, or an integer
+            that Python cannot write as text.
+    """
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"The value{_at(path)} is a float that is not finite, which "
+                "JSON cannot write"
+            )
+        return type(value) is not float
+    if isinstance(value, int) and not isinstance(value, bool):
+        # A subclass can define its own str() and bit_length(), which the check
+        # must not ask. It tests the integer that is written.
+        if not _is_writable_int(_plain_scalar(value)):
+            raise ValueError(
+                f"The value{_at(path)} is an integer of more than "
+                f"{sys.get_int_max_str_digits()} digits, which Python cannot "
+                "write as JSON"
+            )
+        return type(value) is not int
+    if isinstance(value, str):
+        return type(value) is not str
+    if value is None or isinstance(value, bool):
+        return False
     raise TypeError(
         f"The value{_at(path)} has the type {type(value).__name__}, which "
         "does not encode to JSON. Annotate it with a type that eazyrest "
@@ -3261,21 +3338,109 @@ def _walk_json(value: Any, path: str) -> None:
     )
 
 
-def _checked_json(value: Any) -> Any:
+def _reduced_json(value: Any) -> Any:
+    """Return a JSON value with each scalar as the plain value of its type.
+
+    The walk is iterative, so that it takes any depth. The value is not
+    changed. ``_check_json()`` has refused a value that holds itself.
+
+    Args:
+        value: A value that ``_check_json()`` accepted.
+
+    Returns:
+        A copy of ``value`` whose strings, mapping keys, integers, and floats
+        are of the types ``str``, ``int``, and ``float``.
+    """
+    if not isinstance(value, (list, dict)):
+        return _plain_scalar(value)
+    result: Any = [] if isinstance(value, list) else {}
+    stack = [(_reduced_members(value), result)]
+    while stack:
+        members, target = stack[-1]
+        for key, item in members:
+            nested = isinstance(item, (list, dict))
+            child: Any = (
+                ([] if isinstance(item, list) else {})
+                if nested
+                else _plain_scalar(item)
+            )
+            if isinstance(target, list):
+                target.append(child)
+            else:
+                target[key] = child
+            if nested:
+                stack.append((_reduced_members(item), child))
+                break
+        else:
+            stack.pop()
+    return result
+
+
+def _reduced_members(container: Any) -> Iterator[tuple[Any, Any]]:
+    """Yield the members of an array or an object, with each key as plain text.
+
+    Args:
+        container: A list or a dict.
+
+    Yields:
+        ``(None, item)`` for each item of a list, and ``(key, item)`` for each
+        member of a dict, with ``key`` a plain ``str``.
+    """
+    if isinstance(container, list):
+        for item in container:
+            yield None, item
+    else:
+        for key, item in container.items():
+            yield _plain_scalar(key), item
+
+
+def _checked_json(value: Any, path: str = "") -> Any:
     """Return a value after checking that it is made only of JSON types.
 
     Args:
         value: Encoded value.
+        path: Where ``value`` is, as ``_check_json()`` takes it.
 
     Returns:
-        ``value``.
+        ``value``, or a copy of it in which each string, integer, float, and
+        mapping key of a subclass, such as a member of an enum that mixes in
+        ``str``, is the plain value that it stands for. Every caller must use
+        the result.
 
     Raises:
         TypeError: If ``value`` holds a value of another type.
         ValueError: As for ``_check_json()``.
     """
-    _check_json(value, "")
+    if _check_json(value, path):
+        return _reduced_json(value)
     return value
+
+
+def _checked_payload(
+    cls: type[JSONObject], payload: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Check that each member of a request's JSON body can be written.
+
+    Args:
+        cls: The model whose fields the body writes.
+        payload: The body, keyed by the fields' JSON keys and the names of
+            extras.
+
+    Returns:
+        ``payload`` in which each member is as ``_checked_json()`` returns it.
+
+    Raises:
+        TypeError: If a member holds a value of another type, as an extra can,
+            or a mapping key that is not a string, or if two members are
+            written under one key.
+        ValueError: If a member holds a float that is not finite, an integer
+            that Python cannot write as text, or holds itself. The message
+            names the member as ``[key]``, since its name can be a secret.
+    """
+    cls._to_wire(payload)
+    return {
+        key: _checked_json(value, "[key]") for key, value in payload.items()
+    }
 
 
 def _at(path: str) -> str:
@@ -4125,7 +4290,7 @@ class JSONProperty:
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
-            return obj._to_json(value, conversion)
+            return obj._to_reduced_json(value, conversion)
 
     def _apply_assignment(
         self, obj: JSONObject, value: Any, new_value: Any
@@ -4727,6 +4892,29 @@ class JSONObject:
                 # A value that is not JSON must fail here, naming the field,
                 # rather than in json.dumps() when it is sent.
                 return _checked_json(value)
+
+    @classmethod
+    def _to_reduced_json(cls, value: Any, conversion: AnalyzedType) -> Any:
+        """Encode a value that a caller gives to be written, as plain JSON.
+
+        This is the one place that reduces what is written to plain types, so
+        that every check after it, and the JSON that an object stores, see
+        ``str``, ``int``, ``float``, ``bool``, and ``None`` only, in values and
+        in mapping keys.
+
+        Args:
+            value: Python value to serialize.
+            conversion: Analyzed type metadata that guides conversion.
+
+        Returns:
+            The encoding, with each scalar and key reduced to its plain type.
+
+        Raises:
+            TypeError: As for ``_to_json()``.
+            ValueError: If the encoding holds a float that is not finite, an
+                integer that Python cannot write as text, or itself.
+        """
+        return _checked_json(cls._to_json(value, conversion))
 
     def delete(
         self, *, request_options: Mapping[str, Any] | None = None
@@ -5543,6 +5731,11 @@ class JSONObject:
             if key in payload:
                 raise TypeError(f"Multiple fields use the JSON key {key}")
             payload[key] = value
+        if not files:
+            # The body is JSON, as _write_body() decides. An extra has no
+            # annotation, so eazyrest cannot say how a tuple, or a mapping with
+            # a key that is not a string, reads back as JSON.
+            payload = _checked_payload(cls, payload)
         names = {
             descriptor.json_field
             for field in cls._json_fields

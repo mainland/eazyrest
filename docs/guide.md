@@ -519,9 +519,13 @@ boolean and a number name different values. An enum can define `_missing_()` to
 return a member for an unknown value. Reading this fallback leaves the server's
 value in the object's JSON. Assigning the fallback member writes its own value.
 
-Enum members must have values that JSON can carry. A member whose value is
-`None` would never be read because every field reads JSON null as `None`.
-Declaring a field of such an enum raises `TypeError`.
+Enum members must have values that JSON can carry. An enum or a `Literal` whose
+values are not JSON scalars, a string, an integer of no more than 4300 digits,
+a finite float, or a `bool`, such as bytes, a tuple, or `math.inf`, raises
+`TypeError` when the class is decorated, since JSON could neither give nor take
+such a value. A member whose value is `None` would never be read because every
+field reads JSON null as `None`. Declaring a field of such an enum raises
+`TypeError`.
 
 A `Literal` reads an enum member's JSON value as that member. It checks the
 enum members' values first, then any plain members, then the fallback rules of
@@ -939,6 +943,21 @@ not declare, and writing it back would delete them on the server, so a value
 with such a key raises `FieldConversionError`, as does a value without a
 required field. For the same reason, assigning an instance of a subclass that
 adds fields raises `FieldConversionError`, because writing it would drop them.
+
+An assignment converts the value for its field but does not otherwise check its
+type. A value that cannot be written as JSON, such as an object of a type that
+eazyrest does not convert, a float that is not finite, an integer of more than
+4300 digits, which is the interpreter's limit for writing an integer as text,
+or a value that holds itself, raises `FieldConversionError` at the assignment,
+which leaves the field unchanged and queues nothing.
+
+A field of a plain type writes a subclass's plain value. A member of an enum
+that mixes in `str`, `int`, or `float`, and any other subclass of those types
+except `bool`, is written as the `str`, `int`, or `float` that it holds,
+whatever its `__str__()` gives. That is so wherever a value is encoded: in a
+JSON body, in a form field of a write with `files=`, in a value inside `Any`,
+`list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
+from `encode_json()`. The caller's value is not changed.
 
 ## Custom field conversion
 
