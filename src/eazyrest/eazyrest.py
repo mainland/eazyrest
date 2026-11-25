@@ -45,6 +45,7 @@ from ._conversion import (
     _check_member_values,
     _conversion_of,
     _decode_enum,
+    _keeps_members,
     _names_member_value,
 )
 from ._errors import (
@@ -563,7 +564,7 @@ def _literal_member(ty: Any, value: Any) -> Any:
         ):
             return _copy_json(value)
     for cls in dict.fromkeys(type(member) for member in members):
-        if issubclass(cls, enum.Flag):
+        if _keeps_members(cls):
             continue
         try:
             decoded = _decode_enum(cls, value)

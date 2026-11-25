@@ -119,12 +119,43 @@ that member is one of the `Literal`'s, and the value as it is when it is not.
 
 A `Literal` that holds enum members and plain values reads a value in three
 steps, and the first that finds a member decides. It looks for the JSON value
-of any enum member, then for any plain member, and then asks each enum that is
-not a `Flag`, in the order of the resolved `Literal`, to read the value. In
+of any enum member, then for any plain member, and then asks each enum, in the
+order of the resolved `Literal`, to read the value. In
 `Literal[TicketStatus.OPEN, TicketStatus.UNKNOWN, "archived"]`, the value
 `"archived"` is read as the plain member, not as `UNKNOWN`, which `_missing_()`
 would map it to. When two enums both map an unknown value, the first enum in
 the resolved `Literal` reads it.
+
+Python can reuse one annotation for two optional fields that list the same
+members in opposite orders, so both fields then use the order of that one
+annotation, and which it is can depend on which field was declared first. A
+field that needs a particular fallback should not rely on the order of enums.
+Declare one enum whose `_missing_()` implements the fallback, as `TicketStatus`
+does, and list only that enum:
+
+```python
+from typing import Literal
+
+
+@json_object
+class Ticket(JSONObject):
+    class_url = "/tickets/"
+    id: int
+    status: Literal[TicketStatus.OPEN, TicketStatus.UNKNOWN] | None
+```
+
+A field declared as an `IntFlag`, or as a `Flag` with `boundary=KEEP`, reads
+any integer as a combination of members, and Python keeps a member in the enum
+for every distinct value that it reads, so a server that sends many distinct
+integers makes the enum grow without bound. A flag with `boundary=STRICT` or
+`boundary=CONFORM` does not: `STRICT` refuses an integer that is no
+combination, and `CONFORM` reads it as the combination that its known bits
+make, of which there are finitely many. A `Literal` of the members of a flag
+with `boundary=KEEP`, the default of an `IntFlag`, with `Flag`'s own
+`_missing_()`, never asks the enum. It matches only the members' own values and
+reads any other integer, a negative one included, as it is, so a response
+cannot grow the enum. A flag with a `_missing_()` of its own is asked, since
+the enum's rule decides what that method maps.
 
 An ordered collection converts each item according to its annotation, including
 items of a nested collection. An `Iterable` or a `Collection` of related
@@ -154,16 +185,6 @@ to the field.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
-
-Python can reuse one annotation for two optional fields that list the same
-members in opposite orders, so both fields then use the order of that one
-annotation, and which it is can depend on which field was declared first. A
-field that needs a particular fallback should not rely on the order of enums.
-Declare one enum whose `_missing_()` implements the fallback, and list only
-that enum.
-
-For an enum with integer values, an integral float names the same member as the
-integer. A flag field reads combinations according to its declared boundary.
 
 ## Collections
 
