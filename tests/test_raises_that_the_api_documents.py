@@ -79,6 +79,7 @@ MODEL_METHODS = [
     "create",
     "get_or_create",
     "save",
+    "bulk_get_by_pks",
 ]
 
 

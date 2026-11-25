@@ -343,6 +343,34 @@ def test_models_on_one_api_send_every_request_through_the_graph_api(
             assert request.query_header == "q"
 
 
+@pytest.mark.parametrize("hook", ["plain", "prefetch", "read"])
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_a_hook_that_passes_its_api_on_keeps_the_graphs_api(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    given: bool,
+    hook: str,
+) -> None:
+    """The objects of a hook keep the query's API, or none if it has none.
+
+    Args:
+        given: Whether the query is given ``api=``.
+        hook: What the bulk hook of ``Owner`` does besides reading owners.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+    HOOK["mode"] = hook
+    own = world.apis["G"] if given else None
+
+    thing = next(
+        Thing.filter(prefetch="owner", request_options=QUERY_HEADER, api=own)
+    )
+
+    assert thing._api_override is own
+    assert thing.owner._api_override is own
+    assert thing.owner.org._api_override is own
+    assert thing.owner.org.api is (own or world.apis["A"])
+
+
 RELATION_READS: dict[str, Callable[[Any], Any]] = {
     "a key": lambda thing: thing.owner,
     "a collection of keys": lambda thing: thing.owners,
