@@ -924,6 +924,31 @@ def _read_collection(kind: type[Any], items: list[Any]) -> Any:
     return kind(items)
 
 
+def _at_position(err: FieldConversionError, index: int) -> Exception:
+    """Add an item's position to the cause of a field's conversion error.
+
+    The error already names the field, so the position goes after it, and the
+    field is named once.
+
+    Args:
+        err: Error that converting an item of a collection field raised.
+        index: The item's position.
+
+    Returns:
+        ``err`` if it has no cause to carry the position. Otherwise an error
+        for the same field whose cause has the position before its message.
+    """
+    cause = err.__cause__
+    if not isinstance(cause, (TypeError, ValueError)):
+        return err
+    kind = TypeError if isinstance(cause, TypeError) else ValueError
+    indexed = kind(f"[{index}]: {err._detail}")
+    indexed.__cause__ = cause
+    error = FieldConversionError(err.model, err.field, indexed)
+    error.__cause__ = indexed
+    return error
+
+
 def _ordered_items(
     values: Iterable[Any], convert: Callable[[Any], Any]
 ) -> list[Any]:
@@ -933,15 +958,8 @@ def _ordered_items(
         try:
             item = convert(value)
         except FieldConversionError as err:
-            cause = err.__cause__
-            if not isinstance(cause, (TypeError, ValueError)):
-                raise
-            kind = TypeError if isinstance(cause, TypeError) else ValueError
-            indexed = kind(f"[{index}]: {cause}")
-            indexed.__cause__ = cause
-            raise FieldConversionError(
-                err.model, err.field, indexed
-            ) from indexed
+            error = _at_position(err, index)
+            raise error from error.__cause__
         except TypeError as err:
             raise TypeError(f"[{index}]: {err}") from err
         except ValueError as err:
@@ -1013,34 +1031,45 @@ def _literal_member(ty: Any, value: Any) -> Any:
     return _copy_json(value)
 
 
-def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
+def _check_declared_scalar(ty: Any) -> None:
+    """Refuse an annotation that cannot name a field type."""
+    origin = typing.get_origin(ty)
+    if origin is typing.Literal:
+        return
+    if origin is None and not isinstance(ty, type):
+        raise TypeError(
+            f"{ty!r} is not a type, so eazyrest cannot convert a field "
+            "that it annotates. Annotate a class, or Any to keep the JSON."
+        )
+
+
+def _check_field_type(ty: Any) -> None:
     """Check enum members and the hashability of set items."""
     field_type = _classify_type(ty)
     if field_type.container is None:
         scalar = field_type.value_type
+        _check_declared_scalar(scalar)
         if typing.get_origin(scalar) is typing.Literal:
-            where = f"{model.__name__}.{name}"
             for option in typing.get_args(scalar):
                 value = option
                 if isinstance(option, enum.Enum):
                     value = option.value
                     if value is None:
                         raise TypeError(
-                            f"{where}: The member {type(option).__name__}."
+                            f"The member {type(option).__name__}."
                             f"{option.name} in a Literal has the value None, "
                             "which every field reads as no value"
                         )
-                _check_member_values(f"{where}: A Literal", (value,))
+                _check_member_values("A Literal", (value,))
         elif isinstance(scalar, type) and issubclass(scalar, enum.Enum):
-            where = f"{model.__name__}.{name}"
             _check_member_values(
-                f"{where}: {scalar.__name__}",
+                scalar.__name__,
                 (member.value for member in scalar),
             )
             for member in scalar:
                 if member.value is None:
                     raise TypeError(
-                        f"{where}: The member {member.name} of "
+                        f"The member {member.name} of "
                         f"{scalar.__name__} has the value None, which "
                         "every field reads as no value, so the member "
                         "would never be read. Give it another value, or "
@@ -1051,10 +1080,9 @@ def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
         kind = _unhashable_item(field_type.item_type)
         if kind is not None:
             raise TypeError(
-                f"{model.__name__}.{name}: A set holds items that have a "
-                f"hash, and {kind} has none"
+                f"A set holds items that have a hash, and {kind} has none"
             )
-    _check_field_type(field_type.item_type, model, name)
+    _check_field_type(field_type.item_type)
 
 
 # An unevaluated ClassVar annotation, such as "ClassVar[int]" or
@@ -1382,11 +1410,9 @@ def json_object(
                 cls,
                 field_map.get(field, field),
                 field,
-                annotation,
                 is_primary_key=field == pk_field,
             )
-            with contextlib.suppress(NameError, AttributeError):
-                _ = prop.ty
+            prop._check_declaration()
             setattr(cls, field, prop)
             fields.add(field)
 
@@ -1457,6 +1483,23 @@ def json_object(
     return wrap(cls)
 
 
+def _in_field(owner: type, field: str, detail: object) -> str:
+    """Name a field in front of what is wrong with it.
+
+    This is the one place that writes how an error names a field, as
+    ``Model.field: detail``.
+
+    Args:
+        owner: Model, or the structure, that declares the field.
+        field: Name of the field, or of the member of a structure.
+        detail: What is wrong with it.
+
+    Returns:
+        The message.
+    """
+    return f"{owner.__name__}.{field}: {detail}"
+
+
 class FieldConversionError(EazyrestError, TypeError, ValueError):
     """Raised when a field's value cannot be converted to or from JSON.
 
@@ -1480,9 +1523,12 @@ class FieldConversionError(EazyrestError, TypeError, ValueError):
             field: Python attribute name of the field.
             error: Error that the conversion raised.
         """
-        super().__init__(f"{model.__name__}.{field}: {error}")
+        super().__init__(_in_field(model, field, error))
         self.model = model
         self.field = field
+        # What the message says after the field's name, kept so that a position
+        # can be put there without taking the name off again.
+        self._detail = str(error)
 
 
 @contextlib.contextmanager
@@ -1544,9 +1590,6 @@ class JSONProperty:
     field: str
     """Name of Python field corresponding to this property."""
 
-    _ty: type
-    """Field type."""
-
     json_field: str
     """Name of JSON field corresponding to this property."""
 
@@ -1562,7 +1605,6 @@ class JSONProperty:
         cls: type[JSONObject],
         json_field: str,
         field: str,
-        ty: type,
         is_primary_key: bool = False,
     ):
         """Initialize a property descriptor.
@@ -1571,12 +1613,10 @@ class JSONProperty:
             cls: Model class that owns this descriptor.
             json_field: JSON key backing this attribute.
             field: Python attribute name.
-            ty: Declared annotation type.
             is_primary_key: Whether this property stores the primary key.
         """
         self.cls = cls
         self.field = field
-        self._ty = ty
         self.json_field = json_field
         self.is_primary_key = is_primary_key
 
@@ -1603,33 +1643,69 @@ class JSONProperty:
         # A model without a key field has none.
         return getattr(type(obj), "_pk", None) is self
 
-    @cached_property
-    def ty(self) -> Any:
-        """Resolve and return the field type for this property.
+    def _resolve_type(self, *, include_extras: bool = True) -> Any:
+        """Resolve this field in its declaring class and module.
 
-        Returns:
-            Resolved Python type for the owning class attribute.
+        The model's own name denotes the model even inside a function. Other
+        names use the module before the class, and descriptors cannot hide a
+        type. An unrelated field need not resolve.
         """
-        # An unrelated field can name a type that exists only for type checks.
+        owner = self.cls
         holder = type(
-            self.cls.__name__,
+            owner.__name__,
             (),
             {
-                "__module__": self.cls.__module__,
-                "__annotations__": {self.field: self._ty},
+                "__module__": owner.__module__,
+                "__annotations__": {"value": _annotations(owner)[self.field]},
             },
         )
-        module = sys.modules.get(self.cls.__module__)
+        module = sys.modules.get(owner.__module__)
         module_names = vars(module) if module is not None else {}
         localns = {
             name: value
-            for name, value in vars(self.cls).items()
+            for name, value in vars(owner).items()
             if name not in module_names and not isinstance(value, JSONProperty)
         }
-        localns[self.cls.__name__] = self.cls
-        resolved = typing.get_type_hints(holder, localns=localns)[self.field]
-        _check_field_type(resolved, self.cls, self.field)
+        localns[owner.__name__] = owner
+        return typing.get_type_hints(
+            holder, localns=localns, include_extras=include_extras
+        )["value"]
+
+    def _check_declaration(self) -> None:
+        """Check an available annotation and retry a failed lookup at use."""
+        try:
+            resolved = self._resolve_type(include_extras=False)
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            self._checked_type(resolved)
+        except TypeError as error:
+            raise TypeError(_in_field(self.cls, self.field, error)) from error
+
+    def _checked_type(self, resolved: Any) -> Any:
+        """Check the resolved annotation for this field."""
+        if resolved is None or resolved is type(None):
+            raise TypeError(
+                "its annotation is None. "
+                "A field named like its type, as in date: date = None, "
+                "shadows that type. Rename the field or qualify its type."
+            )
+        _check_field_type(resolved)
         return resolved
+
+    @cached_property
+    def ty(self) -> Any:
+        """Resolve the type at first use and cache a successful result."""
+        try:
+            return self._checked_type(self._resolve_type(include_extras=False))
+        except Exception as err:
+            if (
+                isinstance(err, (NameError, EazyrestError))
+                or getattr(err, _RAISED_AS_IS, False)
+                or (self.is_primary_key and isinstance(err, AttributeError))
+            ):
+                raise
+            raise FieldConversionError(self.cls, self.field, err) from err
 
     def __get__(
         self,
@@ -1656,10 +1732,10 @@ class JSONProperty:
 
         if self._is_key_of(obj) and obj._json is None:
             return getattr(obj, "_pk_value", None)
-        elif (raw := obj._json_having(self.json_field)) is _MISSING:
+        ty = self.ty
+        if (raw := obj._json_having(self.json_field)) is _MISSING:
             raise AttributeError
         else:
-            assert self.ty is not None
             if self.field not in obj._field_cache:
                 # Keep both conversion hooks' call signatures. A nested read
                 # gets its own field and restores this one before returning.
@@ -1667,7 +1743,7 @@ class JSONProperty:
                 _field_read.current = (obj, self.field)
                 try:
                     with _converting(type(obj), self.field):
-                        value = obj.from_json(raw, self.ty)
+                        value = obj.from_json(raw, ty)
                         if not isinstance(
                             value, (*_UNCHANGEABLE_VALUES, JSONObject)
                         ):
@@ -1677,7 +1753,7 @@ class JSONProperty:
                             # the JSON keeps a different spelling of the same
                             # value, such as "Z" for "+00:00", from counting as
                             # a change.
-                            encoded = obj.to_json(value, self.ty)
+                            encoded = obj.to_json(value, ty)
                             obj._field_snapshots[self.field] = _copy_json(
                                 encoded
                             )
@@ -1703,13 +1779,13 @@ class JSONProperty:
         if self._is_key_of(obj) and obj._json is None:
             obj._pk_value = value
             return
-        self._apply_assignment(obj, value, self._encode_assignment(obj, value))
+        self._apply_assignment(obj, value, self._encode_value(obj, value))
 
-    def _encode_assignment(self, obj: JSONObject, value: Any) -> Any:
-        """Convert the assigned value before looking up the stored field."""
-        assert self.ty is not None
+    def _encode_value(self, obj: JSONObject, value: Any) -> Any:
+        """Resolve the field before encoding an assignment or a cached edit."""
+        ty = self.ty
         with _converting(type(obj), self.field):
-            return obj.to_json(value, self.ty)
+            return obj.to_json(value, ty)
 
     def _apply_assignment(
         self, obj: JSONObject, value: Any, new_value: Any
@@ -1917,7 +1993,7 @@ class JSONObject:
                 if descriptor is primary and self._json is None:
                     self._pk_value = value
                     continue
-                encoded = descriptor._encode_assignment(self, value)
+                encoded = descriptor._encode_value(self, value)
                 assignments.append((name, value, descriptor, encoded))
             else:
                 assignments.append((name, value, None, None))
@@ -2258,8 +2334,8 @@ class JSONObject:
             name = descriptor.json_field
             if name == replacing:
                 continue
+            encoded = descriptor._encode_value(self, self._field_cache[field])
             with _converting(type(self), field):
-                encoded = self.to_json(self._field_cache[field], descriptor.ty)
                 if not _json_equal(snapshot, encoded):
                     changes[name] = _copy_json(encoded)
                     snapshots[field] = _copy_json(encoded)
