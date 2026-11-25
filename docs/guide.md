@@ -219,8 +219,8 @@ that `create()` returned for a response that lacked fields. Reading a field
 that its JSON lacks raises `AttributeError` and does not load it. To keep that
 loading, build the object from its key, `User(pk=user.pk, api=api)`, and give
 it the JSON with `update_from_json(user.json)`. Read the object from the server
-again instead to start from the server's state. An `API` and the view that a
-query's hooks receive still pickle.
+again instead to start from the server's state. An error, an `API`, and the
+view that a query's hooks receive still pickle.
 
 A model object is no JSON value. `json=` and `update_from_json()` check the
 mapping's entries before copying and check the completed copy before using it.
@@ -536,6 +536,16 @@ Pass them by their Python names. The POST uses their write keys. For example,
 creating a task with `owner=user` sends the related user's key. An extra key
 and its JSON value pass through to the POST. Two names that map to the same
 JSON key raise `TypeError` before the request.
+
+`get()` queries the collection, as `filter()` does, and expects exactly one
+object, so `get()` without parameters requires a collection of one object. To
+load an object by its primary key, construct it, as in `User(id=1)`. `get()`
+raises `DoesNotExist` when nothing matches and `MultipleObjectsReturned` when
+more than one object does, and `get_or_create()` raises the latter too. Their
+messages name the model and the lookup parameters, but not their values, as in
+`No Todo matching title exists`. These exceptions and `PrefetchNotSupported`
+derive from `EazyrestError`, so one `except` clause catches every error that
+eazyrest itself defines.
 
 `get_or_create()` is not atomic. It sends a `GET` and then, if nothing matched,
 a `POST`, so two clients can both create the object. Rely on a uniqueness
@@ -917,6 +927,72 @@ sends requests with different credentials, for example one `API` per user:
 todos = Todo.filter(api=user_api, completed=False)
 ```
 
+## HTTP errors
+
+The API raises `NotFound` for a 404 and `APIError` for other 4xx or 5xx
+responses. Both derive from `requests.HTTPError`. A lazy load that receives a
+404 can also be caught with `DoesNotExist`. Read the original response from
+`error.response` and its parsed JSON body from `error.data`. A non-JSON error
+body leaves `data` as `None`.
+
+The message gives the request method, status and reason phrase. For a JSON
+object it lists up to ten sorted member names, excluding `detail`. Each name
+and the reason phrase are limited to forty characters before escaping. A model
+read or write that receives malformed JSON raises `ResponseShapeError`. A
+detail response can hold an object or a list containing one object. An empty
+list or a list containing several objects raises `ResponseShapeError` with the
+response attached. A failed save keeps its pending updates. If a creation hook
+raises `ResponseShapeError` without a response, `create()` attaches the POST
+response so the caller can inspect what the server created.
+
+The client decodes JSON as UTF-8 unless the response declares UTF-16 or UTF-32,
+with an optional BE or LE suffix. Charset names are case-insensitive. Invalid
+text or a Content-Type longer than 4 KiB raises `ResponseShapeError` on a model
+read or write. If the HTTP status indicates failure, the same decoding refusal
+leaves `APIError.data` as `None`.
+
+For exception types of your own, override `API.raise_for_response()`, and raise
+subclasses of `APIError`, and of `NotFound` for a 404, so that
+`except APIError` and `except DoesNotExist` still catch them. Calling
+`super().raise_for_response()` first keeps eazyrest's message, which does not
+quote the body, and its parsed `data`:
+
+```python
+from eazyrest import API, APIError, NotFound
+
+
+class DRFAPIError(APIError):
+    @property
+    def detail(self):
+        if isinstance(self.data, dict):
+            return self.data.get("detail")
+        return None
+
+    @property
+    def field_errors(self):
+        if isinstance(self.data, dict):
+            return {
+                name: messages
+                for name, messages in self.data.items()
+                if name != "detail"
+            }
+        return {}
+
+
+class DRFNotFound(DRFAPIError, NotFound):
+    pass
+
+
+class DRFAPI(API):
+    def raise_for_response(self, resp, **kwargs):
+        try:
+            super().raise_for_response(resp, **kwargs)
+        except NotFound as err:
+            raise DRFNotFound(str(err), response=resp, data=err.data) from None
+        except APIError as err:
+            raise DRFAPIError(str(err), response=resp, data=err.data) from None
+```
+
 ## Errors
 
 eazyrest raises a subclass of `EazyrestError` for each condition in the list
@@ -926,6 +1002,8 @@ too:
 
 - `FieldConversionError`, a `TypeError` and a `ValueError`, for a value that a
   field cannot convert.
+- `DoesNotExist` and `MultipleObjectsReturned`, for a lookup that expects one
+  object. `NotFound` is also a `DoesNotExist`.
 - `PrefetchNotSupported`, for a prefetch of a model without
   `bulk_get_by_pks()`.
 

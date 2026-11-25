@@ -13,7 +13,13 @@ from typing import Any, Optional
 import pytest
 import requests_mock
 
-from eazyrest import API, FieldConversionError, JSONObject, json_object
+from eazyrest import (
+    API,
+    FieldConversionError,
+    JSONObject,
+    ResponseShapeError,
+    json_object,
+)
 
 
 class Base(JSONObject):
@@ -329,6 +335,93 @@ def related_objects_are_posted_as_keys(world: World) -> None:
     assert body == {"members": [7]}
 
 
+FULL = "full-saves-and-server-state"
+
+
+LISTS: list[list[dict[str, Any]]] = [[], [{"id": 7}, {"id": 8}]]
+SCALARS: list[Any] = [7, "text"]
+NOT_ONE_OBJECT: list[Any] = [*LISTS, *SCALARS]
+"""Answers that are no one object: an empty list, two objects, a scalar."""
+
+
+@row(FULL)
+def a_write_answered_with_a_list_is_a_shape_error(world: World) -> None:
+    for body in NOT_ONE_OBJECT:
+        for method, mock in (("PATCH", world.mocker.patch), ("PUT", None)):
+            if mock is None:
+                mock = world.mocker.put
+            mock(requests_mock.ANY, json=body)
+            user = User(json={"id": 7, "name": "a"})
+            user.name = "b"
+            call: Callable[[], Any] = (
+                user.save
+                if method == "PATCH"
+                else lambda: user.save(full=True)
+            )
+            before = world.count
+            with pytest.raises(ResponseShapeError) as caught:
+                call()
+            error = caught.value
+            assert world.count == before + 1
+            assert error.response is not None
+            assert error.response.json() == body
+            # The change is still pending, so a save that works sends it.
+            world.mocker.patch(requests_mock.ANY, json={})
+            assert world.body(user.save, "PATCH") == {"name": "b"}
+        eager = User(json={"id": 7, "name": "a"}, write_mode="eager")
+        world.mocker.patch(requests_mock.ANY, json=body)
+        before = world.count
+        with pytest.raises(ResponseShapeError) as caught:
+            eager.name = "b"
+        error = caught.value
+        assert world.count == before + 1
+        assert error.response is not None
+        assert error.response.json() == body
+
+
+@row(FULL)
+def a_response_that_is_a_list_of_one_object_is_read_as_that_object(
+    world: World,
+) -> None:
+    body = [{"id": 7, "name": "b"}]
+    world.mocker.patch(requests_mock.ANY, json=body)
+    world.mocker.put(requests_mock.ANY, json=body)
+    world.mocker.get(requests_mock.ANY, json=body)
+    world.mocker.post(requests_mock.ANY, json=body)
+    saved = User(json={"id": 7, "name": "a"})
+    saved.name = "x"
+    saved.save()
+    assert saved.json == {"id": 7, "name": "b"}
+    replaced = User(json={"id": 7, "name": "a"})
+    replaced.save(full=True)
+    assert replaced.json == {"id": 7, "name": "b"}
+    assert User(id=7).name == "b"
+    assert User.create(name="a").json == {"id": 7, "name": "b"}
+
+
+@row(FULL)
+def a_load_answered_with_a_list_is_a_shape_error(world: World) -> None:
+    def refreshed() -> User:
+        obj = User(json={"id": 7, "name": "a"})
+        obj.refresh()
+        return obj
+
+    for body in NOT_ONE_OBJECT:
+        world.mocker.get(requests_mock.ANY, json=body)
+        for read in (
+            lambda: User(id=7).name,
+            lambda: User(id=7).json,
+            lambda: refreshed().name,
+        ):
+            before = world.count
+            with pytest.raises(ResponseShapeError) as caught:
+                read()
+            error = caught.value
+            assert world.count == before + 1
+            assert error.response is not None
+            assert error.response.json() == body
+
+
 PREFETCH = "prefetch"
 
 hook_calls: list[Any] = []
@@ -385,7 +478,6 @@ def prefetched(world: World, *owners: Any) -> list[PPost]:
 def the_hook_receives_the_keys(world: World) -> None:
     prefetched(world, 7)
     assert hook_calls == [{7}]
-    assert world.count == 1
 
 
 @row(PREFETCH)

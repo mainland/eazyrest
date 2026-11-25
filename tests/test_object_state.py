@@ -34,8 +34,11 @@ from hypothesis.stateful import (
 
 from eazyrest import (
     API,
+    APIError,
     FieldConversionError,
     JSONObject,
+    RedirectError,
+    ResponseShapeError,
     WriteMode,
     json_object,
 )
@@ -207,6 +210,17 @@ def sent_fields(request: Any) -> tuple[dict[str, Any], dict[str, bytes]]:
     return fields, files
 
 
+FAILURES: dict[str, type[Exception]] = {
+    "error": APIError,
+    "redirect": RedirectError,
+    "shape": ResponseShapeError,
+}
+"""How a write fails, and the exception that it raises."""
+
+REDIRECT_STATUSES = [300, 301, 302, 303, 307, 308]
+"""Statuses of a redirect that answers a write."""
+
+
 class ObjectStateMachine(RuleBasedStateMachine):
     """Compare one object's behavior with a model of its state.
 
@@ -262,17 +276,29 @@ class ObjectStateMachine(RuleBasedStateMachine):
         super().__init__()
         self.mocker = requests_mock.Mocker()
         self.mocker.start()
-        self.mocker.get(OWNER_URL, text=self.handle_owner)
         self.mocker.get(URL, text=self.handle_get)
         self.mocker.patch(URL, text=self.handle_patch)
         self.mocker.put(URL, text=self.handle_put)
         self.mocker.post(f"{BASE}/docs/", text=self.handle_post)
+        self.mocker.register_uri(
+            requests_mock.ANY, OWNER_URL, text=self.handle_owner
+        )
+        self.mocker.register_uri(
+            requests_mock.ANY,
+            re.compile(r"https://evil\.example/"),
+            text=self.handle_foreign,
+        )
+        # The status of a redirect that fails a write, and whether its
+        # Location is the object's own URL ("same") or another origin.
+        self.redirect: tuple[int, str] = (307, "same")
         # The content of each file that a write uploaded, by form name.
         self.uploads: dict[str, bytes] = {}
         # A related object whose name was changed but not saved, and the name.
         self.dirty_owner: Owner | None = None
         self.dirty_name = ""
         self.response_mode = "full"
+        # How the next write fails, or None for a successful write.
+        self.failure: str | None = None
         # Messages describing requests that the server should never receive.
         self.violations: list[str] = []
         self.fake: dict[str, Any] = {}
@@ -299,18 +325,40 @@ class ObjectStateMachine(RuleBasedStateMachine):
             result["owner"] = {"id": key, "name": OWNER_NAMES[key]}
         return result
 
-    def handle_owner(self, request: Any, context: Any) -> str:
-        """Return the related object for a detail GET.
+    def handle_foreign(self, request: Any, context: Any) -> str:
+        """Record a request to another origin, which must never be sent.
 
         Args:
-            request: Mock request for the owner's URL.
-            context: Mock response context.
+            request: Request that the mock received.
+            context: Mock response context, whose status code becomes 500.
 
         Returns:
-            The owner's key and name as JSON text.
+            An empty body.
+        """
+        self.violations.append(f"{request.method} sent to {request.url}")
+        context.status_code = 500
+        return ""
+
+    def handle_owner(self, request: Any, context: Any) -> str:
+        """Return a related object, and refuse any write to one.
+
+        The parent's writes send only the related object's key, and the
+        machine never saves a related object, so no write reaches one.
+
+        Args:
+            request: Request that the mock received.
+            context: Mock response context, whose status code becomes 405
+                for a write.
+
+        Returns:
+            JSON text of the related object, or an error for a write.
         """
         match = OWNER_URL.match(request.url)
         assert match is not None
+        if request.method != "GET":
+            self.violations.append(f"{request.method} sent to {request.url}")
+            context.status_code = 405
+            return json.dumps({"detail": "Method not allowed."})
         key = int(match.group(1))
         return json.dumps({"id": key, "name": OWNER_NAMES[key]})
 
@@ -348,8 +396,37 @@ class ObjectStateMachine(RuleBasedStateMachine):
         """
         return json.dumps({"id": 1, **self.representation(self.fake)})
 
+    def fail(self, request: Any, context: Any) -> str | None:
+        """Answer a write that ``failure`` says fails before it is applied.
+
+        A redirect names the object's own URL, with ``?moved=1``, or another
+        origin, as ``redirect`` says. The save does not follow it.
+
+        Args:
+            request: Request that the mock received.
+            context: Mock response context, whose status code and headers are
+                set for the failure.
+
+        Returns:
+            The response text for an HTTP error or a redirect, or ``None`` if
+            the write is to be applied.
+        """
+        if self.failure == "error":
+            context.status_code = 500
+            return json.dumps({"detail": "Server error"})
+        if self.failure == "redirect":
+            status, target = self.redirect
+            context.status_code = status
+            context.headers["Location"] = (
+                f"{BASE}/docs/1/?moved=1"
+                if target == "same"
+                else "https://evil.example/docs/1/"
+            )
+            return ""
+        return None
+
     def answer(self, request: Any, body: dict[str, Any], context: Any) -> str:
-        """Answer an applied write as ``response_mode`` says.
+        """Answer an applied write as ``failure`` and ``response_mode`` say.
 
         Args:
             request: Request that the mock received.
@@ -358,10 +435,14 @@ class ObjectStateMachine(RuleBasedStateMachine):
                 ``response_mode`` is ``"empty"``.
 
         Returns:
-            The empty string when ``response_mode`` is ``"empty"``, the JSON
-            text of the request body when it is ``"partial"``, and otherwise
+            A JSON array when ``failure`` is ``"shape"``, the empty string when
+            ``response_mode`` is ``"empty"``, the JSON text of the fields that
+            the write set when it is ``"partial"``, the request's own body,
+            write-only value included, when it is ``"echo"``, and otherwise
             the JSON text of the whole updated object.
         """
+        if self.failure == "shape":
+            return "[1]"
         if self.response_mode == "empty":
             context.status_code = 204
             return ""
@@ -380,11 +461,15 @@ class ObjectStateMachine(RuleBasedStateMachine):
         Args:
             request: Request that the mock received, whose JSON or multipart
                 body holds the changed fields.
-            context: Mock response context, which ``answer()`` sets.
+            context: Mock response context, which ``fail()`` and ``answer()``
+                set.
 
         Returns:
-            The response text that ``answer()`` returns.
+            The response text that ``fail()`` or ``answer()`` returns.
         """
+        failed = self.fail(request, context)
+        if failed is not None:
+            return failed
         fields, files = sent_fields(request)
         self.uploads.update(files)
         body = self.accept(fields)
@@ -400,11 +485,15 @@ class ObjectStateMachine(RuleBasedStateMachine):
         Args:
             request: Request that the mock received, whose JSON body holds the
                 whole object.
-            context: Mock response context, which ``answer()`` sets.
+            context: Mock response context, which ``fail()`` and ``answer()``
+                set.
 
         Returns:
-            The response text that ``answer()`` returns.
+            The response text that ``fail()`` or ``answer()`` returns.
         """
+        failed = self.fail(request, context)
+        if failed is not None:
+            return failed
         body = self.accept(request.json())
         assert body.pop("id") == 1
         self.fake = body
@@ -907,6 +996,77 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.pending.clear()
         self.pending_secret = None
 
+    @rule(data=st.data(), full=st.booleans())
+    def save_fails(self, data: st.DataObject, full: bool) -> None:
+        """A failed or unconfirmed save keeps every change pending.
+
+        An HTTP error and a redirect leave the server unchanged. A save never
+        follows a redirect, whatever its status and target, and raises
+        ``RedirectError`` with no further request, also when it passes
+        ``allow_redirects=True``. A response that is not a JSON object follows
+        an applied write, but the object cannot confirm it, so the changes stay
+        pending too.
+
+        Args:
+            data: Hypothesis data object that draws how the write fails:
+                ``"error"`` for an HTTP error, ``"redirect"`` for a redirect,
+                with its status, its target, and whether the save passes
+                ``allow_redirects=True``, or ``"shape"`` for a response body
+                that is not a JSON object.
+            full: Whether to save with ``full=True``.
+        """
+        failure = data.draw(st.sampled_from(sorted(FAILURES)))
+        options: dict[str, Any] = {}
+        if failure == "redirect":
+            status = data.draw(st.sampled_from(REDIRECT_STATUSES))
+            target = data.draw(st.sampled_from(["same", "other"]))
+            self.redirect = (status, target)
+            if data.draw(st.booleans()):
+                options["allow_redirects"] = True
+        before = len(self.mocker.request_history)
+        if self.poisoned:
+            self.refused(
+                lambda: self.obj.save(full=full, request_options=options)
+            )
+            return
+
+        self.failure = failure
+        try:
+            self.obj.save(full=full, request_options=options)
+        except FAILURES[failure]:
+            raised = True
+        else:
+            raised = False
+        finally:
+            self.failure = None
+
+        # A save with nothing pending sends nothing, and so cannot fail. A
+        # full save of an unloaded or partial object loads it first.
+        requests = self.mocker.request_history[before:]
+        writes = [
+            index
+            for index, request in enumerate(requests)
+            if request.method in ("PATCH", "PUT")
+        ]
+        if not writes:
+            assert not raised
+            self.detect_in_place_changes()
+            return
+        if full:
+            assert requests[writes[0]].method == "PUT"
+        # A failed write is the save's last request.
+        assert raised
+        assert len(requests) == writes[0] + 1
+
+        # The save detects in-place changes before it sends anything.
+        self.detect_in_place_changes()
+        if failure != "shape":
+            return
+        if full:
+            self.send_full()
+        else:
+            self.send_pending()
+
     @rule()
     def refresh(self) -> None:
         """Refresh discards every unsaved change, encodable or not."""
@@ -964,8 +1124,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
 
         Args:
             mode: How the server answers, ``"full"`` with the whole object,
-                ``"partial"`` with the changed fields, ``"echo"`` with the
-                request's body, which holds any write-only value, or
+                ``"partial"`` with the fields that the write set, ``"echo"``
+                with the request's body, which holds any write-only value, or
                 ``"empty"`` with no content.
         """
         self.response_mode = mode

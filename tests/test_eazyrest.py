@@ -38,6 +38,7 @@ from eazyrest import (
     JSONObject,
     MultipleObjectsReturned,
     PrefetchNotSupported,
+    ResponseShapeError,
     UsageError,
     WriteMode,
     json_object,
@@ -604,6 +605,37 @@ class NoBulkTodo(JSONObject):
 
 
 NoBulkTodo.register_api(Todo.api)
+
+
+def test_a_load_answered_with_an_empty_list_raises_a_shape_error(
+    requests_mock: Any,
+) -> None:
+    """An empty list is not the object that a load reads."""
+    User.register_api(API(ROOT))
+    requests_mock.get(URL + "1/", json=[])
+
+    user = User(id=1)
+
+    with pytest.raises(ResponseShapeError) as caught:
+        _ = user.json
+    assert caught.value.response is not None
+    assert caught.value.response.json() == []
+
+
+def test_a_load_answered_with_a_list_of_several_objects_raises(
+    requests_mock: Any,
+) -> None:
+    """Only a singleton list holds one object."""
+    User.register_api(API(ROOT))
+    requests_mock.get(
+        URL + "1/",
+        json=[{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}],
+    )
+
+    with pytest.raises(ResponseShapeError) as caught:
+        _ = User(id=1).name
+    assert caught.value.response is not None
+    assert len(caught.value.response.json()) == 2
 
 
 def test_filter_returns_iterable_and_preserves_base_path_prefix(
@@ -1949,6 +1981,38 @@ def test_prefetch_requires_explicit_bulk_support(
     assert requests_mock.call_count == 0
 
 
+@pytest.mark.parametrize("matches", [0, 1, 2])
+def test_lookup_cardinality(requests_mock: Any, matches: int) -> None:
+    """Both lookups accept one match and refuse two, and only one creates."""
+    url = "https://example.com/v1/todos/"
+    first = {"id": 1, "userId": 2, "title": "a", "completed": False}
+    second = {**first, "id": 2}
+    requests_mock.get(url, json=[first, second][:matches])
+    post = requests_mock.post(url, json=first)
+
+    if matches == 0:
+        with pytest.raises(
+            DoesNotExist, match=r"^No Todo matching userId exists$"
+        ):
+            Todo.get(userId=2)
+        obj, created = Todo.get_or_create(userId=2)
+        assert created
+        assert obj.id == 1
+    elif matches == 1:
+        assert Todo.get(userId=2).id == 1
+        obj, created = Todo.get_or_create(userId=2)
+        assert not created
+        assert obj.id == 1
+    else:
+        match = r"^More than one Todo matching userId exists$"
+        with pytest.raises(MultipleObjectsReturned, match=match):
+            Todo.get(userId=2)
+        with pytest.raises(MultipleObjectsReturned, match=match):
+            Todo.get_or_create(userId=2)
+
+    assert post.call_count == (1 if matches == 0 else 0)
+
+
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
     """A lazy object's primary key and URL are known without a ``GET``."""
     user = User(id=1)
@@ -3136,6 +3200,77 @@ def test_refused_field_write_preserves_the_value(
     assert requests_mock.call_count == 0
 
 
+@json_object
+class Secretive(JSONObject):
+    """Model whose fields decode with eazyrest's own codecs."""
+
+    class_url = "/secretive/"
+
+    id: int
+    when: datetime.datetime
+    day: datetime.date
+    length: datetime.timedelta
+    status: IssueStatus
+    key: uuid.UUID
+    at: datetime.time
+
+
+SECRET = "TOP-SECRET-1234"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("when", SECRET, "not in ISO 8601 format"),
+        ("when", 1e300, "out of range"),
+        ("day", SECRET, "not in ISO 8601 format"),
+        ("day", "2024-13-01", "Date has a year, month, or day out of range"),
+        ("length", SECRET, "not in a supported format"),
+        ("length", f"P{SECRET}", "not in ISO 8601 format"),
+        ("status", SECRET, "not a valid IssueStatus"),
+        ("key", "secretsecretsecretsecretsecretab", "UUID is not valid"),
+        ("when", 253402300800, "Timestamp is out of range$"),
+        ("day", "1987-02-30", "Date has a year, month, or day out of range$"),
+        (
+            "at",
+            "07:61:00",
+            "Time has an hour, minute, or second out of range$",
+        ),
+    ],
+)
+def test_field_conversion_error_does_not_quote_the_value(
+    field: str, value: Any, reason: str
+) -> None:
+    """A message names the field and the reason but not the value.
+
+    The value can be a secret that the server sent. The error that eazyrest
+    replaced is still the cause.
+
+    Args:
+        field: Field whose JSON value is invalid.
+        value: Invalid JSON value.
+        reason: Text that the message gives as the reason.
+    """
+    obj = Secretive(json={"id": 1, field: value})
+
+    with pytest.raises(FieldConversionError, match=reason) as info:
+        getattr(obj, field)
+
+    assert str(info.value).startswith(f"Secretive.{field}: ")
+    assert SECRET not in str(info.value)
+    assert repr(value) not in str(info.value)
+
+
+def test_get_raises_does_not_exist(requests_mock: Any) -> None:
+    """``get()`` should raise when no object matches."""
+    requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(DoesNotExist, match=r"^No Todo matching title exists$"):
+        Todo.get(title="missing")
+    with pytest.raises(EazyrestError, match=r"^No Todo exists$"):
+        Todo.get()
+
+
 def test_delete_sends_delete_request(requests_mock: Any) -> None:
     """``delete()`` should send ``DELETE`` to the object URL."""
     delete = requests_mock.delete(
@@ -3776,15 +3911,6 @@ def test_create_and_load_reject_response_without_object(
     with pytest.raises(TypeError, match="is not a JSON object"):
         obj.name = "Grace"
     assert obj.name == "Ada"
-
-
-def test_single_object_list_requires_one_item() -> None:
-    """The default hook treats a singleton list as one result."""
-    assert User.object_json([{"id": 1}]) == {"id": 1}
-    with pytest.raises(DoesNotExist):
-        User.object_json([])
-    with pytest.raises(MultipleObjectsReturned):
-        User.object_json([{}, {}])
 
 
 def test_collection_hook_receives_the_response(requests_mock: Any) -> None:

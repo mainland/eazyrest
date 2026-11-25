@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, JSONObject, ResponseShapeError, json_object
 
 api = API("https://timing.example/")
 
@@ -38,3 +38,8 @@ def test_assigning_a_field_that_the_json_lacks_raises_attribute_error() -> (
         with pytest.raises(AttributeError, match="note"):
             lazy.note = "x"
         assert mocker.call_count == 1
+
+
+def test_a_response_shape_error_may_have_no_response() -> None:
+    """An error from decoded JSON in a hook holds none."""
+    assert ResponseShapeError("not one object").response is None

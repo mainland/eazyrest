@@ -67,7 +67,9 @@ from ._errors import (
     EazyrestError,
     MultipleObjectsReturned,
     PrefetchNotSupported,
+    ResponseShapeError,
     UsageError,
+    _response_json,
 )
 from .api import (
     _REQUEST_OPTION_NAMES,
@@ -215,6 +217,26 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
         if getattr(err, _RAISED_AS_IS, False):
             raise
         raise FieldConversionError(model, field, err) from err
+
+
+def _describe_lookup(model: type, params: Mapping[str, Any]) -> str:
+    """Describe a lookup for an error message, as in ``Todo matching title``.
+
+    The description names the parameters but not their values, which may be
+    secrets such as a password or a token.
+
+    Args:
+        model: Model class the lookup is for.
+        params: Lookup parameters, by name.
+
+    Returns:
+        The model's name, followed by the parameter names, or the model's name
+        alone if there are no parameters.
+    """
+    if not params:
+        return model.__name__
+
+    return f"{model.__name__} matching {', '.join(params)}"
 
 
 PrefetchMap = dict[str, Mapping[Any, "JSONObject"]]
@@ -1299,6 +1321,30 @@ class _FieldType:
 
 
 T = TypeVar("T", bound="JSONObject")
+
+
+def _sole_lookup_match(
+    results: Iterator[T], model: type, params: Mapping[str, Any]
+) -> T | None:
+    """Return a lookup's match, if any, and refuse multiple matches.
+
+    Args:
+        results: Results to read.
+        model: Model being looked up.
+        params: Parameters of the lookup, by name.
+
+    Returns:
+        The single match or ``None`` if the lookup found none.
+
+    Raises:
+        MultipleObjectsReturned: If there is a second match.
+    """
+    first = next(results, None)
+    if first is not None and next(results, None) is not None:
+        raise MultipleObjectsReturned(
+            f"More than one {_describe_lookup(model, params)} exists"
+        )
+    return first
 
 
 def _declared_fields(
@@ -3177,6 +3223,11 @@ class JSONObject:
         Args:
             resp: Response to the request.
             payload: JSON fields sent in the request.
+
+        Raises:
+            ResponseShapeError: If the response body does not hold a JSON
+                object. The object's state, including its pending updates, is
+                unchanged.
         """
         # The object never keeps a write-only field's value.
         write_only = self._write_only_keys()
@@ -3298,7 +3349,7 @@ class JSONObject:
         """
         json = {**current, **sent}
         if resp.content:
-            json.update(self._object_from_response(resp.json()))
+            json.update(self._object_from_response(resp))
 
         return json
 
@@ -3646,8 +3697,8 @@ class JSONObject:
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
         self._queue_in_place_changes()
-        data = self._request_api().get(self.url).json()
-        result = self._object_from_response(data)
+        resp = self._request_api().get(self.url)
+        result = self._object_from_response(resp)
         prop = getattr(type(self), "_pk", None)
         if prop is not None and prop.json_field not in result:
             if self._json is not None and prop.json_field in self._json:
@@ -3794,12 +3845,17 @@ class JSONObject:
         resp = query.client.post(
             cls.class_url, **cls._write_body(payload, files), **options
         )
-        result = reader._merged_response(resp, {}, sent)
-        obj = (
-            cls(json=result)
-            if query.api is None
-            else cls(json=result, api=query.api)
-        )
+        try:
+            result = reader._merged_response(resp, {}, sent)
+            obj = (
+                cls(json=result)
+                if query.api is None
+                else cls(json=result, api=query.api)
+            )
+        except ResponseShapeError as err:
+            if err.response is None:
+                err.response = resp
+            raise
         obj._json_is_partial = not json_keys.issubset(result)
         return obj
 
@@ -3826,7 +3882,7 @@ class JSONObject:
         Returns:
             The items from the model's decoded-payload hook.
         """
-        return cls.collection_items(resp.json(), api=api, **kwargs)
+        return cls.collection_items(_response_json(resp), api=api, **kwargs)
 
     @classmethod
     def _collection_object(
@@ -3836,7 +3892,7 @@ class JSONObject:
         if not isinstance(item, Mapping) or not all(
             isinstance(name, str) for name in item
         ):
-            raise TypeError(
+            raise ResponseShapeError(
                 f"Item [{index}] of {cls.__name__} must be an object "
                 "whose names are all strings"
             )
@@ -3864,20 +3920,24 @@ class JSONObject:
         if isinstance(payload, list):
             return payload
 
-        raise TypeError(
+        raise ResponseShapeError(
             f"{cls.__name__}.collection_items() expected a list response, "
             f"got {type(payload).__name__}"
         )
 
     @classmethod
     def object_json(cls, payload: Any, **kwargs: Any) -> Any:
-        """Extract one object from a decoded response.
+        """Return the JSON object contained in a single-object response.
 
-        Override this hook to unwrap an envelope. The default also accepts a
-        list containing one item. The object keeps a copy of an override's
-        result, as of ``merge_response()``'s, so the hook may keep what it
-        returns and change it for a later response. A model object in an
-        override's result raises ``TypeError`` before the object changes.
+        Subclasses can override this hook when an API wraps single-object
+        responses in an envelope. The default reads a list of one object as
+        that object. A write or a load whose response is an empty list or a
+        list of several objects, which this hook does not unwrap, raises
+        ``ResponseShapeError``, with the response, rather than the errors
+        below. The object keeps a copy of an override's result, as of
+        ``merge_response()``'s, so the hook may keep what it returns and change
+        it for a later response. A model object in an override's result raises
+        ``TypeError`` before the object changes.
 
         Args:
             payload: Decoded JSON payload returned by the object endpoint.
@@ -3908,13 +3968,23 @@ class JSONObject:
         return payload
 
     @classmethod
-    def _object_from_response(cls, payload: Any) -> dict[str, Any]:
+    def _object_from_response(cls, resp: requests.Response) -> dict[str, Any]:
         """Return the mapping extracted by the model's single-object hook."""
-        value = cls.object_json(payload)
+        payload = _response_json(resp)
+        try:
+            value = cls.object_json(payload)
+        except (DoesNotExist, MultipleObjectsReturned) as err:
+            if not isinstance(payload, list):
+                raise
+            raise ResponseShapeError(
+                f"The response for {cls.__name__} is not one object: {err}",
+                response=resp,
+            ) from err
         if not isinstance(value, Mapping):
-            raise TypeError(
+            raise ResponseShapeError(
                 f"{cls.__name__} response is not a JSON object, "
-                f"but a {type(value).__name__}"
+                f"but a {type(value).__name__}",
+                response=resp,
             )
         if cls._overrides_hook("object_json"):
             # An override may keep what it returns and change it for a later
@@ -4254,20 +4324,16 @@ class JSONObject:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
         """
-        if params is not None:
-            kwargs["params"] = params
-        if prefetch is not None:
-            kwargs["prefetch"] = prefetch
-        if api is not None:
-            kwargs["api"] = api
-        if request_options is not None:
-            kwargs["request_options"] = request_options
-        results = iter(cls.filter(**kwargs))
-        first = next(results, None)
+        query = _query_params(params, kwargs)
+        results = cls.filter(
+            prefetch=prefetch,
+            api=api,
+            request_options=request_options,
+            params=query,
+        )
+        first = _sole_lookup_match(iter(results), cls, query)
         if first is None:
-            raise DoesNotExist
-        if next(results, None) is not None:
-            raise MultipleObjectsReturned
+            raise DoesNotExist(f"No {_describe_lookup(cls, query)} exists")
         return first
 
     @classmethod
@@ -4321,11 +4387,9 @@ class JSONObject:
         results = iter(
             cls.filter(api=api, request_options=request_options, params=query)
         )
-        obj = next(results, None)
-        if obj is not None:
-            if next(results, None) is not None:
-                raise MultipleObjectsReturned
-            return obj, False
+        first = _sole_lookup_match(results, cls, query)
+        if first is not None:
+            return first, False
 
         creation = dict(query)
         if defaults is not None:

@@ -3,11 +3,15 @@
 from importlib.metadata import PackageNotFoundError, version
 
 from ._errors import (
+    APIError,
     DoesNotExist,
     EazyrestError,
     MultipleObjectsReturned,
+    NotFound,
+    PaginationError,
     PrefetchNotSupported,
     RedirectError,
+    ResponseShapeError,
     UsageError,
 )
 from ._models import (
@@ -27,13 +31,17 @@ except PackageNotFoundError:  # pragma: no cover - only without metadata
 
 __all__ = [
     "API",
+    "APIError",
     "DoesNotExist",
     "EazyrestError",
     "FieldConversionError",
     "JSONObject",
     "MultipleObjectsReturned",
+    "NotFound",
+    "PaginationError",
     "PrefetchNotSupported",
     "RedirectError",
+    "ResponseShapeError",
     "UsageError",
     "WriteMode",
     "json_object",

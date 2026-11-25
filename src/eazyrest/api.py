@@ -19,7 +19,7 @@ import requests.adapters
 import requests.cookies
 from requests.structures import CaseInsensitiveDict
 
-from ._errors import RedirectError
+from ._errors import RedirectError, _api_error, _is_failure
 from ._urls import _check_uri_type, _uri_text
 from .write_mode import WriteMode, validate_write_mode
 
@@ -61,6 +61,28 @@ _REQUEST_OPTION_NAMES = frozenset(
         "verify",
     }
 )
+
+
+def _drop_response_hooks(resp: Any, request: Any = None) -> None:
+    """Remove the response hooks from the requests of a response.
+
+    A sent request's response hooks have run. They can hold objects that
+    cannot be pickled, such as a local function or the
+    thread-local state of ``requests.auth.HTTPDigestAuth``,
+    so a response that keeps them, or an error that holds such a response or
+    request, could not reach another process.
+
+    Args:
+        resp: Response, with its history, or ``None``.
+        request: A request that an error holds, or ``None``.
+    """
+    requests_sent = [request]
+    if isinstance(resp, requests.Response):
+        requests_sent += [hop.request for hop in (*resp.history, resp)]
+    for sent in requests_sent:
+        hooks = getattr(sent, "hooks", None)
+        if isinstance(hooks, dict) and hooks.get("response"):
+            hooks["response"] = []
 
 
 def _response_hooks(hooks: Any) -> list[Callable[..., Any]]:
@@ -487,8 +509,37 @@ class API:
         Raises:
             requests.HTTPError: If the response status indicates failure.
         """
-        resp.raise_for_status()
+        if not _is_failure(resp.status_code):
+            return resp
+
+        self.raise_for_response(resp)
         return resp
+
+    def raise_for_response(
+        self, resp: requests.Response, **kwargs: Any
+    ) -> None:
+        """Raise an exception if ``resp`` represents a failed request.
+
+        The default raises ``NotFound`` for a 404 and ``APIError`` for any
+        other failure. Both are ``requests.HTTPError``, and they hold the
+        response's JSON body as ``data``. Subclasses can override this hook to
+        translate API-specific error payloads into exception types of their
+        own. An override should raise a subclass of ``APIError``, and of
+        ``NotFound`` for a 404, because eazyrest relies on ``NotFound`` being
+        ``DoesNotExist`` when it loads an object that the server deleted, and
+        callers catch ``APIError``.
+
+        Args:
+            resp: Response object to validate.
+            **kwargs: Context a later release may pass.
+
+        Raises:
+            NotFound: If the response status is 404.
+            APIError: If the response status indicates another failure.
+        """
+        if not _is_failure(resp.status_code):
+            return
+        raise _api_error(resp)
 
     def resolve_url(self, uri: str) -> str:
         """Resolve a text or UTF-8 byte URI against the API base path.
@@ -551,6 +602,8 @@ class API:
             Validated HTTP response.
 
         Raises:
+            requests.HTTPError: If ``raise_for_response()`` raises it for the
+                response.
             TypeError: If ``headers`` or ``hooks`` in ``kwargs`` is no mapping.
                 The request is not sent.
         """
@@ -577,7 +630,12 @@ class API:
         write = method.upper() not in _FOLLOWING_METHODS
         if write:
             kwargs["allow_redirects"] = False
-        resp = send(url, *args, **kwargs)
+        try:
+            resp = send(url, *args, **kwargs)
+        except requests.RequestException as err:
+            _drop_response_hooks(err.response, err.request)
+            raise
+        _drop_response_hooks(resp)
         if write and 300 <= resp.status_code < 400:
             resp.close()
             raise RedirectError(
@@ -599,6 +657,8 @@ class API:
             Validated HTTP response.
 
         Raises:
+            APIError: If the status reports a failure, or ``NotFound`` for a
+                404, as ``raise_for_response()`` raises them.
             requests.RequestException: If the request fails to send, as
                 ``requests.ConnectionError`` does.
         """
@@ -616,6 +676,7 @@ class API:
             Validated HTTP response.
 
         Raises:
+            APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
         """
         return self._send("POST", self.session.post, uri, *args, **kwargs)
@@ -634,6 +695,7 @@ class API:
             Validated HTTP response.
 
         Raises:
+            APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
         """
         return self._send("PATCH", self.session.patch, uri, *args, **kwargs)
@@ -650,6 +712,7 @@ class API:
             Validated HTTP response.
 
         Raises:
+            APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
         """
         return self._send("PUT", self.session.put, uri, *args, **kwargs)
@@ -668,6 +731,7 @@ class API:
             Validated HTTP response.
 
         Raises:
+            APIError: As for ``get()``.
             requests.RequestException: As for ``get()``.
         """
         return self._send("DELETE", self.session.delete, uri, *args, **kwargs)
