@@ -10,10 +10,9 @@ lazy_user = User(id=1)
 loaded_user = User(json={"id": 1, "name": "Ada"})
 ```
 
-A field declared as `Sequence[User]` or `tuple[User, ...]` reads as a tuple of
-users. A list, set, or frozenset of users reads as the declared container.
-Reading a member’s primary key needs no request. Reading another field can
-fetch the member’s details. Assign keys or related objects to update the field.
+Reading the primary key of a related object needs no request. Reading another
+field can fetch its details. Assign keys or related objects to update a
+relation.
 
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
@@ -28,17 +27,6 @@ returning `False`.
 Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
-
-A related collection in a JSON response must be an array. Reading a string,
-object, or number as the collection raises `TypeError`.
-
-Repeated reads of a converted field return the same Python object. Assigning a
-different value invalidates that field after the write succeeds. A refresh
-clears cached fields, as does a successful PATCH.
-
-For fields that contain ordinary JSON dictionaries or lists, assignment copies
-the value. To write an edit to a nested item, assign the edited container back
-to the field.
 
 Reading a field resolves its own annotation. A type imported only for type
 checking can remain undefined until a field annotated with it is read or
@@ -75,6 +63,128 @@ api.trailing_slash = False
 ```
 
 The `url` property appends the percent-encoded primary key as one path segment.
+
+## Field conversion
+
+Field annotations drive JSON conversion when values are read from or written to
+model instances. Scalar fields preserve normal JSON values, while a few common
+Python types are converted automatically:
+
+- `JSONObject` subclasses decode from embedded objects or primary keys.
+
+Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
+its type, so `T | None` does not change conversion. A server that sends `null`
+for a field typed `list[int]` therefore reads as `None`, and assigning `None`
+to that field writes `null`.
+
+When reading or assigning a field fails during conversion, eazyrest raises
+`FieldConversionError`. Its `model` and `field` attributes identify the field,
+and its `__cause__` is the converter's exception. Handlers for `TypeError` and
+`ValueError` can both catch it. Reading a Unix timestamp too large for the
+platform raises `OverflowError` or `OSError` instead, and reading an ISO 8601
+duration of too many days raises `OverflowError`.
+
+An enum field reads a JSON scalar as a member and writes the member's value. A
+boolean and a number name different values.
+
+Enum members must have values that JSON can carry. A member whose value is
+`None` would never be read because every field reads JSON null as `None`.
+Declaring a field of such an enum raises `TypeError`.
+
+A JSON value that an enum lacks, such as a status that the server added after
+the client was written, raises `FieldConversionError`. Python calls an enum's
+`_missing_()` classmethod for a value it lacks, so an enum can map such values
+to a member of its own instead:
+
+```python
+import enum
+
+
+class TicketStatus(str, enum.Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, value):
+        return cls.UNKNOWN
+```
+
+Reading the field does not change the object's JSON, so saving other fields
+leaves the server's value alone. Assigning `TicketStatus.UNKNOWN` to the field
+sends `"unknown"`. A field declared as a `Literal` of the enum's members, such
+as `Literal[TicketStatus.OPEN, TicketStatus.CLOSED]`, reads a value as the enum
+field does, so it returns the member that `_missing_()` maps a value to when
+that member is one of the `Literal`'s, and the value as it is when it is not.
+
+A `Literal` that holds enum members and plain values reads a value in three
+steps, and the first that finds a member decides. It looks for the JSON value
+of any enum member, then for any plain member, and then asks each enum, in the
+order of the resolved `Literal`, to read the value. In
+`Literal[TicketStatus.OPEN, TicketStatus.UNKNOWN, "archived"]`, the value
+`"archived"` is read as the plain member, not as `UNKNOWN`, which `_missing_()`
+would map it to. When two enums both map an unknown value, the first enum in
+the resolved `Literal` reads it.
+
+Python can reuse one annotation for two optional fields that list the same
+members in opposite orders, so both fields then use the order of that one
+annotation, and which it is can depend on which field was declared first. A
+field that needs a particular fallback should not rely on the order of enums.
+Declare one enum whose `_missing_()` implements the fallback, as `TicketStatus`
+does, and list only that enum:
+
+```python
+from typing import Literal
+
+
+@json_object
+class Ticket(JSONObject):
+    class_url = "/tickets/"
+    id: int
+    status: Literal[TicketStatus.OPEN, TicketStatus.UNKNOWN] | None
+```
+
+A field declared as an `IntFlag`, or as a `Flag` with `boundary=KEEP`, reads
+any integer as a combination of members, and Python keeps a member in the enum
+for every distinct value that it reads, so a server that sends many distinct
+integers makes the enum grow without bound. A flag with `boundary=STRICT` or
+`boundary=CONFORM` does not: `STRICT` refuses an integer that is no
+combination, and `CONFORM` reads it as the combination that its known bits
+make, of which there are finitely many. A `Literal` of the members of a flag
+with `boundary=KEEP`, the default of an `IntFlag`, with `Flag`'s own
+`_missing_()`, never asks the enum. It matches only the members' own values and
+reads any other integer, a negative one included, as it is, so a response
+cannot grow the enum. A flag with a `_missing_()` of its own is asked, since
+the enum's rule decides what that method maps.
+
+An ordered collection converts each item according to its annotation, including
+items of a nested collection. An `Iterable` or a `Collection` of related
+objects is not converted, so declare a `Sequence` or a `list` of them. A list,
+deque, or variable-length tuple reads as its declared type. `Sequence[T]`,
+`Iterable[T]`, and `Collection[T]` of ordinary values read as tuples, and
+`MutableSequence[T]` reads as a list. Assignment writes a JSON array in the
+supplied order. A set, frozenset, or view of a dictionary's keys has no order
+to write to such a field. Assigning one, including inside a nested sequence,
+raises `FieldConversionError`.
+
+A set or frozenset field reads its items using their declared type. An abstract
+`Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
+items in order: null, booleans, numbers by value, strings by code point, and
+arrays and objects by their JSON text with sorted keys. Assigning the same set
+in a different order leaves the field unchanged. A set's item type must have a
+hash. A known unhashable item type is refused at decoration, and a forward
+reference is checked when it resolves.
+
+Repeated reads of a converted field return the same Python object. Assigning a
+different value invalidates that field after the write succeeds. A refresh
+clears cached fields, as does a successful PATCH.
+
+For fields that contain ordinary JSON dictionaries or lists, assignment copies
+the value. To write an edit to a nested item, assign the edited container back
+to the field.
+
+A related collection in a JSON response must be an array. Reading a string,
+object, or number as the collection raises `TypeError`.
 
 ## Collections
 
@@ -289,8 +399,12 @@ Supported methods:
 ## Errors
 
 eazyrest raises a subclass of `EazyrestError` for each condition in the list
-below, so `except EazyrestError` catches them all:
+below, so `except EazyrestError` catches them all. An error that names a second
+type also derives from it, so code that catches that type catches the error
+too:
 
+- `FieldConversionError`, a `TypeError` and a `ValueError`, for a value that a
+  field cannot convert.
 - `PrefetchNotSupported`, for a prefetch of a model without
   `bulk_get_by_pks()`.
 

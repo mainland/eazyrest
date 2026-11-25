@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import copy
-import datetime
+import enum
 import inspect
 import itertools
 import json
 import re
 import sys
+import types
 import typing
-from collections.abc import Callable, Iterable, Mapping, MutableSet, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Mapping,
+    MutableSequence,
+    MutableSet,
+    Sequence,
+)
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from functools import cached_property
 from threading import local
 from typing import (
@@ -28,14 +41,21 @@ from urllib.parse import quote
 
 import requests
 
+from ._conversion import (
+    _check_member_values,
+    _conversion_of,
+    _decode_enum,
+    _keeps_members,
+    _names_member_value,
+)
 from ._errors import (
     DoesNotExist,
+    EazyrestError,
     MultipleObjectsReturned,
     PrefetchNotSupported,
     UsageError,
 )
 from .api import API
-from .dateparse import parse_duration
 from .write_mode import WriteMode, validate_write_mode
 
 PrefetchMap = dict[str, Mapping[Any, "JSONObject"]]
@@ -236,16 +256,15 @@ def _json_identity(owner: type[Any], field: str, value: Any) -> str:
         The value's JSON text.
 
     Raises:
-        TypeError: If the value cannot be a key at all, because it is not
-            hashable, as a list is, or is not JSON. It names the field.
+        FieldConversionError: If the value cannot be a key at all, because it
+            is not hashable, as a list is, or is not JSON. It names the field.
     """
     try:
         hash(value)
         return json.dumps(value)
     except (TypeError, ValueError) as err:
-        raise TypeError(
-            f"{owner.__name__}.{field}: The key is not a hashable JSON value"
-        ) from err
+        with _converting(owner, field):
+            raise ValueError("The key is not a hashable JSON value") from err
 
 
 def _prefetch_type_error(prefetch: object) -> TypeError:
@@ -280,9 +299,7 @@ def _normalize_prefetch(prefetch: PrefetchFields) -> tuple[str, ...]:
     # The caller's value may be of any type, whatever the annotation says.
     given: object = prefetch
     # Bytes-like values are sequences of integers, whatever their length.
-    if isinstance(given, (bytes, bytearray, memoryview, Mapping)) or not (
-        isinstance(given, Sequence)
-    ):
+    if not _is_collection_value(given) or not isinstance(given, Sequence):
         raise _prefetch_type_error(prefetch)
 
     # Read the sequence once, so that the names checked are the names used,
@@ -301,16 +318,305 @@ def _normalize_prefetch(prefetch: PrefetchFields) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
-    """Return the read type of a homogeneous collection of related objects."""
+@dataclass(frozen=True)
+class _FieldType:
+    """A field's non-null annotation, related model and read container."""
+
+    value_type: Any
+    model: type[JSONObject] | None = None
+    container: type[Any] | None = None
+    item_type: Any = None
+
+
+_READ_AS = {
+    list: list,
+    tuple: tuple,
+    Sequence: tuple,
+    Iterable: tuple,
+    Collection: tuple,
+    MutableSequence: list,
+    collections.deque: collections.deque,
+    AbstractSet: frozenset,
+    MutableSet: set,
+    set: set,
+    frozenset: frozenset,
+}
+
+
+def _is_collection_value(value: object) -> typing.TypeGuard[Iterable[Any]]:
+    """Return whether a value is a collection of items.
+
+    A string, a bytes-like value, or a mapping is iterable but is not a
+    collection of items.
+
+    Args:
+        value: Value to test.
+
+    Returns:
+        Whether ``value`` is iterable and is not a string, a ``bytes``,
+        ``bytearray``, or ``memoryview``, or a mapping.
+    """
+    return isinstance(value, Iterable) and not isinstance(
+        value, (str, bytes, bytearray, memoryview, Mapping)
+    )
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    """Compare JSON values without equating booleans with numbers.
+
+    The comparison is iterative, so that it takes any depth that a read let
+    through. A pair of containers that it has met again is equal, so a value
+    that holds itself ends it.
+
+    Args:
+        left: First JSON value.
+        right: Second JSON value.
+
+    Returns:
+        Whether the values are equal. A boolean equals only the same boolean,
+        and dicts, lists, and tuples are compared item by item.
+    """
+    pairs = [(left, right)]
+    met: set[tuple[int, int]] = set()
+    while pairs:
+        a, b = pairs.pop()
+        if isinstance(a, bool) or isinstance(b, bool):
+            if a is not b:
+                return False
+        elif isinstance(a, dict) and isinstance(b, dict):
+            if a.keys() != b.keys():
+                return False
+            if (id(a), id(b)) not in met:
+                met.add((id(a), id(b)))
+                pairs.extend((item, b[key]) for key, item in a.items())
+        elif isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+            if len(a) != len(b):
+                return False
+            if (id(a), id(b)) not in met:
+                met.add((id(a), id(b)))
+                pairs.extend(zip(a, b, strict=True))
+        elif not bool(a == b):
+            return False
+    return True
+
+
+def _json_order(value: Any) -> tuple[int, Any]:
+    """Return a key that orders JSON values, for writing a set's items.
+
+    Every pair of JSON values compares. Numbers compare by value, and strings
+    by code point, which orders ISO 8601 dates by date. Arrays and objects
+    compare by their JSON text, with sorted keys and one spelling for equal
+    numbers, so that the order puts equal items next to each other.
+
+    Args:
+        value: JSON value.
+
+    Returns:
+        The kind of value, ranked, and a comparable form of it.
+    """
+    if value is None:
+        return (0, 0)
+    if isinstance(value, bool):
+        return (1, value)
+    if isinstance(value, (int, float)):
+        return (2, value)
+    if isinstance(value, str):
+        return (3, value)
+    text = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    normalized = json.loads(text, parse_float=_set_order_number)
+    return (
+        4,
+        json.dumps(normalized, separators=(",", ":"), ensure_ascii=False),
+    )
+
+
+def _set_order_number(token: str) -> int | float:
+    """Give equal numbers one spelling in a structured set item's sort key.
+
+    Args:
+        token: Floating-point token from Python's JSON encoder.
+
+    Returns:
+        The corresponding integer if the float is integral, or the float.
+    """
+    number = float(token)
+    return int(number) if number.is_integer() else number
+
+
+def _distinct_sorted(items: Iterable[Any]) -> list[Any]:
+    """Return JSON values in the order of ``_json_order()`` without repeats.
+
+    Args:
+        items: JSON values, as a set's items are written.
+
+    Returns:
+        The values sorted, with each run of equal values reduced to one.
+    """
+    distinct: list[Any] = []
+    for item in sorted(items, key=_json_order):
+        if not distinct or not _json_equal(distinct[-1], item):
+            distinct.append(item)
+    return distinct
+
+
+def _read_collection(kind: type[Any], items: list[Any]) -> Any:
+    """Build the collection that a field reads from its converted items.
+
+    Args:
+        kind: The concrete class that the field reads as.
+        items: The converted items.
+
+    Returns:
+        The collection.
+
+    Raises:
+        TypeError: If ``kind`` is a set and an item has no hash. The message is
+            eazyrest's own, since Python's differs between versions.
+    """
+    if kind in (set, frozenset):
+        for item in items:
+            try:
+                hash(item)
+            except TypeError:
+                raise TypeError(
+                    f"Set items must have a hash, got {type(item).__name__}"
+                ) from None
+    return kind(items)
+
+
+def _ordered_items(
+    values: Iterable[Any], convert: Callable[[Any], Any]
+) -> list[Any]:
+    """Convert items in order, retaining a failed item's position and cause."""
+    result = []
+    for index, value in enumerate(values):
+        try:
+            item = convert(value)
+        except FieldConversionError as err:
+            cause = err.__cause__
+            if not isinstance(cause, (TypeError, ValueError)):
+                raise
+            kind = TypeError if isinstance(cause, TypeError) else ValueError
+            indexed = kind(f"[{index}]: {cause}")
+            indexed.__cause__ = cause
+            raise FieldConversionError(
+                err.model, err.field, indexed
+            ) from indexed
+        except TypeError as err:
+            raise TypeError(f"[{index}]: {err}") from err
+        except ValueError as err:
+            raise ValueError(f"[{index}]: {err}") from err
+        result.append(item)
+    return result
+
+
+def _classify_type(ty: Any) -> _FieldType:
+    """Recognize optional fields, related objects and related collections."""
+    origin = typing.get_origin(ty)
+    args = typing.get_args(ty)
+    if origin in (Union, types.UnionType) and len(args) == 2:
+        if args[0] is type(None):
+            return _classify_type(args[1])
+        if args[1] is type(None):
+            return _classify_type(args[0])
+    if lenient_issubclass(ty, JSONObject):
+        return _FieldType(ty, ty)
     if origin is tuple:
         if len(args) != 2 or args[1] is not Ellipsis:
-            return None
-    elif origin not in (list, set, frozenset, Sequence) or len(args) != 1:
-        return None
-    if not lenient_issubclass(args[0], JSONObject):
-        return None
-    return tuple if origin is Sequence else cast(type[Any], origin)
+            return _FieldType(ty)
+    elif origin not in _READ_AS or len(args) != 1:
+        return _FieldType(ty)
+    item = args[0]
+    model = item if lenient_issubclass(item, JSONObject) else None
+    if origin in (Collection, Iterable) and model is not None:
+        return _FieldType(ty)
+    return _FieldType(ty, model, _READ_AS[origin], item)
+
+
+def _unhashable_item(ty: Any) -> str | None:
+    """Name the first type whose decoded value cannot be hashed."""
+    field_type = _classify_type(ty)
+    kind = field_type.container
+    if kind in (frozenset, tuple):
+        return _unhashable_item(field_type.item_type)
+    item = (
+        kind
+        or typing.get_origin(field_type.value_type)
+        or field_type.value_type
+    )
+    if isinstance(item, type) and cast(object, item.__hash__) is None:
+        return item.__name__
+    return None
+
+
+def _literal_member(ty: Any, value: Any) -> Any:
+    """Match an enum value, then a plain member, then each enum's reading."""
+    options = typing.get_args(ty)
+    members = [option for option in options if isinstance(option, enum.Enum)]
+    for member in members:
+        if _names_member_value(member.value, value):
+            return member
+    for option in options:
+        if not isinstance(option, enum.Enum) and _names_member_value(
+            option, value
+        ):
+            return _copy_json(value)
+    for cls in dict.fromkeys(type(member) for member in members):
+        if _keeps_members(cls):
+            continue
+        try:
+            decoded = _decode_enum(cls, value)
+        except (TypeError, ValueError):
+            continue
+        if any(decoded is member for member in members):
+            return decoded
+    return _copy_json(value)
+
+
+def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
+    """Check enum members and the hashability of set items."""
+    field_type = _classify_type(ty)
+    if field_type.container is None:
+        scalar = field_type.value_type
+        if typing.get_origin(scalar) is typing.Literal:
+            where = f"{model.__name__}.{name}"
+            for option in typing.get_args(scalar):
+                value = option
+                if isinstance(option, enum.Enum):
+                    value = option.value
+                    if value is None:
+                        raise TypeError(
+                            f"{where}: The member {type(option).__name__}."
+                            f"{option.name} in a Literal has the value None, "
+                            "which every field reads as no value"
+                        )
+                _check_member_values(f"{where}: A Literal", (value,))
+        elif isinstance(scalar, type) and issubclass(scalar, enum.Enum):
+            where = f"{model.__name__}.{name}"
+            _check_member_values(
+                f"{where}: {scalar.__name__}",
+                (member.value for member in scalar),
+            )
+            for member in scalar:
+                if member.value is None:
+                    raise TypeError(
+                        f"{where}: The member {member.name} of "
+                        f"{scalar.__name__} has the value None, which "
+                        "every field reads as no value, so the member "
+                        "would never be read. Give it another value, or "
+                        "leave it out and declare the field optional."
+                    )
+        return
+    if field_type.container in (set, frozenset):
+        kind = _unhashable_item(field_type.item_type)
+        if kind is not None:
+            raise TypeError(
+                f"{model.__name__}.{name}: A set holds items that have a "
+                f"hash, and {kind} has none"
+            )
+    _check_field_type(field_type.item_type, model, name)
 
 
 # An unevaluated ClassVar annotation, such as "ClassVar[int]" or
@@ -407,10 +713,7 @@ def json_object(
         """
         fields: MutableSet[str] = set()
 
-        # We only process annotations for this class *without* any annotations
-        # for superclasses, so we don't use typing.get_type_hints. We also want
-        # to delay resolving references, whereas typing.get_type_hints *does*
-        # resolve references.
+        # Install descriptors only for annotations declared on this class.
         for field, ty in get_annotations(cls).items():
             if field not in exclude and not _is_class_var(ty):
                 json_field = field_map.get(field, field)
@@ -421,6 +724,9 @@ def json_object(
                     cls, json_field, field, ty, is_primary_key=is_primary_key
                 )
 
+                # An unresolved field retries when it is first used.
+                with contextlib.suppress(NameError, AttributeError):
+                    _ = prop.ty
                 setattr(cls, field, prop)
 
                 fields.add(field)
@@ -461,6 +767,58 @@ def json_object(
 
     # We're called as @json_object without parens.
     return wrap(cls)
+
+
+class FieldConversionError(EazyrestError, TypeError, ValueError):
+    """Raised when a field's value cannot be converted to or from JSON.
+
+    The message names the model and field, and the conversion's own error is
+    the ``__cause__``. It is both a ``TypeError`` and a ``ValueError``, the
+    errors that conversion raises, so code that catches either one still
+    catches it.
+    """
+
+    model: type
+    """Model whose field failed to convert."""
+
+    field: str
+    """Python attribute name of the field."""
+
+    def __init__(self, model: type, field: str, error: Exception) -> None:
+        """Describe a conversion error of a field.
+
+        Args:
+            model: Model whose field failed to convert.
+            field: Python attribute name of the field.
+            error: Error that the conversion raised.
+        """
+        super().__init__(f"{model.__name__}.{field}: {error}")
+        self.model = model
+        self.field = field
+
+
+@contextlib.contextmanager
+def _converting(model: type, field: str) -> Generator[None, None, None]:
+    """Report a conversion error of ``field`` as a FieldConversionError.
+
+    Args:
+        model: Model class that owns the field.
+        field: Name of the field being converted.
+
+    Yields:
+        ``None``, while the conversion runs.
+
+    Raises:
+        FieldConversionError: If the conversion raises a ``TypeError`` or a
+            ``ValueError``. A ``FieldConversionError`` that the conversion
+            raises propagates unchanged.
+    """
+    try:
+        yield
+    except FieldConversionError:
+        raise
+    except (TypeError, ValueError) as err:
+        raise FieldConversionError(model, field, err) from err
 
 
 class JSONProperty:
@@ -535,7 +893,9 @@ class JSONProperty:
             if name not in module_names and not isinstance(value, JSONProperty)
         }
         localns[self.cls.__name__] = self.cls
-        return typing.get_type_hints(holder, localns=localns)[self.field]
+        resolved = typing.get_type_hints(holder, localns=localns)[self.field]
+        _check_field_type(resolved, self.cls, self.field)
+        return resolved
 
     def __get__(
         self,
@@ -573,7 +933,10 @@ class JSONProperty:
                 previous = _field_read.current
                 _field_read.current = (obj, self.field)
                 try:
-                    obj._field_cache[self.field] = obj.from_json(raw, self.ty)
+                    with _converting(type(obj), self.field):
+                        obj._field_cache[self.field] = obj.from_json(
+                            raw, self.ty
+                        )
                 finally:
                     _field_read.current = previous
             return obj._field_cache[self.field]
@@ -594,9 +957,17 @@ class JSONProperty:
             raise AttributeError
         else:
             assert self.ty is not None
-            new_value = obj.to_json(value, self.ty)
+            with _converting(type(obj), self.field):
+                new_value = obj.to_json(value, self.ty)
 
-            if obj.json[self.json_field] != new_value or (
+            stored = obj.json[self.json_field]
+            if _classify_type(self.ty).container in (set, frozenset):
+                if isinstance(stored, list):
+                    stored = _distinct_sorted(stored)
+                changed = not _json_equal(stored, new_value)
+            else:
+                changed = stored != new_value
+            if changed or (
                 obj.write_mode == "eager"
                 and self.json_field in obj._pending_updates
             ):
@@ -765,40 +1136,46 @@ class JSONObject:
         Returns:
             Converted Python value.
         """
-        ty_origin = typing.get_origin(ty)
-        ty_args = typing.get_args(ty)
-
         if value is None:
             return value
-        elif ty is datetime.datetime:
-            return datetime.datetime.fromtimestamp(value, datetime.UTC)
-        elif ty is datetime.timedelta:
-            return parse_duration(value)
-        elif lenient_issubclass(ty, JSONObject):
-            assert issubclass(ty, JSONObject)
-            return self.create_related(value, ty)
-        elif (container := _related_container(ty_origin, ty_args)) is not None:
-            if isinstance(value, (str, bytes, Mapping)) or not isinstance(
-                value, Iterable
-            ):
-                raise TypeError(
-                    "Expected a collection of related objects, "
-                    f"got {type(value).__name__}"
+
+        field_type = _classify_type(ty)
+        if field_type.value_type is not ty:
+            return self.from_json(value, field_type.value_type)
+
+        if field_type.container is not None:
+            if not _is_collection_value(value):
+                expected = (
+                    "a collection of related objects"
+                    if field_type.model is not None
+                    else "a collection"
                 )
-            return container(
-                self.create_related(arg, ty_args[0]) for arg in value
-            )
-        # Optional[T]
-        elif (
-            ty_origin is Union
-            and len(ty_args) == 2
-            and ty_args[1] is type(None)
-        ):
-            return self.from_json(value, ty_args[0])
-        else:
-            # Changing the returned value in place must not change the
-            # object's JSON without recording an update.
-            return _copy_json(value)
+                raise TypeError(
+                    f"Expected {expected}, got {type(value).__name__}"
+                )
+
+            def read_item(item: Any) -> Any:
+                if field_type.model is not None:
+                    return self.create_related(item, field_type.model)
+                return self.from_json(item, field_type.item_type)
+
+            if field_type.container in (set, frozenset):
+                return _read_collection(
+                    field_type.container, [read_item(item) for item in value]
+                )
+            items = _ordered_items(value, read_item)
+            return field_type.container(items)
+        if field_type.model is not None:
+            return self.create_related(value, field_type.model)
+        entry = _conversion_of(ty)
+        if entry is not None:
+            return entry.decode(value, ty)
+        if typing.get_origin(ty) is typing.Literal:
+            return _literal_member(ty, value)
+
+        # Changing the returned value in place must not change the
+        # object's JSON without recording an update.
+        return _copy_json(value)
 
     def to_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
@@ -810,26 +1187,39 @@ class JSONObject:
         Returns:
             JSON-serializable representation of ``value``.
         """
-        ty_origin = typing.get_origin(ty)
-        ty_args = typing.get_args(ty)
-
-        if lenient_issubclass(ty, JSONObject):
+        if value is None:
+            return None
+        field_type = _classify_type(ty)
+        if field_type.value_type is not ty:
+            return self.to_json(value, field_type.value_type)
+        if field_type.container is not None:
+            if not _is_collection_value(value):
+                raise TypeError(
+                    "Collection field values must be collections, "
+                    f"got {type(value).__name__}"
+                )
+            if field_type.container in (set, frozenset):
+                return _distinct_sorted(
+                    self.to_json(arg, field_type.item_type) for arg in value
+                )
+            if isinstance(value, AbstractSet):
+                raise TypeError(
+                    "A set has no order to write as a sequence. Give a "
+                    "list or a tuple, or declare the field as a set"
+                )
+            return _ordered_items(
+                value, lambda arg: self.to_json(arg, field_type.item_type)
+            )
+        if field_type.model is not None:
             return value.pk if isinstance(value, JSONObject) else value
-        elif ty is datetime.datetime:
-            return value.timestamp()
-        elif ty is datetime.timedelta:
-            return str(value)
-        elif _related_container(ty_origin, ty_args) is not None:
-            return [self.to_json(arg, ty_args[0]) for arg in value]
-        # Optional[T]
-        elif (
-            ty_origin is Union
-            and len(ty_args) == 2
-            and ty_args[1] is type(None)
+        entry = _conversion_of(ty)
+        if entry is not None and isinstance(value, ty):
+            return entry.encode(value, ty)
+        if typing.get_origin(ty) is typing.Literal and isinstance(
+            value, enum.Enum
         ):
-            return self.to_json(value, ty_args[0])
-        else:
-            return value
+            return value.value
+        return value
 
     def delete(self, *args: Any, **kwargs: Any) -> None:
         """Delete this object from the remote API.
@@ -1118,16 +1508,9 @@ class JSONObject:
             raise ValueError(  # noqa: TRY004
                 f"{cls.__name__}.{field} is not a JSON field"
             )
-        ty = descriptor.ty
-        args = typing.get_args(ty)
-        origin = typing.get_origin(ty)
-        if origin is Union and len(args) == 2 and args[1] is type(None):
-            ty = args[0]
-            args = typing.get_args(ty)
-            origin = typing.get_origin(ty)
-        many = _related_container(origin, args) is not None
-        model = args[0] if many else ty
-        if not lenient_issubclass(model, JSONObject):
+        field_type = _classify_type(descriptor.ty)
+        model = field_type.model
+        if model is None:
             raise ValueError(
                 f"{cls.__name__}.{field} is not a related-object field"
             )
@@ -1143,7 +1526,7 @@ class JSONObject:
             raise PrefetchNotSupported(
                 f"{cls.__name__}.{field} needs an integer or text key"
             )
-        return descriptor, model, many
+        return descriptor, model, field_type.container is not None
 
     @classmethod
     def _apply_prefetch(
@@ -1321,9 +1704,7 @@ class JSONObject:
         api = cls.api
         resp = api.get(url, params=kwargs)
         items: object = cls.collection_items_from_response(resp)
-        if not isinstance(items, Iterable) or isinstance(
-            items, (str, bytes, bytearray, memoryview, Mapping)
-        ):
+        if not _is_collection_value(items):
             raise TypeError(
                 f"{cls.__name__} hook must return an iterable of items"
             )

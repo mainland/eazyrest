@@ -6,7 +6,13 @@ from typing import Any
 
 import pytest
 
-from eazyrest import API, JSONObject, UsageError, json_object
+from eazyrest import (
+    API,
+    FieldConversionError,
+    JSONObject,
+    UsageError,
+    json_object,
+)
 
 
 class MockedBase(JSONObject):
@@ -63,6 +69,18 @@ DOC_JSON = {
     "tags": ["a"],
     "owner": 2,
 }
+
+
+def test_prefetch_refuses_an_unhashable_key_naming_the_field(
+    requests_mock: Any,
+) -> None:
+    """A key that cannot be built is refused as any other is."""
+    requests_mock.get(
+        "https://mocked.example/docs/", json=[{"id": 1, "owner": [2]}]
+    )
+
+    with pytest.raises(FieldConversionError, match=r"MockedDoc\.owner"):
+        list(MockedDoc.filter(prefetch="owner"))
 
 
 @json_object
@@ -184,6 +202,19 @@ def test_prefetch_skips_embedded_objects(requests_mock: Any) -> None:
     assert team.lead.name == "Eve"
     assert [member.name for member in team.members] == ["Ada"]
     assert requests_mock.call_count == 1
+
+
+def test_prefetch_refuses_an_unhashable_key_in_a_list_naming_the_field(
+    requests_mock: Any,
+) -> None:
+    """A key that cannot be built inside a related list names the field."""
+    requests_mock.get(
+        "https://mocked.example/teams/",
+        json=[{"id": 1, "lead": 2, "members": [[2]]}],
+    )
+
+    with pytest.raises(FieldConversionError, match=r"Team\.members"):
+        list(Team.filter(prefetch="members"))
 
 
 @pytest.mark.parametrize("method", ["filter", "all", "get"])

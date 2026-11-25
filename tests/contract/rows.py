@@ -10,7 +10,7 @@ from typing import Any, Optional
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, FieldConversionError, JSONObject, json_object
 
 
 class Base(JSONObject):
@@ -45,6 +45,15 @@ class Post(Base):
     id: int
     owner: Optional[User]
     tag: Tag
+
+
+@json_object
+class Labeled(Base):
+    class_url = "/labeled/"
+    id: int
+    labels: list[str]
+    codes: tuple[int, ...]
+    grid: list[list[str]]
 
 
 def post(**over: Any) -> Post:
@@ -102,6 +111,19 @@ def row(
     return register
 
 
+@row("field-declarations")
+def collections_of_values_admitted(world: World) -> None:
+    @json_object
+    class Values(Base):
+        id: int
+        items: list[int]
+        tags: set[str]
+
+    obj = Values(json={"id": 1, "items": [1, 2], "tags": ["a"]})
+    assert obj.items == [1, 2]
+    assert obj.tags == {"a"}
+
+
 OWNER = "a-single-relation"
 
 
@@ -109,6 +131,25 @@ def assigned_owner_update(value: Any, world: World) -> Any:
     obj = post()
     obj.owner = value
     return world.body(obj.save, "PATCH")
+
+
+SETSEQ = "a-set-given-to-a-plain-sequence-field"
+
+
+@row(SETSEQ)
+def a_set_given_to_a_plain_sequence_is_refused(world: World) -> None:
+    obj = Labeled(json={"id": 1, "labels": [], "codes": [], "grid": []})
+    for field, value in (
+        ("labels", {"a", "b"}),
+        ("codes", {1: 1, 2: 1}.keys()),
+        ("grid", [frozenset({"a", "b"})]),
+    ):
+        with pytest.raises(
+            FieldConversionError, match=rf"Labeled\.{field}: .*order"
+        ):
+            setattr(obj, field, value)
+    obj.save()
+    assert world.count == 0
 
 
 @row(OWNER)
