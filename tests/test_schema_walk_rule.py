@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from eazyrest import Conversion, JSONObject, json_object
+from eazyrest._models import _hoist_nested_defs
 
 
 def keep(value: Any, ty: Any) -> Any:
@@ -52,7 +53,33 @@ def model_schema(schema: Any, make: Any = conversion) -> dict[str, Any]:
     return Holder.json_schema()
 
 
+DATA = [
+    "const",
+    "enum",
+    "default",
+    "examples",
+    "dependentRequired",
+    "example",
+    "x-extension",
+    "discriminatorish",
+]
 MAKERS = [conversion, function_conversion]
+
+
+def hoisted(schema: Any) -> tuple[Any, dict[str, Any]]:
+    """Move the definitions below a schema's root into shared ones."""
+    defs: dict[str, Any] = {}
+    return _hoist_nested_defs(schema, defs), defs
+
+
+@pytest.mark.parametrize("make", MAKERS, ids=lambda f: f.__name__)
+@pytest.mark.parametrize("keyword", DATA)
+def test_the_value_of_a_data_keyword_is_data(keyword: str, make: Any) -> None:
+    """A value that looks like a schema in a data keyword is kept as it is."""
+    data = {"member": {"$id": "urn:x", "$defs": {"D": {"type": "null"}}}}
+    schema = model_schema({keyword: data}, make)
+    assert schema["properties"]["thing"] == {keyword: data}
+    assert hoisted({keyword: data}) == ({keyword: data}, {})
 
 
 @pytest.mark.parametrize("make", MAKERS, ids=lambda f: f.__name__)
