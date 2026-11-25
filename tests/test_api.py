@@ -1247,6 +1247,28 @@ def test_redirect_with_unreadable_port_is_refused(requests_mock: Any) -> None:
     assert "99999" not in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    ("timeout", "expected"),
+    [(None, 5.0), (2.0, 2.0), (9.0, 5.0), ((1.0, None), (1.0, 5.0))],
+)
+def test_total_timeout_caps_request_timeout(
+    timeout: Any, expected: Any
+) -> None:
+    """Each part of a request's timeout ends by the request's deadline.
+
+    Args:
+        timeout: Timeout that the request would otherwise use.
+        expected: Timeout with the remaining time, about 5 seconds, as its
+            cap.
+    """
+    from eazyrest.api import _Budget
+
+    budget = _Budget(5.0)
+
+    assert budget.timeout(timeout) == pytest.approx(expected, abs=0.5)
+    assert _Budget(None).timeout(timeout) == timeout
+
+
 def test_scoped_client_sends_its_options_with_every_request(
     requests_mock: Any,
 ) -> None:

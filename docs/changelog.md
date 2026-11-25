@@ -77,8 +77,8 @@ the hook. `cls.api` continues to return the registered API.
   parameter with that name, pass it in `params=`.
 - `create(request_options=...)` sets transport options for the POST. Use
   `fields={"request_options": ...}` to send that wire field.
-- Passing `timeout=None` to an API request uses the client's timeout. Set
-  `api.timeout = None` to wait indefinitely.
+- Passing `timeout=None` to an API request uses the client's timeout. Set both
+  `api.timeout` and `api.total_timeout` to `None` to wait indefinitely.
 - Query methods accept parameters in `params=`, and `create()` accepts fields
   in `fields=`. A name supplied in a mapping goes to the server even when the
   method uses that name for an option.

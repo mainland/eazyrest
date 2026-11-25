@@ -901,12 +901,18 @@ Either `verify=` setting takes precedence over the `REQUESTS_CA_BUNDLE` and
 `CURL_CA_BUNDLE` environment variables. With the default, `verify=True`,
 requests uses the bundle that those variables name, if any.
 
-Requests time out after 10 seconds by default. Set the `timeout` attribute to
-change the default, or pass `timeout=` to a single request. Passing `None` to a
-request uses the client's timeout. Set both `api.timeout` and
-`api.total_timeout` to `None` to wait indefinitely. Extra keyword arguments to
-`API()` configure a `requests.adapters.HTTPAdapter` for the base URL's scheme,
-such as `max_retries=` for retries:
+By default, a request fails if connecting, or any single read from the socket,
+waits more than 10 seconds. That bounds each wait, not the whole request, so a
+server that sends a byte every few seconds could keep a request open
+indefinitely. Set the `timeout` attribute to change the default, or pass
+`timeout=` to a single request, as requests takes it: a number, a pair of
+connect and read timeouts, or a `urllib3.Timeout`. `timeout=None` means the
+request's own setting is absent, so the `timeout` attribute applies. To wait
+without a limit on each read, pass a `urllib3.Timeout` with no limits. While
+`total_timeout` is set, each of these is cut to the time that remains, and a
+part that has no limit waits for that time. Extra keyword arguments to `API()`
+configure a `requests.adapters.HTTPAdapter` for the base URL's scheme, such as
+`max_retries=` for retries:
 
 ```python
 from urllib3.util import Retry
@@ -994,9 +1000,11 @@ todos = Todo.filter(api=user_api, completed=False)
 
 ## Request deadlines
 
-`API.total_timeout` defaults to 300 seconds. Each request raises
-`LimitExceeded` if its deadline expires. Set it to `None` to disable the
-deadline.
+`API.total_timeout` defaults to 300 seconds. Each request caps its socket
+timeout by the time remaining. A wait for the response's headers that reaches
+the deadline raises `requests.ReadTimeout`, or `requests.ConnectionError` if
+the client retries, and a response that arrives after it raises
+`LimitExceeded`. Set it to `None` to disable the deadline.
 
 ## Redirects
 

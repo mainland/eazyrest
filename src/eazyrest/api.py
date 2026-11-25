@@ -18,6 +18,7 @@ import requests
 import requests.adapters
 import requests.cookies
 from requests.structures import CaseInsensitiveDict
+from urllib3.util import Timeout
 
 from ._errors import (
     LimitExceeded,
@@ -570,6 +571,47 @@ class _Budget:
             return None
         return self.deadline - time.monotonic()
 
+    def timeout(self, timeout: Any) -> Any:
+        """Return a request timeout that ends no later than the deadline.
+
+        Args:
+            timeout: Timeout that the request would otherwise use, as requests
+                accepts it, also a ``urllib3.Timeout``.
+
+        Returns:
+            ``timeout``, with each part reduced to the time remaining. A part
+            that waits without a limit becomes the time remaining, as does a
+            part of a ``urllib3.Timeout`` that is unset, when the socket's
+            default timeout has no limit.
+        """
+        remaining = self.remaining()
+        if remaining is None:
+            return timeout
+        remaining = max(remaining, 0.001)
+        if timeout is None:
+            return remaining
+        if isinstance(timeout, Timeout):
+
+            def cap(part: Any) -> float:
+                """Return a timeout part that ends by the deadline."""
+                part = Timeout.resolve_default_timeout(part)
+                return remaining if part is None else min(part, remaining)
+
+            # urllib3 keeps the parts in private attributes, and its properties
+            # raise or combine them with the total.
+            total = Timeout.resolve_default_timeout(timeout.total)
+            return Timeout(
+                total=None if total is None else min(total, remaining),
+                connect=cap(timeout._connect),
+                read=cap(timeout._read),
+            )
+        if isinstance(timeout, tuple):
+            return tuple(
+                remaining if part is None else min(part, remaining)
+                for part in timeout
+            )
+        return min(timeout, remaining)
+
     def check_time(self, resp: requests.Response | None = None) -> None:
         """Raise if the request has run out of time.
 
@@ -633,8 +675,11 @@ class API:
     timeout: float | tuple[float, float] | None = 10.0
     """Default request timeout in seconds, as requests accepts it.
 
-    A pair gives the connect and read timeouts separately, and ``None`` waits
-    forever. A request's own ``timeout`` argument takes precedence.
+    This bounds the wait to connect and the wait for each read from the
+    socket, not the whole request. A server that keeps sending a byte now and
+    then never reaches it. ``total_timeout`` bounds the whole request. A pair
+    gives the connect and read timeouts separately, and ``None`` waits forever.
+    A request's own ``timeout`` argument takes precedence.
     """
 
     total_timeout: float | None = 300.0
@@ -979,6 +1024,7 @@ class API:
             raise _unreadable_error(url, self.session)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         budget = _Budget(self.total_timeout, name, streamed)
+        kwargs["timeout"] = budget.timeout(kwargs.get("timeout"))
         write = method.upper() not in _FOLLOWING_METHODS
         # requests resends a body only for a 307 or 308, and drops it for a
         # 301, 302, or 303 even from a GET, so a request that carries one

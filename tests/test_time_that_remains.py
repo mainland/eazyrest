@@ -58,6 +58,19 @@ def test_a_budget_without_a_deadline_has_no_time_that_remains() -> None:
 
 
 @pytest.mark.parametrize("elapsed", ELAPSED)
+def test_a_timeout_is_cut_to_the_time_that_remains(
+    clock: _Clock, elapsed: float
+) -> None:
+    """The socket timeout never reaches 0, which would not wait at all."""
+    budget = _Budget(10.0)
+    clock.now = elapsed
+
+    assert budget.timeout(None) == pytest.approx(max(10.0 - elapsed, 0.001))
+    assert budget.timeout(30) == pytest.approx(max(10.0 - elapsed, 0.001))
+    assert budget.timeout(0.0004) == 0.0004
+
+
+@pytest.mark.parametrize("elapsed", ELAPSED)
 def test_the_deadline_is_reached_when_no_time_remains(
     clock: _Clock, elapsed: float
 ) -> None:
