@@ -162,6 +162,9 @@ field that needs a particular fallback should not rely on the order of enums.
 Declare one enum whose `_missing_()` implements the fallback, and list only
 that enum.
 
+For an enum with integer values, an integral float names the same member as the
+integer. A flag field reads combinations according to its declared boundary.
+
 ## Collections
 
 `filter()` and `all()` return iterators over model instances. The request is

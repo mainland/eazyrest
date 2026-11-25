@@ -59,3 +59,4 @@ newer.
   opposite orders, and both fields then use that annotation's order. A field
   that needs a particular fallback should use one enum with a `_missing_()`
   that implements it.
+- An integral float reads as the corresponding integer for a flag combination.

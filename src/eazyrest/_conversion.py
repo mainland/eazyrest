@@ -37,6 +37,32 @@ class Conversion:
     assigned to a ``datetime`` field, is written as it is."""
 
 
+def _member_reading(value: Any, member_values: Iterable[Any]) -> Any:
+    """Return the form of a JSON value that is compared with member values.
+
+    Args:
+        value: JSON value read.
+        member_values: The JSON values of the members that ``value`` may name.
+
+    Returns:
+        ``value``, or the integer it equals if it is a float with an integral
+        value and every member's value is an integer, so that the reading does
+        not depend on which combination of a ``Flag`` the process has made
+        before.
+    """
+    if (
+        isinstance(value, float)
+        and value.is_integer()
+        and all(
+            isinstance(member_value, int)
+            and not isinstance(member_value, bool)
+            for member_value in member_values
+        )
+    ):
+        return int(value)
+    return value
+
+
 def _names_member_value(member_value: Any, value: Any) -> bool:
     """Return whether a JSON value is a member's value.
 
@@ -54,13 +80,34 @@ def _names_member_value(member_value: Any, value: Any) -> bool:
 
 
 def _decode_enum(cls: type[enum.Enum], value: Any) -> enum.Enum:
-    """Read a member, keeping JSON booleans distinct from numbers."""
+    """Decode a JSON value as a member of an enum.
+
+    Args:
+        cls: Enum class to decode to.
+        value: Value of a member of ``cls``.
+
+    Returns:
+        The member of ``cls`` whose value is ``value``, as
+        ``_member_reading()`` and ``_names_member_value()`` read it.
+
+    Raises:
+        ValueError: If ``cls`` has no such member, or its lookup gives an
+            object that is no instance of ``cls``. The message does not quote
+            ``value``. A JSON boolean is not a member whose value is a
+            number, nor a number one whose value is a boolean, although
+            Python finds them equal.
+    """
+    value = _member_reading(value, (member.value for member in cls))
     try:
         member = cls(value)
     except ValueError as err:
+        # Python quotes the value that the enum lacks.
         if repr(value) in str(err):
             raise ValueError(f"Value is not a valid {cls.__name__}") from err
+
         raise
+    # An IntFlag with boundary=EJECT gives a plain int for a value that
+    # combines no members.
     if not isinstance(member, cls) or (
         member.value == value and not _names_member_value(member.value, value)
     ):
