@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import pickle
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
@@ -50,6 +52,7 @@ class Post(Base):
 
     class_url = "/posts/"
     id: int
+    title: str
     owner: Optional[User]
     tag: Tag
 
@@ -313,3 +316,74 @@ def a_refused_assignment_to_an_unloaded_object_sends_nothing(
         with pytest.raises(FieldConversionError, match=r"PPost\.members"):
             PPost(id=1, members=child)
         assert world.count == 0
+
+
+EQ = "equality-hashing-and-copies"
+
+
+def assert_copy_refused(
+    attempt: Callable[[], Any], model: str = "Post"
+) -> None:
+    """Assert that a copy or a pickle raises ``TypeError``, naming the fix."""
+    with pytest.raises(TypeError) as caught:
+        attempt()
+    message = str(caught.value)
+    assert f"A {model} object cannot be copied or pickled" in message
+    assert f"{model}(json=obj.json)" in message
+    assert "api=" in message
+
+
+@row(EQ)
+def a_shallow_copy_is_refused(world: World) -> None:
+    original = post()
+    assert_copy_refused(lambda: copy.copy(original))
+    assert original.owner is not None
+    assert_copy_refused(lambda: copy.copy(original.owner), "User")
+
+
+@row(EQ)
+def a_deep_copy_is_refused(world: World) -> None:
+    original = post()
+    assert_copy_refused(lambda: copy.deepcopy(original))
+
+
+@row(EQ)
+def a_pickle_is_refused_at_every_protocol(world: World) -> None:
+    original = post()
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        assert_copy_refused(lambda: pickle.dumps(original, protocol=protocol))
+
+
+@row(EQ)
+def a_container_that_holds_an_object_refuses_a_deep_copy(
+    world: World,
+) -> None:
+    original = post()
+    assert original.owner is not None
+    for container in (
+        [original],
+        (original,),
+        {"post": original},
+        {original},
+        {"related": [original.owner]},
+    ):
+        with pytest.raises(TypeError, match=r"Build another with"):
+            copy.deepcopy(container)
+        with pytest.raises(TypeError, match=r"Build another with"):
+            pickle.dumps(container)
+
+
+@row(EQ)
+def a_refused_copy_leaves_the_object_as_it_was(world: World) -> None:
+    original = post(title="old")
+    original.title = "changed"
+    json_before = original.json
+    for attempt in (
+        lambda: copy.copy(original),
+        lambda: copy.deepcopy(original),
+        lambda: pickle.dumps(original),
+    ):
+        with pytest.raises(TypeError):
+            attempt()
+    assert original.json == json_before
+    assert original.title == "changed"

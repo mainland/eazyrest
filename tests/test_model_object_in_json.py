@@ -11,6 +11,7 @@ import collections
 import copy
 import datetime
 import functools
+import pickle
 import weakref
 from collections.abc import Callable, Iterator
 from types import ModuleType
@@ -788,3 +789,48 @@ def test_a_copy_inside_the_copy_of_caller_json_leaves_the_rule_in_force() -> (
 
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
         Thing(json={"id": 2, "tags": [BuildsAnObjectWhenCopied(), owner]})
+
+
+@pytest.mark.parametrize("hold", METHOD_HOLDERS.values(), ids=METHOD_HOLDERS)
+def test_copying_a_callable_with_a_model_keeps_the_copy_error(
+    hold: Callable[[Owner], Any],
+) -> None:
+    """Outside caller JSON, a model still refuses the callable's copy."""
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        copy.deepcopy(hold(Owner(pk=3)))
+
+
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_copying_a_model_external_to_caller_json_keeps_its_copy_error(
+    entry: str,
+) -> None:
+    """A copy hook's unrelated model is outside the caller's value."""
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        _given(entry, CopiesExternalObject())
+
+
+@pytest.mark.parametrize("hold", HOLDERS.values(), ids=HOLDERS.keys())
+def test_a_copy_outside_caller_json_still_refuses_with_the_refused_copy(
+    hold: Callable[[Any], Any],
+) -> None:
+    """Only the copy of caller JSON says that the object is no JSON value."""
+    held = hold(Owner(pk=3))
+
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        copy.deepcopy(held)
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        pickle.dumps(held)
+
+
+def test_copy_of_a_model_object_still_refuses_after_a_refused_json() -> None:
+    """The refusal of caller JSON does not leave the next copy changed."""
+    owner = Owner(pk=3)
+    with pytest.raises(TypeError, match="no JSON value"):
+        Thing(json={"id": 2, "tags": [owner]})
+
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        copy.deepcopy(owner)
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        copy.copy(owner)
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        pickle.dumps(owner)

@@ -83,3 +83,9 @@ newer.
   lowercase hyphenated strings.
 - A model takes a deep copy of the entries in its caller's JSON mapping.
 - A model object held by caller JSON raises `TypeError` during construction.
+- Model objects refuse shallow copies, deep copies, and pickling with
+  `TypeError`. Loading a model pickle that `v0.9.0` or `v1.0.0a5` wrote raises
+  `TypeError`, where it gave an object whose key, and for `v0.9.0` every field,
+  raised `AttributeError` when read. Pass the object's key or JSON to a process
+  pool or cache. Build another object with `Model(json=obj.json, api=api)` or
+  read it from the server.

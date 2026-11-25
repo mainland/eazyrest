@@ -83,6 +83,17 @@ a nested dict or list stay with the caller. The copy preserves shared
 references within the entries. Other Python values use their own
 `copy.deepcopy()` behavior.
 
+A model object refuses `copy.copy()`, `copy.deepcopy()`, and `pickle.dumps()`
+with a `TypeError` that names the model and the replacement. A deep copy or
+pickle of a container holding the model also raises. A shallow copy of the
+container shares the model. Loading an object that an earlier release pickled
+raises `TypeError` too. Use `User(json=user.json, api=api)` to build another
+object from the working JSON, passing the same client if needed. An assignment
+still pending on the original becomes a loaded value on the new object. A
+change made in place that has not been queued is absent. A field missing from
+the given JSON raises `AttributeError` on read. To load missing fields, build
+`User(pk=user.pk, api=api)` and call `update_from_json(user.json)` on it.
+
 A model object inside caller JSON raises `TypeError`. Supply its key or JSON
 instead. The constructor checks the supplied entries and their copies, so a
 custom copy hook cannot hide a model in its input or return one in its result.
