@@ -240,6 +240,47 @@ class TestACountThatAHookReports:
         assert model.filter().count == kept
 
 
+def test_the_default_hooks_refuse_a_later_page_before_yielding_its_items(
+    requests_mock: Any,
+) -> None:
+    """A page that would pass the bound adds none of its items."""
+    model = _declare(None, "twopages")
+    requests_mock.get(
+        f"{BASE}twopages/",
+        json={"results": [{"id": 1}, {"id": 2}], "next": "?page=2"},
+    )
+    requests_mock.get(
+        f"{BASE}twopages/?page=2",
+        json={"results": [{"id": 3}, {"id": 4}], "next": None},
+    )
+    api = API(BASE)
+    api.max_items = 3
+
+    items = model.filter(api=api)
+
+    assert [next(items).pk, next(items).pk] == [1, 2]
+    with pytest.raises(LimitExceeded, match="more than 3 items"):
+        next(items)
+
+
+def test_a_helper_counts_the_items_of_every_page(requests_mock: Any) -> None:
+    """``follow_next_links()`` refuses a page over the bound whole."""
+    requests_mock.get(
+        f"{BASE}p/?page=2", json={"results": [{"id": 3}, {"id": 4}]}
+    )
+    first = {"results": [{"id": 1}, {"id": 2}], "next": "?page=2"}
+    api = API(BASE)
+    api.max_items = 3
+
+    items = follow_next_links(api, first, url=f"{BASE}p/")
+
+    assert [next(items), next(items)] == [{"id": 1}, {"id": 2}]
+    with pytest.raises(LimitExceeded, match="more than 3 items"):
+        next(items)
+    api.max_items = 4
+    assert len(list(follow_next_links(api, first, url=f"{BASE}p/"))) == 4
+
+
 @pytest.mark.parametrize(
     ("given", "kept"),
     [(5, 5), (0, 0), (-1, None), ("5", None), (True, None), (5.0, None)],

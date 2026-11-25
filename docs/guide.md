@@ -689,9 +689,11 @@ Each item must be a mapping with string keys.
 `max_items` counts the items that `filter()` yields, whatever hook gave them. A
 result with a size, such as a list, that holds more items than `max_items`
 raises `LimitExceeded` before `filter()` yields any, and any other iterable
-raises when it would yield the item past the limit. `max_pages` counts only the
-pages that eazyrest requests. A `collection_items()` that requests more pages
-through `api` is not bounded by it.
+raises when it would yield the item past the limit. The pages that eazyrest
+reads are counted whole, so a page that would pass the limit raises before any
+of its items is yielded. `max_pages` counts only the pages that eazyrest
+requests. A `collection_items()` that requests more pages through `api` is not
+bounded by it.
 
 ## Write modes
 
@@ -1137,9 +1139,9 @@ callback.
 `API.max_pages` limits the pages that eazyrest requests in one traversal,
 counting the first, by `filter()`, `all()`, and `follow_next_links()`, to 1,000
 by default. A hook that requests its own pages is not bounded by it.
-`API.max_items` limits the items that `filter()` and `all()` yield, whichever
-hook gave them, to 100,000 by default. Set either attribute on an instance or
-in a subclass to change the limit, or set it to `None` to remove it:
+`API.max_items` limits the items that one traversal yields, whichever hook gave
+them, to 100,000 by default. Set either attribute on an instance or in a
+subclass to change the limit, or set it to `None` to remove it:
 
 ```python
 api = API("https://api.example.com/v1/")

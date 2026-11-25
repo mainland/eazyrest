@@ -309,6 +309,7 @@ class _PageReader:
         """
         self.api = api
         self.trail = _Trail(first, 1)
+        self.bound = _ItemBound(api)
 
     def read(self, url: str, allow_other_origins: bool) -> requests.Response:
         """Request the page that the last page read links to.
@@ -423,7 +424,7 @@ def follow_next_links(
             request, or if the request does not follow redirects and a page
             request is redirected.
         LimitExceeded: If the collection has more pages than the API's
-            ``max_pages``.
+            ``max_pages`` or more items than its ``max_items``.
     """
     count = _count_of(payload, "count")
 
@@ -445,9 +446,9 @@ def follow_next_links(
         while True:
             results = _page_results(page, results_key)
             if results is None:
-                yield from page
+                yield from reader.bound.admit(page)
                 return
-            yield from results
+            yield from reader.bound.admit(results)
 
             next_url = _page_link(page, next_key, page_url)
             if next_url is None:
