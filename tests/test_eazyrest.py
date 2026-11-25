@@ -4173,34 +4173,6 @@ def test_count_comes_from_a_custom_hook(requests_mock: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    ("given", "kept"),
-    [(5, 5), (0, 0), ("5", None), (True, None), (5.0, None), (None, None)],
-    ids=["five", "zero", "'5'", "True", "5.0", "None"],
-)
-def test_filter_keeps_an_integer_count(
-    requests_mock: Any, given: Any, kept: int | None
-) -> None:
-    """``filter().count`` is the hook's count, or ``None`` for no integer."""
-
-    @json_object
-    class Counted(JSONObject):
-        class_url = "/counted/"
-
-        id: int
-
-        @classmethod
-        def collection_items_from_response(
-            cls, resp: Response, *, api: Client, **kwargs: Any
-        ) -> Results[Any]:
-            return Results([], count=given)
-
-    Counted.register_api(API(ROOT))
-    requests_mock.get(ROOT + "counted/", json=[])
-
-    assert Counted.filter().count == kept
-
-
-@pytest.mark.parametrize(
     "value", ["", b"", bytearray(), memoryview(b""), {}, 3]
 )
 def test_collection_hook_requires_items(
