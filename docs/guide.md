@@ -1121,8 +1121,7 @@ for todo in todos:
 ```
 
 Related objects inherit their parent's write mode, including when they are
-prefetched. That holds even if the related model's API has a different default
-write mode. A prefetched object is shared by the parents in its batch, so it
+prefetched. A prefetched object is shared by the parents in its batch, so it
 takes the write mode that they have when the batch is loaded. Changing one
 parent's write mode afterward does not change the mode of its prefetched
 related objects.
@@ -1139,10 +1138,21 @@ A query with `prefetch=` raises `TypeError` before it sends a request if the
 size is not an `int`, `True` among them, and `ValueError` if it is below 1.
 `None` reads the whole collection as one batch.
 
+If you request prefetch for a related model that does not implement
+`bulk_get_by_pks()`, `filter()`, `all()`, and `get()` raise
+`PrefetchNotSupported` before sending a request. This is intentional: prefetch
+should map to a real API bulk lookup instead of guessing. If a prefetch field
+is not a related-object field, they raise `ValueError`, also before sending a
+request. A query without `api=` whose prefetch names a related model with no
+registered API raises `UsageError`, also before sending a request, since the
+bulk lookup goes through that model's API.
+
 Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
 `all()` to load their keys together. Implement
 `bulk_get_by_pks(pks, *, api, **kwargs)` on the related model and return a
-mapping of the loaded objects. Its values are matched by their own primary
+mapping of the loaded objects. Its `api` is the query's own client: its `api=`
+or else the API registered for the parent's class, with the query's
+`request_options=` if it has any. Its values are matched by their own primary
 keys. Parents in the same batch share the loaded object for a common key.
 Embedded objects already have their data.
 
@@ -1911,6 +1921,42 @@ sends requests with different credentials, for example one `API` per user:
 ```python
 todos = Todo.filter(api=user_api, completed=False)
 ```
+
+Prefetch passes the query's client to `bulk_get_by_pks(api=...)`, and the
+collection hooks receive it as `api`, so a hook such as
+`follow_next_links(api, payload)` reads later pages with it.
+
+Every object of a graph must use the graph's API: the `api=` that the query or
+the constructor was given, or else the API registered for the class that it
+reads. The library checks the classes of a relation, and not the API that each
+object was given. A relation between two models that are registered on
+different `API` objects raises `UsageError` at every use, before any request,
+whether or not `api=` is given and whatever the field holds, `null`, an empty
+collection, or a bare key included. Reading it, assigning it, giving it to the
+constructor, `create()`, or `get_or_create()`, prefetching it, and
+`save(full=True)` all raise, but a full save does not check a read-only
+relation, which it does not send. `get_or_create()` sends its lookup first, so
+it raises only when it would create the object. A query that names the field as
+a parameter is not checked. Read the key and call the other model's `get()`
+instead. A model with no registered API agrees with any, so `api=` serves a
+graph whose models are not registered.
+
+A graph that mixes APIs in any other way is unsupported, and its outcome is
+unspecified. That covers objects built with an `api=` that is not the graph's,
+a model with no registered API between two models registered on different ones,
+a subclass registered on another API, and an object of another API that a bulk
+hook returns or that you assign, give to `create()` or `get_or_create()`, or
+append to a collection in place. It may raise, or read and write through either
+API, and a later release may check more. What holds is that each request goes
+through the client of the object or query that sends it. An object loads,
+saves, refreshes, and deletes through its own `api=`, or else the API
+registered for its class. A query sends its requests, those of a prefetch's
+bulk lookup and of a page's next link too, through its own client. A bulk hook
+should build its objects with the `api` that it receives. Each object of its
+result that uses that client, and each object that it reaches through relations
+and prefetches, then keeps the query's `api=`, or none if the query has none,
+so it keeps none of the query's request options. An object that uses another
+client is left as it is, and no result is refused for it.
 
 ## Errors
 
