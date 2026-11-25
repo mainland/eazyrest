@@ -1,9 +1,15 @@
-"""A hook's count of a collection's size is kept only if it is valid."""
+"""``max_items`` bounds a traversal whichever hook gave the items.
+
+``filter()`` counts the items it yields before prefetch reads ahead of them,
+and refuses a sized result over the bound before it yields any. A hook's count
+of the collection's size is kept only if it is a valid size.
+"""
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -11,6 +17,7 @@ from eazyrest import (
     API,
     Client,
     JSONObject,
+    LimitExceeded,
     Response,
     Results,
     follow_next_links,
@@ -18,6 +25,7 @@ from eazyrest import (
 )
 
 BASE = "https://example.com/v1/"
+ITEMS = [{"id": 1}, {"id": 2}, {"id": 3}]
 
 
 @json_object
@@ -67,6 +75,143 @@ def _declare(
     model: type[Any] = json_object(type(name, (JSONObject,), namespace))
     model.register_api(_REGISTERED)
     return model
+
+
+def collection_items(
+    cls: Any, payload: Any, *, api: Client, **kwargs: Any
+) -> Iterable[Any]:
+    """Return the guide's envelope example, a list."""
+    return cast("Iterable[Any]", payload["results"])
+
+
+def collection_items_from_response(
+    cls: Any, resp: Response, *, api: Client, **kwargs: Any
+) -> Iterable[Any]:
+    """Return the items of a response as a list."""
+    return list(api.json(resp)["results"])
+
+
+def a_generator(
+    cls: Any, resp: Response, *, api: Client, **kwargs: Any
+) -> Iterable[Any]:
+    """Return the items of a response as a generator."""
+    yield from api.json(resp)["results"]
+
+
+def _generated(
+    cls: Any, resp: Response, *, api: Client, **kwargs: Any
+) -> Iterable[Any]:
+    """Return a generator, which has no size."""
+    return a_generator(cls, resp, api=api)
+
+
+_generated.__name__ = "collection_items_from_response"
+
+HOOKS: dict[str, Callable[..., Iterable[Any]] | None] = {
+    "collection_items": collection_items,
+    "collection_items_from_response, a list": (collection_items_from_response),
+    "collection_items_from_response, a generator": _generated,
+}
+
+
+def _serve(requests_mock: Any, name: str, count: int) -> None:
+    """Serve ``count`` items of ``ITEMS`` in one page."""
+    items = [{"id": number, "owner": 1} for number in range(1, count + 1)]
+    requests_mock.get(f"{BASE}{name}/", json={"results": items})
+    requests_mock.get(f"{BASE}owners/", json=[{"id": 1}])
+
+
+_counter = itertools.count()
+
+
+def _hooked(hook: Callable[..., Iterable[Any]] | None) -> type[Any]:
+    """Return a new model that one hook reads."""
+    return _declare(hook, f"hooked{next(_counter)}")
+
+
+by_hook = pytest.mark.parametrize("hook", HOOKS.values(), ids=HOOKS)
+
+
+@by_hook
+@pytest.mark.parametrize("method", ["filter", "all"])
+@pytest.mark.parametrize(("limit", "count"), [(3, 3), (2, 2), (5, 3)])
+def test_items_within_max_items_are_yielded(
+    requests_mock: Any,
+    hook: Callable[..., Iterable[Any]],
+    method: str,
+    limit: int,
+    count: int,
+) -> None:
+    """At the bound, and below it, every item is yielded."""
+    model = _hooked(hook)
+    _serve(requests_mock, model.class_url.strip("/"), count)
+    api = API(BASE)
+    api.max_items = limit
+
+    assert [o.id for o in getattr(model, method)(api=api)] == list(
+        range(1, count + 1)
+    )
+
+
+@by_hook
+@pytest.mark.parametrize("method", ["filter", "all"])
+def test_items_past_max_items_raise(
+    requests_mock: Any, hook: Callable[..., Iterable[Any]], method: str
+) -> None:
+    """One item past the bound raises, whichever hook gave the items."""
+    model = _hooked(hook)
+    _serve(requests_mock, model.class_url.strip("/"), 3)
+    api = API(BASE)
+    api.max_items = 2
+
+    with pytest.raises(LimitExceeded, match="more than 2 items") as raised:
+        list(getattr(model, method)(api=api))
+
+    assert raised.value.limit == "max_items"
+
+
+def test_a_sized_result_over_the_bound_yields_nothing(
+    requests_mock: Any,
+) -> None:
+    """A list over the bound raises before the query returns any item."""
+    model = _declare(collection_items, "sized")
+    _serve(requests_mock, "sized", 3)
+    api = API(BASE)
+    api.max_items = 2
+
+    with pytest.raises(LimitExceeded, match="more than 2 items"):
+        model.filter(api=api)
+
+
+def test_an_unsized_result_yields_up_to_the_bound(requests_mock: Any) -> None:
+    """A generator yields the items within the bound, then raises."""
+    model = _declare(_generated, "unsized")
+    _serve(requests_mock, "unsized", 3)
+    api = API(BASE)
+    api.max_items = 2
+
+    items = model.filter(api=api)
+
+    assert [next(items).pk, next(items).pk] == [1, 2]
+    with pytest.raises(LimitExceeded, match="more than 2 items"):
+        next(items)
+
+
+@pytest.mark.parametrize("hook", [collection_items, _generated])
+def test_the_bound_applies_before_prefetch_reads_ahead(
+    requests_mock: Any, hook: Callable[..., Iterable[Any]]
+) -> None:
+    """No related object is requested for items past the bound."""
+    model = _declare(hook, "prefetched" + hook.__name__)
+    _serve(requests_mock, model.class_url.strip("/"), 3)
+    owners = requests_mock.get(f"{BASE}owners/", json=[{"id": 1}])
+    api = API(BASE)
+    api.max_items = 2
+
+    with pytest.raises(LimitExceeded, match="more than 2 items"):
+        list(model.filter(prefetch="owner", api=api))
+
+    assert not owners.called
 
 
 @pytest.mark.parametrize(

@@ -406,7 +406,12 @@ def _finite_float(value: str) -> float:
 
 
 class LimitExceeded(EazyrestError):
-    """Raised when an API request exceeds its size or time limit."""
+    """Raised when an operation exceeds one of the API's resource limits.
+
+    The limits bound what a server can make the client spend: the size of a
+    response, the time a request takes, the nesting depth of its JSON, and the
+    pages and items of a collection. Each is an attribute of ``API``.
+    """
 
     limit: str
     """Name of the ``API`` attribute that sets the exceeded limit."""

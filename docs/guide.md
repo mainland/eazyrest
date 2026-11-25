@@ -686,6 +686,13 @@ def object_json(cls, payload, **kwargs):
 
 Each item must be a mapping with string keys.
 
+`max_items` counts the items that `filter()` yields, whatever hook gave them. A
+result with a size, such as a list, that holds more items than `max_items`
+raises `LimitExceeded` before `filter()` yields any, and any other iterable
+raises when it would yield the item past the limit. `max_pages` counts only the
+pages that eazyrest requests. A `collection_items()` that requests more pages
+through `api` is not bounded by it.
+
 ## Write modes
 
 APIs use lazy writes by default. Assignments update local state and queue a
@@ -1125,22 +1132,24 @@ body before response hooks run, including an authentication challenge.
 The deadline is checked between body reads. It does not interrupt a custom
 callback.
 
-## Page limit
+## Page and item limits
 
 `API.max_pages` limits the pages that eazyrest requests in one traversal,
 counting the first, by `filter()`, `all()`, and `follow_next_links()`, to 1,000
-by default. A hook that requests its own pages is not bounded by it. Set the
-attribute on an instance or in a subclass to change the limit, or set it to
-`None` to remove it:
+by default. A hook that requests its own pages is not bounded by it.
+`API.max_items` limits the items that `filter()` and `all()` yield, whichever
+hook gave them, to 100,000 by default. Set either attribute on an instance or
+in a subclass to change the limit, or set it to `None` to remove it:
 
 ```python
 api = API("https://api.example.com/v1/")
 api.max_pages = None
+api.max_items = None
 ```
 
 A limit is never met by truncating. A traversal that would read too many pages
-raises `LimitExceeded` rather than stopping early, so the items it yielded are
-never mistaken for the whole collection.
+or yield too many items raises `LimitExceeded` rather than stopping early, so
+the items it yielded are never mistaken for the whole collection.
 
 ## Redirects
 

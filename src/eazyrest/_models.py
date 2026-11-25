@@ -84,7 +84,7 @@ from .api import (
     _ScopedAPI,
     _takes_kwargs,
 )
-from .pagination import follow_next_links
+from .pagination import _ItemBound, follow_next_links
 from .write_mode import WriteMode, validate_write_mode
 
 if sys.version_info >= (3, 14):
@@ -4488,6 +4488,9 @@ class JSONObject:
         )
 
         count = _count_of(items)
+        # Whichever hook gave the items, they count against max_items before
+        # prefetch reads ahead of them.
+        items = _ItemBound(query.client).admit(items)
         # Treat an empty prefetch list the same as no prefetch at all.
         if len(prefetch_fields) == 0:
             return Results(

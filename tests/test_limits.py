@@ -1,4 +1,4 @@
-"""Tests for the request deadline and response size limit."""
+"""Tests for the API's resource limits."""
 
 from __future__ import annotations
 
@@ -29,13 +29,14 @@ from eazyrest.api import _Budget
 
 
 def test_limit_defaults() -> None:
-    """A request defaults to five minutes and 16 MiB of response bodies."""
+    """The limits are finite by default."""
     api = API("https://example.com/")
 
     assert api.max_response_bytes == 16 * 1024 * 1024
     assert api.total_timeout == 300.0
     assert api.max_json_depth == 128
     assert api.max_pages == 1000
+    assert api.max_items == 100_000
 
 
 @pytest.mark.parametrize("declared", [True, False])
