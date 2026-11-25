@@ -20,6 +20,12 @@ Reading the primary key of a related object needs no request.
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
 
+A field assignment converts the value before it loads a missing record. A
+conversion error leaves the object unloaded. A valid value assigned to a field
+that the loaded record omits raises `AttributeError` naming the field. Public
+names outside the model's fields and `pk` cannot be assigned. Use a name
+beginning with an underscore for private instance state.
+
 Because loading is lazy, reading a field can send a request and can raise the
 same exceptions as one, such as `requests.HTTPError` or
 `requests.ConnectionError`. Related objects load the same way, so reading
@@ -53,6 +59,16 @@ Python slots declared by module subclasses, including slots exposed through a
 property. The module's own reference to its namespace is outside the payload. A
 slot that holds that dictionary is checked like any other slot. Other state
 hidden inside extension types is subject to normal Python copy behavior.
+
+An object built from JSON, such as an item that `filter()` returns or a related
+object embedded in another object's JSON, counts as loaded. Reading a field
+that its JSON lacks raises `AttributeError` rather than sending a request. An
+API whose collection returns summaries, with fewer fields than its detail
+endpoint, therefore gives objects that lack the other fields. Call `refresh()`
+on such an object to load its detail from its `url` at the next read. Assigning
+a field that the object's JSON lacks raises `AttributeError` too, and a lazy
+object sends its `GET` before it raises. Call `refresh()` first to load the
+detail, and assign the field after it.
 
 Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
