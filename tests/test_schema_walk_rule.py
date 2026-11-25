@@ -1,8 +1,8 @@
-"""One walk reads a conversion's schema.
+"""One walk reads a conversion's schema, for the check and for the hoisting.
 
-A conversion's schema holds schemas, JSON data, and references. A model's
-schema moves the definitions of an embedded schema into its own ``$defs``, and
-reads only what a keyword defines to hold a schema as one.
+A conversion's schema is checked when the conversion is made, and its
+definitions move into a model's ``$defs`` when the model's schema is made. Both
+read the same parts of the schema as schemas, as JSON data, and as references.
 """
 
 from __future__ import annotations
@@ -63,7 +63,30 @@ DATA = [
     "x-extension",
     "discriminatorish",
 ]
+SCHEMA_KEYWORDS = [
+    "items",
+    "additionalProperties",
+    "not",
+    "contains",
+    "if",
+    "then",
+    "else",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "contentSchema",
+    "additionalItems",
+]
+MAP_KEYWORDS = [
+    "properties",
+    "patternProperties",
+    "dependentSchemas",
+    "definitions",
+    "dependencies",
+]
+LIST_KEYWORDS = ["anyOf", "allOf", "oneOf", "prefixItems"]
 MAKERS = [conversion, function_conversion]
+NESTED = {"$defs": {"D": {"type": "null"}}, "$ref": "#/$defs/D"}
 
 
 def hoisted(schema: Any) -> tuple[Any, dict[str, Any]]:
@@ -80,6 +103,52 @@ def test_the_value_of_a_data_keyword_is_data(keyword: str, make: Any) -> None:
     schema = model_schema({keyword: data}, make)
     assert schema["properties"]["thing"] == {keyword: data}
     assert hoisted({keyword: data}) == ({keyword: data}, {})
+
+
+@pytest.mark.parametrize("make", MAKERS, ids=lambda f: f.__name__)
+@pytest.mark.parametrize("keyword", SCHEMA_KEYWORDS)
+def test_the_value_of_a_schema_keyword_is_a_schema(
+    keyword: str, make: Any
+) -> None:
+    """A schema in a schema keyword is checked and is hoisted."""
+    with pytest.raises(TypeError, match=r"\$id"):
+        model_schema({keyword: {"$id": "urn:x"}}, make)
+    assert hoisted({keyword: NESTED}) == (
+        {keyword: {"$ref": "#/$defs/D"}},
+        {"D": {"type": "null"}},
+    )
+
+
+@pytest.mark.parametrize("make", MAKERS, ids=lambda f: f.__name__)
+@pytest.mark.parametrize("keyword", MAP_KEYWORDS)
+def test_the_members_of_a_map_keyword_are_schemas(
+    keyword: str, make: Any
+) -> None:
+    """A map keyword's members are schemas and its names are not keywords."""
+    with pytest.raises(TypeError, match=r"\$id"):
+        model_schema({keyword: {"member": {"$id": "urn:x"}}}, make)
+    names = {name: {"type": "string"} for name in ("$id", "const", "$ref")}
+    assert model_schema({keyword: names}, make)["properties"]["thing"] == {
+        keyword: names
+    }
+    assert hoisted({keyword: {"const": NESTED}}) == (
+        {keyword: {"const": {"$ref": "#/$defs/D"}}},
+        {"D": {"type": "null"}},
+    )
+
+
+@pytest.mark.parametrize("make", MAKERS, ids=lambda f: f.__name__)
+@pytest.mark.parametrize("keyword", LIST_KEYWORDS)
+def test_the_members_of_a_list_keyword_are_schemas(
+    keyword: str, make: Any
+) -> None:
+    """The members of a list of schemas are checked and hoisted."""
+    with pytest.raises(TypeError, match=r"\$id"):
+        model_schema({keyword: [{"type": "null"}, {"$id": "urn:x"}]}, make)
+    assert hoisted({keyword: [NESTED]}) == (
+        {keyword: [{"$ref": "#/$defs/D"}]},
+        {"D": {"type": "null"}},
+    )
 
 
 @pytest.mark.parametrize("make", MAKERS, ids=lambda f: f.__name__)

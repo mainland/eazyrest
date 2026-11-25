@@ -474,6 +474,18 @@ def test_schemas_come_from_conversions() -> None:
     assert Host.json_schema()["properties"]["address"] == {}
 
 
+class Token:
+    """A value whose conversion's schema has a definition of its own."""
+
+    def __init__(self, part: int) -> None:
+        """Make a token.
+
+        Args:
+            part: Its part.
+        """
+        self.part = part
+
+
 def test_encode_json_converts_by_a_models_table() -> None:
     """``encode_json(model=)`` writes a value as that model's fields do."""
     address = ipaddress.IPv4Address("10.0.0.9")
@@ -1109,3 +1121,45 @@ def test_enum_members_are_not_read_across_booleans_and_numbers() -> None:
         )
     )
     assert level(json={"id": 1, "v": 1}).v is Level.LOW
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "array", "items": {"$ref": "#"}},
+        {"$id": "https://example.com/tree", "type": "object"},
+        {"$anchor": "node", "type": "object"},
+        {"$defs": {"A": {"$defs": {"B": {}}}}, "$ref": "#/$defs/A"},
+        {"$ref": "other.json"},
+        {"items": {"$dynamicRef": "#node"}},
+    ],
+    ids=["root", "id", "anchor", "nested-defs", "external", "dynamic"],
+)
+def test_schemas_that_cannot_be_embedded_are_refused(
+    schema: dict[str, Any],
+) -> None:
+    """A conversion's schema may refer only to its own ``$defs``.
+
+    ``json_schema()`` moves its definitions into the model's, so any other
+    reference would name the model's root or nothing.
+
+    Args:
+        schema: A schema that could not be embedded.
+    """
+    with pytest.raises(TypeError, match="conversion's schema"):
+        Conversion(decode=lambda v, c: v, encode=lambda v, c: v, schema=schema)
+
+    @json_object
+    class Late(JSONObject):
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            Token: Conversion(
+                decode=lambda v, c: v,
+                encode=lambda v, c: v,
+                schema=lambda cls, mode: schema,
+            )
+        }
+        id: int
+        token: Token
+
+    with pytest.raises(TypeError, match="conversion's schema"):
+        Late.json_schema()
