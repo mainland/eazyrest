@@ -9,15 +9,20 @@ from __future__ import annotations
 import copy
 import dataclasses
 import datetime
+import decimal
+import enum
 import http.server
 import importlib.util
 import itertools
+import json
 import threading
 import time
 import typing
+import uuid
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.parse import urljoin
 
+import isodate
 import pytest
 import requests
 import requests_mock
@@ -32,11 +37,18 @@ from eazyrest import (
     JSONObject,
     LimitExceeded,
     PaginationError,
+    ResponseShapeError,
     follow_link_headers,
     follow_next_links,
     json_object,
+    parse_duration,
 )
-from eazyrest._models import CollectionType, OptionalType, analyze_type
+from eazyrest._models import (
+    CollectionType,
+    OptionalType,
+    _json_equal,
+    analyze_type,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -44,6 +56,227 @@ if TYPE_CHECKING:
 HAVE_ANNOTATED_TYPES = importlib.util.find_spec("annotated_types") is not None
 if HAVE_ANNOTATED_TYPES:
     import annotated_types
+
+BASE_URL = "https://properties.example/"
+
+
+class PropertyBase(JSONObject):
+    """Models served by this module's mocked API."""
+
+
+PropertyBase.register_api(API(BASE_URL))
+
+
+# JSON values as Python's decoder produces them. The decoder that responses use
+# rejects NaN and the infinities, so they are not JSON values here.
+_JSON_SCALARS = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(),
+    st.floats(allow_nan=False, allow_infinity=False),
+    st.text(max_size=5),
+)
+_JSON_VALUES = st.recursive(
+    _JSON_SCALARS,
+    lambda items: st.one_of(
+        st.lists(items, max_size=4),
+        st.dictionaries(st.text(max_size=3), items, max_size=4),
+    ),
+    max_leaves=12,
+)
+
+# JSON number text, including exponents that overflow a float, and the
+# non-finite constants that Python's decoder accepts although JSON has none.
+_JSON_NUMBER_TEXT = st.one_of(
+    st.from_regex(
+        r"-?(0|[1-9][0-9]{0,5})(\.[0-9]{1,5})?([eE][+-]?[0-9]{1,4})?",
+        fullmatch=True,
+    ),
+    st.sampled_from(["NaN", "Infinity", "-Infinity"]),
+)
+
+
+def _response(body: str) -> requests.Response:
+    """Return a successful response that holds ``body``.
+
+    Args:
+        body: Response body text.
+
+    Returns:
+        Response to a ``GET`` of the base URL, with the body already read.
+    """
+    resp = requests.Response()
+    resp.status_code = 200
+    resp.url = BASE_URL
+    resp.request = requests.Request("GET", BASE_URL).prepare()
+    resp._content = body.encode()
+    return resp
+
+
+@json_object
+class Holder(PropertyBase):
+    """Model with a field that holds any JSON value."""
+
+    class_url = "/holders/"
+
+    id: int
+    data: Any
+
+
+@settings(max_examples=100)
+@given(value=_JSON_VALUES)
+def test_decoded_json_equals_itself(value: Any) -> None:
+    """Every decoded JSON value equals itself, so it is never a change.
+
+    ``NaN`` once made a field's value unequal to itself, so every ``save()``
+    sent it again. A value read from a field and saved unchanged must send
+    nothing.
+
+    Args:
+        value: Generated JSON value.
+    """
+    decoded = Holder.api.json(_response(json.dumps(value)))
+
+    assert _json_equal(decoded, decoded)
+    assert _json_equal(decoded, copy.deepcopy(decoded))
+
+    holder = Holder(json={"id": 1, "data": decoded})
+    _ = holder.data
+    with requests_mock.Mocker() as mock:
+        holder.save()
+
+    assert not mock.called
+
+
+@settings(max_examples=100)
+@given(text=_JSON_NUMBER_TEXT)
+def test_json_numbers_decode_to_equal_values_or_raise(text: str) -> None:
+    """A JSON number decodes to a value equal to itself, or raises.
+
+    ``NaN`` is unequal to itself, so a field that held it would be sent by
+    every ``save()``. The response decoder rejects it, the infinities, and an
+    exponent too large for a float, such as ``1e400``.
+
+    Args:
+        text: Generated JSON number.
+    """
+    try:
+        decoded = Holder.api.json(_response(f"[{text}]"))
+    except ResponseShapeError:
+        return
+
+    assert _json_equal(decoded, decoded)
+
+
+class Color(enum.Enum):
+    """Enum with values of two JSON types."""
+
+    RED = "red"
+    ONE = 1
+
+
+@json_object
+class Codecs(PropertyBase):
+    """Model with a field of each type that has a built-in conversion."""
+
+    class_url = "/codecs/"
+
+    id: int
+    when: datetime.datetime
+    day: datetime.date
+    token: uuid.UUID
+    length: datetime.timedelta
+    color: Color
+    opens: datetime.time
+    price: decimal.Decimal
+
+
+# Every UTC offset that Python allows, including offsets with seconds and
+# microseconds, which ISO 8601 cannot write. Whole minutes are drawn often,
+# since they are the offsets that encode.
+_ONE_MICROSECOND = datetime.timedelta(microseconds=1)
+
+_UTC_OFFSETS = st.one_of(
+    st.integers(min_value=-(24 * 60 - 1), max_value=24 * 60 - 1).map(
+        lambda minutes: datetime.timedelta(minutes=minutes)
+    ),
+    st.timedeltas(
+        min_value=-datetime.timedelta(hours=24) + _ONE_MICROSECOND,
+        max_value=datetime.timedelta(hours=24) - _ONE_MICROSECOND,
+    ),
+).map(datetime.timezone)
+
+_CODEC_VALUES = st.one_of(
+    st.tuples(
+        st.just("when"), st.datetimes(timezones=st.none() | _UTC_OFFSETS)
+    ),
+    st.tuples(st.just("day"), st.dates()),
+    st.tuples(st.just("token"), st.uuids()),
+    st.tuples(st.just("length"), st.timedeltas()),
+    st.tuples(st.just("color"), st.sampled_from(Color)),
+    st.tuples(st.just("opens"), st.times(timezones=st.none() | _UTC_OFFSETS)),
+    st.tuples(
+        st.just("price"),
+        st.decimals(
+            min_value=-(10**30),
+            max_value=10**30,
+            allow_nan=False,
+            allow_infinity=False,
+        ),
+    ),
+)
+
+
+@settings(max_examples=200)
+@given(field_and_value=_CODEC_VALUES)
+def test_built_in_conversions_read_back_what_they_write(
+    field_and_value: tuple[str, Any],
+) -> None:
+    """A field reads back the value whose JSON it writes, or refuses it.
+
+    A datetime or time whose UTC offset is not a whole number of minutes has
+    no ISO 8601 form, so encoding it raises. A decimal reads back equal, with
+    the same digits unless it had an exponent.
+
+    Args:
+        field_and_value: Name of a ``Codecs`` field and a value of its type.
+    """
+    field, value = field_and_value
+    conversion = getattr(Codecs, field).analyzed_type
+    offset = (
+        value.utcoffset()
+        if isinstance(value, (datetime.datetime, datetime.time))
+        else None
+    )
+    if offset is not None and offset % datetime.timedelta(minutes=1):
+        with pytest.raises(ValueError, match="whole minutes"):
+            Codecs._to_json(value, conversion)
+        return
+
+    encoded = Codecs._to_json(value, conversion)
+    json.dumps(encoded)
+
+    decoded = getattr(Codecs(json={"id": 1, field: encoded}), field)
+
+    assert decoded == value
+    assert type(decoded) is type(value)
+    if isinstance(value, (datetime.datetime, datetime.time)):
+        assert decoded.utcoffset() == value.utcoffset()
+    if isinstance(value, decimal.Decimal) and "E" not in str(value):
+        assert str(decoded) == str(value)
+
+
+@settings(max_examples=200)
+@given(delta=st.timedeltas())
+def test_parse_duration_reads_iso_8601_durations(
+    delta: datetime.timedelta,
+) -> None:
+    """``parse_duration()`` reads every duration that isodate writes.
+
+    Args:
+        delta: Generated duration.
+    """
+    assert parse_duration(isodate.duration_isoformat(delta)) == delta
 
 
 @json_object
