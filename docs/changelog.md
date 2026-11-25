@@ -16,6 +16,10 @@ the hook. `cls.api` continues to return the registered API.
   malformed JSON raise `ResponseShapeError`. A detail load or write also raises
   it for an empty list or a list of several objects. Inspect the refused
   response through the exception's `response` attribute.
+- JSON responses use UTF-8 unless they declare UTF-16 or UTF-32, including
+  explicit byte orders. Invalid text raises `ResponseShapeError`, as does a
+  Content-Type longer than 4 KiB. The client reads the first valid charset
+  parameter and ignores other parameters.
 - Pass `files=` to `save()` for a multipart PATCH or PUT. A pending file upload
   sends a request even when no field has changed.
 - Pass `files=` to `create()` for a multipart POST. To send an ordinary field

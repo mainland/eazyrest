@@ -579,6 +579,12 @@ response attached. A failed save keeps its pending updates. If a creation hook
 raises `ResponseShapeError` without a response, `create()` attaches the POST
 response so the caller can inspect what the server created.
 
+The client decodes JSON as UTF-8 unless the response declares UTF-16 or UTF-32,
+with an optional BE or LE suffix. Charset names are case-insensitive. Invalid
+text or a Content-Type longer than 4 KiB raises `ResponseShapeError` on a model
+read or write. If the HTTP status indicates failure, the same decoding refusal
+leaves `APIError.data` as `None`.
+
 For exception types of your own, override `API.raise_for_response()`, and raise
 subclasses of `APIError`, and of `NotFound` for a 404, so that
 `except APIError` and `except DoesNotExist` still catch them. Calling
