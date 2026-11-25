@@ -53,6 +53,43 @@ bodies obey the same total-time and body-size budgets as the final response.
 `reset_session()` keeps the session's configuration but not its adapters, so
 pass the adapter arguments again when you call it.
 
+### Request bodies
+
+`API.post()`, `patch()`, and `put()` pass `json=` to requests, which writes it
+with `json.dumps()`, so a body must already be JSON. A `datetime` or a model in
+it raises `TypeError` before anything is sent. To write Python values as fields
+write them, describe the body with a `TypedDict` and encode it with
+`encode_json()`:
+
+```python
+import datetime
+
+from typing import TypedDict
+
+from eazyrest import encode_json
+
+
+class Extension(TypedDict, total=False):
+    duration: datetime.timedelta
+    until: datetime.datetime
+
+
+body = encode_json({"duration": datetime.timedelta(hours=2)}, Extension)
+api.post("/reservations/1/extend/", json=body)
+```
+
+`encode_json(value, annotation)` returns the JSON value that a field annotated
+`annotation` writes, so `body` is `{"duration": "PT2H"}`. Any field annotation
+works, such as `datetime.datetime` for a query parameter or `list[Extension]`
+for a list. It converts by the default conversion table. Pass `model=` to
+convert by a model's table instead, as that model's fields would, such as
+`encode_json(body, Extension, model=Reservation)` for an API whose models
+declare their own `conversions`. A value that does not encode to JSON, such as
+a model under a key annotated `int`, raises `TypeError` naming its key. A set,
+a frozenset, or a view of a dict's keys given for a sequence annotation such as
+`list[str]` raises `TypeError` saying that a set has no order to write, as an
+assignment does. Under `set[str]` it returns the items sorted.
+
 Use `api.put(uri, json=body)` to replace a resource with a JSON document.
 
 Use the client as a context manager to ensure the session is closed:
@@ -482,9 +519,13 @@ boolean and a number name different values. An enum can define `_missing_()` to
 return a member for an unknown value. Reading this fallback leaves the server's
 value in the object's JSON. Assigning the fallback member writes its own value.
 
-Enum members must have values that JSON can carry. A member whose value is
-`None` would never be read because every field reads JSON null as `None`.
-Declaring a field of such an enum raises `TypeError`.
+Enum members must have values that JSON can carry. An enum or a `Literal` whose
+values are not JSON scalars, a string, an integer of no more than 4300 digits,
+a finite float, or a `bool`, such as bytes, a tuple, or `math.inf`, raises
+`TypeError` when the class is decorated, since JSON could neither give nor take
+such a value. A member whose value is `None` would never be read because every
+field reads JSON null as `None`. Declaring a field of such an enum raises
+`TypeError`.
 
 A `Literal` reads an enum member's JSON value as that member. It checks the
 enum members' values first, then any plain members, then the fallback rules of
@@ -853,7 +894,9 @@ Here `reservation.window["start"]` is a `datetime.datetime`, and after
 field, a key declared `int` that holds a string reads the string. An error
 names a declared key, as in `Reservation.window: ['start']: ...`, and a
 collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
-which the server chose, as `[key]`.
+which the server chose, as `[key]`. A value under an undeclared key is written
+as it is, so assigning one that is not JSON, such as a `datetime`, raises
+`FieldConversionError`.
 
 A union reads and writes its JSON value as it is when every member does, as
 `int | str`'s members do. A union with a member that converts, such as
@@ -900,6 +943,33 @@ not declare, and writing it back would delete them on the server, so a value
 with such a key raises `FieldConversionError`, as does a value without a
 required field. For the same reason, assigning an instance of a subclass that
 adds fields raises `FieldConversionError`, because writing it would drop them.
+
+An assignment converts the value for its field but does not otherwise check its
+type. A value that cannot be written as JSON, such as an object of a type that
+eazyrest does not convert, a float that is not finite, an integer of more than
+4300 digits, which is the interpreter's limit for writing an integer as text,
+or a value that holds itself or nests more than 127 levels deep, raises
+`FieldConversionError` at the assignment, which leaves the field unchanged and
+queues nothing. A body that holds the value nests one level more, and 128
+levels is the default `max_json_depth`, so what is written can be read back
+from a server that echoes it. Only a write counts the depth. Reading a field
+and comparing JSON take any depth that `max_json_depth` let through, or that
+`json=` and `update_from_json()` were given, and `save()` sends a field that
+was read and not changed in place as it was. If the stack gives out first,
+reading a field whose type is a `TypedDict`, a `NamedTuple`, or a dataclass
+that contains itself raises `FieldConversionError` naming the field. Any other
+field raises the stack's own `RecursionError`. A write that the server refuses
+is different. In lazy mode its updates stay pending, so a later `save()` sends
+them again. In eager mode the refused assignment is not pending, and the field
+keeps its old value.
+
+A field of a plain type writes a subclass's plain value. A member of an enum
+that mixes in `str`, `int`, or `float`, and any other subclass of those types
+except `bool`, is written as the `str`, `int`, or `float` that it holds,
+whatever its `__str__()` gives. That is so wherever a value is encoded: in a
+JSON body, in a form field of a write with `files=`, in a value inside `Any`,
+`list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
+from `encode_json()`. The caller's value is not changed.
 
 ## Custom field conversion
 

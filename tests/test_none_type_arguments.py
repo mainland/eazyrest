@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from eazyrest import JSONObject, json_object
+from eazyrest import JSONObject, encode_json, json_object
 
 ANNOTATIONS: dict[str, tuple[Any, Any]] = {
     "list[None]": (list[None], [None]),
@@ -45,3 +45,11 @@ def test_none_in_a_type_argument_is_admitted_as_a_field(name: str) -> None:
     assert obj.value == value
     obj.value = value
     assert obj.json["value"] == json_value
+
+
+@pytest.mark.parametrize("name", ANNOTATIONS)
+def test_none_in_a_type_argument_is_encoded(name: str) -> None:
+    """``encode_json()`` takes the annotation that a field takes."""
+    annotation, value = ANNOTATIONS[name]
+    expected = list(value) if isinstance(value, tuple) else value
+    assert encode_json(value, annotation) == expected

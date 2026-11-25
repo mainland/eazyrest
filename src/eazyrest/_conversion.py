@@ -14,7 +14,6 @@ import decimal
 import enum
 import math
 import re
-import sys
 import types
 import typing
 import uuid
@@ -55,6 +54,15 @@ class Conversion:
     Each function receives the declared type as well as the value, so that
     one conversion serves a family of types, such as every enum. The fields
     are keyword arguments, so that later versions can add fields.
+
+    ``decode`` and ``encode`` report a value that they cannot convert by
+    raising ``TypeError`` or ``ValueError``, which reaches the caller as a
+    ``FieldConversionError`` that names the field, with the error as its cause.
+    Their messages should not quote the value, which may be a secret, as the
+    default conversions' messages do not. Any other exception is a bug in the
+    conversion, and propagates unchanged, and so does an error of eazyrest that
+    the conversion raises, such as a ``ResponseShapeError`` or a
+    ``PaginationError``, though each is a ``ValueError``.
     """
 
     decode: Callable[[Any, type[Any]], Any]
@@ -531,26 +539,6 @@ def _encode_enum(value: Any, cls: type[Any]) -> Any:
     """
     del cls
     return value.value
-
-
-def _check_member_values(name: str, values: Iterable[Any]) -> None:
-    """Refuse member values that JSON cannot carry."""
-    for value in values:
-        if isinstance(value, float) and not math.isfinite(value):
-            raise TypeError(f"{name} has a float that is not finite")
-        if isinstance(value, int):
-            try:
-                str(int.__index__(value))
-            except ValueError as err:
-                raise TypeError(
-                    f"{name} has an integer of more than "
-                    f"{sys.get_int_max_str_digits()} digits"
-                ) from err
-        elif value is not None and not isinstance(value, (str, float)):
-            raise TypeError(
-                f"{name} has a value of type {type(value).__name__}, "
-                "which is not a JSON scalar"
-            )
 
 
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(

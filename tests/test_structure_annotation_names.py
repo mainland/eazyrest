@@ -19,6 +19,7 @@ from eazyrest import (
     API,
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 
@@ -158,6 +159,7 @@ def test_a_structure_that_names_itself_reads_and_writes(name: str) -> None:
     expected = json_of(structure)
     tree = model(json={"id": 1, "root": expected})
     assert len(children_of(tree.root)) == 1
+    assert encode_json(tree.root, structure) == expected
 
 
 @pytest.mark.parametrize("name", STRUCTURES)

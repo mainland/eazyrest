@@ -174,6 +174,22 @@ the hook. `cls.api` continues to return the registered API.
   types say, so annotate a tuple of any length as `tuple[T, ...]`. A union
   converts only if each of its members passes through unchanged, as
   `int | str`'s do.
+- A mapping whose keys are not strings, a model inside a mapping or a
+  fixed-length tuple, and any parameterized type whose items eazyrest does not
+  convert, such as `Counter[str]`, raise `TypeError` when the class is defined,
+  naming the field, because eazyrest cannot read them as their types. So does a
+  union with a member that converts, such as `str | datetime`. Inside a
+  `TypedDict`, `NamedTuple`, or dataclass, any of these, and a model, raise
+  `FieldConversionError` when the field is first used. Annotate their JSON
+  form, such as `dict[str, Any]`. eazyrest does not convert a model inside one
+  of these either, so annotate it with its primary key type, such as `int`.
+  `MutableSequence`, `Collection`, `Set`, `MutableSet`, `deque`, and
+  `MutableMapping` fields convert their items, where 0.9.0 returned them
+  unchanged.
+- Assigning a value that is not JSON to a field, such as an `IPv4Address`
+  without a conversion, or a float that is not finite, raises
+  `FieldConversionError` naming the field, rather than failing when the request
+  is sent.
 - `from_json()` and `to_json()` are no longer override points. Declare a
   model's `conversions` instead, mapping each type to a `Conversion` that
   decodes and encodes it, as the guide's Custom field conversion section shows.
@@ -214,6 +230,45 @@ the hook. `cls.api` continues to return the registered API.
   names a type that is imported only under `TYPE_CHECKING` raises
   `FieldConversionError` when the field is first used, where `v1.0.0a5` passed
   its JSON through. Import the type at run time.
+- A value that cannot be written as JSON, such as a float that is not finite,
+  raises `FieldConversionError` when it is assigned, where `v1.0.0a5` accepted
+  the assignment. Inside a type that eazyrest does not convert, such as an
+  `Any` field or a value of `dict[str, Any]`, a tuple, which reads back as a
+  list, and a mapping whose keys are not strings are such values. Assign a list
+  instead of a tuple. An extra of `create()` that is a float that is not
+  finite, or an integer of more than 4300 digits, raises `ValueError` naming
+  the value as `[key]`, or as `[key][2]` for the third item of a list, before
+  any request, also when `files=` sends it as a form field.
+- A field of a plain type writes the plain value of a subclass of `str`, `int`,
+  or `float`, such as a member of an enum that mixes in one of them, in a JSON
+  body, in a form field of a write with `files=`, and from `encode_json()`,
+  also inside `Any`, `list`, and `dict` values, a `TypedDict`, and a dataclass.
+  `v1.0.0a5` sent Python's `str()` of such a value in a form field, as
+  `Level.HIGH` for `3`.
+- An integer of more than 4300 digits, which Python cannot write as text,
+  raises `FieldConversionError` when it is assigned or given to `create()` or
+  `get_or_create()`, and `ValueError` from `encode_json()` and from a query. An
+  enum or a `Literal` with such a value raises `TypeError` when the class is
+  decorated. `v1.0.0a5` queued the assignment, so that every later `save()`
+  raised `requests.exceptions.InvalidJSONError`.
+- A value that nests more than 127 levels deep, or that holds itself, raises
+  `FieldConversionError` when it is assigned or given to `create()` or
+  `get_or_create()` as a field, and `ValueError` naming the value as `[key]`
+  when it is an extra. `encode_json()` raises `ValueError`. A body that holds
+  such a value nests one level more, and 128 levels is the default of
+  `API.max_json_depth`, so what is written can be read back from a server that
+  echoes the body. Nothing is sent. `v1.0.0a5` accepted such a value up to
+  about 500 levels, and raised a bare `RecursionError` for a deeper one, from
+  an assignment too and from `create()` after its `POST`. A read is bounded
+  only by `API.max_json_depth`, and by the stack for a field whose type
+  contains itself: a field that nests more than 127 levels reads from a
+  response whose limit was raised or removed, from `json=`, and from
+  `update_from_json()`, and raises `FieldConversionError` naming the field when
+  the stack gives out first.
+- A conversion's own `RecursionError`, and one from a dataclass's
+  `__post_init__`, propagates unchanged, as any other error of a conversion
+  that is no `TypeError` or `ValueError` does. Only the walk of a value reports
+  one as a value that holds itself or nests too deeply.
 - A field typed by a dataclass with an init-only field, of type
   `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
   the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every
@@ -429,6 +484,10 @@ the hook. `cls.api` continues to return the registered API.
   `DEFAULT_CONVERSIONS` holds the default table. A class checks its table when
   it is defined, and refuses a key that is a model or a type that eazyrest
   converts itself, such as `int`, whose entry would also convert `bool`.
+- `encode_json(value, annotation, *, model=None)`, which encodes a request body
+  or a query parameter as a field annotated `annotation` writes it, by the
+  default conversion table or by `model`'s, for `API.post(json=...)` and the
+  other request methods, which send `json=` as it is given.
 - A `TypedDict` or `NamedTuple` that is declared inside a function and names
   itself in a string annotation, as in `children: "list[Node]"`, is read, as a
   dataclass declared there already was. `v1.0.0a5` raised

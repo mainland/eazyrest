@@ -13,6 +13,7 @@ from eazyrest import (
     API,
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 
@@ -86,7 +87,22 @@ def assign_moment(seconds: int) -> None:
     event.at_moment = moment(seconds)
 
 
-ENTRY_POINTS = [assign_time, assign_moment]
+def encode_time(seconds: int) -> Any:
+    """Encode a time as a field writes it."""
+    return encode_json(time_of_day(seconds), datetime.time)
+
+
+def encode_moment(seconds: int) -> Any:
+    """Encode a datetime as a field writes it."""
+    return encode_json(moment(seconds), datetime.datetime)
+
+
+ENTRY_POINTS = [
+    assign_time,
+    assign_moment,
+    encode_time,
+    encode_moment,
+]
 
 
 @pytest.mark.parametrize("entry", ENTRY_POINTS, ids=lambda f: f.__name__)
@@ -108,7 +124,9 @@ def test_an_offset_is_written_only_in_whole_minutes(
     ("entry", "kind"),
     [
         (assign_time, "Time"),
+        (encode_time, "Time"),
         (assign_moment, "Datetime"),
+        (encode_moment, "Datetime"),
     ],
     ids=lambda x: x.__name__ if callable(x) else x,
 )
