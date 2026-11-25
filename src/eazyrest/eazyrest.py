@@ -1048,6 +1048,37 @@ def get_annotations(obj: Any) -> dict[str, type]:
 T = TypeVar("T", bound="JSONObject")
 
 
+def _refuse_unassignable_name(obj: JSONObject, name: str) -> None:
+    """Refuse the assignment of a public name that is no field.
+
+    A misspelled field is caught this way. ``pk`` and a name that begins with
+    an underscore may be set, and so may a field of the object's class, which
+    may be a decorated subclass with more fields than the class that installed
+    the check.
+
+    Args:
+        obj: The object that the name is assigned on.
+        name: The name.
+
+    Raises:
+        AttributeError: If the name is no field of the object's class and is
+            not ``pk`` or a private name. The message says so, since a property
+            with a setter, a class attribute, or an attribute that a method
+            sets is no field either.
+    """
+    cls = type(obj)
+    if (
+        name != "pk"
+        and not name.startswith("_")
+        and name not in getattr(cls, "_json_fields", ())
+    ):
+        raise AttributeError(
+            f"'{cls.__name__}' object has no attribute '{name}'. {name} is no "
+            f"field of {cls.__name__}, and only a field, pk, or a name that "
+            "begins with an underscore can be assigned"
+        )
+
+
 @overload
 def json_object(
     cls: type[T],
@@ -1131,18 +1162,9 @@ def json_object(
                 value: Attribute value being assigned.
 
             Raises:
-                AttributeError: If assignment targets an undeclared field.
+                AttributeError: If assignment targets a name that is no field.
             """
-            if (
-                name != "pk"
-                and not name.startswith("_")
-                and name not in type(self)._json_fields
-            ):
-                raise AttributeError(
-                    f"{name} is no field of {type(self).__name__}. "
-                    "Only a field, pk, or a name that begins with an "
-                    "underscore can be assigned"
-                )
+            _refuse_unassignable_name(self, name)
 
             super(cls, self).__setattr__(name, value)
 

@@ -22,9 +22,14 @@ before assigning a field that may need to load the object.
 
 A field assignment converts the value before it loads a missing record. A
 conversion error leaves the object unloaded. A valid value assigned to a field
-that the loaded record omits raises `AttributeError` naming the field. Public
-names outside the model's fields and `pk` cannot be assigned. Use a name
-beginning with an underscore for private instance state.
+that the loaded record omits raises `AttributeError` naming the field.
+
+An object refuses the assignment of a public name that is no field. A field,
+`pk`, and a name that begins with an underscore can be assigned. A property
+with a setter, a public attribute that a method sets, and a class attribute are
+no fields, so assigning them raises `AttributeError` whose message says that
+the name is no field. Keep such state under a name that begins with an
+underscore.
 
 Because loading is lazy, reading a field can send a request and can raise the
 same exceptions as one, such as `requests.HTTPError` or

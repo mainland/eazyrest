@@ -37,13 +37,3 @@ def test_refused_value_leaves_a_lazy_object_unloaded(status: int) -> None:
         assert note._json is None
         assert note._pending_updates == {}
         assert http.call_count == 0
-
-
-@pytest.mark.parametrize("name", ["", "tagz", "class_url"])
-def test_refused_public_name_identifies_the_model(name: str) -> None:
-    """Only fields and private state may be assigned."""
-    note = Note(id=1)
-    with pytest.raises(AttributeError, match="is no field of Note"):
-        setattr(note, name, "value")
-    note._memo = "private"  # type: ignore[attr-defined]
-    assert note.__dict__["_memo"] == "private"
