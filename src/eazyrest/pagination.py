@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from typing import Any
+from collections.abc import Iterable, Iterator, Mapping, Sized
+from typing import Any, TypeVar
 
 import requests
 
@@ -19,6 +19,8 @@ from .api import (
 )
 
 __all__ = ["follow_next_links"]
+
+T = TypeVar("T")
 
 
 def _page_results(page: Any, results_key: str) -> list[Any] | None:
@@ -228,6 +230,73 @@ def _follow_link(
     return resp, _Trail(trail.urls | {url, resp.url}, trail.pages + 1)
 
 
+class _ItemBound:
+    """The items that one traversal has yielded, against ``max_items``."""
+
+    def __init__(self, api: Client) -> None:
+        """Count the items of one traversal against ``api``'s limit.
+
+        Args:
+            api: Client whose ``max_items`` applies.
+        """
+        self._limit = api.max_items
+        self._items = 0
+
+    def admit(self, items: Iterable[T]) -> Iterable[T]:
+        """Count items against the limit as they are yielded.
+
+        This is the one rule for ``max_items``, for every hook that gives a
+        traversal its items. A sized collection, such as a page's list of
+        items, is counted whole, so that one that would pass the limit raises
+        before it yields any item. Any other iterable is counted item by item,
+        and raises when it would yield the item past the limit.
+
+        Args:
+            items: Items of a page, or of a whole traversal.
+
+        Returns:
+            ``items`` if it is sized and within the limit, or an iterator over
+            ``items`` that counts as it yields.
+
+        Raises:
+            LimitExceeded: If a sized ``items``, counted with those yielded
+                before, has more than the API's ``max_items``.
+        """
+        if self._limit is None:
+            return items
+        if isinstance(items, Sized):
+            self._items += len(items)
+            self._check()
+            return items
+        return self._counted(items)
+
+    def _counted(self, items: Iterable[T]) -> Iterator[T]:
+        """Yield items, counting each before it is yielded.
+
+        Args:
+            items: The items.
+
+        Yields:
+            Each item, unless it is the one past the limit.
+        """
+        for item in items:
+            self._items += 1
+            self._check()
+            yield item
+
+    def _check(self) -> None:
+        """Raise if more items have been counted than the limit allows.
+
+        Raises:
+            LimitExceeded: If the count is over ``max_items``.
+        """
+        if self._limit is not None and self._items > self._limit:
+            raise LimitExceeded(
+                "max_items",
+                f"The collection has more than {self._limit} items",
+            )
+
+
 class _PageReader:
     """Request the next pages of one traversal."""
 
@@ -240,6 +309,7 @@ class _PageReader:
         """
         self.api = api
         self.trail = _Trail(first, 1)
+        self.bound = _ItemBound(api)
 
     def read(self, url: str, allow_other_origins: bool) -> requests.Response:
         """Request the page that the last page read links to.
@@ -354,7 +424,7 @@ def follow_next_links(
             request, or if the request does not follow redirects and a page
             request is redirected.
         LimitExceeded: If the collection has more pages than the API's
-            ``max_pages``.
+            ``max_pages`` or more items than its ``max_items``.
     """
     count = _count_of(payload, "count")
 
@@ -376,9 +446,9 @@ def follow_next_links(
         while True:
             results = _page_results(page, results_key)
             if results is None:
-                yield from page
+                yield from reader.bound.admit(page)
                 return
-            yield from results
+            yield from reader.bound.admit(results)
 
             next_url = _page_link(page, next_key, page_url)
             if next_url is None:

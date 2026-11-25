@@ -197,6 +197,11 @@ the client that sent the request as `api=`. Use it for additional requests,
 including requests made while iterating a generator returned by the hook.
 `cls.api` still refers to the class's registered API.
 
+`max_items` counts the items that `filter()` yields, whatever hook gave them. A
+result with a size, such as a list, that holds more items than `max_items`
+raises `LimitExceeded` before `filter()` yields any, and any other iterable
+raises when it would yield the item past the limit.
+
 Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
 to set headers, a timeout, or other transport options for the query. The
 collection request, requests sent by collection and bulk hooks through their
@@ -676,22 +681,24 @@ The JSON decoder refuses nonfinite constants and numbers that overflow to
 infinity. A model read raises `ResponseShapeError` and an HTTP error retains
 the response with `data=None`.
 
-## Page limit
+## Page and item limits
 
 `API.max_pages` limits the pages that eazyrest requests in one traversal,
 counting the first, by `filter()`, `all()`, and `follow_next_links()`, to 1,000
-by default. A hook that requests its own pages is not bounded by it. Set the
-attribute on an instance or in a subclass to change the limit, or set it to
-`None` to remove it:
+by default. A hook that requests its own pages is not bounded by it.
+`API.max_items` limits the items that one traversal yields, whichever hook gave
+them, to 100,000 by default. Set either attribute on an instance or in a
+subclass to change the limit, or set it to `None` to remove it:
 
 ```python
 api = API("https://api.example.com/v1/")
 api.max_pages = None
+api.max_items = None
 ```
 
 A limit is never met by truncating. A traversal that would read too many pages
-raises `LimitExceeded` rather than stopping early, so the items it yielded are
-never mistaken for the whole collection.
+or yield too many items raises `LimitExceeded` rather than stopping early, so
+the items it yielded are never mistaken for the whole collection.
 
 ## Redirects
 

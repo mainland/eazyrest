@@ -36,6 +36,7 @@ def test_limit_defaults() -> None:
     assert api.total_timeout == 300.0
     assert api.max_json_depth == 128
     assert api.max_pages == 1000
+    assert api.max_items == 100_000
 
 
 @pytest.fixture

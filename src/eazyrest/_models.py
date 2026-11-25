@@ -83,7 +83,7 @@ from .api import (
     _ScopedAPI,
     _takes_kwargs,
 )
-from .pagination import follow_next_links
+from .pagination import _ItemBound, follow_next_links
 from .write_mode import WriteMode, validate_write_mode
 
 if sys.version_info >= (3, 14):
@@ -3676,6 +3676,9 @@ class JSONObject:
             cls.collection_items_from_response(resp, api=query.client),
         )
         count = _count_of(items)
+        # Whichever hook gave the items, they count against max_items before
+        # prefetch reads ahead of them.
+        items = _ItemBound(query.client).admit(items)
         objects = cls._collection_objects(items, query.api)
         return Results(
             cls._prefetch_objects(objects, fields, query)

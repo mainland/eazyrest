@@ -122,6 +122,11 @@ class Client(Protocol):
         """Greatest number of pages one traversal reads, or ``None``."""
         ...
 
+    @property
+    def max_items(self) -> int | None:
+        """Greatest number of items one traversal yields, or ``None``."""
+        ...
+
     def resolve_url(self, uri: str) -> str:
         """Resolve a request URI against ``base_url``.
 

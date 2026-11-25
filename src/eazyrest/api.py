@@ -1085,6 +1085,13 @@ class API:
     bounded by it. ``None`` removes the limit.
     """
 
+    max_items: int | None = 100_000
+    """Greatest number of items that one pagination traversal yields.
+
+    A traversal raises ``LimitExceeded`` rather than yield more, whichever
+    hook gave the items. ``None`` removes the limit.
+    """
+
     timeout: float | tuple[float, float] | None = 10.0
     """Default request timeout in seconds, as requests accepts it.
 
