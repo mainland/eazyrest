@@ -23,7 +23,12 @@ from eazyrest import (
     JSONObject,
     json_object,
 )
-from eazyrest._models import FixedTupleType, analyze_type
+from eazyrest._models import (
+    DataclassType,
+    FixedTupleType,
+    NamedTupleType,
+    analyze_type,
+)
 
 BASE = "https://structures.example.com/"
 
@@ -449,6 +454,48 @@ def test_a_type_alias_naming_a_class_defined_later_is_decorated() -> None:
     namespace["LaterItem"] = int
 
     assert obj.items == [1, 2]
+
+
+class NamesNothingTuple(NamedTuple):
+    """Named tuple whose annotation names nothing."""
+
+    value: Nowhere  # type: ignore[name-defined]  # noqa: F821
+
+
+@dataclasses.dataclass
+class NamesNothingDataclass:
+    """Dataclass whose annotation names nothing."""
+
+    value: Nowhere  # type: ignore[name-defined]  # noqa: F821
+
+
+@pytest.mark.parametrize(
+    ("ty", "name"),
+    [
+        (NamesNothingTuple, "NamesNothingTuple"),
+        (NamesNothingDataclass, "NamesNothingDataclass"),
+    ],
+)
+def test_a_structure_annotation_naming_nothing_reports_the_annotations(
+    ty: Any, name: str
+) -> None:
+    """The error is a ``TypeError`` that names the class and the name.
+
+    Args:
+        ty: Class whose annotation names nothing.
+        name: Its name.
+    """
+    analyzed = analyze_type(ty)
+    assert isinstance(analyzed, NamedTupleType | DataclassType)
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            rf"^The annotations of {name} cannot be resolved: "
+            r"name 'Nowhere' is not defined$"
+        ),
+    ):
+        _ = analyzed.fields
 
 
 @pytest.mark.parametrize(

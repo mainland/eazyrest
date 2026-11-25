@@ -235,6 +235,14 @@ def test_typed_dict_reads_declared_keys_and_keeps_others() -> None:
     assert "note" not in item.window
 
 
+def test_typed_dict_reads_a_tree_of_itself() -> None:
+    """A ``TypedDict`` that refers to itself converts at every depth."""
+    assert job().tree == {
+        "name": "root",
+        "children": [{"name": "leaf", "children": []}],
+    }
+
+
 def test_typed_dict_writes_declared_keys_and_keeps_others(
     requests_mock: Any,
 ) -> None:
