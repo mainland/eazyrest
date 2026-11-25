@@ -29,6 +29,12 @@ same exceptions as one, such as `requests.HTTPError` or
 `hasattr()` also loads the object, and it propagates request errors instead of
 returning `False`.
 
+A model object inside caller JSON raises `TypeError`. Supply its key or JSON
+instead. The constructor checks the supplied entries and their copies, so a
+custom copy hook cannot hide a model in its input or return one in its result.
+The check follows stored values, including bound callbacks and the timezone of
+a time or datetime. It leaves function closures and weak targets alone.
+
 Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
 `{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
@@ -39,11 +45,6 @@ assigned.
 
 An attribute annotated with `ClassVar` belongs to the model class. The
 decorator leaves it available under its declared name.
-
-A model object inside caller JSON raises `TypeError`. Supply its key or JSON
-instead. The constructor checks the supplied entries and their copies, so a
-custom copy hook cannot hide a model in its input or return one in its result.
-The check leaves function closures alone.
 
 ## Resource URLs
 

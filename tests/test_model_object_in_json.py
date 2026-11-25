@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import datetime
 import functools
 import weakref
 from collections.abc import Callable, Iterator
@@ -313,6 +314,109 @@ def test_a_function_closure_is_shared_by_deepcopy() -> None:
     assert _given(saved_owner).json["tags"] is saved_owner
 
 
+class LocalZone(datetime.tzinfo):
+    """A timezone that can hold a model in an ordinary attribute."""
+
+    def __init__(self, owner: Owner | None = None) -> None:
+        """Store the owner, if given."""
+        self.owner = owner
+
+    def utcoffset(self, dt: datetime.datetime | None) -> datetime.timedelta:
+        """Return a fixed offset."""
+        return datetime.timedelta(hours=2)
+
+    def dst(self, dt: datetime.datetime | None) -> datetime.timedelta:
+        """Return zero daylight saving time."""
+        return datetime.timedelta()
+
+    def tzname(self, dt: datetime.datetime | None) -> str:
+        """Return the timezone's name."""
+        return "UTC+02:00"
+
+
+class ShallowZone(LocalZone):
+    """A timezone whose copy shares the state in its attributes."""
+
+    copies = 0
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> ShallowZone:
+        """Return a new timezone that holds the original owner."""
+        self.copies += 1
+        return copy.copy(self)
+
+
+class ShadowedTime(datetime.time):
+    """A time with a property that shadows its stored timezone."""
+
+    @property
+    def tzinfo(self) -> datetime.tzinfo | None:
+        """Raise if accessed through an instance attribute lookup."""
+        raise AssertionError("timezone looked up on the instance")
+
+
+TimeValue = datetime.datetime | datetime.time
+TimeMaker = Callable[[datetime.tzinfo | None], TimeValue]
+TIME_VALUES: dict[str, TimeMaker] = {
+    "datetime": lambda zone: datetime.datetime(2026, 1, 1, tzinfo=zone),
+    "time": lambda zone: datetime.time(10, tzinfo=zone),
+}
+
+
+@pytest.mark.parametrize(
+    "make",
+    [*TIME_VALUES.values(), lambda zone: ShadowedTime(10, tzinfo=zone)],
+    ids=[*TIME_VALUES, "shadowed timezone"],
+)
+@pytest.mark.parametrize("zone_type", [LocalZone, ShallowZone])
+def test_a_model_in_a_timezone_is_refused_before_copying(
+    make: TimeMaker, zone_type: type[LocalZone]
+) -> None:
+    """Both timezone descriptors belong to the input's stored state."""
+    zone = zone_type(Owner(pk=3))
+
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(make(zone))
+
+    if isinstance(zone, ShallowZone):
+        assert zone.copies == 0
+
+
+class ReturnsTimeWithModel:
+    """A hook whose result adds a timezone holding a model."""
+
+    def __init__(self, make: TimeMaker) -> None:
+        """Store the function that builds the result."""
+        self.make = make
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> TimeValue:
+        """Return a new value with a timezone that holds the external owner."""
+        return self.make(ShallowZone(EXTERNAL_OWNER))
+
+
+@pytest.mark.parametrize("make", TIME_VALUES.values(), ids=TIME_VALUES)
+def test_a_copy_hook_cannot_add_a_timezone_that_holds_a_model(
+    make: TimeMaker,
+) -> None:
+    """The completed copy is subject to the same check as the input."""
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(ReturnsTimeWithModel(make))
+
+
+@pytest.mark.parametrize("make", TIME_VALUES.values(), ids=TIME_VALUES)
+@pytest.mark.parametrize("zone", [None, datetime.UTC, LocalZone()])
+def test_a_time_with_no_model_is_copied(
+    make: TimeMaker, zone: datetime.tzinfo | None
+) -> None:
+    """Naive values and timezones with model-free state can be copied."""
+    value = make(zone)
+    stored = _given(value).json["tags"]
+
+    assert stored == value
+    assert stored is not value
+    if isinstance(zone, LocalZone):
+        assert stored.tzinfo is not zone
+
+
 CALLBACK_VALUES: dict[str, Callable[[Owner], Any]] = {
     "property getter": lambda owner: property(owner.__eq__),
     "property setter": lambda owner: property(fset=owner.__setattr__),
@@ -331,6 +435,19 @@ def test_a_model_in_a_strongly_held_callback_is_refused(
     """The receiver of a bound callback belongs to the callback's state."""
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
         _given(hold(Owner(pk=3)))
+
+
+def test_a_weak_target_and_model_free_callbacks_can_be_shared() -> None:
+    """A weak target is outside the payload and ordinary callbacks can pass."""
+    owner = Owner(pk=3)
+    prop = property(str.upper)
+    reference = weakref.ref(owner, lambda ref: None)
+
+    stored = _given([prop, reference]).json["tags"]
+
+    assert stored[0] is prop
+    assert stored[1] is reference
+    assert stored[1]() is owner
 
 
 class CopyingString(str):

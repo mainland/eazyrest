@@ -5,7 +5,9 @@ from __future__ import annotations
 import collections
 import contextlib
 import copy
+import datetime
 import enum
+import functools
 import gc
 import inspect
 import itertools
@@ -14,6 +16,7 @@ import re
 import sys
 import types
 import typing
+import weakref
 from collections.abc import (
     Callable,
     Collection,
@@ -240,6 +243,27 @@ _TYPE_NAME = vars(type)["__name__"]
 _JSON_MEMBER_READERS: dict[int, tuple[Callable[[Any], Iterable[Any]], ...]] = {
     id(dict): (dict.keys, dict.values),
     id(list): (list.__iter__,),
+    id(tuple): (tuple.__iter__,),
+    id(set): (set.__iter__,),
+    id(frozenset): (frozenset.__iter__,),
+    id(collections.deque): (collections.deque.__iter__,),
+}
+_JSON_FIELD_READERS = {
+    id(collections.defaultdict): (
+        vars(collections.defaultdict)["default_factory"],
+    ),
+    id(datetime.datetime): (vars(datetime.datetime)["tzinfo"],),
+    id(datetime.time): (vars(datetime.time)["tzinfo"],),
+    id(functools.partial): tuple(
+        vars(functools.partial)[name] for name in ("func", "args", "keywords")
+    ),
+    id(property): tuple(
+        vars(property)[name] for name in ("fget", "fset", "fdel")
+    ),
+    id(types.BuiltinMethodType): (vars(types.BuiltinMethodType)["__self__"],),
+    id(types.MethodType): (vars(types.MethodType)["__self__"],),
+    id(types.MethodWrapperType): (vars(types.MethodWrapperType)["__self__"],),
+    id(weakref.ReferenceType): (vars(weakref.ReferenceType)["__callback__"],),
 }
 _JSON_LEAF_TYPE_IDS = frozenset(
     map(
@@ -298,15 +322,19 @@ def _collect_json_members(stack: list[Any], value: Any, base: type) -> None:
         stack.extend(read(value))
 
 
-def _refuse_models_in_json(value: Any) -> None:
+def _refuse_models_in_json(value: Any, *, caller_json: bool) -> None:
     """Refuse a model reached through the stored members of a JSON value.
 
     A copy hook can skip a model its input holds, or introduce one into its
     result. Inspect stored members without going through instance attribute
-    lookup.
+    lookup. Some native types, such as datetime, hold references that the
+    garbage collector does not visit. Read the supported fields directly when
+    inspecting caller JSON.
 
     Args:
         value: Input to the copier or its completed result.
+        caller_json: Whether to include the supported native members of a
+            payload from a caller.
 
     Raises:
         TypeError: If a visited value is a model.
@@ -329,6 +357,11 @@ def _refuse_models_in_json(value: Any) -> None:
         bases = _TYPE_MRO.__get__(kind)
         if any(base is JSONObject for base in bases):
             raise _no_json_value(kind)
+        if caller_json:
+            for base in bases:
+                _collect_json_members(stack, item, base)
+                for field in _JSON_FIELD_READERS.get(id(base), ()):
+                    stack.append(field.__get__(item))
         # Follow stored instance state as well as the known native members.
         # Executable state is outside the payload.
         if not any(id(base) in _JSON_LEAF_TYPE_IDS for base in bases):
@@ -344,7 +377,7 @@ class _JSONCopyFrame:
     key: Any = None
 
 
-def _copy_json(value: Any) -> Any:
+def _copy_json(value: Any, *, caller_json: bool = False) -> Any:
     """Copy the JSON in a dict or list.
 
     Plain dicts and lists are copied depth-first with an explicit stack, so a
@@ -358,6 +391,7 @@ def _copy_json(value: Any) -> Any:
 
     Args:
         value: JSON value to copy.
+        caller_json: Whether to include the native members of caller JSON.
 
     Returns:
         A deep copy of a dict or list, and ``value`` itself otherwise.
@@ -395,7 +429,7 @@ def _copy_json(value: Any) -> Any:
         stack.append(frame)
         return pending
 
-    _refuse_models_in_json(value)
+    _refuse_models_in_json(value, caller_json=caller_json)
     result = copy_item(value)
     while stack:
         frame = stack[-1]
@@ -426,7 +460,7 @@ def _copy_json(value: Any) -> Any:
 
         if result is not pending:
             stack.pop()
-    _refuse_models_in_json(result)
+    _refuse_models_in_json(result, caller_json=caller_json)
     return result
 
 
@@ -1287,7 +1321,7 @@ class JSONObject:
             self._json = dict(json)
         elif json is not None:
             # The caller may change its mapping or the values nested in it.
-            self._json = _copy_json(dict(json))
+            self._json = _copy_json(dict(json), caller_json=True)
         else:
             self._json = None
 
