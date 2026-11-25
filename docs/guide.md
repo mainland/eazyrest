@@ -375,7 +375,8 @@ with type arguments, as in `ListOf[datetime.datetime]`. A string inside an
 alias, as in `list["datetime.datetime"]`, names a type in the module that
 defines the alias. A string that names no type there raises
 `FieldConversionError`. An alias that refers to itself raises `TypeError` when
-a field's own type holds it, at decoration.
+a field's own type holds it, at decoration, and `FieldConversionError` when a
+member of a `TypedDict`, dataclass, or `NamedTuple` does, at first use.
 
 A value that a field cannot convert, when it is read, assigned, or passed to
 `create()`, raises `FieldConversionError`. Its message names the model and
@@ -1627,6 +1628,18 @@ too:
   JSON in a hook such as `object_json()`, so test it before use.
 - `LimitExceeded`, for a response or traversal that exceeds one of the API's
   [limits](#limits).
+
+An HTTP error status raises whatever `API.raise_for_response()` raises,
+`APIError` or `NotFound` by default. Invalid JSON gives these errors
+`data=None`. A depth-limit violation instead raises `LimitExceeded`, including
+for an error body, and a transport failure raises the exception of the HTTP
+library that sent the request. For `API`, that is the requests exception that
+describes the failure, such as `requests.ConnectionError`. Invalid decorator
+options raise `TypeError` or `ValueError` when the class is defined, and so
+does a field whose own type eazyrest does not convert. A field annotation that
+names a class not defined yet, and a member of a structure that names one,
+resolve lazily, so an invalid conversion declaration there can raise
+`FieldConversionError` at first use.
 
 ### Error messages
 

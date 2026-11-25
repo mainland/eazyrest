@@ -175,6 +175,76 @@ class FieldConversionError(EazyrestError, TypeError, ValueError):
 
 
 _RAISED_AS_IS = "_eazyrest_raised_as_is"
+_CONVERSION_RECURSION = "_eazyrest_conversion_recursion"
+"""Attribute that marks a ``RecursionError`` that a conversion's code raised.
+
+Such an error is a bug in the conversion, not a value that holds itself, so
+the walk of a value does not report it as one.
+"""
+
+
+def _marked_call(
+    func: Callable[..., Any], /, *args: Any, **kwargs: Any
+) -> Any:
+    """Call a conversion's code, marking a ``RecursionError`` that it raises.
+
+    Every call of code that a conversion or a declared type supplies goes
+    through here: an entry's ``decode`` or ``encode``, and the constructor of a
+    ``NamedTuple`` or dataclass, whose ``__post_init__()`` may recurse. The
+    arguments are given already read, so that the read of a value's own parts
+    is never inside the call.
+
+    Args:
+        func: The code to call.
+        *args: Its positional arguments.
+        **kwargs: Its keyword arguments.
+
+    Returns:
+        What ``func`` returns.
+
+    Raises:
+        RecursionError: If ``func`` raises it, marked so that the walk of a
+            value does not report it as a value that holds itself or nests too
+            deeply.
+    """
+    try:
+        return func(*args, **kwargs)
+    except RecursionError as err:
+        setattr(err, _CONVERSION_RECURSION, True)
+        raise
+
+
+def _encode_by(found: _Found, value: Any) -> Any:
+    """Encode a value by a conversion entry.
+
+    Args:
+        found: The entry that applies, with the type that it was found for.
+        value: The value to encode.
+
+    Returns:
+        What the entry's ``encode`` gives.
+
+    Raises:
+        RecursionError: As for ``_marked_call()``.
+    """
+    return _marked_call(found.entry.encode, value, found.declared)
+
+
+def _decode_by(found: _Found, value: Any) -> Any:
+    """Decode a JSON value by a conversion entry.
+
+    Args:
+        found: The entry that applies, with the type that it was found for.
+        value: The JSON value to decode, which the decode may keep, so it is
+            given a copy.
+
+    Returns:
+        What the entry's ``decode`` gives.
+
+    Raises:
+        RecursionError: As for ``_marked_call()``.
+    """
+    return _marked_call(found.entry.decode, _copy_json(value), found.declared)
 
 
 def _passes_through(err: Exception) -> bool:
@@ -326,6 +396,97 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
         if _passes_through(err):
             raise
         raise FieldConversionError(model, field, err) from err
+
+
+def _holds_itself(
+    analyzed: AnalyzedType, table: Mapping[Any, Conversion]
+) -> bool:
+    """Tell whether a type contains itself, so that a value of it can nest.
+
+    The type of a value that is read has a bounded depth unless a
+    ``TypedDict``, ``NamedTuple``, or dataclass refers to itself, directly or
+    through other types. The search is iterative, so it runs on a full stack.
+    It does not enter a type that the table converts, whose members no read
+    visits and whose annotations may not resolve.
+
+    Args:
+        analyzed: Analyzed type of a field.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        Whether a structure class lies inside its own members.
+    """
+    pending: list[tuple[AnalyzedType, tuple[type[Any], ...]]] = [
+        (analyzed, ())
+    ]
+    while pending:
+        current, ancestors = pending.pop()
+        if _class_entry(current, table) is not None:
+            continue
+        children: list[AnalyzedType] = []
+        match current:
+            case OptionalType(inner) | NewTypeType(_, inner):
+                children.append(inner)
+            case CollectionType(_, item_type):
+                children.append(item_type)
+            case MappingType(value_type):
+                children.append(value_type)
+            case FixedTupleType(item_types):
+                children.extend(item_types)
+            case TypedDictType(typed_dict):
+                if typed_dict in ancestors:
+                    return True
+                ancestors = (*ancestors, typed_dict)
+                children.extend(current.keys.values())
+            case NamedTupleType(named_tuple):
+                if named_tuple in ancestors:
+                    return True
+                ancestors = (*ancestors, named_tuple)
+                children.extend(item for _, item in current.fields)
+            case DataclassType(dataclass_type):
+                if dataclass_type in ancestors:
+                    return True
+                ancestors = (*ancestors, dataclass_type)
+                children.extend(item for _, item, _ in current.fields)
+        pending.extend((child, ancestors) for child in children)
+    return False
+
+
+@contextlib.contextmanager
+def _reading(
+    model: type, field: str, analyzed: AnalyzedType
+) -> Generator[None, None, None]:
+    """Convert a value that was read, as ``_converting()`` does.
+
+    A read has no limit on depth, so a value that nests more deeply than the
+    stack takes is the type's fault only if the type contains itself. For any
+    other type the stack is the program's, and its ``RecursionError`` is raised
+    as it is, as is one that a conversion's own code raises.
+
+    Args:
+        model: Model class that owns the field.
+        field: Name of the field being read.
+        analyzed: Analyzed type of the field.
+
+    Yields:
+        ``None``, while the read runs.
+
+    Raises:
+        FieldConversionError: As for ``_converting()``, and if the read runs
+            out of stack and ``analyzed`` contains itself.
+    """
+    with _converting(model, field):
+        try:
+            yield
+        except RecursionError as err:
+            if getattr(err, _CONVERSION_RECURSION, False) or not _holds_itself(
+                analyzed, _table_of(model)
+            ):
+                raise
+            raise ValueError(
+                "The value nests more deeply than the stack takes, since "
+                "its type contains itself"
+            ) from None
 
 
 def _describe_lookup(model: type, params: Mapping[str, Any]) -> str:
@@ -3212,7 +3373,7 @@ def _literal_json(member: Any, table: Mapping[Any, Conversion]) -> Any:
     if isinstance(member, enum.Enum):
         found = _conversion_of(type(member), table)
         if found is not None:
-            return found.entry.encode(member, found.declared)
+            return _encode_by(found, member)
     return member
 
 
@@ -3260,7 +3421,7 @@ def _literal_member(
         ):
             continue
         try:
-            decoded = found.entry.decode(value, found.declared)
+            decoded = _decode_by(found, value)
         except (TypeError, ValueError):
             continue
         for member in members:
@@ -4188,7 +4349,7 @@ class JSONProperty:
             raise AttributeError
         else:
             if self.field not in obj._field_cache:
-                with _converting(type(obj), self.field):
+                with _reading(type(obj), self.field, conversion):
                     value = obj._from_json(raw, conversion, field=self.field)
                     # A related object saves its own changes. A read-only value
                     # cannot be sent, so a change made to it in place is not
@@ -4728,7 +4889,7 @@ class JSONObject:
 
         found = _class_entry(conversion, _table_of(type(self)))
         if found is not None:
-            return found.entry.decode(_copy_json(value), found.declared)
+            return _decode_by(found, value)
 
         match conversion:
             case OptionalType(inner_type):
@@ -4740,9 +4901,7 @@ class JSONObject:
             case BaseType(base_type):
                 found = _conversion_of(base_type, _table_of(type(self)))
                 if found is not None:
-                    return found.entry.decode(
-                        _copy_json(value), found.declared
-                    )
+                    return _decode_by(found, value)
                 if (literal := _literal_of(base_type)) is not None:
                     return _literal_member(
                         literal, value, _table_of(type(self))
@@ -4798,7 +4957,7 @@ class JSONObject:
                         items, positions, strict=True
                     )
                 ]
-                return named_tuple(*read_items)
+                return _marked_call(named_tuple, *read_items)
 
             case DataclassType(dataclass_type):
                 fields = conversion.fields
@@ -4820,7 +4979,7 @@ class JSONObject:
                     for name, item_type, _ in fields
                     if name in value
                 }
-                return dataclass_type(**read_fields)
+                return _marked_call(dataclass_type, **read_fields)
 
             case UnionType():
                 return _copy_json(value)
@@ -4876,7 +5035,7 @@ class JSONObject:
         found = _class_entry(conversion, _table_of(type(self)))
         if found is not None:
             if _encodes(value, found):
-                return found.entry.encode(value, found.declared)
+                return _encode_by(found, value)
             # The entry replaces the structure, so another value is written
             # as it is, as for an entry of a leaf type.
             return value
@@ -4894,7 +5053,7 @@ class JSONObject:
                 # plain datetime for a subclass of datetime, which must write
                 # back.
                 if found is not None and _encodes(value, found):
-                    return found.entry.encode(value, found.declared)
+                    return _encode_by(found, value)
                 if _literal_of(base_type) is not None and isinstance(
                     value, enum.Enum
                 ):
@@ -5556,6 +5715,7 @@ class JSONObject:
             with _converting(type(self), field):
                 conversion = descriptor.analyzed_type
                 descriptor._admit(type(self))
+            with _reading(type(self), field, conversion):
                 payload[descriptor.json_field] = self._to_json(
                     self._from_json(json[descriptor.json_field], conversion),
                     conversion,
