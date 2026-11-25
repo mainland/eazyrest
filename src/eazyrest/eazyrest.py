@@ -1582,12 +1582,34 @@ class JSONObject:
             self._json = None
         self._json_is_partial = False
 
-        # Assigning another field may load the object, which needs its key.
-        names = {"pk"}
-        if (primary_key := getattr(type(self), "_pk", None)) is not None:
-            names.add(primary_key.field)
-        for name in sorted(kwargs, key=lambda name: name not in names):
-            setattr(self, name, kwargs[name])
+        # Other assignments may load the object, so its key comes first.
+        primary = getattr(type(self), "_pk", None)
+        keys = {"pk"} if primary is None else {"pk", primary.field}
+        # Check every name and convert every value before the first request,
+        # as an assignment converts a value before it loads the object, so that
+        # a keyword that is refused leaves no request behind it. Each value is
+        # converted once, since a one-shot iterable is used up by its
+        # conversion, and the assignments then apply what the checks returned.
+        assignments: list[tuple[str, Any, JSONProperty | None, Any]] = []
+        for name in sorted(kwargs, key=lambda name: name not in keys):
+            _refuse_unassignable_name(self, name)
+            value = kwargs[name]
+            descriptor = (
+                primary if name == "pk" else getattr(type(self), name, None)
+            )
+            if isinstance(descriptor, JSONProperty):
+                if descriptor.is_primary_key and self._json is None:
+                    self._pk_value = value
+                    continue
+                encoded = descriptor._encode_assignment(self, value)
+                assignments.append((name, value, descriptor, encoded))
+            else:
+                assignments.append((name, value, None, None))
+        for name, value, descriptor, encoded in assignments:
+            if descriptor is None:
+                setattr(self, name, value)
+            else:
+                descriptor._apply_assignment(self, value, encoded)
 
     def _set_prefetched_related(
         self,

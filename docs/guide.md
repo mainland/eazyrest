@@ -24,6 +24,20 @@ A field assignment converts the value before it loads a missing record. A
 conversion error leaves the object unloaded. A valid value assigned to a field
 that the loaded record omits raises `AttributeError` naming the field.
 
+Constructor keywords follow the same assignment rules. The constructor checks
+their names and encodes their values before applying them, except the key of an
+object built without `json=`, which it keeps as given. Constructor keywords
+that name a field or `pk` bypass a model's `__setattr__()` override.
+
+The keywords are then assigned in the order that they are given, and in eager
+mode each sends its own `PATCH`. A field that `json=` lacks is found missing
+only when its keyword is assigned, after the `PATCH` of each keyword before it.
+The constructor then raises `AttributeError` with those writes already sent,
+unless the response to an earlier `PATCH` held the field, in which case its
+keyword is assigned and sent as well. To have no write fail on a missing field,
+give `json=` every field that a keyword names, or build the object from its
+key, so that it loads.
+
 An object refuses the assignment of a public name that is no field. A field,
 `pk`, and a name that begins with an underscore can be assigned. A property
 with a setter, a public attribute that a method sets, and a class attribute are
