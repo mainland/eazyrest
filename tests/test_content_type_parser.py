@@ -3,7 +3,7 @@
 ``email.message`` parses a ``Content-Type`` in time quadratic in its length on
 Python 3.11 to 3.13 and raises ``TypeError`` for the continuation form ``a*=1;
 a*0=2`` on 3.11 and 3.12. The library reads the one parameter that it needs
-with a scan of its own.
+with a scan of its own, and refuses a header that no server sends.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from test_response_charsets import (
     ENTRY_POINTS,
+    _failed_status,
     _serve,
 )
 
@@ -126,6 +127,31 @@ def test_a_hostile_header_is_read_as_utf_8_at_every_entry_point(
     with requests_mock.Mocker() as mocker:
         _serve(mocker, text.encode(), header)
         assert read() == "Zürich"
+
+
+@pytest.mark.parametrize(
+    ("text", "read"), ENTRY_POINTS.values(), ids=ENTRY_POINTS.keys()
+)
+@pytest.mark.parametrize(
+    ("length", "readable"), [(4096, True), (4097, False), (6 * 2**20, False)]
+)
+def test_a_content_type_is_read_up_to_4_kib(
+    text: str, read: Callable[[], object], length: int, readable: bool
+) -> None:
+    """A header of 4096 characters reads, and one of 4097 holds no JSON."""
+    header = "application/json; x=".ljust(length, "a")
+    assert len(header) == length
+    with requests_mock.Mocker() as mocker:
+        _serve(mocker, text.encode(), header)
+        if readable:
+            assert read() == "Zürich"
+        elif read is _failed_status:
+            assert read() is None
+        else:
+            with pytest.raises(
+                _errors.ResponseShapeError, match="does not hold JSON"
+            ):
+                read()
 
 
 def _seconds(header: str) -> float:

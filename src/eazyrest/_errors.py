@@ -177,6 +177,10 @@ def _response_json(resp: requests.Response) -> object:
     )
 
 
+# The longest Content-Type header that a response may send and still be read
+# for JSON, in characters. Real headers are far shorter.
+_MAX_CONTENT_TYPE = 4096
+
 _TOKEN_CHARS = frozenset(
     string.ascii_letters + string.digits + "!#$%&'*+-.^_`|~"
 )
@@ -265,10 +269,13 @@ def _body_text(resp: requests.Response) -> str:
         that is UTF-8.
 
     Raises:
-        ValueError: If the body does not decode in UTF-8, or in the UTF-16 or
-            UTF-32 charset that the response declares.
+        ValueError: If the ``Content-Type`` is longer than 4 KiB, or the body
+            does not decode in UTF-8, or in the UTF-16 or UTF-32 charset that
+            the response declares.
     """
     content_type = resp.headers.get("Content-Type", "")
+    if len(content_type) > _MAX_CONTENT_TYPE:
+        raise ValueError("The response's Content-Type is too long")
     charset = (_declared_charset(content_type) or "").lower()
     if charset not in _JSON_CHARSETS:
         charset = "utf-8-sig"
