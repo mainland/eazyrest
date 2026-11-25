@@ -353,8 +353,8 @@ def _copy_json(value: Any) -> Any:
     container that the value holds more than once is copied once. Other nested
     values follow ``copy.deepcopy()`` with the same memo.
 
-    Check the input before invoking a copy hook. A hook can hide a model it
-    holds.
+    Check the input before invoking a copy hook and the result after copying.
+    A hook can hide a model it holds or return one from elsewhere.
 
     Args:
         value: JSON value to copy.
@@ -363,7 +363,7 @@ def _copy_json(value: Any) -> Any:
         A deep copy of a dict or list, and ``value`` itself otherwise.
 
     Raises:
-        TypeError: If the input holds a model.
+        TypeError: If the input or the copy holds a model.
     """
     if not isinstance(value, (dict, list)):
         return value
@@ -426,6 +426,7 @@ def _copy_json(value: Any) -> Any:
 
         if result is not pending:
             stack.pop()
+    _refuse_models_in_json(result)
     return result
 
 

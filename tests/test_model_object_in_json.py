@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import copy
 import functools
+import weakref
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -108,6 +109,17 @@ class SlottedShallowHolder:
     def __deepcopy__(self, memo: dict[int, Any]) -> SlottedShallowHolder:
         """Return another holder without copying its value."""
         return type(self)(self.value)
+
+
+EXTERNAL_OWNER = Owner(pk=7)
+
+
+class ReturnsExternalObject:
+    """A copy hook that returns a model absent from the original value."""
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Owner:
+        """Return the external model without copying it."""
+        return EXTERNAL_OWNER
 
 
 SHALLOW_HOLDERS: dict[str, Callable[[Any], Any]] = {
@@ -301,6 +313,26 @@ def test_a_function_closure_is_shared_by_deepcopy() -> None:
     assert _given(saved_owner).json["tags"] is saved_owner
 
 
+CALLBACK_VALUES: dict[str, Callable[[Owner], Any]] = {
+    "property getter": lambda owner: property(owner.__eq__),
+    "property setter": lambda owner: property(fset=owner.__setattr__),
+    "property deleter": lambda owner: property(fdel=owner.__delattr__),
+    "weak-reference callback": lambda owner: weakref.ref(
+        EXTERNAL_OWNER, functools.partial(owner.__eq__)
+    ),
+    "method wrapper": lambda owner: owner.__str__,
+}
+
+
+@pytest.mark.parametrize("hold", CALLBACK_VALUES.values(), ids=CALLBACK_VALUES)
+def test_a_model_in_a_strongly_held_callback_is_refused(
+    hold: Callable[[Owner], Any],
+) -> None:
+    """The receiver of a bound callback belongs to the callback's state."""
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(hold(Owner(pk=3)))
+
+
 class CopyingString(str):
     """A string subclass whose copy is a plain string."""
 
@@ -365,6 +397,29 @@ def test_a_generator_is_not_traversed_before_its_copy_fails() -> None:
         Thing(json={"id": 2, "tags": [generator]})
     assert "no JSON value" not in str(error.value)
     assert next(generator) is owner
+
+
+def test_a_copy_hook_cannot_insert_a_model_into_caller_json() -> None:
+    """The copied result must not contain a newly returned model."""
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(ReturnsExternalObject())
+
+
+class Uncopyable:
+    """An object that raises its own error when it is deep-copied."""
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Uncopyable:
+        """Raise an error that is not a ``TypeError``."""
+        raise RuntimeError("uncopyable")
+
+
+@pytest.mark.parametrize("hold", HOLDERS.values(), ids=HOLDERS.keys())
+def test_an_error_of_the_copy_of_a_container_without_a_model_propagates(
+    hold: Callable[[Any], Any],
+) -> None:
+    """The copy's own exception is not replaced by another message."""
+    with pytest.raises(RuntimeError, match="uncopyable"):
+        _given([hold(Uncopyable())])
 
 
 class BuildsAnObjectWhenCopied:

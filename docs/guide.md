@@ -41,8 +41,9 @@ An attribute annotated with `ClassVar` belongs to the model class. The
 decorator leaves it available under its declared name.
 
 A model object inside caller JSON raises `TypeError`. Supply its key or JSON
-instead. The constructor checks the supplied entries, so a custom copy hook
-cannot hide a model in its input. The check leaves function closures alone.
+instead. The constructor checks the supplied entries and their copies, so a
+custom copy hook cannot hide a model in its input or return one in its result.
+The check leaves function closures alone.
 
 ## Resource URLs
 
