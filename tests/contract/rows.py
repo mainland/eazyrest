@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, FieldConversionError, JSONObject, json_object
 
 if TYPE_CHECKING:
     from fractions import Fraction
@@ -259,3 +259,41 @@ def each_batch_reads_only_its_own_parents(world: World) -> None:
         assert hook_calls == [{7, 8}, {7}]
     finally:
         PPost.prefetch_batch_size = saved
+
+
+@json_object
+class Labeled(Base):
+    class_url = "/labeled/"
+    id: int
+    labels: list[str]
+    codes: tuple[int, ...]
+    grid: list[list[str]]
+
+
+@row("a-set-given-to-a-plain-sequence-field")
+def a_set_given_to_a_plain_sequence_is_refused(world: World) -> None:
+    obj = Labeled(json={"id": 1, "labels": [], "codes": [], "grid": []})
+    for field, value in (
+        ("labels", {"a", "b"}),
+        ("codes", {1: 1, 2: 1}.keys()),
+        ("grid", [frozenset({"a", "b"})]),
+    ):
+        with pytest.raises(
+            FieldConversionError, match=rf"Labeled\.{field}: .*order"
+        ):
+            setattr(obj, field, value)
+    obj.save()
+    assert world.count == 0
+
+
+@row("field-declarations")
+def collections_of_values_admitted(world: World) -> None:
+    @json_object
+    class Values(Base):
+        id: int
+        items: list[int]
+        tags: set[str]
+
+    obj = Values(json={"id": 1, "items": [1, 2], "tags": ["a"]})
+    assert obj.items == [1, 2]
+    assert obj.tags == {"a"}

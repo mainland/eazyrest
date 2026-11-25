@@ -45,6 +45,15 @@ newer.
 - Use `prefetch=` to load related objects by key in bulk.
 - A prefetch accepts a single field name or a sequence of distinct names.
 - Set `prefetch_batch_size` to control how far a query reads ahead. Prefetched
-  children inherit the write mode their parents have when the batch loads. A
-  query keeps the size it checked before its request, so changing the setting
-  while a query runs does not change that query.
+  children inherit the write mode their parents have when the batch loads.
+- Ordered fields convert their items on reads and assignments. A set given to
+  an ordered field raises `FieldConversionError`, including when it is given to
+  a nested sequence.
+- A set field writes distinct items in a fixed order. Its items must have a
+  hash, and the decorator checks an item type that it can resolve.
+- Enum fields read members from JSON and write their values, including inside
+  optional fields and collections.
+- A `Literal` field matches enum values and plain members before it tries each
+  enum's fallback rule.
+- An integral float reads as the corresponding integer for a flag combination.
+  A literal of flag members observes the flag's boundary and fallback.

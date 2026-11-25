@@ -162,3 +162,57 @@ batch. A nonempty prefetch rejects booleans and other non-integers with
 
 A shared child takes the parents' write mode when its batch loads. Changing one
 parent's mode later leaves the child's mode intact.
+
+An optional relation such as `User | None` reads a related object for a key and
+`None` for JSON `null`. Both spellings of an optional annotation work for
+reading, writing, and prefetching a relation.
+
+Every field reads JSON `null` as `None` and writes `None` as `null`, including
+a collection whose annotation does not mention `None`.
+
+The built-in timestamp and duration encoders run when the assigned value is an
+instance of the declared Python type. An already encoded value passes through
+to the request.
+
+When reading or assigning a field fails during conversion, eazyrest raises
+`FieldConversionError`. Its `model` and `field` attributes identify the field,
+and its `__cause__` is the converter's exception. Handlers for `TypeError` and
+`ValueError` can both catch it.
+
+An ordered collection converts each item according to its annotation, including
+items of a nested collection. A list, deque, or variable-length tuple reads as
+its declared type. `Sequence[T]`, `Iterable[T]`, and `Collection[T]` of
+ordinary values read as tuples, and `MutableSequence[T]` reads as a list.
+Assignment writes a JSON array in the supplied order. A set, frozenset, or view
+of a dictionary's keys has no order to write to such a field. Assigning one,
+including inside a nested sequence, raises `FieldConversionError`.
+
+A set or frozenset field reads its items using their declared type. An abstract
+`Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
+items in order: null, booleans, numbers by value, strings by code point, and
+arrays and objects by their JSON text with sorted keys. Assigning the same set
+in a different order leaves the field unchanged. A set's item type must have a
+hash. A known unhashable item type is refused at decoration, and a forward
+reference is checked when it resolves.
+
+An enum field reads a JSON scalar as a member and writes the member's value. A
+boolean and a number name different values. An enum can define `_missing_()` to
+return a member for an unknown value. Reading this fallback leaves the server's
+value in the object's JSON. Assigning the fallback member writes its own value.
+
+Enum members must have values that JSON can carry. A member whose value is
+`None` would never be read because every field reads JSON null as `None`.
+Declaring a field of such an enum raises `TypeError`.
+
+A `Literal` reads an enum member's JSON value as that member. It checks the
+enum members' values first, then any plain members, then the fallback rules of
+the enums in the order the `Literal` lists them. If a fallback returns a listed
+member, the field reads as that member. A value that matches none of these
+rules reads as it came from JSON. Assigning an enum member writes its value.
+
+For an enum with integer values, an integral float names the same member as the
+integer. A flag field reads combinations according to its declared boundary.
+When a `Literal` lists members of an `IntFlag` or another flag with
+`boundary=KEEP` and Python's default fallback, it matches the listed values
+directly and leaves other integers as they came from JSON. A flag with a custom
+fallback can map another value to a listed member.

@@ -9,6 +9,7 @@ from ._errors import (
 )
 from .api import API
 from .eazyrest import (
+    FieldConversionError,
     JSONObject,
     json_object,
 )
@@ -18,6 +19,7 @@ __all__ = [
     "API",
     "DoesNotExist",
     "EazyrestError",
+    "FieldConversionError",
     "JSONObject",
     "MultipleObjectsReturned",
     "PrefetchNotSupported",

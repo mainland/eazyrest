@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import datetime
+import enum
 import json
 import typing
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Collection, Iterable, MutableSequence, Sequence
 from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
@@ -15,6 +17,8 @@ import requests
 from eazyrest import (
     API,
     DoesNotExist,
+    EazyrestError,
+    FieldConversionError,
     JSONObject,
     MultipleObjectsReturned,
     UsageError,
@@ -802,3 +806,379 @@ def test_class_var_annotations_remain_class_attributes() -> None:
     assert Item._json_fields == {"id", "weight"}
     assert Item.kind == "item"
     assert Item(json={"id": 7}).url == "/items/7/"
+
+
+def test_optional_pep604_related_object_is_converted(
+    requests_mock: Any,
+) -> None:
+    """An optional relation reads the related object or the server's null."""
+
+    @json_object
+    class MaybeTask(JSONObject):
+        class_url = "/tasks/"
+        id: int
+        owner: User | None
+
+    api = API(ROOT)
+    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "owner": 2})
+    requests_mock.get(URL + "2/", json={"id": 2, "name": "Ada"})
+    requests_mock.get(ROOT + "tasks/3/", json={"id": 3, "owner": None})
+    linked = MaybeTask(id=1, api=api)
+    assert linked.owner is not None
+    assert linked.owner.name == "Ada"
+    assert MaybeTask(id=3, api=api).owner is None
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_collection_field_reads_and_writes_none(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """A nonoptional collection can receive and send JSON null."""
+    api = API(ROOT)
+    patch = requests_mock.patch(
+        ROOT + "teams/1/", json={"id": 1, "members": None}
+    )
+    team = Team(json={"id": 1, "members": []}, write_mode=write_mode, api=api)
+    setattr(team, "members", None)  # noqa: B010
+    assert patch.call_count == (1 if write_mode == "eager" else 0)
+    team.save()
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"members": None}
+    assert team.members is None
+
+
+def test_temporal_fields_preserve_values_already_in_wire_form(
+    requests_mock: Any,
+) -> None:
+    """The scalar encoder receives only instances of the declared type."""
+
+    @json_object
+    class Run(JSONObject):
+        class_url = "/runs/"
+        id: int
+        start: datetime.datetime
+        elapsed: datetime.timedelta
+
+    wire = {"start": 123, "elapsed": 5}
+    patch = requests_mock.patch(ROOT + "runs/1/", json={"id": 1, **wire})
+    run = Run(json={"id": 1, "start": 0, "elapsed": "1s"}, api=API(ROOT))
+    setattr(run, "start", 123)  # noqa: B010
+    setattr(run, "elapsed", 5)  # noqa: B010
+    run.save()
+    assert patch.last_request.json() == wire
+
+
+def test_field_conversion_error_names_the_field_and_keeps_the_cause(
+    requests_mock: Any,
+) -> None:
+    """A failed timestamp read identifies its field and keeps the cause."""
+    event = Event(json={"id": 1, "starts_at": {}}, api=API(ROOT))
+    with pytest.raises(
+        FieldConversionError, match=r"^Event\.starts_at: "
+    ) as info:
+        _ = event.starts_at
+    error = info.value
+    assert (error.model, error.field) == (Event, "starts_at")
+    assert isinstance(error, EazyrestError)
+    assert isinstance(error, TypeError)
+    assert isinstance(error, ValueError)
+    assert isinstance(error.__cause__, TypeError)
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("mode", ["eager", "lazy"])
+def test_refused_field_write_preserves_the_value(
+    requests_mock: Any, mode: WriteMode
+) -> None:
+    """A failed timestamp write preserves the value and sends no request."""
+    reason = ValueError("timestamp unavailable")
+
+    class BrokenTimestamp(datetime.datetime):
+        def timestamp(self) -> float:
+            raise reason
+
+    event = Event(
+        json={"id": 1, "starts_at": 5}, api=API(ROOT), write_mode=mode
+    )
+    with pytest.raises(
+        FieldConversionError, match=r"^Event\.starts_at: "
+    ) as info:
+        event.starts_at = BrokenTimestamp(2026, 1, 1)
+    assert info.value.__cause__ is reason
+    assert event.json["starts_at"] == 5
+    event.save()
+    assert requests_mock.call_count == 0
+
+
+@json_object
+class Timeline(JSONObject):
+    """Timestamp fields with several ordered collection annotations."""
+
+    class_url = "/timelines/"
+    id: int
+    starts_at: list[datetime.datetime]
+    codes: tuple[datetime.datetime, ...]
+    ordered: Sequence[datetime.datetime]
+    stream: Iterable[datetime.datetime]
+    collection: Collection[datetime.datetime]
+    mutable: MutableSequence[datetime.datetime]
+    queue: deque[datetime.datetime]
+    nested: list[tuple[datetime.datetime, ...]]
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("starts_at", list),
+        ("codes", tuple),
+        ("ordered", tuple),
+        ("stream", tuple),
+        ("collection", tuple),
+        ("mutable", list),
+        ("queue", deque),
+    ],
+)
+def test_ordered_collection_fields_convert_each_item(
+    name: str, kind: type
+) -> None:
+    """Each collection reads as its declared concrete form."""
+    timeline = Timeline(json={"id": 1, name: [1, 2]})
+    values = getattr(timeline, name)
+    assert type(values) is kind
+    assert isinstance(values, Iterable)
+    assert [item.timestamp() for item in values] == [1, 2]
+
+
+def test_nested_sequence_field_writes_its_converted_items(
+    requests_mock: Any,
+) -> None:
+    """Nested timestamps write as numbers in the assigned order."""
+    patch = requests_mock.patch(ROOT + "timelines/1/", json={"id": 1})
+    timeline = Timeline(json={"id": 1, "nested": [[1, 2]]}, api=API(ROOT))
+    assert [item.timestamp() for item in timeline.nested[0]] == [1, 2]
+    timeline.nested = [tuple(reversed(timeline.nested[0]))]
+    timeline.save()
+    assert patch.last_request.json() == {"nested": [[2, 1]]}
+
+
+def test_invalid_nested_item_names_its_positions() -> None:
+    """The cause identifies the failed item at each level."""
+    timeline = Timeline(json={"id": 1, "nested": [[0], [1, {}]]})
+    with pytest.raises(
+        FieldConversionError, match=r"Timeline\.nested: \[1\]: \[1\]"
+    ) as info:
+        _ = timeline.nested
+    assert isinstance(info.value.__cause__, TypeError)
+
+
+def test_ordered_relations_read_each_item_through_the_related_factory() -> (
+    None
+):
+    """The field decoder runs once and the factory validates every key."""
+    decoded = []
+
+    class RecordedTeam(Team):
+        def from_json(self, value: Any, ty: type[Any]) -> Any:
+            decoded.append(ty)
+            return super().from_json(value, ty)
+
+    team = RecordedTeam(json={"id": 1, "members": [3, None]})
+    with pytest.raises(FieldConversionError, match=r"members: \[1\]: The key"):
+        _ = team.members
+    assert decoded == [Sequence[User]]
+
+
+class IssueStatus(str, enum.Enum):  # noqa: UP042
+    """Status values for enum conversion tests."""
+
+    OPEN = "open"
+    CLOSED = "closed"
+
+
+class Priority(str, enum.Enum):  # noqa: UP042
+    """Priority values whose enum maps unknown values to ``UNKNOWN``."""
+
+    LOW = "low"
+    HIGH = "high"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Priority:
+        """Map a value the enum lacks to ``UNKNOWN``.
+
+        Args:
+            value: Value that matches no member. It is not inspected.
+
+        Returns:
+            The ``UNKNOWN`` member.
+        """
+        return cls.UNKNOWN
+
+
+@json_object
+class PrioritizedTask(JSONObject):
+    """Model with an enum field that accepts unknown values."""
+
+    class_url = "/prioritized-tasks/"
+
+    id: int
+    title: str
+    priority: Priority
+
+
+@json_object
+class Issue(JSONObject):
+    """Model with an enum field."""
+
+    class_url = "/issues/"
+
+    id: int
+    status: IssueStatus
+
+
+@json_object
+class MaybeIssue(JSONObject):
+    """Model with an optional enum field."""
+
+    class_url = "/maybe-issues/"
+
+    id: int
+    status: IssueStatus | None
+
+
+@json_object
+class IssueSnapshot(JSONObject):
+    """Model with a tuple of enums."""
+
+    class_url = "/issue-snapshots/"
+
+    id: int
+    statuses: tuple[IssueStatus, ...]
+
+
+Issue.register_api(API(ROOT))
+PrioritizedTask.register_api(API(ROOT))
+
+
+def test_enum_field_decodes_from_json() -> None:
+    """Enum fields should decode JSON values using the declared type."""
+    issue = Issue(json={"id": 1, "status": "open"})
+
+    assert issue.status is IssueStatus.OPEN
+
+
+def test_optional_enum_field_decodes_from_json() -> None:
+    """Optional enum fields should decode values and preserve ``None``."""
+    with_status = MaybeIssue(json={"id": 1, "status": "closed"})
+    without_status = MaybeIssue(json={"id": 2, "status": None})
+
+    assert with_status.status is IssueStatus.CLOSED
+    assert without_status.status is None
+
+
+def test_enum_tuple_field_decodes_nested_items() -> None:
+    """Collection items should use nested enum conversion."""
+    snapshot = IssueSnapshot(json={"id": 1, "statuses": ["open", "closed"]})
+
+    # eazyrest reads tuple[IssueStatus] as a tuple of any length, but
+
+    # mypy reads it as a tuple of one item.
+
+    statuses: tuple[IssueStatus, ...] = snapshot.statuses
+
+    assert statuses == (IssueStatus.OPEN, IssueStatus.CLOSED)
+
+
+def test_assigning_enum_field_encodes_value(requests_mock: Any) -> None:
+    """Enum assignment should write the enum value to JSON."""
+    requests_mock.get(
+        "https://example.com/issues/1/",
+        json={"id": 1, "status": "open"},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/issues/1/",
+        json={"id": 1, "status": "closed"},
+    )
+
+    issue = Issue(pk=1, write_mode="eager")
+    issue.status = IssueStatus.CLOSED
+
+    assert patch.called
+    assert patch.last_request.json() == {"status": "closed"}
+
+
+def test_enum_fallback_keeps_the_server_value(requests_mock: Any) -> None:
+    """A value mapped by ``_missing_()`` is not written back."""
+    patch = requests_mock.patch(
+        "https://example.com/prioritized-tasks/1/",
+        json={"id": 1, "priority": "urgent", "title": "b"},
+    )
+    task = PrioritizedTask(json={"id": 1, "title": "a", "priority": "urgent"})
+
+    assert task.priority is Priority.UNKNOWN
+    task.title = "b"
+    task.save()
+
+    assert patch.last_request.json() == {"title": "b"}
+    assert task.json["priority"] == "urgent"
+
+
+def test_enum_members_are_not_read_across_booleans_and_numbers() -> None:
+    """JSON true is not the member whose value is 1, nor 1 the member true.
+
+    Python finds them equal, but the schema, which lists the members'
+    values, does not.
+    """
+
+    class Level(enum.IntEnum):
+        LOW = 1
+
+    class Flag(enum.Enum):
+        ON = True
+
+    for cls, value in ((Level, True), (Flag, 1)):
+        model: Any = json_object(
+            type(
+                "Holder",
+                (JSONObject,),
+                {"__annotations__": {"id": int, "v": cls}},
+            )
+        )
+        with pytest.raises(FieldConversionError, match="not a valid"):
+            _ = model(json={"id": 1, "v": value}).v
+
+    level: Any = json_object(
+        type(
+            "Holder",
+            (JSONObject,),
+            {"__annotations__": {"id": int, "v": Level}},
+        )
+    )
+    assert level(json={"id": 1, "v": 1}).v is Level.LOW
+
+
+class Strict(enum.Enum):
+    """An enum whose ``_missing_()`` has a message of its own."""
+
+    A = "a"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Any:
+        raise ValueError("no such status in the catalog")
+
+
+def test_an_enums_own_value_error_keeps_its_message() -> None:
+    """Only the message that Python writes, which quotes the value, goes."""
+
+    @json_object
+    class Holder(JSONObject):
+        """A model with a field of the enum."""
+
+        class_url = "/holders/"
+        id: int
+        value: Strict
+
+    with pytest.raises(FieldConversionError) as caught:
+        _ = Holder(json={"id": 1, "value": "zzz"}).value
+    assert str(caught.value).endswith("no such status in the catalog")
+    assert "zzz" not in str(caught.value)

@@ -286,3 +286,44 @@ def test_related_assignment_uses_the_parent_write_mode(
     child.save()
     assert patch.call_count == 1
     assert patch.last_request.json() == {"name": "Grace"}
+
+
+@json_object
+class GroupWithDeputy(Base):
+    """A group whose deputy and list of members may both be null."""
+
+    class_url = "/groups/"
+    id: int
+    deputy: Member | None
+    members: None | list[Member]  # noqa: RUF036
+
+
+def test_optional_relations_use_the_same_keys_for_reads_writes_and_prefetch(
+    requests_mock: Any,
+) -> None:
+    """Both orders of an optional union use the declared relation."""
+    requests_mock.get(
+        "https://bulk.example/groups/",
+        json=[
+            {"id": 1, "deputy": "a", "members": ["a"]},
+            {"id": 2, "deputy": None, "members": None},
+        ],
+    )
+    requests_mock.get(
+        "https://bulk.example/members/", json=[{"slug": "a", "name": "Ada"}]
+    )
+    full, empty = GroupWithDeputy.filter(prefetch=["deputy", "members"])
+    assert full.deputy is not None
+    assert full.deputy.name == "Ada"
+    assert full.members is not None
+    assert [m.name for m in full.members] == ["Ada"]
+    assert empty.deputy is None
+    assert empty.members is None
+    patch = requests_mock.patch(
+        "https://bulk.example/groups/1/",
+        json={"id": 1, "deputy": "b", "members": None},
+    )
+    full.deputy = Member(slug="b")
+    full.members = None
+    full.save()
+    assert patch.last_request.json() == {"deputy": "b", "members": None}
