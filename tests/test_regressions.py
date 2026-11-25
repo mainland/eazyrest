@@ -427,7 +427,9 @@ def test_write_only_values_never_enter_json(
     assert "password" in payload
 
 
-@pytest.mark.parametrize("body", ["9" * 5000])
+@pytest.mark.parametrize(
+    "body", ["NaN", "Infinity", "-Infinity", "1e999", "9" * 5000]
+)
 def test_unrepresentable_json_keeps_the_error_boundary(
     requests_mock: Any, body: str
 ) -> None:

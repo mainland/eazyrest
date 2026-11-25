@@ -13,6 +13,8 @@ the hook. `cls.api` continues to return the registered API.
 - `API()` and `reset_session()` use the base URL scheme that requests reads
   when mounting a configured adapter. A base URL that requests cannot prepare
   raises `MissingSchema` or `InvalidURL`.
+- A response whose JSON contains a nonfinite number raises
+  `ResponseShapeError`. An error response with such a body has no JSON data.
 - Collection queries raise `RedirectError` on a final 3xx status, including
   when automatic redirects were disabled.
 - A raw GET with `allow_redirects=False` returns a redirect unless requests

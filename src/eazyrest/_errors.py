@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import string
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import requests
 
@@ -170,7 +171,11 @@ class UsageError(EazyrestError, RuntimeError):
 def _response_json(resp: requests.Response) -> object:
     """Return the JSON that a response's body holds."""
     try:
-        return json.loads(_body_text(resp))
+        return json.loads(
+            _body_text(resp),
+            parse_constant=_invalid_json_constant,
+            parse_float=_finite_float,
+        )
     except ValueError:
         pass
     raise ResponseShapeError(
@@ -286,6 +291,36 @@ def _body_text(resp: requests.Response) -> str:
         return resp.content.decode(charset)
     except UnicodeError as err:
         raise ValueError("The body is not valid text") from err
+
+
+def _invalid_json_constant(value: str) -> NoReturn:
+    """Reject the non-finite constants that Python's decoder accepts.
+
+    Args:
+        value: Constant spelling, which is not included in the error.
+
+    Raises:
+        ValueError: Always, because JSON has no non-finite numbers.
+    """
+    raise ValueError("JSON numbers must be finite")
+
+
+def _finite_float(value: str) -> float:
+    """Decode a JSON number without overflowing to infinity.
+
+    Args:
+        value: JSON floating-point number.
+
+    Returns:
+        Its finite Python value.
+
+    Raises:
+        ValueError: If the number is not representable as a finite float.
+    """
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON numbers must be finite")
+    return number
 
 
 def _is_failure(status_code: int) -> bool:

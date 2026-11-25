@@ -1006,12 +1006,6 @@ raises its own error passes that error to the caller.
 
 ## HTTP errors
 
-The client decodes JSON as UTF-8 unless the response declares UTF-16 or UTF-32,
-with an optional BE or LE suffix. Charset names are case-insensitive. Invalid
-text or a Content-Type longer than 4 KiB raises `ResponseShapeError` on a model
-read or write. If the HTTP status indicates failure, the same decoding refusal
-leaves `APIError.data` as `None`.
-
 For exception types of your own, override `API.raise_for_response()`, and raise
 subclasses of `APIError`, and of `NotFound` for a 404, so that
 `except APIError` and `except DoesNotExist` still catch them. Calling
@@ -1077,6 +1071,17 @@ too:
   object. `NotFound` is also a `DoesNotExist`.
 - `PrefetchNotSupported`, for a prefetch of a model without
   `bulk_get_by_pks()`.
+- `ResponseShapeError`, a `TypeError` and a `ValueError`, for a response that
+  is not JSON, holds non-finite or unrepresentable numbers, or does not have
+  the expected shape. A body is decoded as UTF-8, or as UTF-16 or UTF-32 when
+  the response declares `UTF-16`, `UTF-16BE`, `UTF-16LE`, `UTF-32`, `UTF-32BE`,
+  or `UTF-32LE`, in any case. A body that declares any other charset, or none,
+  is decoded as UTF-8, so Latin-1 text served as `application/json`, with or
+  without `charset=ISO-8859-1`, does not decode and is not JSON. A
+  `Content-Type` longer than 4 KiB makes the body one that holds no JSON. Its
+  message does not quote the body. Its `response` is the response that is
+  refused, and it may be `None`, as for an error that is raised from decoded
+  JSON in a hook such as `object_json()`, so test it before use.
 
 ## Threads
 
