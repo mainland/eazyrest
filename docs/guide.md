@@ -110,11 +110,35 @@ Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
 on headers. Each item must be a mapping with string keys.
 
+A field assignment converts the value before it loads a missing record. A
+conversion error leaves the object unloaded. A valid value assigned to a field
+that the loaded record omits raises `AttributeError` naming the field. Public
+names outside the model's fields and `pk` cannot be assigned. Use a name
+beginning with an underscore for private instance state.
+
+Constructor keywords follow the same assignment rules. The constructor checks
+their names and encodes their values before applying them. It sets the key
+first and applies the other keywords in order. Constructor keywords bypass a
+model's `__setattr__()` override.
+
+In eager mode each keyword sends its own `PATCH`. A field that `json=` lacks is
+found missing only when its keyword is assigned, after the `PATCH` of each
+keyword before it. The constructor then raises `AttributeError` with those
+writes already sent, unless the response to an earlier `PATCH` held the field,
+in which case its keyword is assigned and sent as well. To have no write fail
+on a missing field, give `json=` every field that a keyword names, or build the
+object from its key, so that it loads.
+
 Field assignments use lazy mode by default. Call `obj.save()` to send pending
 changes in one PATCH. `obj.refresh()` discards them. Set
 `API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to send
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.
+
+The `json` property returns a new mapping with pending assignments over the
+server's JSON. Changing a key in that mapping has no effect on the object. Its
+values still belong to the object. To edit a nested value, change it through
+the field and call `save()`.
 
 A successful PATCH keeps the fields it sent and applies the members of the
 response over them. A response with no body, including `204 No Content`,
@@ -166,8 +190,10 @@ related field keeps that object and its unsaved changes. If the server returns
 a different key or an embedded record, the field reads the returned value.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
-the value. To write an edit to a nested item, assign the edited container back
-to the field.
+the value. To write an edit to a nested item, call `save()`. An eager write
+includes edits to other fields in the same PATCH. Reading a missing field from
+a partial object keeps those edits for the next save. Refreshing the object
+discards them.
 
 An attribute annotated with `ClassVar` belongs to the model class. The
 decorator leaves it available under its declared name.

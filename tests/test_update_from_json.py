@@ -115,6 +115,8 @@ def test_update_from_json_partial_payload_loads_missing_fields(
     )
     assert parent.owner.pk == 7
     assert parent.name == "pending"
+    assert parent._json is not None
+    assert parent._json["name"] == "server"
     assert parent.id == parent.json["id"] == 1
     for _ in range(2):
         with pytest.raises(AttributeError):
@@ -151,3 +153,18 @@ def test_update_from_json_matches_decoded_uuid_primary_keys(
     with pytest.raises(ValueError, match="primary key"):
         user.update_from_json({"ID": str(UUID(int=0)), "name": "rejected"})
     assert user.name == "Grace"
+
+
+def test_json_returns_a_new_mapping_on_each_call() -> None:
+    """Top-level edits to working JSON leave server and queued values alone."""
+    parent = Parent(json={"id": 1, "name": "old"}, write_mode="lazy")
+    parent.name = "new"
+    first = parent.json
+    second = parent.json
+    assert first is not second
+    first["name"] = "edited"
+    first["extra"] = 1
+    assert parent.json == second == {"id": 1, "name": "new"}
+    assert parent.name == "new"
+    assert parent._json == {"id": 1, "name": "old"}
+    assert parent._pending_updates == {"name": "new"}

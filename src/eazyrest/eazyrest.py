@@ -6,6 +6,7 @@ import collections
 import contextlib
 import copy
 import datetime
+import decimal
 import enum
 import functools
 import gc
@@ -17,6 +18,7 @@ import struct
 import sys
 import types
 import typing
+import uuid
 import weakref
 from collections import deque
 from collections.abc import (
@@ -971,6 +973,20 @@ def get_annotations(obj: Any) -> dict[str, type]:
 T = TypeVar("T", bound="JSONObject")
 
 
+def _check_assignment_name(obj: JSONObject, name: str) -> None:
+    """Refuse a public assignment outside the fields of the model."""
+    if (
+        name != "pk"
+        and not name.startswith("_")
+        and name not in type(obj)._json_fields
+    ):
+        raise AttributeError(
+            f"{name} is no field of {type(obj).__name__}. "
+            "Only a field, pk, or a name that begins with an "
+            "underscore can be assigned"
+        )
+
+
 @overload
 def json_object(
     cls: type[T],
@@ -1056,15 +1072,7 @@ def json_object(
             Raises:
                 AttributeError: If assignment targets an undeclared field.
             """
-            if (
-                name != "pk"
-                and name[0] != "_"
-                and name not in cls._json_fields
-            ):
-                raise AttributeError(
-                    f"'{cls.__name__:}' object has no attribute '{name:}'"
-                )
-
+            _check_assignment_name(self, name)
             super(cls, self).__setattr__(name, value)
 
         cls.__setattr__ = _setattr  # type: ignore[assignment,method-assign]
@@ -1130,6 +1138,22 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
         raise
     except (TypeError, ValueError) as err:
         raise FieldConversionError(model, field, err) from err
+
+
+_UNCHANGEABLE_VALUES = (
+    str,
+    bytes,
+    int,
+    float,
+    decimal.Decimal,
+    type(None),
+    enum.Enum,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+    uuid.UUID,
+)
+_MISSING = object()
 
 
 class JSONProperty:
@@ -1233,21 +1257,28 @@ class JSONProperty:
 
         if self.is_primary_key and obj._json is None:
             return getattr(obj, "_pk_value", None)
-        elif not obj._has_json_field(self.json_field):
+        elif (raw := obj._json_having(self.json_field)) is _MISSING:
             raise AttributeError
         else:
             assert self.ty is not None
             if self.field not in obj._field_cache:
-                raw = obj.json[self.json_field]
                 # Keep both conversion hooks' call signatures. A nested read
                 # gets its own field and restores this one before returning.
                 previous = _field_read.current
                 _field_read.current = (obj, self.field)
                 try:
                     with _converting(type(obj), self.field):
-                        obj._field_cache[self.field] = obj.from_json(
-                            raw, self.ty
-                        )
+                        value = obj.from_json(raw, self.ty)
+                        if not isinstance(
+                            value, (*_UNCHANGEABLE_VALUES, JSONObject)
+                        ):
+                            # Compare encodings so that alternate spellings
+                            # of unchanged values do not cause writes.
+                            encoded = obj.to_json(value, self.ty)
+                            obj._field_snapshots[self.field] = _copy_json(
+                                encoded
+                            )
+                        obj._field_cache[self.field] = value
                 finally:
                     _field_read.current = previous
             return obj._field_cache[self.field]
@@ -1264,50 +1295,61 @@ class JSONProperty:
         """
         if self.is_primary_key and obj._json is None:
             obj._pk_value = value
-        elif not obj._has_json_field(self.json_field):
-            raise AttributeError
-        else:
-            assert self.ty is not None
-            with _converting(type(obj), self.field):
-                new_value = obj.to_json(value, self.ty)
+            return
+        self._apply_assignment(obj, value, self._encode_assignment(obj, value))
 
-            stored = obj.json[self.json_field]
-            field_type = _classify_type(self.ty)
-            if field_type.container in (set, frozenset):
-                if isinstance(stored, list):
-                    stored = _distinct_sorted(stored)
-                changed = not _json_equal(stored, new_value)
-            else:
-                changed = stored != new_value
-            if changed or (
-                obj.write_mode == "eager"
-                and self.json_field in obj._pending_updates
-            ):
-                obj._update_json_field(self.json_field, _copy_json(new_value))
-                obj._field_cache.pop(self.field, None)
-                obj._prefetched.pop(self.field, None)
+    def _encode_assignment(self, obj: JSONObject, value: Any) -> Any:
+        """Convert the assigned value before looking up the stored field."""
+        assert self.ty is not None
+        with _converting(type(obj), self.field):
+            return obj.to_json(value, self.ty)
 
-            # An encoder override can write a different key, and a decoder
-            # override can construct a different child from the same key.
-            if (
-                field_type.container is None
-                and field_type.model is not None
-                and isinstance(value, field_type.model)
-                and type(obj).to_json is JSONObject.to_json
-                and obj._uses_default_reader()
-                and self.json_field in obj.json
-                and new_value is not None
-                and not isinstance(new_value, dict)
-                and _same_representation(
-                    ((new_value, obj.json[self.json_field]),)
-                )
-            ):
-                # Keep a malformed key subject to the normal read error.
-                try:
-                    _related_key(field_type.model, new_value)
-                except TypeError:
-                    return
-                obj._field_cache[self.field] = value
+    def _apply_assignment(
+        self, obj: JSONObject, value: Any, new_value: Any
+    ) -> None:
+        """Compare and write a value whose conversion has succeeded."""
+        stored = obj._json_having(self.json_field)
+        if stored is _MISSING:
+            raise AttributeError(
+                f"{type(obj).__name__}.{self.field} has no value in the JSON"
+            )
+        field_type = _classify_type(self.ty)
+        if field_type.container in (set, frozenset) and isinstance(
+            stored, list
+        ):
+            stored = _distinct_sorted(stored)
+        changed = not _json_equal(stored, new_value)
+        if changed or (
+            obj.write_mode == "eager"
+            and self.json_field in obj._pending_updates
+        ):
+            obj._update_json_field(self.json_field, _copy_json(new_value))
+            obj._forget_field(self.field)
+        elif self.field in obj._field_snapshots:
+            # An explicit assignment replaces any outstanding edit to the
+            # decoded value, even if its encoding equals the stored JSON.
+            obj._forget_field(self.field)
+
+        # An encoder override can write a different key, and a decoder
+        # override can construct a different child from the same key.
+        if (
+            field_type.container is None
+            and field_type.model is not None
+            and isinstance(value, field_type.model)
+            and type(obj).to_json is JSONObject.to_json
+            and obj._uses_default_reader()
+            and new_value is not None
+            and not isinstance(new_value, dict)
+            and _same_representation(
+                ((new_value, obj._working_value(self.json_field)),)
+            )
+        ):
+            # Keep a malformed key subject to the normal read error.
+            try:
+                _related_key(field_type.model, new_value)
+            except TypeError:
+                return
+            obj._field_cache[self.field] = value
 
 
 class JSONObject:
@@ -1383,6 +1425,7 @@ class JSONObject:
         self._write_mode = validate_write_mode(write_mode)
         self._prefetched: dict[str, dict[Any, JSONObject]] = {}
         self._field_cache: dict[str, Any] = {}
+        self._field_snapshots: dict[str, Any] = {}
         self._pending_updates: dict[str, Any] = {}
         self._json_is_partial = False
         if isinstance(json, _OwnedJSON):
@@ -1392,12 +1435,32 @@ class JSONObject:
         else:
             self._json = None
 
-        # Assigning another field may load the object, which needs its key.
-        names = {"pk"}
-        if (primary_key := getattr(type(self), "_pk", None)) is not None:
-            names.add(primary_key.field)
-        for name in sorted(kwargs, key=lambda name: name not in names):
-            setattr(self, name, kwargs[name])
+        # Other assignments may load the object, so its key comes first.
+        primary = getattr(type(self), "_pk", None)
+        keys = {"pk"} if primary is None else {"pk", primary.field}
+        assignments: list[tuple[str, Any, JSONProperty | None, Any]] = []
+        for name in sorted(kwargs, key=lambda name: name not in keys):
+            _check_assignment_name(self, name)
+            value = kwargs[name]
+            prop = (
+                primary
+                if name == "pk"
+                else inspect.getattr_static(type(self), name, None)
+            )
+            if isinstance(prop, JSONProperty):
+                if prop.is_primary_key and self._json is None:
+                    self._pk_value = value
+                    continue
+                encoded = prop._encode_assignment(self, value)
+                assignments.append((name, value, prop, encoded))
+            else:
+                assignments.append((name, value, None, None))
+
+        for name, value, prop, encoded in assignments:
+            if prop is None:
+                object.__setattr__(self, name, value)
+            else:
+                prop._apply_assignment(self, value, encoded)
 
     def create_related(self, arg: Any, ty: type[T]) -> T:
         """Create a related object from embedded JSON or a foreign key.
@@ -1545,9 +1608,9 @@ class JSONObject:
     def _update_json_field(self, name: str, value: Any) -> None:
         """Queue one field or send it with any pending changes."""
         if self.write_mode == "eager":
+            self._queue_in_place_changes(replacing=name)
             self._patch_fields({**self._pending_updates, name: value})
         else:
-            self.json[name] = value
             self._pending_updates[name] = value
 
     def _uses_default_reader(self) -> bool:
@@ -1569,30 +1632,58 @@ class JSONObject:
             for name, value in changes.items()
         }
         result = self._merged_response(resp, current, sent)
-        self._replace_json(result)
-        self._pending_updates.clear()
+        self._replace_json(result, clear_pending=True)
 
-    def _replace_json(self, result: dict[str, Any]) -> None:
+    def _replace_json(
+        self, result: dict[str, Any], *, clear_pending: bool = False
+    ) -> None:
         """Install a complete response after comparing its field inputs."""
-        current = self._json or {}
+        pending = {} if clear_pending else self._pending_updates
         default_reader = self._uses_default_reader()
         stale = []
         for field in self._field_cache.keys() | self._prefetched.keys():
             name = getattr(type(self), field).json_field
+            old = self._working_value(name)
+            new = pending.get(name, result.get(name, _MISSING))
             if (
                 not default_reader
-                or name not in current
-                or name not in result
-                or not _same_representation(((current[name], result[name]),))
+                or old is _MISSING
+                or new is _MISSING
+                or not _same_representation(((old, new),))
             ):
                 stale.append(field)
         self._json = result
+        if clear_pending:
+            self._pending_updates.clear()
         for field in stale:
-            self._field_cache.pop(field, None)
-            self._prefetched.pop(field, None)
+            self._forget_field(field)
+
+    def _forget_field(self, field: str) -> None:
+        """Drop a field's cached value, snapshot, and prefetched objects."""
+        self._field_cache.pop(field, None)
+        self._field_snapshots.pop(field, None)
+        self._prefetched.pop(field, None)
+
+    def _queue_in_place_changes(self, *, replacing: str | None = None) -> None:
+        """Queue changed encodings only after every value can be prepared."""
+        changes = {}
+        snapshots = {}
+        for field, snapshot in list(self._field_snapshots.items()):
+            descriptor = getattr(type(self), field)
+            name = descriptor.json_field
+            if name == replacing:
+                continue
+            with _converting(type(self), field):
+                encoded = self.to_json(self._field_cache[field], descriptor.ty)
+                if not _json_equal(snapshot, encoded):
+                    changes[name] = _copy_json(encoded)
+                    snapshots[field] = _copy_json(encoded)
+        self._pending_updates.update(changes)
+        self._field_snapshots.update(snapshots)
 
     def save(self) -> None:
-        """Send pending fields in one PATCH if the object has changes."""
+        """Send assignments and in-place edits together in one PATCH."""
+        self._queue_in_place_changes()
         if self._pending_updates:
             self._patch_fields(dict(self._pending_updates))
 
@@ -1631,7 +1722,9 @@ class JSONObject:
             if old is None and hasattr(self, "_pk_value"):
                 backing[name] = self.to_json(self._pk_value, prop.ty)
             if name in backing and name in payload:
-                current = self.from_json(backing[name], prop.ty)
+                current = self.from_json(
+                    self._pending_updates.get(name, backing[name]), prop.ty
+                )
                 if self.from_json(payload[name], prop.ty) != current:
                     raise ValueError(
                         "Incoming JSON primary key does not match this object"
@@ -1661,8 +1754,7 @@ class JSONObject:
         if old is None:
             self._json_is_partial = True
         for field in stale:
-            self._field_cache.pop(field, None)
-            self._prefetched.pop(field, None)
+            self._forget_field(field)
         for name in payload:
             self._pending_updates.pop(name, None)
 
@@ -1672,6 +1764,7 @@ class JSONObject:
         self._pk_value = self.pk
         self._pending_updates.clear()
         self._field_cache.clear()
+        self._field_snapshots.clear()
         self._prefetched.clear()
         # Clear JSON
         self._json = None
@@ -1749,10 +1842,10 @@ class JSONObject:
 
     @property
     def json(self) -> Any:
-        """Return and cache this object's JSON representation.
+        """Return a new mapping with pending assignments over the server JSON.
 
         Returns:
-            JSON payload representing this object.
+            A new mapping whose values belong to this object.
 
         Raises:
             DoesNotExist: If the response is an empty list.
@@ -1761,20 +1854,33 @@ class JSONObject:
         """
         if self._json is None:
             self._load_json()
-        return self._json
+        return {**(self._json or {}), **self._pending_updates}
 
-    def _has_json_field(self, name: str) -> bool:
+    def _working_value(self, name: str) -> Any:
+        """Read one member with a pending value taking precedence."""
+        if name in self._pending_updates:
+            return self._pending_updates[name]
+        if self._json is None:
+            return _MISSING
+        return self._json.get(name, _MISSING)
+
+    def _json_having(self, name: str) -> Any:
         """Load a partial object once if the requested member is missing."""
+        if self._json is None:
+            self._load_json()
+        value = self._working_value(name)
         if (
-            name not in self.json
+            value is _MISSING
             and self._json_is_partial
             and hasattr(type(self), "_pk")
         ):
             self._load_json()
-        return name in self.json
+            value = self._working_value(name)
+        return value
 
     def _load_json(self) -> None:
         """Load the detail record, keeping its key and pending writes."""
+        self._queue_in_place_changes()
         data = self._request_api().get(self.url).json()
         result = self._object_from_response(data)
         prop = getattr(type(self), "_pk", None)
@@ -1783,7 +1889,7 @@ class JSONObject:
                 result[prop.json_field] = self._json[prop.json_field]
             elif hasattr(self, "_pk_value"):
                 result[prop.json_field] = self.to_json(self._pk_value, prop.ty)
-        self._replace_json(result | self._pending_updates)
+        self._replace_json(result)
         self._json_is_partial = False
         if hasattr(self, "_pk_value"):
             del self._pk_value

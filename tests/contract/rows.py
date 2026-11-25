@@ -297,3 +297,19 @@ def collections_of_values_admitted(world: World) -> None:
     obj = Values(json={"id": 1, "items": [1, 2], "tags": ["a"]})
     assert obj.items == [1, 2]
     assert obj.tags == {"a"}
+
+
+@row("assigning-a-relation")
+def a_refused_assignment_to_an_unloaded_object_sends_nothing(
+    world: World,
+) -> None:
+    for status in (200, 404):
+        world.mocker.get(requests_mock.ANY, status_code=status, json={})
+        obj = PPost(id=1)
+        child = PUser(id=7)
+        with pytest.raises(FieldConversionError, match=r"PPost\.members"):
+            obj.members = child  # type: ignore[assignment]
+        assert obj._json is None
+        with pytest.raises(FieldConversionError, match=r"PPost\.members"):
+            PPost(id=1, members=child)
+        assert world.count == 0

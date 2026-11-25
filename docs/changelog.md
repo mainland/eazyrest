@@ -36,12 +36,21 @@ newer.
   default accepts a JSON object or a list containing one object.
 - Collection queries can read an envelope or a response header through a model
   hook. Each item is checked when the query reaches it.
+- The constructor checks keyword names and encodes the values before applying
+  them. Constructor keyword assignments bypass model overrides of
+  `__setattr__()`.
+- An invalid field value raises its conversion error before a lazy load.
 - Assignments now queue changes until `save()` by default. Select eager mode
   for immediate writes. An eager assignment also sends a matching pending
   value.
+- `json` returns a new mapping on each call with pending assignments over the
+  server's JSON. In 0.9.0 it returned the object's own mapping. Assign fields
+  to change the object. Nested values still belong to the object.
+- `save()` sends in-place changes to decoded fields. Edit a list or dictionary
+  through its field and call `save()` to write the change.
 - Repeated reads of a related field share a model instance.
 - Editing a list or dictionary read from an ordinary JSON field leaves the
-  stored JSON intact. Assign the edited value to save it.
+  stored JSON intact until the edit is queued.
 - Use `prefetch=` to load related objects by key in bulk.
 - A prefetch accepts a single field name or a sequence of distinct names.
 - Set `prefetch_batch_size` to control how far a query reads ahead. Prefetched
