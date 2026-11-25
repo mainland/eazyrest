@@ -10,6 +10,16 @@ client for subsequent requests. Collection hooks receive that client as `api=`.
 Forward it when calling the base hook, and use it for additional requests from
 the hook. `cls.api` continues to return the registered API.
 
+- Catch `APIError` for a failed request and read its JSON body from `data`. A
+  404 raises `NotFound`, which also derives from `DoesNotExist`. Override
+  `API.raise_for_response()` to translate failures. Model responses that hold
+  malformed JSON raise `ResponseShapeError`. A detail load or write also raises
+  it for an empty list or a list of several objects. Inspect the refused
+  response through the exception's `response` attribute.
+- JSON responses use UTF-8 unless they declare UTF-16 or UTF-32, including
+  explicit byte orders. Invalid text raises `ResponseShapeError`, as does a
+  Content-Type longer than 4 KiB. The client reads the first valid charset
+  parameter and ignores other parameters.
 - Pass `files=` to `save()` for a multipart PATCH or PUT. A pending file upload
   sends a request even when no field has changed.
 - Pass `files=` to `create()` for a multipart POST. To send an ordinary field
