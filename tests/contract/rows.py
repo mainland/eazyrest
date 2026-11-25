@@ -6,6 +6,7 @@ import copy
 import enum
 import json
 import pickle
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -18,6 +19,7 @@ from eazyrest import (
     FieldConversionError,
     JSONObject,
     ResponseShapeError,
+    encode_json,
     json_object,
 )
 
@@ -79,7 +81,25 @@ class Labeled(Base):
     id: int
     labels: list[str]
     codes: tuple[int, ...]
+    queue: deque[str]
+    pair: tuple[int, int]
     grid: list[list[str]]
+
+
+LABELED: dict[str, Any] = {
+    "id": 1,
+    "labels": ["x"],
+    "codes": [1],
+    "queue": ["x"],
+    "pair": [1, 2],
+    "grid": [["x"]],
+    "labelset": ["x"],
+}
+
+
+def labeled(**over: Any) -> Labeled:
+    """Return a labeled object read with every field present."""
+    return Labeled(json={**LABELED, **over})
 
 
 def post(**over: Any) -> Post:
@@ -279,6 +299,21 @@ def a_set_given_to_a_plain_sequence_is_refused(world: World) -> None:
             FieldConversionError, match=rf"Labeled\.{field}: .*order"
         ):
             setattr(obj, field, value)
+    obj.save()
+    assert world.count == 0
+
+
+@row(SETSEQ)
+def a_set_given_to_a_fixed_length_tuple_is_refused(
+    world: World,
+) -> None:
+    obj = labeled()
+    with pytest.raises(FieldConversionError) as caught:
+        obj.pair = {1, 2}  # type: ignore[assignment]
+    message = str(caught.value)
+    for name in ("Labeled.pair", "Fixed-length"):
+        assert name in message
+    assert obj.pair == (1, 2)
     obj.save()
     assert world.count == 0
 
@@ -609,3 +644,23 @@ def a_form_field_holds_the_plain_value(world: World) -> None:
     world.mocker.post(requests_mock.ANY, json={"id": 9})
     Colored.create(level=Level.HIGH, files={"f": b"x"})
     assert b'name="Level"\r\n\r\n3\r\n' in world.mocker.last_request.body
+
+
+@row(SUBCLASS)
+def a_subclass_is_written_as_its_plain_value_in_a_body(
+    world: World,
+) -> None:
+    world.mocker.post(requests_mock.ANY, json={"id": 9, "Level": 3})
+    assert world.body(lambda: Colored.create(level=Level.HIGH), "POST") == {
+        "Level": 3
+    }
+    colored = Colored(json={"id": 1, "Level": 1})
+    colored.level = Level.HIGH
+    assert world.body(colored.save, "PATCH") == {"Level": 3}
+
+
+@row(SUBCLASS)
+def encode_json_returns_the_plain_value(world: World) -> None:
+    encoded = encode_json(Level.HIGH, int)
+    assert encoded == 3
+    assert type(encoded) is int

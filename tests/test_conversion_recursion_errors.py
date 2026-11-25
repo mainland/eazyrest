@@ -19,6 +19,7 @@ from eazyrest import (
     Conversion,
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 
@@ -71,6 +72,18 @@ def test_a_post_init_that_runs_out_of_stack_is_not_a_value_too_deep() -> None:
     with pytest.raises(RecursionError) as caught:
         _ = obj.careful
     assert not isinstance(caught.value, FieldConversionError)
+
+
+def test_an_encode_that_runs_out_of_stack_is_not_a_value_too_deep() -> None:
+    """An assignment and ``encode_json()`` raise the conversion's error."""
+    obj = Holder(json={"id": 1, "price": 5, "careful": {"text": "a"}})
+    with pytest.raises(RecursionError) as caught:
+        obj.price = Price()
+    assert not isinstance(caught.value, FieldConversionError)
+    assert obj._pending_updates == {}
+    with pytest.raises(RecursionError) as caught:
+        encode_json(Price(), Price, model=Holder)
+    assert not isinstance(caught.value, ValueError)
 
 
 @pytest.mark.parametrize("read_by", ["a field", "a full payload"])

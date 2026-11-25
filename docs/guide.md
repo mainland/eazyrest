@@ -252,6 +252,33 @@ property. The module's own reference to its namespace is outside the payload. A
 slot that holds that dictionary is checked like any other slot. Other state
 hidden inside extension types is subject to normal Python copy behavior.
 
+An assignment converts the value for its field but does not otherwise check its
+type. A value that cannot be written as JSON, such as an object of a type that
+eazyrest does not convert, a float that is not finite, an integer of more than
+4300 digits, which is the interpreter's limit for writing an integer as text,
+or a value that holds itself or nests more than 127 levels deep, raises
+`FieldConversionError` at the assignment, which leaves the field unchanged and
+queues nothing. A body that holds the value nests one level more, and 128
+levels is the default `max_json_depth`, so what is written can be read back
+from a server that echoes it. Only a write counts the depth. Reading a field
+and comparing JSON take any depth that `max_json_depth` let through, or that
+`json=` and `update_from_json()` were given, and `save()` sends a field that
+was read and not changed in place as it was. If the stack gives out first,
+reading a field whose type is a `TypedDict`, a `NamedTuple`, or a dataclass
+that contains itself raises `FieldConversionError` naming the field. Any other
+field raises the stack's own `RecursionError`. A write that the server refuses
+is different. In lazy mode its updates stay pending, so a later `save()` sends
+them again. In eager mode the refused assignment is not pending, and the field
+keeps its old value.
+
+A field of a plain type writes a subclass's plain value. A member of an enum
+that mixes in `str`, `int`, or `float`, and any other subclass of those types
+except `bool`, is written as the `str`, `int`, or `float` that it holds,
+whatever its `__str__()` gives. That is so wherever a value is encoded: in a
+JSON body, in a form field of a write with `files=`, in a value inside `Any`,
+`list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
+from `encode_json()`. The caller's value is not changed.
+
 An object built from JSON, such as an item that `filter()` returns or a related
 object embedded in another object's JSON, counts as loaded. Reading a field
 that its JSON lacks raises `AttributeError` rather than sending a request. An
@@ -362,6 +389,18 @@ Python types are converted automatically:
   a decimal whose exponent is below -4300 or, unless it is zero, above 4300,
   such as `"1E+20000000"`, whose positional form would be megabytes long, or
   `"0E-20000"`, which writes each zero after the point.
+- `enum.Enum` values decode from their JSON values and encode back to their
+  enum values. An enum or a `Literal` whose values are not JSON scalars, a
+  string, an integer of no more than 4300 digits, a finite float, or a `bool`,
+  such as bytes, a tuple, or `math.inf`, raises `TypeError` when the class is
+  decorated, since JSON could neither give nor take such a value. So does an
+  enum with a member whose value is `None`, and so does a `Literal` that holds
+  such a member, which every field reads as no value, so the member would never
+  be read. A `Literal` may hold `None` itself. An enum is checked while
+  eazyrest's own conversion of enums converts it. An enum with an entry of its
+  own in `conversions`, whether the entry is keyed by `enum.Enum` or by the
+  enum, is not checked, and a `Literal` of its members is not either, even for
+  a member that the entry writes as `None`.
 - `JSONObject` subclasses decode from embedded objects or primary keys.
 
 Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
@@ -386,14 +425,6 @@ is its `__cause__`. It is both a `TypeError` and a `ValueError`, so code that
 catches either one keeps working. Assigning a string or a number to a field of
 another scalar type, such as `"x"` to a `datetime.date` field, does not raise.
 The value is sent as it is.
-
-An enum field reads a JSON scalar as a member and writes the member's value. A
-boolean and a number name different values.
-
-Enum members must have values that JSON can carry. A member whose value is
-`None` would never be read because every field reads JSON null as `None`.
-Declaring a field of such an enum raises `TypeError`, unless the model's
-`conversions` has an entry for the enum.
 
 A JSON value that an enum lacks, such as a status that the server added after
 the client was written, raises `FieldConversionError`. Python calls an enum's
@@ -515,7 +546,9 @@ Here `reservation.window["start"]` is a `datetime.datetime`, and after
 field, a key declared `int` that holds a string reads the string. An error
 names a declared key, as in `Reservation.window: ['start']: ...`, and a
 collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
-which the server chose, as `[key]`.
+which the server chose, as `[key]`. A value under an undeclared key is written
+as it is, so assigning one that is not JSON, such as a `datetime`, raises
+`FieldConversionError`.
 
 A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
 of exactly that length, each position by its own annotation, and a `NamedTuple`
@@ -668,7 +701,9 @@ value, such as a string assigned to `Host.address`, is written as it is.
 messages should not quote the value, which may be a secret. Any other exception
 is a bug in the conversion and propagates unchanged, and so does an error of
 eazyrest, such as a `ResponseShapeError` or a `PaginationError` that the code
-raises, though each is a `ValueError`.
+raises, though each is a `ValueError`. A value written, or returned by
+`encode`, must be JSON: one that is not, such as an `IPv4Address` assigned to a
+field annotated `Any`, raises `FieldConversionError` when it is assigned.
 
 A class's `conversions` are merged over those of its bases, and theirs over the
 default table, so a subclass can add conversions or replace its bases'. A field
@@ -1283,7 +1318,7 @@ class StatusObject(JSONObject):
 ```
 
 An empty list or a list containing several objects raises `ResponseShapeError`
-with the response attached. A failed save keeps its pending updates.
+with the response attached.
 
 Call `refresh()` to discard unsaved local changes and force the next read to
 reload object state from the API.
@@ -1452,11 +1487,6 @@ configuration but not its adapters, so pass the adapter arguments again when
 you call it. If the base URL or adapter arguments prevent the reset, the
 existing session keeps its mounted adapters.
 
-Request paths are relative to the base URL's path, including paths that start
-with a slash. For example, a client based at `https://example.com/v1/` requests
-`/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
-different host. `api.resolve_url(uri)` returns the resolved URL as text.
-
 Use the client as a context manager to ensure the session is closed:
 
 ```python
@@ -1473,6 +1503,51 @@ Supported methods:
 - `patch()`
 - `put()`
 - `delete()`
+
+### Request bodies
+
+`API.post()`, `patch()`, and `put()` pass `json=` to requests, which writes it
+with `json.dumps()`, so a body must already be JSON. A `datetime` or a model in
+it raises `TypeError` before anything is sent. To write Python values as fields
+write them, describe the body with a `TypedDict` and encode it with
+`encode_json()`:
+
+```python
+import datetime
+
+from typing import TypedDict
+
+from eazyrest import encode_json
+
+
+class Extension(TypedDict, total=False):
+    duration: datetime.timedelta
+    until: datetime.datetime
+
+
+body = encode_json({"duration": datetime.timedelta(hours=2)}, Extension)
+api.post("/reservations/1/extend/", json=body)
+```
+
+`encode_json(value, annotation)` returns the JSON value that a field annotated
+`annotation` writes, so `body` is `{"duration": "PT2H"}`. Any field annotation
+works, such as `datetime.datetime` for a query parameter or `list[Extension]`
+for a list. It converts by the default conversion table. Pass `model=` to
+convert by a model's table instead, as that model's fields would, such as
+`encode_json(body, Extension, model=Reservation)` for an API whose models
+declare their own `conversions`. A value that does not encode to JSON raises an
+error that names its key: a `TypeError` for a type that JSON lacks, such as a
+model under a key annotated `int`, and a `ValueError` for a float that is not
+finite or an integer of more than 4300 digits. A value that nests more than 127
+levels deep raises a `ValueError` too. A set, a frozenset, or a view of a
+dict's keys given for a sequence annotation such as `list[str]` raises
+`TypeError` saying that a set has no order to write, as an assignment does.
+Under `set[str]` it returns the items sorted.
+
+Request paths are relative to the base URL's path, including paths that start
+with a slash. For example, a client based at `https://example.com/v1/` requests
+`/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
+different host. `api.resolve_url(uri)` returns the resolved URL as text.
 
 ### Limits
 

@@ -22,6 +22,7 @@ from eazyrest import (
     Conversion,
     FieldConversionError,
     JSONObject,
+    encode_json,
     json_object,
 )
 
@@ -336,6 +337,12 @@ def test_an_inherited_field_follows_the_conversions_of_its_subclass() -> None:
         del globals()["Later"]
 
     assert address == ipaddress.IPv4Address("10.0.0.1")
+
+
+def test_encode_json_refuses_a_class_with_no_conversion() -> None:
+    """``encode_json()`` applies the rule that a field does."""
+    with pytest.raises(TypeError, match="IPv4Address has no conversion"):
+        encode_json(ipaddress.IPv4Address("10.0.0.1"), ipaddress.IPv4Address)
 
 
 def test_a_grandchild_reads_a_late_member_as_its_parent_does() -> None:

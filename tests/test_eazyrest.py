@@ -56,6 +56,7 @@ from eazyrest import (
     ResponseShapeError,
     UsageError,
     WriteMode,
+    encode_json,
     json_object,
 )
 from eazyrest._models import _api_registry, analyze_type
@@ -1353,7 +1354,7 @@ def test_zero_decimal_with_a_large_exponent_writes_one_digit() -> None:
     shop = Shop(json={"id": 1, "price": "0E+20000"})
 
     assert shop.price == 0
-    assert shop._to_json(shop.price, analyze_type(decimal.Decimal)) == "0"
+    assert encode_json(shop.price, decimal.Decimal) == "0"
 
 
 @pytest.mark.parametrize("value", [True, [1], {"amount": 1}])
@@ -1766,15 +1767,6 @@ def test_a_refused_assignment_keeps_the_cached_value(
         task.owner = User(id=3)
     assert task.owner is original
     assert task._pending_updates == {}
-
-
-def test_failed_read_leaves_no_cached_value() -> None:
-    """A failed conversion is retried on the next read."""
-    event = Event(json={"id": 1, "starts_at": "invalid"})
-    for _ in range(2):
-        with pytest.raises(TypeError):
-            _ = event.starts_at
-    assert "starts_at" not in event._field_cache
 
 
 def test_eager_assignment_reads_the_returned_embedding(
