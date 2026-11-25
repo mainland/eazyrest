@@ -5587,6 +5587,9 @@ class JSONProperty:
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
+        # A field that cannot be read, or a relation to a model of another API,
+        # is refused whatever the object holds, and before a load, so that it
+        # sends no request.
         self._check_relation_apis(type(obj))
         if (raw := obj._json_having(self.json_field)) is _MISSING:
             raise _missing_field_error(obj, self.field, self.json_field)
@@ -5639,6 +5642,8 @@ class JSONProperty:
             value: New Python value to assign.
 
         Raises:
+            UsageError: If the field is a relation to a model that is
+                registered on another API than ``obj``'s model.
             AttributeError: If the backing JSON does not contain this field.
         """
         if self._is_key_of(obj) and obj._json is None:
@@ -5715,6 +5720,7 @@ class JSONProperty:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} is read-only"
             )
+        self._check_relation_apis(type(obj))
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
@@ -6060,7 +6066,8 @@ class JSONObject:
                 items of an unsupported relation iterable in ``json``.
             UsageError: If field values are given for a model without a
                 primary-key field. Its objects are read-only values, built with
-                ``json=``.
+                ``json=``. Also if a field that is given is a relation to a
+                model that is registered on another API than this model.
         """
         if json is not None and not isinstance(json, _OwnedJSON):
             _check_names_mapping(json, "json")
@@ -7069,7 +7076,10 @@ class JSONObject:
 
         Raises:
             UsageError: If the model has no primary-key field, even when
-                nothing is pending.
+                nothing is pending. Also, if ``full`` is true, if a field that
+                the object sends is a relation to a model that is registered on
+                another API than this model. Nothing is sent, and the pending
+                updates stay.
         """
         _check_files(files)
         _refuse_keyless_request(type(self), "save")
@@ -7759,7 +7769,8 @@ class JSONObject:
         Raises:
             UsageError: If the model has no primary-key field, so there is
                 nothing to create. Post with the API and build the object with
-                ``json=`` instead.
+                ``json=`` instead. Also if a field that is given is a relation
+                to a model that is registered on another API than this model.
         """
         _check_files(files)
         _require_decorated(cls)
@@ -8450,7 +8461,9 @@ class JSONObject:
 
         Raises:
             UsageError: If the model has no primary-key field, so there is
-                nothing to create. No request is sent.
+                nothing to create. No request is sent. Also if a field that the
+                creation would send is a relation to a model that is registered
+                on another API than this model, which the creation refuses.
             MultipleObjectsReturned: If lookup matches multiple objects.
             PaginationError: If a next-page link of the lookup leads to another
                 origin, or to a page that was already read.

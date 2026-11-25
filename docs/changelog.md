@@ -603,6 +603,10 @@ the hook. `cls.api` continues to return the registered API.
   gives the bare key where an object was embedded, still gives new objects, and
   a change made in place to the field's own collection and a pending update of
   the field are still discarded.
+- A relation, assigned or given to `create()`, or in a collection of relations,
+  refuses an object of a class that is neither the field's model nor a subclass
+  of it with `FieldConversionError`. 0.9.0 sent that object's key on assignment
+  and raised `TypeError` from `create()`.
 - Every object of a graph must use the graph's API: the `api=` that the query
   was given, or else the API registered for the class that it reads. The
   library checks the classes of a relation, and not the API that each object
@@ -610,14 +614,15 @@ the hook. `cls.api` continues to return the registered API.
   `API` objects raises `UsageError` at every use, before any request, whatever
   the field holds, a bare key, `null`, or an empty collection included, where
   `v1.0.0a5` loaded the related object through the API registered for its own
-  class. A read, a prefetch, and `save(full=True)` raise alike. A graph that
-  mixes APIs in any other way, through `api=`, a model with no registered API
-  between two registered ones, a subclass registered on another API, or an
-  object of another API that is assigned, appended in place, or returned by a
-  bulk hook, is unsupported and its outcome is unspecified, except that each
-  request goes through the client of the object or query that sends it. A model
-  with no registered API still takes the `api=` of its parent. Read the key of
-  a relation to a model of another API and call that model's `get()`.
+  class. A read, an assignment, a constructor keyword, `create()`, a prefetch,
+  and `save(full=True)` raise alike. A graph that mixes APIs in any other way,
+  through `api=`, a model with no registered API between two registered ones, a
+  subclass registered on another API, or an object of another API that is
+  assigned, appended in place, or returned by a bulk hook, is unsupported and
+  its outcome is unspecified, except that each request goes through the client
+  of the object or query that sends it. A model with no registered API still
+  takes the `api=` of its parent. Read the key of a relation to a model of
+  another API and call that model's `get()`.
 
 ## New features
 

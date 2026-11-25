@@ -108,17 +108,22 @@ and `get_or_create()` also take an explicit `api=`. The collection request,
 creation request, and bulk prefetch use that client. The returned objects keep
 it for their own requests and pass it to related objects they construct.
 
+Prefetch passes the query's client to `bulk_get_by_pks(api=...)`, and the
+collection hooks receive it as `api`, so a hook such as
+`follow_next_links(api, payload)` reads later pages with it.
+
 Every object of a graph must use the graph's API: the `api=` that the query or
 the constructor was given, or else the API registered for the class that it
 reads. The library checks the classes of a relation, and not the API that each
 object was given. A relation between two models that are registered on
 different `API` objects raises `UsageError` at every use, before any request,
 whether or not `api=` is given and whatever the field holds, `null`, an empty
-collection, or a bare key included. Reading it, prefetching it, and
-`save(full=True)` all raise, and a read-only field is no use of the relation.
-Read the key and call the other model's `get()` instead. A model with no
-registered API agrees with any, so `api=` serves a graph whose models are not
-registered.
+collection, or a bare key included. Reading it, assigning it, giving it to the
+constructor or `create()`, prefetching it, and `save(full=True)` all raise, and
+a read-only field is no use of the relation. A query that names the field as a
+parameter is not checked, since it sends the related object's key. Read the key
+and call the other model's `get()` instead. A model with no registered API
+agrees with any, so `api=` serves a graph whose models are not registered.
 
 A graph that mixes APIs in any other way is unsupported, and its outcome is
 unspecified. That covers objects built with an `api=` that is not the graph's,

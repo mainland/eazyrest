@@ -3,9 +3,10 @@
 An object graph uses one API, so a relation field whose model and related model
 are registered on different ``API`` objects has no API to load through. The
 refusal is one check of the two classes, made whatever the field holds and
-whether or not the object has loaded: a read and a full write. It raises
-``UsageError`` before any request. A model that has no registered API agrees
-with any. Nothing else about the APIs of a graph is checked.
+whether or not the object has loaded: a read, an assignment, a constructor
+keyword, a creation, a full write, and a prefetch. It raises ``UsageError``
+before any request. A model that has no registered API agrees with any. Nothing
+else about the APIs of a graph is checked.
 """
 
 from __future__ import annotations
@@ -167,6 +168,19 @@ def reading(json: dict[str, Any], field: str, api: API | None = None) -> Use:
     return lambda: lambda: getattr(loaded(json, api), field)
 
 
+def assigning(
+    field: str, value: Any, mode: str = "lazy", api: API | None = None
+) -> Use:
+    """Return a use that assigns a value to a field of a loaded object."""
+
+    def use() -> Callable[[], Any]:
+        thing = loaded(THING, api)
+        thing.set_write_mode(mode)  # type: ignore[arg-type]
+        return lambda: setattr(thing, field, value)
+
+    return use
+
+
 def after_a_load() -> Callable[[], Any]:
     """Load an object whose relation is null, then read it."""
     thing = next(Thing.filter())
@@ -204,6 +218,36 @@ USES: dict[str, Use] = {
     "read, partial": partial,
     "read after a load": after_a_load,
     "read after a refresh": after_a_refresh,
+    "assignment of a key": assigning("owner", 7),
+    "assignment of null": assigning("owner", None),
+    "assignment of an empty collection": assigning("owners", []),
+    "assignment of a collection of keys": assigning("owners", [7]),
+    "assignment of a set of objects": assigning(
+        "ownerset", {Owner(id=7, api=A)}
+    ),
+    "assignment of an object of the parent's API": assigning(
+        "owner", Owner(id=7, api=A)
+    ),
+    "assignment of an object of another API": assigning(
+        "owner", Owner(id=7, api=C)
+    ),
+    "assignment of an object with no API": assigning("owner", Owner(id=7)),
+    "assignment to a write-only field": assigning("boss", 7),
+    "eager assignment": assigning("owner", 7, "eager"),
+    "constructor keyword of a key": lambda: (
+        lambda: Thing(id=1, name="x", owner=7)
+    ),
+    "constructor keyword of an object": lambda: (
+        lambda: Thing(id=1, owner=Owner(id=7, api=A))
+    ),
+    "constructor keyword, write-only": lambda: lambda: Thing(id=1, boss=7),
+    "create() with a key": lambda: lambda: Thing.create(name="n", owner=7),
+    "create() with an object": lambda: (
+        lambda: Thing.create(name="n", owner=Owner(id=7, api=A))
+    ),
+    "create() with null": lambda: lambda: Thing.create(owner=None),
+    "create(fields=)": lambda: lambda: Thing.create(fields={"owners": []}),
+    "create(), write-only": lambda: lambda: Thing.create(boss=7),
     "save(full=True), not loaded": lambda: lambda: Thing(id=1).save(full=True),
     "save(full=True), loaded": lambda: lambda: loaded(THING).save(full=True),
     "save(full=True), null": lambda: lambda: loaded(EMPTY).save(full=True),
@@ -211,7 +255,36 @@ USES: dict[str, Use] = {
     "read, not loaded, given an api=": lambda: (
         lambda: Thing(id=1, api=C).owner
     ),
+    "assignment, given an api=": assigning("owner", 7, api=C),
+    "assignment of an object of that api=": assigning(
+        "owner", Owner(id=7, api=C), api=C
+    ),
+    "constructor keyword, given an api=": lambda: (
+        lambda: Thing(id=1, api=C, owner=Owner(id=7, api=C))
+    ),
+    "create(), given an api=": lambda: (
+        lambda: Thing.create(api=C, owner=Owner(id=7, api=C))
+    ),
 }
+
+
+@pytest.mark.parametrize("use", USES)
+def test_a_relation_across_apis_is_refused_at_every_use(
+    mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch, use: str
+) -> None:
+    """The refusal comes before any request that the use itself would send.
+
+    Args:
+        use: The use of the relation.
+    """
+    register(monkeypatch, thing=A, owner=B)
+    refused = USES[use]()
+    sent = len(mock.request_history)
+
+    with pytest.raises(UsageError, match="different APIs"):
+        refused()
+
+    assert len(mock.request_history) == sent
 
 
 @pytest.mark.parametrize("use", USES)
@@ -249,6 +322,27 @@ def test_a_relation_on_one_api_or_none_is_not_refused(
     assert "different APIs" not in refusal
 
 
+@pytest.mark.parametrize(
+    "owner",
+    [7],
+    ids=["a key"],
+)
+def test_a_query_on_a_relation_across_apis_is_sent_through_the_models_api(
+    mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch, owner: Any
+) -> None:
+    """A query names the related model by key, and needs no API for it.
+
+    Args:
+        owner: The value of the query's parameter.
+    """
+    register(monkeypatch, thing=A, owner=B)
+
+    assert [thing.pk for thing in Thing.filter(owner=owner)] == [1]
+
+    assert [r.hostname for r in mock.request_history] == ["a.test"]
+    assert "owner=7" in mock.request_history[0].url
+
+
 def test_a_full_save_leaves_a_read_only_relation_across_apis_unchecked(
     mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -275,6 +369,36 @@ def test_a_relation_across_apis_is_refused_at_a_read_after_registering_later(
 
     with pytest.raises(UsageError, match="different APIs"):
         _ = thing.owner
+
+
+def test_a_set_given_to_a_set_of_relations_is_sent_sorted_and_kept(
+    mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On one API, a set of related objects is sent by key and kept."""
+    register(monkeypatch, thing=A, owner=A)
+    thing = loaded(dict(THING))
+    owners = {Owner(id=9), Owner(id=7), Owner(id=8)}
+
+    thing.ownerset = owners
+    kept = thing.ownerset
+    thing.save()
+
+    assert mock.request_history[-1].json() == {"ownerset": [7, 8, 9]}
+    assert kept == owners
+
+
+def test_a_set_given_to_a_sequence_of_relations_is_refused(
+    mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A set has no order, so a sequence of relations does not take it."""
+    register(monkeypatch, thing=A, owner=A)
+    thing = loaded(THING)
+
+    with pytest.raises(ValueError, match="no order"):
+        write(thing, "owners", {Owner(id=9), Owner(id=7)})
+
+    assert mock.request_history == []
+    assert [owner.pk for owner in thing.owners] == [5]
 
 
 # How the org, which no API is registered for, is reached from the root.
