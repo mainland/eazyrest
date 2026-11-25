@@ -1,4 +1,4 @@
-"""A JSON body is decoded strictly, as UTF-8.
+"""A JSON body is decoded strictly, as UTF-8, UTF-16, or UTF-32.
 
 A body that does not decode must not read as other text. requests replaces each
 bad byte with U+FFFD, or guesses an encoding for a body that declares none, so
@@ -92,6 +92,10 @@ GOOD = {
     "UTF-8 without a type": (UTF_8, None),
     "UTF-8 with a BOM": (b"\xef\xbb\xbf" + UTF_8, "application/vnd.api+json"),
     "UTF-8 declared": (UTF_8, "application/json; charset=UTF-8"),
+    "UTF-16 declared": (
+        UTF_8.decode().encode("utf-16"),
+        'application/json; charset="utf-16"',
+    ),
 }
 
 
@@ -99,7 +103,7 @@ GOOD = {
 def test_a_body_in_its_declared_charset_reads(
     body: bytes, content_type: str | None
 ) -> None:
-    """A body that decodes in UTF-8 reads."""
+    """A body that decodes in UTF-8, or in UTF-16 that it names, reads."""
     with requests_mock.Mocker() as mocker:
         serve(mocker, body, content_type)
         assert City(id=1).name == "Zürich"

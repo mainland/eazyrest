@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import string
 from typing import Any
 
 import requests
@@ -175,6 +177,75 @@ def _response_json(resp: requests.Response) -> object:
     )
 
 
+_TOKEN_CHARS = frozenset(
+    string.ascii_letters + string.digits + "!#$%&'*+-.^_`|~"
+)
+_QUOTED_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"', re.DOTALL)
+
+# The charsets besides UTF-8 in which a JSON body is decoded, by RFC 8259,
+# section 8.1, compared in lower case.
+_JSON_CHARSETS = frozenset(
+    f"utf-{width}{order}"
+    for width in ("16", "32")
+    for order in ("", "be", "le")
+)
+
+
+def _declared_charset(content_type: str) -> str | None:
+    """Return the charset that a ``Content-Type`` header declares.
+
+    The header is ``type/subtype`` followed by ``;``-separated parameters. Only
+    a parameter of the form ``token=token`` or ``token="quoted string"`` is
+    read. Anything else is skipped, including the extended ``charset*=`` form,
+    so no header raises. The scan moves forward only, so its time is linear in
+    the header's length.
+
+    Args:
+        content_type: Value of the header, or an empty string if absent.
+
+    Returns:
+        The value of the first ``charset`` parameter that can be read, as
+        written, or ``None`` if there is none.
+    """
+    size = len(content_type)
+    pos = content_type.find(";")
+    while pos != -1:
+        start = pos + 1
+        semicolon = content_type.find(";", start)
+        stop = size if semicolon == -1 else semicolon
+        equals = content_type.find("=", start, stop)
+        if equals == -1:
+            pos = semicolon
+            continue
+        name = content_type[start:equals].strip(" \t")
+        value_start = equals + 1
+        while value_start < size and content_type[value_start] in " \t":
+            value_start += 1
+        quoted = (
+            _QUOTED_STRING.match(content_type, value_start)
+            if content_type.startswith('"', value_start)
+            else None
+        )
+        if quoted is not None:
+            pos = content_type.find(";", quoted.end())
+            rest = content_type[quoted.end() : size if pos == -1 else pos]
+            value = (
+                re.sub(r"\\(.)", r"\1", quoted.group(1), flags=re.DOTALL)
+                if not rest.strip(" \t")
+                else ""
+            )
+        elif content_type.startswith('"', value_start):
+            return None
+        else:
+            pos = semicolon
+            value = content_type[value_start:stop].strip(" \t")
+            if not _TOKEN_CHARS.issuperset(value):
+                value = ""
+        if value and name.lower() == "charset":
+            return value
+    return None
+
+
 def _body_text(resp: requests.Response) -> str:
     """Decode a response's body strictly, as JSON is exchanged.
 
@@ -182,8 +253,9 @@ def _body_text(resp: requests.Response) -> str:
     that is not valid in its charset must not read as other text, which
     ``requests`` would do by replacing each bad byte with U+FFFD, or by
     guessing the charset of a body that declares none. The body is decoded as
-    UTF-8 whatever charset it declares, so no name that a server sends reaches
-    the codec registry.
+    UTF-8 unless its ``Content-Type`` declares UTF-16 or UTF-32, in any byte
+    order and case. Any other charset, or none, is UTF-8, so no name that a
+    server sends reaches the codec registry.
 
     Args:
         resp: requests.Response whose body is decoded.
@@ -193,9 +265,13 @@ def _body_text(resp: requests.Response) -> str:
         that is UTF-8.
 
     Raises:
-        ValueError: If the body does not decode in UTF-8.
+        ValueError: If the body does not decode in UTF-8, or in the UTF-16 or
+            UTF-32 charset that the response declares.
     """
-    charset = "utf-8-sig"
+    content_type = resp.headers.get("Content-Type", "")
+    charset = (_declared_charset(content_type) or "").lower()
+    if charset not in _JSON_CHARSETS:
+        charset = "utf-8-sig"
     try:
         return resp.content.decode(charset)
     except UnicodeError as err:

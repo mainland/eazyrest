@@ -1,4 +1,11 @@
-"""A JSON body is decoded as UTF-8 whatever charset it declares."""
+"""A JSON body is decoded as UTF-8, UTF-16, or UTF-32, and as nothing else.
+
+A response declares its charset by name, and a name that a server chooses must
+not reach the codec registry. That registry decodes by any codec that Python
+ships, some of which take time quadratic in the size of a body, and it caches
+each name that it finds. Only the six names of UTF-16 and UTF-32 change the
+decoding. A body that declares any other charset, or none, is UTF-8.
+"""
 
 from __future__ import annotations
 
@@ -32,6 +39,11 @@ City.register_api(api)
 
 TEXT = '{"id": 1, "name": "Zürich"}'
 UTF_8 = TEXT.encode()
+CHARSETS = [
+    f"utf-{width}{order}"
+    for width in ("16", "32")
+    for order in ("", "be", "le")
+]
 
 
 def _codec_names() -> list[str]:
@@ -47,7 +59,12 @@ def _codec_names() -> list[str]:
     return sorted(names)
 
 
-OTHER_NAMES = _codec_names()
+def _is_listed(name: str) -> bool:
+    """Return whether ``name`` is one of the six names that are decoded."""
+    return name.lower() in CHARSETS
+
+
+OTHER_NAMES = [name for name in _codec_names() if not _is_listed(name)]
 
 
 def _serve(
@@ -89,6 +106,24 @@ ENTRY_POINTS: dict[str, tuple[str, Callable[[], object]]] = {
 }
 
 
+def test_the_charsets_that_are_decoded_are_the_six_of_utf_16_and_utf_32() -> (
+    None
+):
+    """Every other name that ``encodings`` registers reads as UTF-8."""
+    resp = requests.Response()
+    resp._content = UTF_8
+    decoded = []
+    for name in _codec_names():
+        resp.headers["Content-Type"] = f"application/json; charset={name}"
+        try:
+            text = _body_text(resp)
+        except ValueError:
+            text = None
+        if text == TEXT:
+            decoded.append(name)
+    assert decoded == OTHER_NAMES
+
+
 @pytest.mark.parametrize("name", OTHER_NAMES)
 def test_a_charset_that_is_not_listed_reads_the_body_as_utf_8(
     name: str,
@@ -127,6 +162,54 @@ def test_a_body_with_any_other_charset_is_read_as_utf_8_at_every_entry_point(
         assert read() == "Zürich"
 
 
+@pytest.mark.parametrize("charset", CHARSETS)
+@pytest.mark.parametrize(
+    "spelling",
+    [str.lower, str.upper, str.title, lambda name: f'"{name}"'],
+    ids=["lower", "upper", "title", "quoted"],
+)
+def test_each_listed_charset_decodes_in_any_case(
+    charset: str, spelling: Callable[[str], str]
+) -> None:
+    """The six names are matched without regard to case."""
+    codec = charset.replace("utf-", "utf_")
+    resp = requests.Response()
+    resp._content = TEXT.encode(codec)
+    resp.headers["Content-Type"] = (
+        f"application/json; charset={spelling(charset)}"
+    )
+
+    assert _body_text(resp) == TEXT
+
+
+@pytest.mark.parametrize("charset", CHARSETS)
+@pytest.mark.parametrize(
+    ("text", "read"), ENTRY_POINTS.values(), ids=ENTRY_POINTS.keys()
+)
+def test_a_body_in_a_listed_charset_is_read_at_every_entry_point(
+    text: str, read: Callable[[], object], charset: str
+) -> None:
+    """Each entry point decodes the body in the charset that it declares."""
+    body = text.encode(charset.replace("utf-", "utf_"))
+    with requests_mock.Mocker() as mocker:
+        _serve(mocker, body, f"application/json; charset={charset}")
+        assert read() == "Zürich"
+
+
+@pytest.mark.parametrize("charset", ["utf-16", "utf-32"])
+def test_a_byte_order_mark_picks_the_order_of_a_listed_charset(
+    charset: str,
+) -> None:
+    """The mark is read, and dropped, as the codec reads it."""
+    codec = charset.replace("utf-", "utf_")
+    resp = requests.Response()
+    resp._content = TEXT.encode(codec)
+    resp.headers["Content-Type"] = f"application/json; charset={charset}"
+    assert resp.content[:2] in {b"\xff\xfe", b"\xfe\xff"}
+
+    assert _body_text(resp) == TEXT
+
+
 def test_a_byte_order_mark_is_dropped_from_a_body_that_is_utf_8() -> None:
     """A body that declares UTF-8, or nothing, may begin with the mark."""
     for content_type in ("application/json; charset=utf-8", "text/plain"):
@@ -151,6 +234,19 @@ def test_a_latin_1_body_declared_iso_8859_1_is_not_json(
         else:
             with pytest.raises(ResponseShapeError, match="does not hold JSON"):
                 read()
+
+
+@pytest.mark.parametrize("charset", CHARSETS)
+def test_a_body_that_does_not_decode_in_its_listed_charset_is_no_json(
+    charset: str,
+) -> None:
+    """A body of three bytes is no text in any of the six charsets."""
+    resp = requests.Response()
+    resp._content = b"\xff\xfe\xfd"
+    resp.headers["Content-Type"] = f"application/json; charset={charset}"
+
+    with pytest.raises(ValueError, match="not valid text"):
+        _body_text(resp)
 
 
 def test_a_declared_name_never_reaches_the_codec_registry() -> None:
