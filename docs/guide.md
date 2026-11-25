@@ -388,3 +388,36 @@ accepts `**kwargs` so future keyword arguments can reach it. Forward them when
 calling the corresponding base hook. The class checks an override when it is
 defined, including one inherited from a mixin. The error names the owner and
 the hook. The bulk lookup hook also receives the query client as `api=`.
+
+A model field may name the model itself, including a model declared inside a
+function. In a string annotation, other names resolve in the model's module and
+then among its class attributes. This lets a field name a nested enum. Fields
+named `datetime` or `uuid` can still use the modules of those names in their
+annotations. Resolving one field does not require resolving its neighbors. An
+`Annotated` field keeps its metadata and converts according to its underlying
+type.
+
+Model decoration checks the field annotations that can already be resolved. A
+function, a type variable, or a value such as `3` as the annotation of a field
+raises `TypeError` naming the model and field. If an annotation names a class
+that has yet to be defined, the field retries when it is first used.
+
+Python must be able to supply the class's annotations before eazyrest can check
+any field, so an annotation that Python cannot evaluate stops the whole class,
+not one field. Without postponed annotations, a partially quoted union such as
+`"datetime.date" | None` raises `TypeError` in the class body on Python 3.11
+through 3.13, or when the decorator asks for the annotations on Python 3.14 and
+later. Quote the whole expression, `"datetime.date | None"`, or use
+`datetime.date | None` when the type is already defined.
+
+A read checks the field's annotation before loading a missing field. If a name
+is undefined, the read raises `NameError`. If a module lacks an attribute named
+by an ordinary field, the read raises `FieldConversionError` with the
+`AttributeError` as its cause. Other fields remain usable. Once the name or
+attribute exists, the same object can retry. The descriptor caches a successful
+resolution on first use.
+
+An assignment checks its field's type before loading or changing the object. If
+the type cannot be resolved, earlier pending writes remain available to
+`save()`. Saving a change to another field does not require resolving an
+untouched field in the stored JSON or in the response.
