@@ -1060,11 +1060,13 @@ def json_object(
             """
             if (
                 name != "pk"
-                and name[0] != "_"
-                and name not in cls._json_fields
+                and not name.startswith("_")
+                and name not in type(self)._json_fields
             ):
                 raise AttributeError(
-                    f"'{cls.__name__:}' object has no attribute '{name:}'"
+                    f"{name} is no field of {type(self).__name__}. "
+                    "Only a field, pk, or a name that begins with an "
+                    "underscore can be assigned"
                 )
 
             super(cls, self).__setattr__(name, value)
@@ -1289,50 +1291,61 @@ class JSONProperty:
         """
         if self.is_primary_key and obj._json is None:
             obj._pk_value = value
-        elif (stored := obj._json_having(self.json_field)) is _MISSING:
-            raise AttributeError
-        else:
-            assert self.ty is not None
-            with _converting(type(obj), self.field):
-                new_value = obj.to_json(value, self.ty)
+            return
+        self._apply_assignment(obj, value, self._encode_assignment(obj, value))
 
-            field_type = _classify_type(self.ty)
-            if field_type.container in (set, frozenset) and isinstance(
-                stored, list
-            ):
-                stored = _distinct_sorted(stored)
-            changed = not _json_equal(stored, new_value)
-            if changed or (
-                obj.write_mode == "eager"
-                and self.json_field in obj._pending_updates
-            ):
-                obj._update_json_field(self.json_field, _copy_json(new_value))
-                obj._forget_field(self.field)
-            elif self.field in obj._field_snapshots:
-                # An explicit assignment replaces any outstanding edit to the
-                # decoded value, even if its encoding equals the stored JSON.
-                obj._forget_field(self.field)
+    def _encode_assignment(self, obj: JSONObject, value: Any) -> Any:
+        """Convert the assigned value before looking up the stored field."""
+        assert self.ty is not None
+        with _converting(type(obj), self.field):
+            return obj.to_json(value, self.ty)
 
-            # An encoder override can write a different key, and a decoder
-            # override can construct a different child from the same key.
-            if (
-                field_type.container is None
-                and field_type.model is not None
-                and isinstance(value, field_type.model)
-                and type(obj).to_json is JSONObject.to_json
-                and obj._uses_default_reader()
-                and new_value is not None
-                and not isinstance(new_value, dict)
-                and _same_representation(
-                    ((new_value, obj._working_value(self.json_field)),)
-                )
-            ):
-                # Keep a malformed key subject to the normal read error.
-                try:
-                    _related_key(field_type.model, new_value)
-                except TypeError:
-                    return
-                obj._field_cache[self.field] = value
+    def _apply_assignment(
+        self, obj: JSONObject, value: Any, new_value: Any
+    ) -> None:
+        """Compare and write a value whose conversion has succeeded."""
+        stored = obj._json_having(self.json_field)
+        if stored is _MISSING:
+            raise AttributeError(
+                f"{type(obj).__name__}.{self.field} has no value in the JSON"
+            )
+        field_type = _classify_type(self.ty)
+        if field_type.container in (set, frozenset) and isinstance(
+            stored, list
+        ):
+            stored = _distinct_sorted(stored)
+        changed = not _json_equal(stored, new_value)
+        if changed or (
+            obj.write_mode == "eager"
+            and self.json_field in obj._pending_updates
+        ):
+            obj._update_json_field(self.json_field, _copy_json(new_value))
+            obj._forget_field(self.field)
+        elif self.field in obj._field_snapshots:
+            # An explicit assignment replaces any outstanding edit to the
+            # decoded value, even if its encoding equals the stored JSON.
+            obj._forget_field(self.field)
+
+        # An encoder override can write a different key, and a decoder
+        # override can construct a different child from the same key.
+        if (
+            field_type.container is None
+            and field_type.model is not None
+            and isinstance(value, field_type.model)
+            and type(obj).to_json is JSONObject.to_json
+            and obj._uses_default_reader()
+            and new_value is not None
+            and not isinstance(new_value, dict)
+            and _same_representation(
+                ((new_value, obj._working_value(self.json_field)),)
+            )
+        ):
+            # Keep a malformed key subject to the normal read error.
+            try:
+                _related_key(field_type.model, new_value)
+            except TypeError:
+                return
+            obj._field_cache[self.field] = value
 
 
 class JSONObject:

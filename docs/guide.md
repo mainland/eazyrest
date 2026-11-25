@@ -110,6 +110,12 @@ Override `collection_items(payload)` to return the items of a collection
 envelope. Override `collection_items_from_response(resp)` when the items depend
 on headers. Each item must be a mapping with string keys.
 
+A field assignment converts the value before it loads a missing record. A
+conversion error leaves the object unloaded. A valid value assigned to a field
+that the loaded record omits raises `AttributeError` naming the field. Public
+names outside the model's fields and `pk` cannot be assigned. Use a name
+beginning with an underscore for private instance state.
+
 Field assignments use lazy mode by default. Call `obj.save()` to send pending
 changes in one PATCH. `obj.refresh()` discards them. Set
 `API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to send

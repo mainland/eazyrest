@@ -297,3 +297,16 @@ def collections_of_values_admitted(world: World) -> None:
     obj = Values(json={"id": 1, "items": [1, 2], "tags": ["a"]})
     assert obj.items == [1, 2]
     assert obj.tags == {"a"}
+
+
+@row("assignment-to-an-unloaded-object")
+def a_refused_assignment_to_an_unloaded_object_sends_nothing(
+    world: World,
+) -> None:
+    for status in (200, 404):
+        world.mocker.get(requests_mock.ANY, status_code=status, json={})
+        obj = Labeled(id=1)
+        with pytest.raises(FieldConversionError, match=r"Labeled\.labels"):
+            obj.labels = {"a", "b"}  # type: ignore[assignment]
+        assert obj._json is None
+        assert world.count == 0
