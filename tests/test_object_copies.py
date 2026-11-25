@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import pickle
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -91,7 +93,25 @@ ATTEMPTS: dict[str, Callable[[Any], Any]] = {
     "list in copy.deepcopy()": lambda obj: copy.deepcopy([obj]),
     "dict in copy.deepcopy()": lambda obj: copy.deepcopy({"a": obj}),
     "set in copy.deepcopy()": lambda obj: copy.deepcopy({obj}),
+    "pickle.dumps(), protocol 0": lambda obj: pickle.dumps(obj, 0),
+    "pickle.dumps(), protocol 1": lambda obj: pickle.dumps(obj, 1),
+    "pickle.dumps(), protocol 2": lambda obj: pickle.dumps(obj, 2),
+    "pickle.dumps(), protocol 3": lambda obj: pickle.dumps(obj, 3),
+    "pickle.dumps(), protocol 4": lambda obj: pickle.dumps(obj, 4),
+    "pickle.dumps(), protocol 5": lambda obj: pickle.dumps(obj, 5),
+    "pickle.dumps(), default": pickle.dumps,
+    "list in pickle.dumps()": lambda obj: pickle.dumps([obj]),
 }
+
+
+def test_the_table_has_a_row_for_every_pickle_protocol() -> None:
+    """A protocol that Python adds later is also tried."""
+    protocols = {
+        int(name[-1])
+        for name in ATTEMPTS
+        if name.startswith("pickle.dumps(), protocol")
+    }
+    assert protocols == set(range(pickle.HIGHEST_PROTOCOL + 1))
 
 
 @pytest.mark.parametrize("attempt", ATTEMPTS.values(), ids=ATTEMPTS.keys())
@@ -118,7 +138,7 @@ def test_a_refused_copy_leaves_the_object_as_it_was(
     obj = make()
     before = dict(vars(obj))
     json_before = obj.json
-    for attempt in (copy.copy, copy.deepcopy):
+    for attempt in (copy.copy, copy.deepcopy, pickle.dumps):
         with pytest.raises(TypeError):
             attempt(obj)
     assert vars(obj).keys() == before.keys()
@@ -180,3 +200,43 @@ def test_json_of_a_partial_object_builds_an_object_that_is_not_partial() -> (
         loading = Account(pk=made.pk)
         loading.update_from_json(made.json)
         assert loading.tags == ["t"]
+
+
+class Earlier:
+    """An instance in the default pickle format, with a model's old state.
+
+    Earlier releases pickled a model by its instance dict, so a load gives a
+    new model object that dict without calling its constructor.
+    """
+
+    def __init__(self, state: dict[str, Any]) -> None:
+        """Store the state as the instance dict.
+
+        Args:
+            state: Instance dict that an earlier release kept.
+        """
+        self.__dict__.update(state)
+
+
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"_json": {"id": 3, "name": "a"}},
+        {
+            "_json": {"id": 3, "name": "a"},
+            "_pending_updates": {},
+            "_field_cache": {},
+            "_json_is_partial": False,
+        },
+    ],
+    ids=["json", "json-and-changes"],
+)
+def test_a_model_pickle_from_an_earlier_release_is_refused_on_load(
+    protocol: int, state: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Loading fails, rather than giving an object without a working key."""
+    saved = pickle.dumps(Earlier(state), protocol=protocol)
+    monkeypatch.setattr(sys.modules[__name__], "Earlier", Keyed)
+    with pytest.raises(TypeError, match="Keyed object cannot be restored"):
+        pickle.loads(saved)

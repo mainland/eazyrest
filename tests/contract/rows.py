@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import pickle
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -156,6 +157,13 @@ def a_deep_copy_is_refused(world: World) -> None:
 
 
 @row(EQ)
+def a_pickle_is_refused_at_every_protocol(world: World) -> None:
+    original = post()
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        assert_copy_refused(lambda: pickle.dumps(original, protocol=protocol))
+
+
+@row(EQ)
 def a_container_that_holds_an_object_refuses_a_deep_copy(
     world: World,
 ) -> None:
@@ -170,6 +178,8 @@ def a_container_that_holds_an_object_refuses_a_deep_copy(
     ):
         with pytest.raises(TypeError, match=r"Build another with"):
             copy.deepcopy(container)
+        with pytest.raises(TypeError, match=r"Build another with"):
+            pickle.dumps(container)
 
 
 @row(EQ)
@@ -177,11 +187,11 @@ def a_refused_copy_leaves_the_object_as_it_was(world: World) -> None:
     original = post(title="old")
     original.title = "changed"
     json_before = original.json
-    attempts: tuple[Callable[[], Any], ...] = (
+    for attempt in (
         lambda: copy.copy(original),
         lambda: copy.deepcopy(original),
-    )
-    for attempt in attempts:
+        lambda: pickle.dumps(original),
+    ):
         with pytest.raises(TypeError):
             attempt()
     assert original.json == json_before

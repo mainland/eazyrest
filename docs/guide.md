@@ -60,8 +60,16 @@ nothing or the wrong fields. Assign fields to change an object, and copy the
 payload with `copy.deepcopy()` before changing a value in it for another
 purpose.
 
-A model object inside caller JSON raises `TypeError`. Supply its key or JSON
-instead.
+A model object refuses `copy.copy()`, `copy.deepcopy()`, and `pickle.dumps()`
+with a `TypeError` that names the model and the replacement. A deep copy or
+pickle of a container holding the model also raises. A shallow copy of the
+container shares the model. Loading an object that an earlier release pickled
+raises `TypeError` too. Use `User(json=user.json, api=api)` to build another
+object from the working JSON, passing the same client if needed. An assignment
+still pending on the original becomes a loaded value on the new object. A
+change made in place that has not been queued is absent. A field missing from
+the given JSON raises `AttributeError` on read. To load missing fields, build
+`User(pk=user.pk, api=api)` and call `update_from_json(user.json)` on it.
 
 A model object is no JSON value. `json=` and `update_from_json()` check the
 mapping's entries before copying and check the completed copy before using it.

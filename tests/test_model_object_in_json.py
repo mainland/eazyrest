@@ -11,6 +11,7 @@ import collections
 import copy
 import datetime
 import functools
+import pickle
 import weakref
 from collections.abc import Callable, Iterator
 from types import ModuleType
@@ -780,6 +781,8 @@ def test_a_copy_outside_caller_json_still_refuses_with_the_refused_copy(
 
     with pytest.raises(TypeError, match="cannot be copied or pickled"):
         copy.deepcopy(held)
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        pickle.dumps(held)
 
 
 def test_copy_of_a_model_object_still_refuses_after_a_refused_json() -> None:
@@ -792,6 +795,8 @@ def test_copy_of_a_model_object_still_refuses_after_a_refused_json() -> None:
         copy.deepcopy(owner)
     with pytest.raises(TypeError, match="cannot be copied or pickled"):
         copy.copy(owner)
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        pickle.dumps(owner)
 
 
 class Uncopyable:

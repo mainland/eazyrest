@@ -40,6 +40,7 @@ from typing import (
     ClassVar,
     NoReturn,
     Self,
+    SupportsIndex,
     TypeAlias,
     TypeVar,
     Union,
@@ -1646,7 +1647,7 @@ class JSONObject:
             self._prefetched_related.pop(field, None)
 
     def _refuse_copy(self) -> NoReturn:
-        """Refuse a copy of this object.
+        """Refuse a copy or a pickle of this object.
 
         Raises:
             TypeError: Always, naming the replacement.
@@ -1677,6 +1678,38 @@ class JSONObject:
         Raises:
             TypeError: Always. A container that holds an object cannot be
                 deep-copied either. Copy ``obj.json``, which is plain JSON.
+        """
+        self._refuse_copy()
+
+    def __setstate__(self, state: object) -> NoReturn:
+        """Refuse the instance state that an earlier release pickled.
+
+        A model pickled by 0.9.0 or 1.0.0a5 holds its instance dict, which the
+        unpickler gives an object that no constructor built.
+
+        Args:
+            state: Instance state that the unpickler gives.
+
+        Raises:
+            TypeError: Always. The state can lack the object's key and what
+                tracks its changes, so the object would fail later instead.
+        """
+        name = type(self).__name__
+        raise TypeError(
+            f"A {name} object cannot be restored from a pickle that an "
+            f"earlier release wrote. Read it from the server again, or build "
+            f"another with {name}(json=...) from saved JSON."
+        )
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> NoReturn:
+        """Refuse a pickle, and the copy that falls back to it.
+
+        Args:
+            protocol: The pickle protocol.
+
+        Raises:
+            TypeError: Always. ``pickle.dumps()`` of an object, or of a
+                container that holds one, is refused.
         """
         self._refuse_copy()
 
