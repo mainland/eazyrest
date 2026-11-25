@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import math
 import re
 import string
-from typing import Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import requests
 
 from ._urls import Source, _read_url, _shown
+
+if TYPE_CHECKING:
+    from .api import _Budget
 
 
 class EazyrestError(Exception):
@@ -370,11 +374,20 @@ def _is_unfollowed_redirect(status_code: int) -> bool:
     return 300 <= status_code < 400
 
 
+_request_budget: contextvars.ContextVar[_Budget | None] = (
+    contextvars.ContextVar("_request_budget", default=None)
+)
+"""Budget active while Requests and its adapter handle one API request."""
+
+
 def _response_name(resp: requests.Response) -> str:
     """Name a response by its method and the URL its source permits."""
     name = cast("str | None", getattr(resp, "_asked_name", None))
     if name is not None:
         return name
+    budget = _request_budget.get()
+    if budget is not None:
+        return budget.request
     method: object = getattr(resp.request, "method", None)
     verb = method if isinstance(method, str) else "HTTP request"
     return f"{verb} {_shown(_read_url(resp.url), Source.SERVER, quoted=False)}"

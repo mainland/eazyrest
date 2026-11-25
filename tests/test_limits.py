@@ -95,6 +95,85 @@ def test_trickling_body_hits_total_timeout(
     assert time.monotonic() - started < 2
 
 
+def _digest_challenge(handler: Any, body: bytes, pause: float = 0.0) -> None:
+    """Answer a request with a digest challenge, and a body sent slowly.
+
+    Args:
+        handler: Request handler.
+        body: Body of the 401 response.
+        pause: Seconds to wait after each byte of the body.
+    """
+    if "Authorization" in handler.headers:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "2")
+        handler.end_headers()
+        handler.wfile.write(b"{}")
+        return
+    handler.send_response(401)
+    handler.send_header(
+        "WWW-Authenticate", 'Digest realm="r", nonce="n", qop="auth"'
+    )
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    try:
+        for index in range(len(body)):
+            handler.wfile.write(body[index : index + 1])
+            handler.wfile.flush()
+            time.sleep(pause)
+    except OSError:
+        pass
+
+
+def test_slow_digest_challenge_hits_total_timeout(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A challenge body that trickles in cannot outlast ``total_timeout``."""
+    api = API(local_server(lambda h: _digest_challenge(h, b"x" * 500, 0.02)))
+    api.session.auth = requests.auth.HTTPDigestAuth("user", "dummy")
+    api.total_timeout = 0.3
+    started = time.monotonic()
+
+    with pytest.raises(LimitExceeded, match="total_timeout"):
+        api.get("/x")
+
+    assert time.monotonic() - started < 2
+
+
+def _redirect(handler: Any, body: bytes, pause: float = 0.0) -> None:
+    """Answer a request with a 302, and a body sent slowly.
+
+    Args:
+        handler: Request handler.
+        body: Body of the redirect.
+        pause: Seconds to wait after each byte of the body.
+    """
+    handler.send_response(302)
+    handler.send_header("Location", "/next")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    try:
+        for index in range(len(body)):
+            handler.wfile.write(body[index : index + 1])
+            handler.wfile.flush()
+            time.sleep(pause)
+    except OSError:
+        pass
+
+
+def test_slow_unfollowed_streamed_redirect_hits_total_timeout(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A redirect body that trickles in cannot outlast ``total_timeout``."""
+    api = API(local_server(lambda h: _redirect(h, b"x" * 500, 0.02)))
+    api.total_timeout = 0.3
+    started = time.monotonic()
+
+    with pytest.raises(LimitExceeded, match="total_timeout"):
+        api.get("/x", stream=True, allow_redirects=False)
+
+    assert time.monotonic() - started < 2
+
+
 def test_truncated_response_keeps_requests_exception_type(
     local_server: Callable[[Any], str],
 ) -> None:

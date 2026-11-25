@@ -32,6 +32,7 @@ from ._errors import (
     _api_error,
     _is_failure,
     _is_unfollowed_redirect,
+    _request_budget,
     _response_name,
 )
 from ._urls import (
@@ -691,6 +692,57 @@ class _Budget:
             release()
 
 
+class _HTTPAdapter(requests.adapters.HTTPAdapter):
+    """Read a response within its deadline before response hooks run."""
+
+    def send(
+        self,
+        request: requests.PreparedRequest,
+        stream: bool = False,
+        timeout: Any = None,
+        verify: Any = True,
+        cert: Any = None,
+        proxies: Any = None,
+    ) -> requests.Response:
+        """Send a request, and bound the response before any hook sees it.
+
+        Requests runs its response hooks on the response that this returns, and
+        an authentication handler such as ``HTTPDigestAuth`` reads the body of
+        a 401 challenge there. Reading it here first, within the active budget,
+        keeps the size and time limits true for every handler. A body that the
+        caller asked to stream stays unread when the status reports neither a
+        failure nor a redirect. Requests reads the body of a redirect itself,
+        without a limit, even when it does not follow the redirect, so that it
+        can prepare ``Response.next``.
+
+        Args:
+            request: Prepared request to send.
+            stream: Whether to leave the body of a successful response unread,
+                as for Requests.
+            timeout: Timeout, as for Requests.
+            verify: Certificate verification, as for Requests.
+            cert: Client certificate, as for Requests.
+            proxies: Proxies for the request, as for Requests.
+
+        Returns:
+            The response.
+
+        Raises:
+            LimitExceeded: If reading the body passes the deadline.
+        """
+        budget = _request_budget.get()
+        resp = super().send(request, stream, timeout, verify, cert, proxies)
+        if budget is not None:
+            budget.check_time(resp)
+            if (
+                not budget.streamed
+                or _is_failure(resp.status_code)
+                or resp.is_redirect
+            ):
+                budget.read_body(resp)
+        return resp
+
+
 class API:
     """HTTP client wrapper for REST APIs.
 
@@ -896,11 +948,16 @@ class API:
             reading = _read_url(self.base_url)
             if reading is None:
                 raise _unreadable_error(self.base_url)
-            if kwargs and reading.scheme in {"http", "https"}:
-                scheme = reading.scheme + "://"
-                adapter = requests.adapters.HTTPAdapter(**kwargs)
-                session.adapters[scheme].close()
-                session.mount(scheme, adapter)
+            scheme = reading.scheme + "://"
+            for prefix in ("http://", "https://"):
+                previous = session.adapters[prefix]
+                session.mount(
+                    prefix,
+                    _HTTPAdapter(**kwargs)
+                    if prefix == scheme
+                    else _HTTPAdapter(),
+                )
+                previous.close()
         except BaseException:
             session.close()
             raise
@@ -1071,6 +1128,9 @@ class API:
         headers = kwargs.get("headers")
         if headers and isinstance(self.session.headers, Mapping):
             _remove_session_header_aliases(headers, self.session.headers)
+        # A request that streams reads its own body, but not the bodies of
+        # redirects, which requests reads, or of a failure, which the error
+        # reads, so those are bounded too.
         streamed = bool(kwargs.get("stream"))
         url = self.resolve_url(uri)
         # Prepare the URL as requests will, before anything is sent, so that an
@@ -1100,34 +1160,41 @@ class API:
             name,
             budget,
         )
+        token = _request_budget.set(budget)
         rejected: requests.Response | None = None
         try:
-            resp = send(url, *args, **kwargs)
-        except (requests.RequestException, ValueError) as err:
-            # Session.send() stores the response's cookies, and those of
-            # the responses that a hook put in its history, before it
-            # prepares Response.next. So the error of that preparation
-            # loses no cookie.
-            if isinstance(err, ValueError) and budget.unfollowed is not None:
-                rejected = budget.unfollowed
-            else:
-                if isinstance(err, requests.RequestException):
-                    _drop_response_hooks(err.response, err.request)
-                raise
-        # The preparation error can quote the raw header. Raise outside its
-        # handler so the header is absent from the exception chain.
-        if rejected is not None:
-            if no_follow:
-                raise _redirected_write(rejected, name, what) from None
-            raise _unpreparable_redirect(rejected, name) from None
-        _drop_response_hooks(resp)
-        _record_asked_request(resp, name)
-        if no_follow and _is_unfollowed_redirect(resp.status_code):
-            raise _redirected_write(resp, name, what)
-        budget.check_time(resp)
-        if not streamed or _is_failure(resp.status_code):
-            budget.read_body(resp)
-        return self._check_response(resp)
+            try:
+                resp = send(url, *args, **kwargs)
+            except (requests.RequestException, ValueError) as err:
+                # Session.send() stores the response's cookies, and those of
+                # the responses that a hook put in its history, before it
+                # prepares Response.next. So the error of that preparation
+                # loses no cookie.
+                if (
+                    isinstance(err, ValueError)
+                    and (unfollowed := budget.unfollowed) is not None
+                ):
+                    rejected = unfollowed
+                else:
+                    if isinstance(err, requests.RequestException):
+                        _drop_response_hooks(err.response, err.request)
+                    raise
+            if rejected is not None:
+                # The error that rejected the header can quote it, so none is
+                # attached.
+                if no_follow:
+                    raise _redirected_write(rejected, name, what) from None
+                raise _unpreparable_redirect(rejected, name) from None
+            _drop_response_hooks(resp)
+            _record_asked_request(resp, name)
+            if no_follow and _is_unfollowed_redirect(resp.status_code):
+                raise _redirected_write(resp, name, what)
+            budget.check_time(resp)
+            if not streamed or _is_failure(resp.status_code):
+                budget.read_body(resp)
+            return self._check_response(resp)
+        finally:
+            _request_budget.reset(token)
 
     def _guard_redirects(
         self,
@@ -1172,6 +1239,8 @@ class API:
                 elif all(
                     _origin_matches(item.origin, allowed) for item in prepared
                 ):
+                    state.check_time(resp)
+                    state.read_body(resp)
                     return
                 else:
                     resp.close()
