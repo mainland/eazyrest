@@ -1004,7 +1004,11 @@ todos = Todo.filter(api=user_api, completed=False)
 timeout by the time remaining. A wait for the response's headers that reaches
 the deadline raises `requests.ReadTimeout`, or `requests.ConnectionError` if
 the client retries, and a response that arrives after it raises
-`LimitExceeded`. Set it to `None` to disable the deadline.
+`LimitExceeded`. Set it to `None` to disable the deadline. A successful
+response with `stream=True` leaves the body for the caller.
+
+The deadline is checked between body reads. It does not interrupt a custom
+callback or time spent inside a retry delay.
 
 ## Redirects
 

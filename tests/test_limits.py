@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import http.server
 import threading
+import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
+import requests
 from requests_mock import ANY as requests_mock_ANY
 from urllib3.util import Timeout
 
@@ -53,6 +55,123 @@ def local_server() -> Iterator[Callable[[Any], str]]:
     for server in servers:
         server.shutdown()
         server.server_close()
+
+
+def test_trickling_body_hits_total_timeout(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A body that arrives a byte at a time cannot outlast ``total_timeout``.
+
+    Each byte arrives well within the read timeout, so only the total limit
+    stops the request.
+    """
+    stop = threading.Event()
+
+    def trickle(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "1000")
+        handler.end_headers()
+        for _ in range(1000):
+            if stop.is_set():
+                return
+            try:
+                handler.wfile.write(b"x")
+                handler.wfile.flush()
+            except OSError:
+                return
+            time.sleep(0.02)
+
+    api = API(local_server(trickle))
+    api.timeout = 5
+    api.total_timeout = 0.3
+    started = time.monotonic()
+
+    try:
+        with pytest.raises(LimitExceeded, match="total_timeout"):
+            api.get("/slow")
+    finally:
+        stop.set()
+
+    assert time.monotonic() - started < 2
+
+
+def test_truncated_response_keeps_requests_exception_type(
+    local_server: Callable[[Any], str],
+) -> None:
+    """Bounded reads translate urllib3 failures as Requests normally does."""
+
+    def truncated(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "10")
+        handler.end_headers()
+        handler.wfile.write(b"part")
+
+    api = API(local_server(truncated))
+
+    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+        api.get("/truncated")
+
+
+def test_invalid_compression_keeps_requests_exception_type(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A bad compressed body still raises Requests' decoding exception."""
+
+    def invalid(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Encoding", "gzip")
+        handler.end_headers()
+        handler.wfile.write(b"invalid gzip")
+
+    api = API(local_server(invalid))
+
+    with pytest.raises(requests.exceptions.ContentDecodingError):
+        api.get("/invalid")
+
+
+def test_body_timeout_keeps_requests_exception_type(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A socket timeout while reading a body remains a ConnectionError."""
+
+    def stalled(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "10")
+        handler.end_headers()
+        handler.wfile.write(b"part")
+        handler.wfile.flush()
+        time.sleep(0.2)
+
+    api = API(local_server(stalled))
+    api.timeout = 0.03
+
+    with pytest.raises(requests.ConnectionError):
+        api.get("/stalled")
+
+
+def test_body_stalled_until_the_deadline_raises_limit_exceeded(
+    local_server: Callable[[Any], str],
+) -> None:
+    """A body that stalls until ``total_timeout`` raises ``LimitExceeded``.
+
+    Without a ``timeout`` of its own, the socket waits as long as the total
+    time allows, so the read times out at the deadline.
+    """
+
+    def stalled(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "1000")
+        handler.end_headers()
+        handler.wfile.write(b"x" * 10)
+        handler.wfile.flush()
+        time.sleep(1)
+
+    api = API(local_server(stalled))
+    api.timeout = None
+    api.total_timeout = 0.2
+
+    with pytest.raises(LimitExceeded, match="total_timeout"):
+        api.get("/stalled")
 
 
 def test_urllib3_timeout_is_sent_with_total_timeout(

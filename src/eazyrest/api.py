@@ -18,6 +18,12 @@ import requests
 import requests.adapters
 import requests.cookies
 from requests.structures import CaseInsensitiveDict
+from urllib3.exceptions import (
+    DecodeError,
+    ProtocolError,
+    ReadTimeoutError,
+    SSLError,
+)
 from urllib3.util import Timeout
 
 from ._errors import (
@@ -482,6 +488,12 @@ def _redirected_write(
     )
 
 
+# Bytes to read from a response body at a time. read1() returns as soon as
+# any bytes arrive, so a slow body cannot hold a read open past the deadline
+# for longer than one socket timeout.
+_READ_SIZE = 64 * 1024
+
+
 def _unquotable_redirect(
     resp: requests.Response, problem: str, name: str
 ) -> RedirectError:
@@ -632,6 +644,51 @@ class _Budget:
                 "total_timeout",
                 f"{where} took at least {self.total_timeout} seconds",
             )
+
+    def read_body(self, resp: requests.Response) -> None:
+        """Read the response body, checking the deadline between reads.
+
+        Args:
+            resp: Response with the body to read.
+
+        Raises:
+            LimitExceeded: If the request has run out of time.
+        """
+        if getattr(resp, "_content", None) is not False:
+            return
+        raw = resp.raw
+        read = getattr(raw, "read1", None) or raw.read
+        chunks = []
+        try:
+            while True:
+                self.check_time(resp)
+                chunk = read(_READ_SIZE, decode_content=True)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        except (ProtocolError, DecodeError, ReadTimeoutError, SSLError) as err:
+            if isinstance(err, ReadTimeoutError):
+                # The socket timeout is at most the time that remains, so a
+                # read that timed out at the deadline ran out of total time.
+                self.check_time(resp)
+            resp.close()
+            error_type: type[requests.RequestException]
+            if isinstance(err, ProtocolError):
+                error_type = requests.exceptions.ChunkedEncodingError
+            elif isinstance(err, DecodeError):
+                error_type = requests.exceptions.ContentDecodingError
+            elif isinstance(err, ReadTimeoutError):
+                error_type = requests.ConnectionError
+            else:
+                error_type = requests.exceptions.SSLError
+            raise error_type(err, request=resp.request, response=resp) from err
+        self.check_time(resp)
+
+        resp._content = b"".join(chunks)
+        resp._content_consumed = True  # type: ignore[attr-defined]
+        release = getattr(raw, "release_conn", None)
+        if release is not None:
+            release()
 
 
 class API:
@@ -1024,7 +1081,9 @@ class API:
             raise _unreadable_error(url, self.session)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
         budget = _Budget(self.total_timeout, name, streamed)
+        kwargs["stream"] = True
         kwargs["timeout"] = budget.timeout(kwargs.get("timeout"))
+
         write = method.upper() not in _FOLLOWING_METHODS
         # requests resends a body only for a 307 or 308, and drops it for a
         # 301, 302, or 303 even from a GET, so a request that carries one
@@ -1066,6 +1125,8 @@ class API:
         if no_follow and _is_unfollowed_redirect(resp.status_code):
             raise _redirected_write(resp, name, what)
         budget.check_time(resp)
+        if not streamed or _is_failure(resp.status_code):
+            budget.read_body(resp)
         return self._check_response(resp)
 
     def _guard_redirects(

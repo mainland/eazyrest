@@ -6,6 +6,7 @@ import http.server
 import pickle
 import socket
 import threading
+import time
 import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -1340,6 +1341,33 @@ def test_error_after_an_authentication_hook_names_the_url_asked_for(
         f"403 Client Error: Forbidden for GET {base}a?..."
     )
     _assert_no_signature(raised.value)
+
+
+def test_total_timeout_of_a_redirected_response_names_the_url_asked_for(
+    redirecting_server: Callable[[Callable[[Any], None]], str],
+) -> None:
+    """The adapter names the URL that was asked for, not a stalled target."""
+
+    def stalled(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "10")
+        handler.end_headers()
+        handler.wfile.write(b"01")
+        handler.wfile.flush()
+        time.sleep(0.6)
+
+    base = redirecting_server(stalled)
+    api = API(base)
+    api.timeout = None
+    api.total_timeout = 0.2
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.get("dl")
+
+    assert str(raised.value).startswith(
+        f"GET {base}dl took at least 0.2 seconds"
+    )
+    _assert_unsigned(raised.value)
 
 
 def _resend_with_a_new_token(
