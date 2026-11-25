@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import requests
@@ -164,7 +165,7 @@ class UsageError(EazyrestError, RuntimeError):
 def _response_json(resp: requests.Response) -> object:
     """Return the JSON that a response's body holds."""
     try:
-        return resp.json()
+        return json.loads(_body_text(resp))
     except ValueError:
         pass
     raise ResponseShapeError(
@@ -172,6 +173,33 @@ def _response_json(resp: requests.Response) -> object:
         f"{resp.status_code}, does not hold JSON",
         response=resp,
     )
+
+
+def _body_text(resp: requests.Response) -> str:
+    """Decode a response's body strictly, as JSON is exchanged.
+
+    JSON that systems exchange is UTF-8, by RFC 8259, section 8.1, and a body
+    that is not valid in its charset must not read as other text, which
+    ``requests`` would do by replacing each bad byte with U+FFFD, or by
+    guessing the charset of a body that declares none. The body is decoded as
+    UTF-8 whatever charset it declares, so no name that a server sends reaches
+    the codec registry.
+
+    Args:
+        resp: requests.Response whose body is decoded.
+
+    Returns:
+        The body as text. An initial byte order mark is dropped from a body
+        that is UTF-8.
+
+    Raises:
+        ValueError: If the body does not decode in UTF-8.
+    """
+    charset = "utf-8-sig"
+    try:
+        return resp.content.decode(charset)
+    except UnicodeError as err:
+        raise ValueError("The body is not valid text") from err
 
 
 def _is_failure(status_code: int) -> bool:
