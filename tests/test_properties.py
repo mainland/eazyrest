@@ -1,7 +1,7 @@
-"""Hypothesis properties of the request limits and of conversion.
+"""Hypothesis properties of conversion, writes, and error messages.
 
 The example-based tests check chosen cases of these contracts. The properties
-here check them over generated values.
+here check them over generated values, payloads, and declarations.
 """
 
 from __future__ import annotations
@@ -18,16 +18,17 @@ import json
 import re
 import threading
 import time
+import types
 import typing
 import uuid
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
-from urllib.parse import urljoin
+from urllib.parse import parse_qsl, urljoin, urlparse
 
 import isodate
 import pytest
 import requests
 import requests_mock
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from typing_extensions import TypeAliasType
 from urllib3.util import Retry
@@ -283,6 +284,106 @@ def test_parse_duration_reads_iso_8601_durations(
     assert parse_duration(isodate.duration_isoformat(delta)) == delta
 
 
+@json_object(
+    read_only={"stamp"},
+    field_map={"title": "titleText"},
+    write_map={"rank": "rank_id"},
+)
+class Replaceable(PropertyBase):
+    """Model whose full save renames, maps, and omits fields."""
+
+    class_url = "/replaceables/"
+
+    id: int
+    count: int
+    title: str
+    rank: int | None
+    stamp: str
+
+
+# Each writable field's JSON key, write key, and value strategy.
+_WRITABLE: dict[str, tuple[str, str, st.SearchStrategy[Any]]] = {
+    "count": ("count", "count", st.integers()),
+    "title": ("titleText", "titleText", st.text(max_size=4)),
+    "rank": ("rank", "rank_id", st.none() | st.integers()),
+}
+
+
+@st.composite
+def _full_save_cases(
+    draw: st.DrawFn,
+) -> tuple[dict[str, Any], str, frozenset[str], dict[str, Any]]:
+    """Draw a server object, a partial state, and local changes.
+
+    Args:
+        draw: Hypothesis draw function.
+
+    Returns:
+        The server's JSON, how the object starts, the fields whose server
+        values the object was pushed, and assignments to make before saving.
+    """
+    server: dict[str, Any] = {"id": 1}
+    for json_key, _, values in _WRITABLE.values():
+        if draw(st.booleans()):
+            server[json_key] = draw(values)
+    if draw(st.booleans()):
+        server["stamp"] = draw(st.text(max_size=4))
+
+    start = draw(st.sampled_from(["unloaded", "pushed", "created"]))
+    known = frozenset(draw(st.sets(st.sampled_from(sorted(server)))))
+    # A field that the server's JSON lacks cannot be assigned.
+    changes = {
+        field: draw(values)
+        for field, (json_key, _, values) in _WRITABLE.items()
+        if json_key in server and draw(st.booleans())
+    }
+    return server, start, known, changes
+
+
+@settings(max_examples=100)
+@given(case=_full_save_cases())
+def test_full_save_sends_every_writable_field(
+    case: tuple[dict[str, Any], str, frozenset[str], dict[str, Any]],
+) -> None:
+    """A full save sends every writable field that the server holds.
+
+    The object may know only some of its fields, from a push or from a
+    creation response that holds only its key. A full save loads the rest
+    before it sends the replacement, so an API that replaces the whole object
+    keeps the fields that the object had not read. Local changes take the
+    place of the server's values, and a read-only field is never sent.
+
+    Args:
+        case: Server JSON, starting state, pushed keys, and assignments.
+    """
+    server, start, known, changes = case
+    url = f"{BASE_URL}replaceables/1/"
+    with requests_mock.Mocker() as mock:
+        mock.get(url, json=server)
+        mock.post(f"{BASE_URL}replaceables/", json={"id": 1})
+        put = mock.put(url, json={})
+
+        if start == "created":
+            obj = Replaceable.create(id=1)
+        else:
+            obj = Replaceable(id=1)
+            if start == "pushed":
+                obj.update_from_json({key: server[key] for key in known})
+        for field, value in changes.items():
+            setattr(obj, field, value)
+        obj.save(full=True)
+
+        sent = put.last_request.json()
+
+    expected = {"id": 1}
+    for field, (json_key, write_key, _) in _WRITABLE.items():
+        if field in changes:
+            expected[write_key] = changes[field]
+        elif json_key in server:
+            expected[write_key] = server[json_key]
+    assert sent == expected
+
+
 @json_object
 class Owner(PropertyBase):
     """Related model that ``Synced`` refers to by primary key."""
@@ -459,6 +560,125 @@ def test_eager_and_lazy_writes_converge(
     assert lazy.json == eager.json
 
 
+# Python names of the declared fields, and other names that a call can pass.
+_DECLARED = ("f0", "f1", "f2")
+_NAMES = st.sampled_from([*_DECLARED, "k0", "k1", "x"])
+
+
+@st.composite
+def _wire_declarations(
+    draw: st.DrawFn,
+) -> tuple[dict[str, str], dict[str, str], dict[str, int]]:
+    """Draw read and write key mappings and the keys of one call.
+
+    Args:
+        draw: Hypothesis draw function.
+
+    Returns:
+        A ``field_map``, a ``write_map``, and keyword arguments for a call.
+    """
+    field_map = draw(
+        st.dictionaries(st.sampled_from(_DECLARED), _NAMES, max_size=3)
+    )
+    write_map = draw(
+        st.dictionaries(st.sampled_from(_DECLARED), _NAMES, max_size=3)
+    )
+    call = draw(st.dictionaries(_NAMES, st.integers(0, 9), max_size=4))
+    return field_map, write_map, call
+
+
+def _declare(
+    field_map: Mapping[str, str], write_map: Mapping[str, str]
+) -> type[PropertyBase] | None:
+    """Declare a model with three integer fields and the given mappings.
+
+    Args:
+        field_map: Read keys of the fields.
+        write_map: Write keys of the fields.
+
+    Returns:
+        The model, or ``None`` if the decorator rejects the mappings.
+    """
+
+    class Mapped(PropertyBase):
+        class_url = "/mapped/"
+
+        id: int
+        f0: int
+        f1: int
+        f2: int
+
+    try:
+        return json_object(
+            field_map=dict(field_map), write_map=dict(write_map)
+        )(Mapped)
+    except (TypeError, ValueError):
+        return None
+
+
+@settings(max_examples=150)
+@given(case=_wire_declarations())
+def test_create_sends_each_name_under_its_own_key(
+    case: tuple[dict[str, str], dict[str, str], dict[str, int]],
+) -> None:
+    """``create()`` sends distinct names under distinct keys, or raises.
+
+    A field's write key and a name passed as is can be the same string. One
+    value must not then replace the other in the body. The call must raise
+    before anything is sent instead.
+
+    Args:
+        case: Mappings and the fields passed to ``create()``.
+    """
+    field_map, write_map, call = case
+    model = _declare(field_map, write_map)
+    assume(model is not None)
+    assert model is not None
+
+    with requests_mock.Mocker() as mock:
+        mock.post(f"{BASE_URL}mapped/", json={"id": 1})
+        try:
+            model.create(fields=call)
+        except (TypeError, ValueError, AttributeError):
+            assert not mock.called
+            return
+
+        sent = mock.last_request.json()
+
+    assert len(sent) == len(call)
+    assert sorted(sent.values()) == sorted(call.values())
+
+
+@settings(max_examples=150)
+@given(case=_wire_declarations())
+def test_query_sends_each_name_under_its_own_key(
+    case: tuple[dict[str, str], dict[str, str], dict[str, int]],
+) -> None:
+    """A query sends distinct names under distinct parameters, or raises.
+
+    Args:
+        case: Mappings and the parameters passed to ``filter()``.
+    """
+    field_map, write_map, call = case
+    model = _declare(field_map, write_map)
+    assume(model is not None)
+    assert model is not None
+
+    with requests_mock.Mocker() as mock:
+        mock.get(f"{BASE_URL}mapped/", json=[])
+        try:
+            list(model.filter(params=call))
+        except (TypeError, ValueError):
+            assert not mock.called
+            return
+
+        query = parse_qsl(urlparse(mock.last_request.url).query)
+
+    assert len(query) == len(call)
+    assert len({name for name, _ in query}) == len(call)
+    assert sorted(int(value) for _, value in query) == sorted(call.values())
+
+
 _ALIAS_NAMES = (f"Alias{n}" for n in itertools.count())
 """Names for the aliases that the type strategies create."""
 
@@ -553,20 +773,65 @@ def _aliased(pair: _TypePair, how: str) -> _TypePair:
     return pair
 
 
-def _is_declarable(ty: Any) -> bool:
-    """Return whether a class may declare a field of a type.
+def _holds_relation(ty: Any) -> bool:
+    """Return whether a type is a relation, or holds one at any depth.
 
     Args:
         ty: A type built from ``_LEAF_TYPES`` and the type constructors.
 
     Returns:
-        Whether decorating a class with a field of ``ty`` succeeds.
+        Whether ``ty`` mentions ``Owner``.
     """
-    try:
-        _field_model(ty)
-    except TypeError:
+    return ty is Owner or any(
+        _holds_relation(arg) for arg in typing.get_args(ty)
+    )
+
+
+def _has_no_hash(ty: Any) -> bool:
+    """Return whether the values of a type have no hash.
+
+    Args:
+        ty: A type built from ``_LEAF_TYPES`` and the type constructors.
+
+    Returns:
+        Whether ``ty`` is a list or a set, or a tuple or an optional type that
+        holds one.
+    """
+    if typing.get_origin(ty) in (list, set):
+        return True
+    return any(
+        _has_no_hash(arg) for arg in typing.get_args(ty) if arg is not Ellipsis
+    )
+
+
+def _is_declarable(ty: Any) -> bool:
+    """Return whether a class may declare a field of a type.
+
+    A collection of relations holds relations that are not optional, and no
+    collection of relations, so such a type is refused when its class is
+    decorated. So is a set whose items have no hash.
+
+    Args:
+        ty: A type built from ``_LEAF_TYPES`` and the type constructors.
+
+    Returns:
+        Whether the type holds no optional relation or collection of relations
+        as an item of a collection, and no set of items without a hash.
+    """
+    args = typing.get_args(ty)
+    if typing.get_origin(ty) is set and _has_no_hash(args[0]):
         return False
-    return True
+    if typing.get_origin(ty) in (list, tuple, set):
+        item = args[0]
+        inside = [a for a in typing.get_args(item) if a is not type(None)]
+        if typing.get_origin(item) in (typing.Union, types.UnionType):
+            if any(_holds_relation(a) for a in inside):
+                return False
+        elif typing.get_origin(item) in (list, tuple, set) and (
+            _holds_relation(item)
+        ):
+            return False
+    return all(_is_declarable(arg) for arg in args)
 
 
 def _declarable(
@@ -617,7 +882,7 @@ def _field_model(annotation: Any) -> Any:
     return json_object(
         type(
             "Generated",
-            (JSONObject,),
+            (PropertyBase,),
             {
                 "__annotations__": {"id": int, "value": annotation},
                 "class_url": "/generated/",
