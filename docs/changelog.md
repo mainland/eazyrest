@@ -13,6 +13,10 @@ the hook. `cls.api` continues to return the registered API.
 - `API()` and `reset_session()` use the base URL scheme that requests reads
   when mounting a configured adapter. A base URL that requests cannot prepare
   raises `MissingSchema` or `InvalidURL`.
+- A request has a five-minute deadline by default. Set `API.total_timeout` to
+  change it or to `None` to disable it.
+- A response whose JSON contains a nonfinite number raises
+  `ResponseShapeError`. An error response with such a body has no JSON data.
 - Collection queries raise `RedirectError` on a final 3xx status, including
   when automatic redirects were disabled.
 - A raw GET with `allow_redirects=False` returns a redirect unless requests
@@ -73,8 +77,8 @@ the hook. `cls.api` continues to return the registered API.
   parameter with that name, pass it in `params=`.
 - `create(request_options=...)` sets transport options for the POST. Use
   `fields={"request_options": ...}` to send that wire field.
-- Passing `timeout=None` to an API request uses the client's timeout. Set
-  `api.timeout = None` to wait indefinitely.
+- Passing `timeout=None` to an API request uses the client's timeout. Set both
+  `api.timeout` and `api.total_timeout` to `None` to wait indefinitely.
 - Query methods accept parameters in `params=`, and `create()` accepts fields
   in `fields=`. A name supplied in a mapping goes to the server even when the
   method uses that name for an option.

@@ -6,6 +6,7 @@ import http.server
 import pickle
 import socket
 import threading
+import time
 import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -23,6 +24,7 @@ from eazyrest import (
     EazyrestError,
     FieldConversionError,
     JSONObject,
+    LimitExceeded,
     MultipleObjectsReturned,
     NotFound,
     PaginationError,
@@ -40,6 +42,7 @@ from eazyrest.api import _check_final_response
 @pytest.mark.parametrize(
     ("error", "bases"),
     [
+        (LimitExceeded, ()),
         (RedirectError, (requests.HTTPError,)),
         (PaginationError, (ValueError,)),
         (ResponseShapeError, (TypeError, ValueError)),
@@ -1618,3 +1621,107 @@ def test_redirect_error_of_raw_header_bytes_does_not_chain_a_cause(
             thread.join()
 
     _assert_error_holds_no_header(raised.value, header, parts)
+
+
+def test_total_timeout_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline of a request names the URL that was asked for."""
+    api = _download_api(requests_mock)
+    api.total_timeout = 100.0
+    requests_mock.get("https://files.test/o", content=b"body")
+    clock = iter([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 500.0, 500.0, 500.0, 500.0])
+    monkeypatch.setattr("eazyrest.api.time.monotonic", lambda: next(clock))
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.get("dl/")
+
+    assert str(raised.value).startswith(
+        "GET https://api.test/dl/ took at least 100.0 seconds"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_total_timeout_of_a_redirected_response_names_the_url_asked_for(
+    redirecting_server: Callable[[Callable[[Any], None]], str],
+) -> None:
+    """The adapter names the URL that was asked for, not a stalled target."""
+
+    def stalled(handler: Any) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Length", "10")
+        handler.end_headers()
+        handler.wfile.write(b"01")
+        handler.wfile.flush()
+        time.sleep(0.6)
+
+    base = redirecting_server(stalled)
+    api = API(base)
+    api.timeout = None
+    api.total_timeout = 0.2
+
+    with pytest.raises(LimitExceeded, match="total_timeout") as raised:
+        api.get("dl")
+
+    assert str(raised.value).startswith(
+        f"GET {base}dl took at least 0.2 seconds"
+    )
+    _assert_unsigned(raised.value)
+
+
+def test_hook_error_after_a_redirect_names_the_url_asked_for(
+    requests_mock: Any,
+) -> None:
+    """A hook's error for a followed redirect does not quote its signed URL.
+
+    The hook runs while the request is in flight, before the response is
+    recorded as the answer to the URL asked for.
+    """
+    api = API("https://api.test/")
+
+    def decode(resp: requests.Response, **kwargs: Any) -> requests.Response:
+        if not resp.is_redirect:
+            _response_json(resp)
+        return resp
+
+    api.session.hooks["response"] = [decode]
+    requests_mock.get(
+        "https://api.test/dl/",
+        status_code=302,
+        headers={"Location": f"https://api.test/blob{_SIGNED}"},
+    )
+    requests_mock.get(f"https://api.test/blob{_SIGNED}", text="not json")
+
+    with pytest.raises(ResponseShapeError) as raised:
+        api.get("dl/")
+
+    assert "GET https://api.test/dl/" in str(raised.value)
+    _assert_no_signature(raised.value)
+
+
+@pytest.mark.parametrize(
+    "body", ["NaN", "Infinity", "-Infinity", "1e999", "9" * 5000]
+)
+def test_unrepresentable_json_keeps_the_error_boundary(
+    requests_mock: Any, body: str
+) -> None:
+    """Invalid numeric responses use the public response/status errors.
+
+    Args:
+        body: Number that cannot be decoded as supported JSON.
+    """
+    requests_mock.get(
+        "https://example.com/v1/notes/1/",
+        text='{"id":1,"text":[' + body + "]}",
+    )
+    with pytest.raises(ResponseShapeError):
+        _ = Note(id=1).text
+
+    requests_mock.get(
+        "https://example.com/v1/notes/1/",
+        status_code=400,
+        text='{"error":' + body + "}",
+    )
+    with pytest.raises(APIError) as info:
+        Note.api.get("https://example.com/v1/notes/1/")
+    assert info.value.data is None

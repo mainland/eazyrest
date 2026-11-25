@@ -311,7 +311,24 @@ def _caller_redirect_unparsable(mock: Any) -> object:
     return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
 
 
+def _caller_out_of_time(mock: Any) -> object:
+    """Send a request that outlasts the total timeout.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, text="x")
+    api = _api(total_timeout=1e-9)
+    return _caught(lambda: api.get(_url("h.test", "CALLERPATH")))
+
+
 CALLER_CASES = {
+    "caller-out-of-time": Case(
+        _caller_out_of_time, shows=("CALLERPATH", "?...")
+    ),
     "caller-server-error": Case(
         _caller_status(500), shows=("CALLERPATH", "?..."), hides=(HOST,)
     ),

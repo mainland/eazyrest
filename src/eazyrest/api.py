@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import (
     Callable,
     Iterable,
@@ -15,12 +16,21 @@ from typing import Any, Self
 
 import requests
 from requests.structures import CaseInsensitiveDict
+from urllib3.exceptions import (
+    DecodeError,
+    ProtocolError,
+    ReadTimeoutError,
+    SSLError,
+)
+from urllib3.util import Timeout
 
 from ._errors import (
+    LimitExceeded,
     RedirectError,
     _api_error,
     _is_failure,
     _is_unfollowed_redirect,
+    _request_budget,
     _response_name,
 )
 from ._urls import (
@@ -450,10 +460,201 @@ def _unpreparable_redirect(
     return _unquotable_redirect(resp, "requests cannot prepare", name)
 
 
-class _RedirectState:
-    """Keep the final redirect while requests prepares its next request."""
+_READ_SIZE = 64 * 1024
 
-    unfollowed: requests.Response | None = None
+
+class _Budget:
+    """Keep the deadline and initiating request for one API call."""
+
+    def __init__(
+        self,
+        total_timeout: float | None,
+        request: str = "The request",
+        streamed: bool = False,
+    ) -> None:
+        """Start the deadline for the initiating request.
+
+        Args:
+            total_timeout: Seconds available, or ``None`` for no deadline.
+            request: Display name for errors raised while sending the request.
+            streamed: Whether the caller reads the final response body.
+        """
+        self.total_timeout = total_timeout
+        self.deadline = (
+            None if total_timeout is None else time.monotonic() + total_timeout
+        )
+        self.request = request
+        self.streamed = streamed
+        self.unfollowed: requests.Response | None = None
+
+    def remaining(self) -> float | None:
+        """Return the time that remains of the request.
+
+        This is the one place that computes it, as the deadline less the clock.
+        A caller applies its own floor, since a socket timeout of 0 does not
+        wait at all while a wait of 0 is no wait.
+
+        Returns:
+            The seconds until the deadline, which is not above 0 once it has
+            passed, or ``None`` if the request has no deadline.
+        """
+        if self.deadline is None:
+            return None
+        return self.deadline - time.monotonic()
+
+    def timeout(self, timeout: Any) -> Any:
+        """Return a request timeout that ends no later than the deadline.
+
+        Args:
+            timeout: Timeout that the request would otherwise use, as requests
+                accepts it, also a ``urllib3.Timeout``.
+
+        Returns:
+            ``timeout``, with each part reduced to the time remaining. A part
+            that waits without a limit becomes the time remaining, as does a
+            part of a ``urllib3.Timeout`` that is unset, when the socket's
+            default timeout has no limit.
+        """
+        remaining = self.remaining()
+        if remaining is None:
+            return timeout
+        remaining = max(remaining, 0.001)
+        if timeout is None:
+            return remaining
+        if isinstance(timeout, Timeout):
+
+            def cap(part: Any) -> float:
+                """Return a timeout part that ends by the deadline."""
+                part = Timeout.resolve_default_timeout(part)
+                return remaining if part is None else min(part, remaining)
+
+            # urllib3 keeps the parts in private attributes, and its properties
+            # raise or combine them with the total.
+            total = Timeout.resolve_default_timeout(timeout.total)
+            return Timeout(
+                total=None if total is None else min(total, remaining),
+                connect=cap(timeout._connect),
+                read=cap(timeout._read),
+            )
+        if isinstance(timeout, tuple):
+            return tuple(
+                remaining if part is None else min(part, remaining)
+                for part in timeout
+            )
+        return min(timeout, remaining)
+
+    def check_time(self, resp: requests.Response | None = None) -> None:
+        """Raise if the request has run out of time.
+
+        Args:
+            resp: Response being handled, if any, which is closed first. An
+                error names the request of the response, or else the request
+                that the budget bounds.
+
+        Raises:
+            LimitExceeded: If the deadline has passed.
+        """
+        remaining = self.remaining()
+        if remaining is not None and remaining <= 0:
+            where = self.request
+            if resp is not None:
+                resp.close()
+            raise LimitExceeded(
+                "total_timeout",
+                f"{where} took at least {self.total_timeout} seconds",
+            )
+
+    def read_body(self, resp: requests.Response) -> None:
+        """Read the response body, checking the deadline between reads.
+
+        Args:
+            resp: Response with the body to read.
+
+        Raises:
+            LimitExceeded: If the request has run out of time.
+        """
+        if getattr(resp, "_content", None) is not False:
+            return
+        raw = resp.raw
+        read = getattr(raw, "read1", None) or raw.read
+        chunks = []
+        try:
+            while True:
+                self.check_time(resp)
+                chunk = read(_READ_SIZE, decode_content=True)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        except (ProtocolError, DecodeError, ReadTimeoutError, SSLError) as err:
+            if isinstance(err, ReadTimeoutError):
+                # The socket timeout is at most the time that remains, so a
+                # read that timed out at the deadline ran out of total time.
+                self.check_time(resp)
+            resp.close()
+            error_type: type[requests.RequestException]
+            if isinstance(err, ProtocolError):
+                error_type = requests.exceptions.ChunkedEncodingError
+            elif isinstance(err, DecodeError):
+                error_type = requests.exceptions.ContentDecodingError
+            elif isinstance(err, ReadTimeoutError):
+                error_type = requests.ConnectionError
+            else:
+                error_type = requests.exceptions.SSLError
+            raise error_type(err, request=resp.request, response=resp) from err
+        self.check_time(resp)
+
+        resp._content = b"".join(chunks)
+        resp._content_consumed = True  # type: ignore[attr-defined]
+        release = getattr(raw, "release_conn", None)
+        if release is not None:
+            release()
+
+
+class _HTTPAdapter(requests.adapters.HTTPAdapter):
+    """Read a response within its deadline before response hooks run."""
+
+    def send(
+        self,
+        request: requests.PreparedRequest,
+        stream: bool = False,
+        timeout: Any = None,
+        verify: Any = True,
+        cert: Any = None,
+        proxies: Any = None,
+    ) -> requests.Response:
+        """Send a request, and bound the response before any hook sees it.
+
+        Requests runs response hooks on the returned response. Reading each
+        body under the deadline here covers the 401 challenge that a digest
+        authentication handler reads. Leave a successful streamed response
+        unread for its caller.
+
+        Args:
+            request: Prepared request to send.
+            stream: Whether to leave the body of a successful response unread,
+                as for Requests.
+            timeout: Timeout, as for Requests.
+            verify: Certificate verification, as for Requests.
+            cert: Client certificate, as for Requests.
+            proxies: Proxies for the request, as for Requests.
+
+        Returns:
+            The response.
+
+        Raises:
+            LimitExceeded: If reading the body passes the deadline.
+        """
+        budget = _request_budget.get()
+        resp = super().send(request, stream, timeout, verify, cert, proxies)
+        if budget is not None:
+            budget.check_time(resp)
+            if (
+                not budget.streamed
+                or _is_failure(resp.status_code)
+                or resp.is_redirect
+            ):
+                budget.read_body(resp)
+        return resp
 
 
 def _permitted_origins(
@@ -529,11 +730,15 @@ class API:
     session: requests.Session
     """Session object for API requests."""
 
+    total_timeout: float | None = 300.0
+    """Seconds available for one request, or ``None`` for no deadline."""
+
     timeout: float | tuple[float, float] | None = 10.0
     """Default request timeout in seconds, as requests accepts it.
 
-    A pair gives the connect and read timeouts separately, and ``None`` waits
-    forever. A request's own ``timeout`` argument takes precedence.
+    A pair gives the connect and read timeouts separately. With ``None``,
+    only the request deadline limits the wait. A request's own ``timeout``
+    argument takes precedence.
     """
 
     def __init__(
@@ -658,11 +863,16 @@ class API:
             reading = _read_url(self.base_url)
             if reading is None:
                 raise _unreadable_error(self.base_url)
-            if kwargs and reading.scheme in {"http", "https"}:
-                scheme = reading.scheme + "://"
-                adapter = requests.adapters.HTTPAdapter(**kwargs)
-                session.adapters[scheme].close()
-                session.mount(scheme, adapter)
+            scheme = reading.scheme + "://"
+            for prefix in ("http://", "https://"):
+                previous = session.adapters[prefix]
+                session.mount(
+                    prefix,
+                    _HTTPAdapter(**kwargs)
+                    if prefix == scheme
+                    else _HTTPAdapter(),
+                )
+                previous.close()
         except BaseException:
             session.close()
             raise
@@ -798,7 +1008,10 @@ class API:
         what = "a write" if write else "a request with a body"
         if no_follow:
             options["allow_redirects"] = False
-        state = _RedirectState()
+        streamed = bool(options.get("stream"))
+        state = _Budget(self.total_timeout, name, streamed)
+        options["stream"] = True
+        options["timeout"] = state.timeout(options.get("timeout"))
         options["hooks"] = self._guard_redirects(
             url,
             options.get("hooks"),
@@ -806,28 +1019,38 @@ class API:
             name,
             state,
         )
-        rejected: requests.Response | None = None
+        token = _request_budget.set(state)
         try:
-            resp = send(url, *args, **options)
-        except (requests.RequestException, ValueError) as err:
-            if isinstance(err, ValueError) and state.unfollowed is not None:
-                rejected = state.unfollowed
-            else:
-                if isinstance(err, requests.RequestException):
-                    _drop_response_hooks(err.response, err.request)
-                raise
-        # The preparation error can quote the raw header. Raise outside its
-        # handler so the header is absent from the exception chain.
-        if rejected is not None:
-            if no_follow:
-                raise _redirected_write(rejected, name, what) from None
-            raise _unpreparable_redirect(rejected, name) from None
-        _drop_response_hooks(resp)
-        for hop in (*resp.history, resp):
-            hop._asked_name = name  # type: ignore[attr-defined]
-        if no_follow and _is_unfollowed_redirect(resp.status_code):
-            raise _redirected_write(resp, name, what)
-        return self._check_response(resp)
+            rejected: requests.Response | None = None
+            try:
+                resp = send(url, *args, **options)
+            except (requests.RequestException, ValueError) as err:
+                if (
+                    isinstance(err, ValueError)
+                    and state.unfollowed is not None
+                ):
+                    rejected = state.unfollowed
+                else:
+                    if isinstance(err, requests.RequestException):
+                        _drop_response_hooks(err.response, err.request)
+                    raise
+            # Raise outside the handler to leave the rejected header out of
+            # the exception chain.
+            if rejected is not None:
+                if no_follow:
+                    raise _redirected_write(rejected, name, what) from None
+                raise _unpreparable_redirect(rejected, name) from None
+            _drop_response_hooks(resp)
+            for hop in (*resp.history, resp):
+                hop._asked_name = name  # type: ignore[attr-defined]
+            if no_follow and _is_unfollowed_redirect(resp.status_code):
+                raise _redirected_write(resp, name, what)
+            state.check_time(resp)
+            if not streamed or _is_failure(resp.status_code):
+                state.read_body(resp)
+            return self._check_response(resp)
+        finally:
+            _request_budget.reset(token)
 
     def _guard_redirects(
         self,
@@ -835,7 +1058,7 @@ class API:
         hooks: dict[str, Any] | None,
         follow: bool,
         name: str,
-        state: _RedirectState,
+        state: _Budget,
     ) -> dict[str, Any]:
         """Add a final hook that checks each redirect before following it.
 
@@ -844,8 +1067,7 @@ class API:
             hooks: Hooks passed with the request, if any.
             follow: Whether the request follows redirects.
             name: Method and displayed URL of the initiating request.
-            state: Holds an unfollowed redirect while requests prepares its
-                next request.
+            state: Deadline, initiating request name, and unfollowed redirect.
 
         Returns:
             The effective hooks, with the guard after the response callbacks.
@@ -871,6 +1093,8 @@ class API:
                 elif all(
                     _origin_matches(item.origin, allowed) for item in prepared
                 ):
+                    state.check_time(resp)
+                    state.read_body(resp)
                     return
                 else:
                     resp.close()
