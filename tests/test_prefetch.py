@@ -196,30 +196,3 @@ def test_optional_relations_use_the_same_keys_for_reads_writes_and_prefetch(
     full.members = None
     full.save()
     assert patch.last_request.json() == {"deputy": "b", "members": None}
-
-
-@pytest.mark.parametrize("override", [False, True])
-@pytest.mark.parametrize("scoped", [False, True])
-def test_prefetch_passes_the_query_api_to_bulk_lookup(
-    requests_mock: Any, override: bool, scoped: bool
-) -> None:
-    """Bulk lookup uses the query client and its result keeps the override."""
-    selected = API("https://selected.example/") if override else None
-    client = api if selected is None else selected
-    requests_mock.get(
-        client.resolve_url("/groups/"), json=[{"id": 1, "owner": "a"}]
-    )
-    bulk = requests_mock.get(
-        client.resolve_url("/members/"), json=[{"slug": "a", "name": "Ada"}]
-    )
-    options = {"timeout": 3} if scoped else None
-    group = Group.get(api=selected, prefetch="lead", request_options=options)
-    expected = 3 if scoped else client.timeout
-    assert [req.timeout for req in requests_mock.request_history] == [
-        expected,
-        expected,
-    ]
-    assert group._api_override is selected
-    assert group.lead.name == "Ada"
-    assert group.lead._api_override is selected
-    assert bulk.call_count == 1

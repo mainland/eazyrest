@@ -50,15 +50,39 @@ class Org(JSONObject):
     id: int
     team: Team | None
 
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Any, **kwargs: Any
+    ) -> dict[Any, Org]:
+        """Build the orgs with the client that the query gave."""
+        return {
+            pk: cls(json={"id": pk, "team": 3}, api=api) for pk in sorted(pks)
+        }
+
 
 @json_object
 class Owner(JSONObject):
-    """A model that belongs to an org."""
+    """A model whose bulk lookup builds its objects as the hook is set."""
 
     class_url = "/owners/"
     id: int
     name: str
     org: Org | None
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Any, **kwargs: Any
+    ) -> dict[Any, Owner]:
+        """Build the owners with the class and the client that are set."""
+        made = {}
+        for pk in sorted(pks):
+            made[pk] = HOOK["class"](json=owner_json(pk), api=api)
+        return made
+
+
+@json_object
+class Special(Owner):
+    """A subclass of the owner that a test registers on another API."""
 
 
 @json_object(write_only={"boss"})
@@ -84,6 +108,9 @@ class Audited(JSONObject):
     id: int
     name: str
     owner: Owner | None
+
+
+HOOK: dict[str, Any] = {}
 
 
 EMBEDDED_ORG = {"id": 9, "team": 3}
@@ -115,6 +142,7 @@ def answer(request: Any, context: Any) -> Any:
 @pytest.fixture
 def mock() -> Iterator[requests_mock.Mocker]:
     """Answer every request, and record it."""
+    HOOK["class"] = Owner
     with requests_mock.Mocker() as mocker:
         mocker.register_uri(requests_mock.ANY, requests_mock.ANY, json=answer)
         yield mocker
@@ -129,6 +157,7 @@ def register(
         "owner": Owner,
         "org": Org,
         "team": Team,
+        "special": Special,
         "audited": Audited,
     }
     for name, model in models.items():
@@ -251,6 +280,10 @@ USES: dict[str, Use] = {
     "save(full=True), not loaded": lambda: lambda: Thing(id=1).save(full=True),
     "save(full=True), loaded": lambda: lambda: loaded(THING).save(full=True),
     "save(full=True), null": lambda: lambda: loaded(EMPTY).save(full=True),
+    "prefetch": lambda: lambda: list(Thing.filter(prefetch="owner")),
+    "prefetch of a collection": lambda: (
+        lambda: list(Thing.filter(prefetch="owners"))
+    ),
     "read, given an api=": reading(EMPTY, "owner", C),
     "read, not loaded, given an api=": lambda: (
         lambda: Thing(id=1, api=C).owner
@@ -264,6 +297,9 @@ USES: dict[str, Use] = {
     ),
     "create(), given an api=": lambda: (
         lambda: Thing.create(api=C, owner=Owner(id=7, api=C))
+    ),
+    "prefetch, given an api=": lambda: (
+        lambda: list(Thing.filter(prefetch="owner", api=C))
     ),
 }
 
@@ -414,6 +450,9 @@ ORGS: dict[str, Callable[[API | None], Any]] = {
         ).org
     ),
     "queried": lambda api: read(next(Thing.filter(api=api)), "owner").org,
+    "returned by a bulk hook": lambda api: (
+        next(Thing.filter(prefetch="org", api=api or A)).org
+    ),
 }
 
 
@@ -481,6 +520,62 @@ def test_a_graph_with_agreeing_registrations_reads_through_a_model_with_none(
     register(monkeypatch, **registrations)
 
     assert ORGS[reached](A if registrations["thing"] else C).team is not None
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_a_hook_that_returns_a_subclass_on_another_api_is_not_refused(
+    mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch, given: bool
+) -> None:
+    """A subclass registered on another API is taken, as the query gives it.
+
+    Args:
+        given: Whether the query is given ``api=``.
+    """
+    register(monkeypatch, thing=A, owner=A, special=B)
+    HOOK["class"] = Special
+
+    thing = next(Thing.filter(prefetch="owner", api=A if given else None))
+
+    assert type(thing.owner) is Special
+    assert thing.owner.api is (A if given else B)
+
+
+def test_a_hook_that_returns_a_subclass_on_its_own_api_is_taken(
+    mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subclass registered on the query's API is not refused."""
+    register(monkeypatch, thing=A, owner=A, special=A)
+    HOOK["class"] = Special
+
+    thing = next(Thing.filter(prefetch="owner"))
+
+    assert type(thing.owner) is Special
+    assert thing.owner.api is A
+
+
+def test_a_hook_result_that_is_refused_leaves_every_object_as_it_was(
+    mock: requests_mock.Mocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No object that the hook returned changes if one is refused."""
+    register(monkeypatch, thing=A, owner=A, team=A)
+    returned: list[Any] = []
+
+    def hook(pks: set[Any], *, api: Any, **kwargs: Any) -> dict[Any, Any]:
+        # The refused object comes last, and the walk visits the last first.
+        made = {
+            5: Owner(json=owner_json(5), api=api),
+            6: Team(json={"id": 6, "name": "t"}, api=api),
+        }
+        returned.extend(made.values())
+        return made
+
+    monkeypatch.setattr(Owner, "bulk_get_by_pks", staticmethod(hook))
+
+    with pytest.raises(TypeError, match=r"Owner\.bulk_get_by_pks\(\)"):
+        list(Thing.filter(prefetch="owner", request_options={"timeout": 5}))
+
+    assert all(obj._api_override is not None for obj in returned)
+    assert all(obj._api_override is not A for obj in returned)
 
 
 def test_a_generator_that_reads_another_apis_relation_is_taken(
