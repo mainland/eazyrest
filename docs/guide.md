@@ -206,14 +206,13 @@ Declaring a field of such an enum raises `TypeError`.
 
 A `Literal` reads an enum member's JSON value as that member. It checks the
 enum members' values first, then any plain members, then the fallback rules of
-the enums in the order of the resolved `Literal` annotation. If a fallback
-returns a listed member, the field reads as that member. A value that matches
-none of these rules reads as it came from JSON. Assigning an enum member writes
-its value.
+the enums in the order the `Literal` lists them. If a fallback returns a listed
+member, the field reads as that member. A value that matches none of these
+rules reads as it came from JSON. Assigning an enum member writes its value.
 
-Python can reuse one annotation for two optional fields that list the same
-members in opposite orders, so both fields then use the order of that one
-annotation, and which it is can depend on which field was declared first. A
-field that needs a particular fallback should not rely on the order of enums.
-Declare one enum whose `_missing_()` implements the fallback, and list only
-that enum.
+For an enum with integer values, an integral float names the same member as the
+integer. A flag field reads combinations according to its declared boundary.
+When a `Literal` lists members of an `IntFlag` or another flag with
+`boundary=KEEP` and Python's default fallback, it matches the listed values
+directly and leaves other integers as they came from JSON. A flag with a custom
+fallback can map another value to a listed member.
