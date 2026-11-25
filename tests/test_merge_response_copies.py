@@ -407,7 +407,7 @@ Holder.register_api(api)
 
 
 def test_a_write_hook_result_that_holds_a_model_is_refused() -> None:
-    """The save raises, and the object holds no model and keeps its update."""
+    """The save raises, and the object and its update are as they were."""
     holder = Holder(
         json={"id": 1, "name": "a", "extra": None}, write_mode="lazy"
     )
@@ -421,7 +421,7 @@ def test_a_write_hook_result_that_holds_a_model_is_refused() -> None:
             holder.save()
     assert patch.last_request.json() == {"name": "b"}
     assert holder.json == {"id": 1, "name": "b", "extra": None}
-    assert holder._json == {"id": 1, "name": "b", "extra": None}
+    assert holder._json == {"id": 1, "name": "a", "extra": None}
 
 
 def test_a_detail_hook_result_that_holds_a_model_is_refused() -> None:

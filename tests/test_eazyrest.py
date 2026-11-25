@@ -17,6 +17,7 @@ from collections.abc import (
     MutableSequence,
     Sequence,
 )
+from copy import deepcopy
 from http.cookiejar import CookieJar
 from typing import Any, ClassVar, Optional, cast
 
@@ -212,6 +213,9 @@ class Timeline(JSONObject):
     mutable: MutableSequence[datetime.datetime]
     queue: deque[datetime.datetime]
     nested: list[tuple[datetime.datetime, ...]]
+
+
+Timeline.register_api(API("https://example.com/v1/"))
 
 
 # Enums that mix str into Enum are a common form in user code, and they format
@@ -1737,6 +1741,46 @@ def test_eager_write_mode_patches_immediately(requests_mock: Any) -> None:
     assert patch.last_request.json() == {"title": "new"}
 
 
+def test_eager_assignment_sends_value_pending_from_in_place_change(
+    requests_mock: Any,
+) -> None:
+    """An eager assignment equal to an unsent in-place change is sent."""
+    api = API("https://example.com/v3/")
+
+    @json_object
+    class Doc(JSONObject):
+        """Model whose second field a partial object lacks."""
+
+        class_url = "/docs/"
+
+        id: int
+        meta: dict[str, int]
+        counts: dict[str, int]
+
+    Doc.register_api(api)
+    requests_mock.get(
+        "https://example.com/v3/docs/1/",
+        json={"id": 1, "meta": {}, "counts": {}},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v3/docs/1/",
+        json={"id": 1, "meta": {"": 0}, "counts": {}},
+    )
+
+    doc = Doc(id=1)
+    doc.update_from_json({"id": 1, "meta": {}})
+    doc.meta[""] = 0
+    doc.set_write_mode("eager")
+    # Reading a field the object lacks loads it and queues the change.
+    assert doc.counts == {}
+    assert not patch.called
+
+    doc.meta = {"": 0}
+
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"meta": {"": 0}}
+
+
 def test_eager_assignment_sends_value_queued_in_lazy_mode(
     requests_mock: Any,
 ) -> None:
@@ -1893,6 +1937,80 @@ def test_switching_to_eager_flushes_pending_lazy_changes(
     assert patch.last_request.json() == {"title": "new", "completed": True}
 
 
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (False, 0),
+        (1, True),
+        ({"nested": [False]}, {"nested": [0]}),
+    ],
+)
+def test_assignments_distinguish_booleans_from_numbers(
+    requests_mock: Any, write_mode: WriteMode, old: Any, new: Any
+) -> None:
+    """Assignments must distinguish JSON booleans from numbers.
+
+    Args:
+        write_mode: Write mode of the setting.
+        old: Value the setting starts with.
+        new: Assigned value, equal to ``old`` in Python but of a different JSON
+            type.
+    """
+
+    @json_object
+    class Setting(JSONObject):
+        """Model with an arbitrary JSON value."""
+
+        class_url = "/settings/"
+
+        id: int
+        value: Any
+
+    Setting.register_api(API("https://example.com/v1/"))
+    patch = requests_mock.patch(
+        "https://example.com/v1/settings/1/", status_code=204
+    )
+    setting = Setting(json={"id": 1, "value": old}, write_mode=write_mode)
+
+    setting.value = new
+    setting.save()
+
+    assert patch.call_count == 1
+    # Inspect the serialized types as well as their values.
+    assert type(patch.last_request.json()["value"]) is type(new)
+    if isinstance(new, dict):
+        assert type(patch.last_request.json()["value"]["nested"][0]) is int
+    assert patch.last_request.json() == {"value": new}
+    assert type(setting.value) is type(new)
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_equal_json_assignment_sends_no_patch(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """An equal nested JSON value still leaves the object unchanged.
+
+    Args:
+        write_mode: Write mode of the setting.
+    """
+
+    @json_object
+    class Setting(JSONObject):
+        """Model with a nested JSON value."""
+
+        id: int
+        value: dict[str, Any]
+
+    Setting.register_api(API("https://example.com/v1/"))
+    value = {"nested": [False, 0, {"enabled": True}]}
+    setting = Setting(json={"id": 1, "value": value}, write_mode=write_mode)
+    setting.value = deepcopy(value)
+    setting.save()
+
+    assert requests_mock.call_count == 0
+
+
 @json_object
 class Profile(JSONObject):
     """Model with JSON values that are not converted."""
@@ -1950,6 +2068,107 @@ def test_mutating_an_assigned_list_preserves_the_queued_patch(
     assert patch.last_request.json() == {"contacts": [{"n": 3}]}
 
 
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_value_changed_in_place_is_saved(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """A value read and then changed in place is sent by ``save()``.
+
+    Args:
+        write_mode: Write mode of the profile.
+    """
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    payload = {"id": 1, "settings": {"theme": "light"}, "contacts": [{"n": 1}]}
+    profile = Profile(json=payload, write_mode=write_mode)
+
+    profile.settings["theme"] = "dark"
+    profile.contacts[0]["n"] = 2
+
+    # The change is a copy until save() detects it.
+    assert profile.json["settings"] == {"theme": "light"}
+    assert patch.call_count == 0
+    profile.save()
+    profile.save()
+
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {
+        "settings": {"theme": "dark"},
+        "contacts": [{"n": 2}],
+    }
+    assert profile.json["settings"] == {"theme": "dark"}
+    assert payload == {
+        "id": 1,
+        "settings": {"theme": "light"},
+        "contacts": [{"n": 1}],
+    }
+
+
+def test_in_place_change_compares_encodings(requests_mock: Any) -> None:
+    """Another spelling of an unchanged value is not a change."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/timelines/1/", status_code=204
+    )
+    timeline = Timeline(json={"id": 1, "starts_at": ["2026-01-02T03:04:05Z"]})
+    later = datetime.datetime(2026, 2, 1, tzinfo=datetime.UTC)
+
+    assert len(timeline.starts_at) == 1
+    timeline.save()
+    assert patch.call_count == 0
+
+    timeline.starts_at.append(later)
+    timeline.save()
+
+    assert patch.last_request.json() == {
+        "starts_at": ["2026-01-02T03:04:05+00:00", later.isoformat()]
+    }
+
+
+def test_eager_assignment_sends_in_place_changes(
+    requests_mock: Any,
+) -> None:
+    """An eager PATCH includes values changed in place."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    profile = Profile(
+        json={"id": 1, "settings": {}, "contacts": []}, write_mode="eager"
+    )
+
+    profile.contacts.append({"n": 1})
+    profile.settings = {"theme": "dark"}
+
+    assert patch.last_request.json() == {
+        "contacts": [{"n": 1}],
+        "settings": {"theme": "dark"},
+    }
+
+
+def test_assignment_and_refresh_discard_in_place_changes(
+    requests_mock: Any,
+) -> None:
+    """An assignment or a refresh wins over a change made in place."""
+    requests_mock.get(
+        "https://example.com/v1/profiles/1/",
+        json={"id": 1, "settings": {}, "contacts": []},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    profile = Profile(json={"id": 1, "settings": {}, "contacts": []})
+
+    profile.contacts.append({"n": 1})
+    profile.contacts = []
+    profile.settings["theme"] = "dark"
+    profile.refresh()
+    profile.save()
+
+    assert patch.call_count == 0
+    assert profile.contacts == []
+    assert profile.settings == {}
+
+
 def test_assignment_and_refresh_replace_cached_relations(
     requests_mock: Any,
 ) -> None:
@@ -1965,6 +2184,26 @@ def test_assignment_and_refresh_replace_cached_relations(
     requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 5})
     task.refresh()
     assert task.owner.pk == 5
+
+
+def test_reload_keeps_in_place_changes(requests_mock: Any) -> None:
+    """Loading the rest of a partial object keeps changes made in place."""
+    requests_mock.get(
+        "https://example.com/v1/profiles/1/",
+        json={"id": 1, "settings": {}, "contacts": []},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    profile = Profile(id=1)
+    profile.update_from_json({"contacts": []})
+
+    profile.contacts.append({"n": 1})
+    assert profile.settings == {}
+    profile.save()
+
+    assert profile.contacts == [{"n": 1}]
+    assert patch.last_request.json() == {"contacts": [{"n": 1}]}
 
 
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
@@ -2903,6 +3142,37 @@ def test_prefetch_skips_missing_null_and_malformed_relations(
     assert len(teams) == 2
 
 
+def test_json_shows_a_pending_value_over_the_servers() -> None:
+    """``json`` and a field read show a pending value over the server's."""
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+
+    todo.title = "b"
+
+    assert todo.json["title"] == "b"
+    assert todo.title == "b"
+    assert todo._json is not None
+    assert todo._json["title"] == "a"
+    assert todo._pending_updates == {"title": "b"}
+
+
+def test_json_returns_a_new_mapping_on_each_call() -> None:
+    """Two calls of ``json`` are equal and distinct, and a change is local."""
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    todo.title = "b"
+
+    first = todo.json
+    second = todo.json
+    assert first == second
+    assert first is not second
+
+    first["title"] = "changed"
+    first["extra"] = 1
+
+    assert todo.json == second
+    assert todo.title == "b"
+    assert todo._pending_updates == {"title": "b"}
+
+
 ROWS_ROOT = "https://writes.example/"
 ROW_URL = ROWS_ROOT + "rows/1/"
 
@@ -2930,6 +3200,31 @@ def test_patch_of_a_partial_object_keeps_missing_fields_loadable(
     assert row.items == [2]
     assert get.call_count == 1
     assert row.pk == 1
+
+
+def test_a_load_of_a_partial_object_keeps_a_pending_value(
+    requests_mock: Any,
+) -> None:
+    """A pending value survives the load, in ``json`` and in a field read."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "server", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/", status_code=204
+    )
+    todo = Todo(id=1)
+    todo.update_from_json({"id": 1, "title": "partial"})
+    todo.title = "local"
+
+    assert todo.completed is False
+
+    assert todo.title == "local"
+    assert todo.json["title"] == "local"
+    assert todo._json is not None
+    assert todo._json["title"] == "server"
+    todo.save()
+    assert patch.last_request.json() == {"title": "local"}
 
 
 def test_an_api_assigned_on_a_mixin_names_the_models_register_api(

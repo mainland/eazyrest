@@ -20,12 +20,45 @@ Reading the primary key of a related object needs no request.
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
 
+A field assignment converts the value before it loads a missing record. A
+conversion error leaves the object unloaded. A valid value assigned to a field
+that the loaded record omits raises `AttributeError` naming the field.
+
+Constructor keywords follow the same assignment rules. The constructor checks
+their names and encodes their values before applying them, except the key of an
+object built without `json=`, which it keeps as given. Constructor keywords
+that name a field or `pk` bypass a model's `__setattr__()` override.
+
+The keywords are then assigned in the order that they are given, and in eager
+mode each sends its own `PATCH`. A field that `json=` lacks is found missing
+only when its keyword is assigned, after the `PATCH` of each keyword before it.
+The constructor then raises `AttributeError` with those writes already sent,
+unless the response to an earlier `PATCH` held the field, in which case its
+keyword is assigned and sent as well. To have no write fail on a missing field,
+give `json=` every field that a keyword names, or build the object from its
+key, so that it loads.
+
+An object refuses the assignment of a public name that is no field. A field,
+`pk`, and a name that begins with an underscore can be assigned. A property
+with a setter, a public attribute that a method sets, and a class attribute are
+no fields, so assigning them raises `AttributeError` whose message says that
+the name is no field. Keep such state under a name that begins with an
+underscore.
+
 Because loading is lazy, reading a field can send a request and can raise the
 same exceptions as one, such as `requests.HTTPError` or
 `requests.ConnectionError`. Related objects load the same way, so reading
 `todo.user.name` can send one request for the todo and another for its user.
 `hasattr()` also loads the object, and it propagates request errors instead of
 returning `False`.
+
+`json` returns a new mapping on each call, with the object's pending changes
+laid over the server's payload. Changing the mapping does not change the
+object. Its values are the object's own, not copies, so do not change a value
+in it in place. That bypasses change tracking, and `save()` may then send
+nothing or the wrong fields. Assign fields to change an object, and copy the
+payload with `copy.deepcopy()` before changing a value in it for another
+purpose.
 
 A model object inside caller JSON raises `TypeError`. Supply its key or JSON
 instead.
@@ -45,6 +78,16 @@ Python slots declared by module subclasses, including slots exposed through a
 property. The module's own reference to its namespace is outside the payload. A
 slot that holds that dictionary is checked like any other slot. Other state
 hidden inside extension types is subject to normal Python copy behavior.
+
+An object built from JSON, such as an item that `filter()` returns or a related
+object embedded in another object's JSON, counts as loaded. Reading a field
+that its JSON lacks raises `AttributeError` rather than sending a request. An
+API whose collection returns summaries, with fewer fields than its detail
+endpoint, therefore gives objects that lack the other fields. Call `refresh()`
+on such an object to load its detail from its `url` at the next read. Assigning
+a field that the object's JSON lacks raises `AttributeError` too, and a lazy
+object sends its `GET` before it raises. Call `refresh()` first to load the
+detail, and assign the field after it.
 
 Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
@@ -266,8 +309,10 @@ A model that overrides `from_json()` or `create_related()` decodes fields again
 after a PATCH because its reader can also use other fields.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
-the value. To write an edit to a nested item, assign the edited container back
-to the field.
+the value. To write an edit to a nested item, call `save()`. An eager write
+includes edits to other fields in the same PATCH. Reading a missing field from
+a partial object keeps those edits for the next save. Refreshing the object
+discards them.
 
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
@@ -400,10 +445,8 @@ todo = Todo(id=1, write_mode="eager")
 todo.completed = True
 ```
 
-`obj.refresh()` discards pending changes. `obj.set_write_mode("eager")` changes
-the mode of one object. Related objects inherit the mode of the object that
-reads them, except prefetched ones, which keep the mode that they were loaded
-with.
+Set `API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to
+send changes as fields are assigned.
 
 ### Write responses
 
@@ -427,6 +470,9 @@ class StatusObject(JSONObject):
         # The body is {"status": "ok"}, not the object.
         return {**current, **sent}
 ```
+
+Call `refresh()` to discard unsaved local changes and force the next read to
+reload object state from the API.
 
 ## API client
 
@@ -536,6 +582,12 @@ too:
 
 `eazyrest` is synchronous. Each request blocks until its response arrives, and
 there is no `asyncio` interface.
+
+A model instance caches its JSON, converted field values, and pending updates
+without locking. Do not share an instance between threads if any of them reads
+a field that may load, assigns a field, or calls `save()`, `refresh()`, or
+`update_from_json()`. Create separate instances in each thread instead, for
+example by calling `filter()` or `get()` in that thread.
 
 `register_api()` updates a registry shared by the whole process. Register APIs
 during startup, before other threads use the models.
