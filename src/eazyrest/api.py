@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import (
     Callable,
     Iterable,
@@ -19,6 +20,7 @@ import requests.cookies
 from requests.structures import CaseInsensitiveDict
 
 from ._errors import (
+    LimitExceeded,
     RedirectError,
     _api_error,
     _is_failure,
@@ -529,10 +531,65 @@ def _unpreparable_redirect(
     return _unquotable_redirect(resp, "requests cannot prepare", name)
 
 
-class _RedirectState:
-    """Keep the final redirect while requests prepares its next request."""
+class _Budget:
+    """Keep the deadline and initiating request for one API call."""
 
-    unfollowed: requests.Response | None = None
+    def __init__(
+        self,
+        total_timeout: float | None,
+        request: str = "The request",
+        streamed: bool = False,
+    ) -> None:
+        """Start the deadline for the initiating request.
+
+        Args:
+            total_timeout: Seconds available, or ``None`` for no deadline.
+            request: Display name for errors raised while sending the request.
+            streamed: Whether the caller reads the final response body.
+        """
+        self.total_timeout = total_timeout
+        self.deadline = (
+            None if total_timeout is None else time.monotonic() + total_timeout
+        )
+        self.request = request
+        self.streamed = streamed
+        self.unfollowed: requests.Response | None = None
+
+    def remaining(self) -> float | None:
+        """Return the time that remains of the request.
+
+        This is the one place that computes it, as the deadline less the clock.
+        A caller applies its own floor, since a socket timeout of 0 does not
+        wait at all while a wait of 0 is no wait.
+
+        Returns:
+            The seconds until the deadline, which is not above 0 once it has
+            passed, or ``None`` if the request has no deadline.
+        """
+        if self.deadline is None:
+            return None
+        return self.deadline - time.monotonic()
+
+    def check_time(self, resp: requests.Response | None = None) -> None:
+        """Raise if the request has run out of time.
+
+        Args:
+            resp: Response being handled, if any, which is closed first. An
+                error names the request of the response, or else the request
+                that the budget bounds.
+
+        Raises:
+            LimitExceeded: If the deadline has passed.
+        """
+        remaining = self.remaining()
+        if remaining is not None and remaining <= 0:
+            where = self.request
+            if resp is not None:
+                resp.close()
+            raise LimitExceeded(
+                "total_timeout",
+                f"{where} took at least {self.total_timeout} seconds",
+            )
 
 
 class API:
@@ -579,6 +636,9 @@ class API:
     A pair gives the connect and read timeouts separately, and ``None`` waits
     forever. A request's own ``timeout`` argument takes precedence.
     """
+
+    total_timeout: float | None = 300.0
+    """Seconds available for one request, or ``None`` for no deadline."""
 
     trailing_slash: bool = True
     """Whether object URLs end with a slash, as in ``/users/1/``.
@@ -909,6 +969,7 @@ class API:
         headers = kwargs.get("headers")
         if headers and isinstance(self.session.headers, Mapping):
             _remove_session_header_aliases(headers, self.session.headers)
+        streamed = bool(kwargs.get("stream"))
         url = self.resolve_url(uri)
         # Prepare the URL as requests will, before anything is sent, so that an
         # error that requests raises for it, which can quote it, is not the
@@ -917,6 +978,7 @@ class API:
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
         name = f"{method} {_shown(reading, Source.CALLER, quoted=False)}"
+        budget = _Budget(self.total_timeout, name, streamed)
         write = method.upper() not in _FOLLOWING_METHODS
         # requests resends a body only for a 307 or 308, and drops it for a
         # 301, 302, or 303 even from a GET, so a request that carries one
@@ -926,13 +988,12 @@ class API:
         if no_follow:
             # Such a request follows no redirect, whatever the caller passed.
             kwargs["allow_redirects"] = False
-        state = _RedirectState()
         kwargs["hooks"] = self._guard_redirects(
             url,
             kwargs.get("hooks"),
             bool(kwargs.get("allow_redirects", True)),
             name,
-            state,
+            budget,
         )
         rejected: requests.Response | None = None
         try:
@@ -942,8 +1003,8 @@ class API:
             # the responses that a hook put in its history, before it
             # prepares Response.next. So the error of that preparation
             # loses no cookie.
-            if isinstance(err, ValueError) and state.unfollowed is not None:
-                rejected = state.unfollowed
+            if isinstance(err, ValueError) and budget.unfollowed is not None:
+                rejected = budget.unfollowed
             else:
                 if isinstance(err, requests.RequestException):
                     _drop_response_hooks(err.response, err.request)
@@ -958,6 +1019,7 @@ class API:
         _record_asked_request(resp, name)
         if no_follow and _is_unfollowed_redirect(resp.status_code):
             raise _redirected_write(resp, name, what)
+        budget.check_time(resp)
         return self._check_response(resp)
 
     def _guard_redirects(
@@ -966,7 +1028,7 @@ class API:
         hooks: dict[str, Any] | None,
         follow: bool,
         name: str,
-        state: _RedirectState,
+        state: _Budget,
     ) -> dict[str, Any]:
         """Add a final hook that checks each redirect before following it.
 
@@ -975,8 +1037,7 @@ class API:
             hooks: Hooks passed with the request, if any.
             follow: Whether the request follows redirects.
             name: Method and displayed URL of the initiating request.
-            state: Holds an unfollowed redirect while requests prepares its
-                next request.
+            state: Deadline, initiating request name, and unfollowed redirect.
 
         Returns:
             ``hooks``, or the session's hooks if ``hooks`` has no response

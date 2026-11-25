@@ -903,10 +903,10 @@ requests uses the bundle that those variables name, if any.
 
 Requests time out after 10 seconds by default. Set the `timeout` attribute to
 change the default, or pass `timeout=` to a single request. Passing `None` to a
-request uses the client's timeout. Set `api.timeout = None` to wait
-indefinitely. Extra keyword arguments to `API()` configure a
-`requests.adapters.HTTPAdapter` for the base URL's scheme, such as
-`max_retries=` for retries:
+request uses the client's timeout. Set both `api.timeout` and
+`api.total_timeout` to `None` to wait indefinitely. Extra keyword arguments to
+`API()` configure a `requests.adapters.HTTPAdapter` for the base URL's scheme,
+such as `max_retries=` for retries:
 
 ```python
 from urllib3.util import Retry
@@ -921,15 +921,6 @@ it does not resend a `POST` then. `reset_session()` keeps the session's
 configuration but not its adapters, so pass the adapter arguments again when
 you call it. If the base URL or adapter arguments prevent the reset, the
 existing session keeps its mounted adapters.
-
-Use the client as a context manager to ensure the session is closed:
-
-```python
-from eazyrest import API
-
-with API("https://api.example.com/v1/") as api:
-    response = api.get("/users/1")
-```
 
 Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
@@ -965,6 +956,15 @@ method argument. A name in the mapping goes to the server even when it is
 for `filter()`. Use `create(fields=...)` for creation fields. Other keywords
 can accompany either mapping. Giving one name both ways raises `TypeError`.
 
+Use the client as a context manager to ensure the session is closed:
+
+```python
+from eazyrest import API
+
+with API("https://api.example.com/v1/") as api:
+    response = api.get("/users/1")
+```
+
 Supported methods:
 
 - `get()`
@@ -991,6 +991,12 @@ sends requests with different credentials, for example one `API` per user:
 ```python
 todos = Todo.filter(api=user_api, completed=False)
 ```
+
+## Request deadlines
+
+`API.total_timeout` defaults to 300 seconds. Each request raises
+`LimitExceeded` if its deadline expires. Set it to `None` to disable the
+deadline.
 
 ## Redirects
 

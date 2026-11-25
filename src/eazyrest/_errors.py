@@ -323,6 +323,23 @@ def _finite_float(value: str) -> float:
     return number
 
 
+class LimitExceeded(EazyrestError):
+    """Raised when an API request exceeds its time limit."""
+
+    limit: str
+    """Name of the ``API`` attribute that sets the exceeded limit."""
+
+    def __init__(self, limit: str, message: str) -> None:
+        """Describe an exceeded limit.
+
+        Args:
+            limit: Name of the ``API`` attribute that sets the limit.
+            message: Description of what exceeded it.
+        """
+        super().__init__(f"{message}, which exceeds API.{limit}")
+        self.limit = limit
+
+
 def _is_failure(status_code: int) -> bool:
     """Return whether a status reports a failed request.
 

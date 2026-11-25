@@ -23,6 +23,7 @@ from eazyrest import (
     EazyrestError,
     FieldConversionError,
     JSONObject,
+    LimitExceeded,
     MultipleObjectsReturned,
     NotFound,
     PaginationError,
@@ -49,6 +50,7 @@ from eazyrest.api import _check_final_response
         (PrefetchNotSupported, ()),
         (DoesNotExist, ()),
         (MultipleObjectsReturned, ()),
+        (LimitExceeded, ()),
         (FieldConversionError, (TypeError, ValueError)),
     ],
 )
@@ -258,13 +260,19 @@ def test_server_error_is_an_api_error(requests_mock: Any) -> None:
 @pytest.mark.parametrize(
     "error",
     [
+        LimitExceeded("max_pages", "The query read 3 pages"),
         FieldConversionError(int, "count", ValueError("bad")),
         PaginationError("bad page"),
         DoesNotExist("gone"),
     ],
+    ids=["limit", "field", "pagination", "missing"],
 )
 def test_errors_pickle(error: EazyrestError) -> None:
-    """An exception reaches another process with its type and message."""
+    """An error reaches another process with its type, message, and fields.
+
+    Args:
+        error: Error to pickle.
+    """
     copy = pickle.loads(pickle.dumps(error))
 
     assert type(copy) is type(error)
