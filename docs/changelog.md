@@ -36,6 +36,9 @@ newer.
   default accepts a JSON object or a list containing one object.
 - Collection queries can read an envelope or a response header through a model
   hook. Each item is checked when the query reaches it.
+- The constructor checks keyword names and encodes the values before applying
+  them. Constructor keyword assignments bypass model overrides of
+  `__setattr__()`.
 - An invalid field value raises its conversion error before a lazy load.
 - Assignments now queue changes until `save()` by default. Select eager mode
   for immediate writes. An eager assignment also sends a matching pending

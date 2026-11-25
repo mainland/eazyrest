@@ -973,6 +973,20 @@ def get_annotations(obj: Any) -> dict[str, type]:
 T = TypeVar("T", bound="JSONObject")
 
 
+def _check_assignment_name(obj: JSONObject, name: str) -> None:
+    """Refuse a public assignment outside the fields of the model."""
+    if (
+        name != "pk"
+        and not name.startswith("_")
+        and name not in type(obj)._json_fields
+    ):
+        raise AttributeError(
+            f"{name} is no field of {type(obj).__name__}. "
+            "Only a field, pk, or a name that begins with an "
+            "underscore can be assigned"
+        )
+
+
 @overload
 def json_object(
     cls: type[T],
@@ -1058,17 +1072,7 @@ def json_object(
             Raises:
                 AttributeError: If assignment targets an undeclared field.
             """
-            if (
-                name != "pk"
-                and not name.startswith("_")
-                and name not in type(self)._json_fields
-            ):
-                raise AttributeError(
-                    f"{name} is no field of {type(self).__name__}. "
-                    "Only a field, pk, or a name that begins with an "
-                    "underscore can be assigned"
-                )
-
+            _check_assignment_name(self, name)
             super(cls, self).__setattr__(name, value)
 
         cls.__setattr__ = _setattr  # type: ignore[assignment,method-assign]
@@ -1431,12 +1435,32 @@ class JSONObject:
         else:
             self._json = None
 
-        # Assigning another field may load the object, which needs its key.
-        names = {"pk"}
-        if (primary_key := getattr(type(self), "_pk", None)) is not None:
-            names.add(primary_key.field)
-        for name in sorted(kwargs, key=lambda name: name not in names):
-            setattr(self, name, kwargs[name])
+        # Other assignments may load the object, so its key comes first.
+        primary = getattr(type(self), "_pk", None)
+        keys = {"pk"} if primary is None else {"pk", primary.field}
+        assignments: list[tuple[str, Any, JSONProperty | None, Any]] = []
+        for name in sorted(kwargs, key=lambda name: name not in keys):
+            _check_assignment_name(self, name)
+            value = kwargs[name]
+            prop = (
+                primary
+                if name == "pk"
+                else inspect.getattr_static(type(self), name, None)
+            )
+            if isinstance(prop, JSONProperty):
+                if prop.is_primary_key and self._json is None:
+                    self._pk_value = value
+                    continue
+                encoded = prop._encode_assignment(self, value)
+                assignments.append((name, value, prop, encoded))
+            else:
+                assignments.append((name, value, None, None))
+
+        for name, value, prop, encoded in assignments:
+            if prop is None:
+                object.__setattr__(self, name, value)
+            else:
+                prop._apply_assignment(self, value, encoded)
 
     def create_related(self, arg: Any, ty: type[T]) -> T:
         """Create a related object from embedded JSON or a foreign key.

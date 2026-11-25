@@ -116,6 +116,19 @@ that the loaded record omits raises `AttributeError` naming the field. Public
 names outside the model's fields and `pk` cannot be assigned. Use a name
 beginning with an underscore for private instance state.
 
+Constructor keywords follow the same assignment rules. The constructor checks
+their names and encodes their values before applying them. It sets the key
+first and applies the other keywords in order. Constructor keywords bypass a
+model's `__setattr__()` override.
+
+In eager mode each keyword sends its own `PATCH`. A field that `json=` lacks is
+found missing only when its keyword is assigned, after the `PATCH` of each
+keyword before it. The constructor then raises `AttributeError` with those
+writes already sent, unless the response to an earlier `PATCH` held the field,
+in which case its keyword is assigned and sent as well. To have no write fail
+on a missing field, give `json=` every field that a keyword names, or build the
+object from its key, so that it loads.
+
 Field assignments use lazy mode by default. Call `obj.save()` to send pending
 changes in one PATCH. `obj.refresh()` discards them. Set
 `API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to send
