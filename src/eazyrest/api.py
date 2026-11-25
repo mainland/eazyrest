@@ -1390,28 +1390,41 @@ class API:
         """
         return self._transmit(method, send, uri, args, kwargs, None)
 
-    def _send_page(self, url: str, page: str) -> requests.Response:
+    def _send_page(
+        self,
+        url: str,
+        *,
+        initial: Collection[_Origin] | None,
+        redirects: Collection[_Origin] | None,
+        page: str,
+    ) -> requests.Response:
         """Send the request for a page that a response linked to.
 
         Pagination calls this instead of ``get()``, so an override of ``get()``
         does not see a page request. The request goes through the session, and
         the session's hooks, its authentication, and this client's limits apply
-        to it as to any request. The page and each redirect of its request may
-        reach the origin of this client's base URL and no other, not even an
-        origin in ``redirect_origins``.
+        to it as to any request.
+
+        This method prepares ``url`` as the session will send it, and checks
+        the destination and every redirect against the same origins.
 
         Args:
             url: Absolute URL of the page.
+            initial: The origins that the page's URL may have, or ``None`` if
+                it may have any.
+            redirects: The origins that a redirect of the request may reach, or
+                ``None`` to apply the rule of any other request: the request's
+                own origin and ``redirect_origins``.
             page: Which page the link names, as ``"page 3"``.
 
         Returns:
             The page's response.
 
         Raises:
-            PaginationError: If the URL's origin is not the base URL's, or a
-                redirect leaves it, or requests cannot prepare the URL or has
-                no adapter to send it, so that nothing was sent. The message of
-                the last quotes none of the link.
+            PaginationError: If the URL's origin is not in ``initial``, or a
+                redirect leaves ``redirects``, or requests cannot prepare the
+                URL or has no adapter to send it, so that nothing was sent. The
+                message of the last two quotes none of the link.
             RedirectError: If a redirect is refused, as for any request, or the
                 response is a redirect that was not followed.
             requests.RequestException: If the request fails, as for any
@@ -1425,7 +1438,11 @@ class API:
         # an error that requests raises for the link, which can quote it, is
         # not the request's. An error from the request itself, or from a
         # session hook, keeps its own type.
-        prepared = self._check_page_destination(url, page)
+        prepared = self._check_page_destination(url, initial, page)
+        if prepared is None or not prepared.sendable:
+            raise PaginationError(
+                "A page URL cannot be requested, so nothing was sent."
+            )
         subject = _page_url_subject(prepared, page)
 
         def refusal() -> Exception:
@@ -1437,10 +1454,11 @@ class API:
             """
             return PaginationError(
                 f"{subject} was redirected to a different origin "
-                f"from the API's base URL {self._config_url(self.base_url)}"
+                f"from the API's base URL {self._config_url(self.base_url)}. "
+                "Pass allow_other_origins=True to follow it."
             )
 
-        limit = _PageLimit(_base_origins(self.base_url), refusal)
+        limit = None if redirects is None else _PageLimit(redirects, refusal)
         return self._transmit(
             "GET",
             self.session.get,
@@ -1463,33 +1481,45 @@ class API:
         """
         return _shown(_read_url(url, self.session), Source.CONFIG)
 
-    def _check_page_destination(self, url: str, page: str) -> _ServerURL:
-        """Check that a page's URL has the origin of the base URL.
+    def _check_page_destination(
+        self,
+        url: str,
+        initial: Collection[_Origin] | None,
+        page: str,
+    ) -> _ServerURL | None:
+        """Check the origin of a page's URL as a redirect's is checked.
 
         The URL is read once, as requests prepares it, and the origin and the
         message both come from that reading.
 
         Args:
             url: Absolute URL of the page.
+            initial: The origins that the URL may have, or ``None`` if it may
+                have any.
             page: Which page the link names, as ``"page 3"``.
 
         Returns:
-            The reading of ``url``.
+            The reading of ``url``, or ``None`` if requests cannot prepare it
+            and ``initial`` is ``None``.
 
         Raises:
-            PaginationError: If requests cannot prepare ``url``, or its origin
-                is not the base URL's. The message of the first quotes none of
-                the link and attaches no error. The message of the second names
-                the page by its position and the link's origin.
+            PaginationError: If ``initial`` is not ``None`` and requests cannot
+                prepare ``url``, or its origin is not in ``initial``. The
+                message of the first quotes none of the link and attaches no
+                error. The message of the second names the page by its position
+                and the link's origin.
         """
         prepared = self._read_server_url(url)
+        if initial is None:
+            return prepared
         if prepared is None:
             raise PaginationError(_UNPARSABLE_PAGE_URL)
-        if _leaves_allowed_origins((prepared,), _base_origins(self.base_url)):
+        if _leaves_allowed_origins((prepared,), initial):
             subject = _page_url_subject(prepared, page)
             raise PaginationError(
                 f"{subject} has a different origin from the API's base URL "
-                f"{self._config_url(self.base_url)}"
+                f"{self._config_url(self.base_url)}. "
+                "Pass allow_other_origins=True to follow it."
             )
         return prepared
 

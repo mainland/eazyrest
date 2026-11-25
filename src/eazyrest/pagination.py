@@ -10,7 +10,7 @@ import requests
 from ._errors import PaginationError, ResponseShapeError
 from ._protocols import Client
 from ._results import Results, _valid_count
-from ._urls import _join
+from ._urls import _base_origins, _join
 from .api import (
     _UNPARSABLE_PAGE_URL,
     _as_api,
@@ -107,30 +107,38 @@ def _resolve(base: str, link: str) -> str:
     raise PaginationError(_UNPARSABLE_PAGE_URL) from None
 
 
-def _request_page(api: Client, url: str, page: str) -> requests.Response:
+def _request_page(
+    api: Client, url: str, allow_other_origins: bool, page: str
+) -> requests.Response:
     """Request the page at ``url``, checking its origin and redirects.
 
-    The request goes to the API's private sender and not to ``get()``. The page
-    and its redirects may reach the API's origin alone.
+    The request goes to the API's private sender and not to ``get()``. Unless
+    ``allow_other_origins`` is set, the page and its redirects may reach the
+    API's origin alone. Otherwise the page may have any origin, and its
+    redirects follow the rule of any other request.
 
     Args:
         api: Client that sends the request.
         url: Absolute URL of the page.
+        allow_other_origins: Whether the page and its redirects may have an
+            origin other than the API's base URL. A redirect must still lead to
+            an origin that the API allows.
         page: Which page the link names, as ``"page 3"``.
 
     Returns:
         Response for the page.
 
     Raises:
-        PaginationError: If ``url`` or a redirect has another origin, or if
-            requests cannot prepare ``url`` or has no adapter to send it, so
-            that nothing was sent. The message of the last quotes none of the
-            link, and no error is attached.
+        PaginationError: If ``url`` or a redirect has another origin and other
+            origins are not allowed, or if requests cannot prepare ``url`` or
+            has no adapter to send it, so that nothing was sent. The message of
+            the second quotes none of the link, and no error is attached.
         RedirectError: If a redirect is refused, as for any request, or the
             response is a redirect that was not followed.
         requests.RequestException: If the request fails, as for any request.
     """
-    resp = _as_api(api)._send_page(url, page)
+    own = None if allow_other_origins else _base_origins(api.base_url)
+    resp = _as_api(api)._send_page(url, initial=own, redirects=own, page=page)
     return _check_final_response(resp, "the page has no response to read")
 
 
@@ -149,19 +157,26 @@ class _Trail:
 
 
 def _follow_link(
-    api: Client, trail: _Trail, url: str, page: str
+    api: Client,
+    trail: _Trail,
+    url: str,
+    allow_other_origins: bool,
+    page: str,
 ) -> tuple[requests.Response, _Trail]:
     """Request the page that a link names, as every traversal does.
 
     This is the one place that follows a link. It refuses a link to a page
     already read, then sends the request, which refuses a link whose origin is
-    not the API's base URL's. It then records the URL that the link named and
-    the URL that the response came from, which is the response's own.
+    not the API's base URL's unless the page that holds the link allows other
+    origins. It then records the URL that the link named and the URL that the
+    response came from, which is the response's own.
 
     Args:
         api: Client that requests the page.
         trail: The pages read so far.
         url: Absolute URL of the page.
+        allow_other_origins: Whether the page that holds the link allows it and
+            the redirects of the request to have another origin.
         page: Which page the link names, as ``"page 3"``, for a message.
 
     Returns:
@@ -169,7 +184,7 @@ def _follow_link(
 
     Raises:
         PaginationError: If ``url`` names a page already read, or if it or a
-            redirect has another origin.
+            redirect has another origin and other origins are not allowed.
     """
     if url in trail.urls:
         subject = _page_url_subject(_as_api(api)._read_server_url(url), page)
@@ -177,7 +192,7 @@ def _follow_link(
             f"{subject} names a page that was already read, so following it "
             "would never end"
         )
-    resp = _request_page(api, url, page)
+    resp = _request_page(api, url, allow_other_origins, page)
     return resp, _Trail(trail.urls | {url, resp.url}, trail.pages + 1)
 
 
@@ -194,11 +209,13 @@ class _PageReader:
         self.api = api
         self.trail = _Trail(first, 1)
 
-    def read(self, url: str) -> requests.Response:
+    def read(self, url: str, allow_other_origins: bool) -> requests.Response:
         """Request the page that the last page read links to.
 
         Args:
             url: Absolute URL of the page.
+            allow_other_origins: Whether the page that holds the link allows
+                other origins for it and its redirects.
 
         Returns:
             Response for the page.
@@ -207,7 +224,11 @@ class _PageReader:
             PaginationError: As for ``_follow_link()``.
         """
         resp, self.trail = _follow_link(
-            self.api, self.trail, url, f"page {self.trail.pages + 1}"
+            self.api,
+            self.trail,
+            url,
+            allow_other_origins,
+            f"page {self.trail.pages + 1}",
         )
         return resp
 
@@ -235,6 +256,7 @@ def follow_next_links(
     url: str | None = None,
     results_key: str = "results",
     next_key: str = "next",
+    allow_other_origins: bool = False,
 ) -> Results[Any]:
     """Iterate the items of a collection response, following next-page links.
 
@@ -251,13 +273,14 @@ def follow_next_links(
     path such as ``/v1/items/?page=2`` keeps only the page's origin, and a
     query such as ``?page=2`` keeps the page's path.
 
-    A next-page URL and every redirect destination must have the same scheme,
-    host, and port as the API's base URL, and no other origin is allowed, not
-    even one in the API's ``redirect_origins``. The session sends its headers
-    and credentials with every request, so following a link to another origin
-    could send them to another server, or over plain HTTP. A server behind a
-    misconfigured reverse proxy can produce such links by naming its internal
-    address or the wrong scheme.
+    By default, a next-page URL and every redirect destination must have the
+    same scheme, host, and port as the API's base URL. The session sends its
+    headers and credentials with every request, so following a link to another
+    origin could send them to another server, or over plain HTTP. A server
+    behind a misconfigured reverse proxy can produce such links by naming its
+    internal address or the wrong scheme. With ``allow_other_origins``, a
+    redirect must still lead to the origin of the page request it answers, or
+    to one of the API's ``redirect_origins``, as for every request.
 
     The defaults match the responses of Django REST Framework's
     ``PageNumberPagination``, ``LimitOffsetPagination``, and
@@ -278,6 +301,9 @@ def follow_next_links(
             from.
         results_key: Member of a page that holds the page's items.
         next_key: Member of a page that holds the next page's URL.
+        allow_other_origins: Whether to follow next-page URLs, and redirects
+            from page requests, whose origin differs from the API's base URL. A
+            redirect must still lead to an origin that the API allows.
 
     Returns:
         Iterator over the JSON items of every page, in order.
@@ -288,8 +314,9 @@ def follow_next_links(
             or is not a list, or if its ``next_key`` member is not a string.
         PaginationError: If a next-page URL cannot be parsed, if it names a
             page already read, or if it or a redirect that the request follows
-            has an origin other than the API's base URL's. The message quotes
-            none of a link that the server chose.
+            has an origin other than the API's base URL's and
+            ``allow_other_origins`` is ``False``. The message quotes none of a
+            link that the server chose.
         RedirectError: If a redirect from a page request is refused, as for any
             request, or if the request does not follow redirects and a page
             request is redirected.
@@ -322,7 +349,7 @@ def follow_next_links(
             if next_url is None:
                 return
 
-            resp = reader.read(next_url)
+            resp = reader.read(next_url, allow_other_origins)
             # After a redirect, a page's links are relative to its final URL.
             page_url = resp.url
             page = api.json(resp)

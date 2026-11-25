@@ -170,14 +170,17 @@ page.
 scheme, host, or port differs from `base_url`, because the session would send
 its headers and credentials there too. A server behind a misconfigured reverse
 proxy can send such links, for example `http://` links from a server that does
-not know that TLS ended at the proxy. No other origin is allowed, not even one
-in `redirect_origins`. The same check applies to every redirect from a
-next-page request, before the redirect is followed, and reads the target as the
-check of any other redirect does. The error names the request for the page by
-its position, shows the origin of the link alone, and says only that the
-redirect leads to a different origin. A link that requests cannot prepare or
-send raises `PaginationError`, which has no `__cause__` or `__context__`, since
-the error that rejected the link can quote it.
+not know that TLS ended at the proxy. Pass `allow_other_origins=True` for an
+API that serves pages from another host. The same origin check applies to every
+redirect from a next-page request, before the redirect is followed, and reads
+the target as the check of any other redirect does. The error names the request
+for the page by its position, shows the origin of the link alone, and says only
+that the redirect leads to a different origin. With `allow_other_origins=True`,
+a redirect is checked as for every other request: it must lead to the origin of
+the page request or to one of the API's `redirect_origins`. A link that
+requests cannot prepare or send raises `PaginationError`, which has no
+`__cause__` or `__context__`, since the error that rejected the link can quote
+it. This holds also with `allow_other_origins=True`.
 
 A next-page request does not go through `get()`. Pagination sends it itself,
 with the session's headers, authentication, and hooks, and the API's limits,

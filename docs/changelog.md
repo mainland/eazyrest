@@ -208,7 +208,10 @@ the hook. `cls.api` continues to return the registered API.
   it. A relative next link is resolved against the page that holds it, as a
   browser resolves a link. A next link must have the origin of the API's base
   URL, as must every redirect of a page request, so that the session's headers
-  and credentials do not reach another server. A link to a page that was
+  and credentials do not reach another server. Pass `allow_other_origins=True`
+  to `follow_next_links()` for an API that serves pages from another host. A
+  redirect must then still lead to the origin of the page request or to one of
+  the API's `redirect_origins`, as for every request. A link to a page that was
   already read raises `PaginationError`. An override of `collection_items()`
   that only read such pages can go.
 - A request for a next page does not go through `API.get()`, so an override of

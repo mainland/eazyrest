@@ -6,7 +6,7 @@ import pytest
 import requests
 import requests_mock
 
-from eazyrest import API, RedirectError
+from eazyrest import API, RedirectError, follow_next_links
 from eazyrest._urls import (
     _base_origins,
     _origin,
@@ -86,6 +86,9 @@ def test_a_base_url_that_requests_cannot_prepare_is_refused(
     assert base not in str(raised.value)
 
 
+EVIL = "mock://evil.test/items/?page=2"
+
+
 def _make(base: str) -> tuple[API, Any]:
     """Return an API at base, with a mock adapter on every scheme used."""
     api = API(base)
@@ -110,6 +113,20 @@ BASES = {
         "mock://api.test:8000/items/",
     ),
 }
+
+
+@pytest.mark.parametrize(("base", "first"), BASES.values(), ids=BASES)
+def test_a_base_of_another_scheme_follows_a_link_that_allows_other_origins(
+    base: str, first: str
+) -> None:
+    """Only ``allow_other_origins=True`` lets such a link leave."""
+    api, adapter = _make(base)
+    adapter.register_uri("GET", EVIL, json={"results": [2]})
+    page = {"results": [1], "next": EVIL}
+
+    assert list(
+        follow_next_links(api, page, url=first, allow_other_origins=True)
+    ) == [1, 2]
 
 
 @pytest.mark.parametrize(("base", "start"), BASES.values(), ids=BASES)

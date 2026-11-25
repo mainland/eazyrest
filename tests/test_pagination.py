@@ -151,6 +151,7 @@ def test_next_page_is_not_requested_through_get(requests_mock: Any) -> None:
 
 
 PARSED = "A page URL cannot be parsed, so nothing was sent."
+REQUESTED = "A page URL cannot be requested, so nothing was sent."
 SECRETS = ("alice", "hunter2", "h\u2100", "[alice", "bad/x")
 
 
@@ -189,7 +190,8 @@ def test_next_link_without_a_host_is_refused_without_quoting_it(
 
     assert str(raised.value) == (
         "The request for page 2 of <unreadable URL> has a different origin "
-        "from the API's base URL 'http://api.test/'"
+        "from the API's base URL 'http://api.test/'. Pass "
+        "allow_other_origins=True to follow it."
     )
     assert "alice" not in repr(raised.value)
     assert requests_mock.call_count == 0
@@ -198,12 +200,13 @@ def test_next_link_without_a_host_is_refused_without_quoting_it(
 READ_LINKS = ["next links"]
 
 
-def _read_link(how: str, link: str) -> object:
+def _read_link(how: str, link: str, allow_other_origins: bool) -> object:
     """Follow a link that a server sends, from a page at ``/p``.
 
     Args:
         how: How the link is read, as an item of ``READ_LINKS``.
         link: The link.
+        allow_other_origins: Whether links to other origins are followed.
 
     Returns:
         What reading the link gives.
@@ -212,8 +215,49 @@ def _read_link(how: str, link: str) -> object:
     api = API("http://api.test/")
     return list(
         follow_next_links(
-            api, {"next": link, "results": []}, url="http://api.test/p"
+            api,
+            {"next": link, "results": []},
+            url="http://api.test/p",
+            allow_other_origins=allow_other_origins,
         )
+    )
+
+
+@pytest.mark.parametrize("allow_other_origins", [False, True])
+@pytest.mark.parametrize("how", READ_LINKS)
+@pytest.mark.parametrize(
+    "link",
+    [
+        "\x01https://alice:hunter2#@h.test/",
+        "\x01https://alice:hunter2\\@h.test/",
+        "\x01https://alice:hunter2\\@",
+        "\x08https://alice:hunter2@h.test/",
+        "http://alice:hunter2\u2215@api.test/p2",
+        "http://alice:hunter2@api.test:bad/x",
+    ],
+)
+def test_link_that_requests_cannot_prepare_is_not_quoted_or_chained(
+    requests_mock: Any, how: str, link: str, allow_other_origins: bool
+) -> None:
+    """A link that requests rejects raises ``PaginationError``, quoting none.
+
+    The errors that requests raises for such a link quote it, or its password,
+    so none is raised or chained, whichever origins are allowed.
+
+    Args:
+        how: How the link is read, as an item of ``READ_LINKS``.
+        link: The link, which requests cannot prepare as an HTTP URL.
+        allow_other_origins: Whether links to other origins are followed.
+    """
+    with pytest.raises(PaginationError) as raised:
+        _read_link(how, link, allow_other_origins)
+
+    _assert_error_quotes_no_link(
+        raised.value, REQUESTED if allow_other_origins else PARSED
+    )
+    assert all(
+        request.url == "http://api.test/p"
+        for request in requests_mock.request_history
     )
 
 
@@ -238,13 +282,42 @@ def test_link_that_is_not_http_is_refused_without_quoting_it(
         link: The link.
     """
     with pytest.raises(PaginationError) as raised:
-        _read_link(how, link)
+        _read_link(how, link, False)
 
     _assert_error_quotes_no_link(
         raised.value,
         "The request for page 2 of <unreadable URL> has a different "
-        "origin from the API's base URL 'http://api.test/'",
+        "origin from the API's base URL 'http://api.test/'. Pass "
+        "allow_other_origins=True to follow it.",
     )
+
+
+@pytest.mark.parametrize("how", READ_LINKS)
+@pytest.mark.parametrize(
+    "link",
+    [
+        "ftp://alice:hunter2@h.test/p2",
+        "FTP://alice:hunter2@/x",
+        "mailto:alice:hunter2@h.test",
+        "alice:hunter2@h.test",
+    ],
+)
+def test_link_that_requests_cannot_send_is_not_quoted_if_origins_are_allowed(
+    requests_mock: Any, how: str, link: str
+) -> None:
+    """A link with no adapter to send it is refused before it is requested.
+
+    requests has no adapter for a scheme other than HTTP and HTTPS, and its
+    error for that quotes the link.
+
+    Args:
+        how: How the link is read, as an item of ``READ_LINKS``.
+        link: The link.
+    """
+    with pytest.raises(PaginationError) as raised:
+        _read_link(how, link, True)
+
+    _assert_error_quotes_no_link(raised.value, REQUESTED)
 
 
 @pytest.mark.parametrize(
@@ -740,6 +813,77 @@ def test_ambiguous_authority_cannot_bypass_origin_check(
         assert requests_mock.last_request.url == (
             "https://example.com/v1/items/?page=2"
         )
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_allow_other_origins_follows_next_link(
+    requests_mock: Any, redirect: bool
+) -> None:
+    """The opt-in permits both links and redirects to another server.
+
+    A redirect also needs the API to allow its origin, as every redirect does.
+
+    Args:
+        redirect: Whether the other server is reached by a redirect from a
+            same-origin page rather than by the next link itself.
+    """
+    api = API("https://example.com/v1/")
+    next_url = "https://cdn.example.net/items/?page=2"
+    if redirect:
+        api.redirect_origins = ["https://cdn.example.net"]
+        requests_mock.get(
+            "https://example.com/v1/items/?page=2",
+            status_code=302,
+            headers={"Location": next_url},
+        )
+        next_url = "https://example.com/v1/items/?page=2"
+    requests_mock.get(
+        "https://cdn.example.net/items/?page=2",
+        json={"next": None, "results": [{"id": 2}]},
+    )
+
+    items = list(
+        follow_next_links(
+            api,
+            {
+                "next": next_url,
+                "results": [{"id": 1}],
+            },
+            allow_other_origins=True,
+        )
+    )
+
+    assert items == [{"id": 1}, {"id": 2}]
+
+
+def test_allow_other_origins_still_checks_redirects(
+    requests_mock: Any,
+) -> None:
+    """The opt-in does not admit a redirect to an origin the API refuses."""
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        status_code=302,
+        headers={"Location": "https://cdn.example.net/items/?page=2"},
+    )
+    cdn = requests_mock.get(
+        "https://cdn.example.net/items/?page=2",
+        json={"next": None, "results": [{"id": 2}]},
+    )
+
+    items = follow_next_links(
+        api,
+        {
+            "next": "https://example.com/v1/items/?page=2",
+            "results": [{"id": 1}],
+        },
+        allow_other_origins=True,
+    )
+
+    assert next(items) == {"id": 1}
+    with pytest.raises(requests.HTTPError, match="redirect_origins"):
+        next(items)
+    assert not cdn.called
 
 
 @pytest.mark.parametrize(
