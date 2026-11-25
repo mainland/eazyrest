@@ -73,3 +73,4 @@ newer.
 - UUID fields read hyphenated, compact, braced, and URN strings and write
   lowercase hyphenated strings.
 - A model takes a deep copy of the entries in its caller's JSON mapping.
+- A model object held by caller JSON raises `TypeError` during construction.

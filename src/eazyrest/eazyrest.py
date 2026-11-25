@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import copy
+import datetime
 import enum
+import functools
+import gc
 import inspect
 import itertools
 import json
@@ -12,6 +16,7 @@ import re
 import sys
 import types
 import typing
+import weakref
 from collections import deque
 from collections.abc import (
     Callable,
@@ -188,6 +193,55 @@ class _OwnedJSON(dict[str, Any]):
     """
 
 
+_NONE_TYPE = type(None)
+_TYPE_MRO = vars(type)["__mro__"]
+_TYPE_NAME = vars(type)["__name__"]
+
+# Base methods and descriptors read stored members even when a subclass
+# overrides iteration or attribute lookup. Index readers by type identity to
+# avoid invoking a metaclass's equality and hash methods.
+_JSON_MEMBER_READERS: dict[int, tuple[Callable[[Any], Iterable[Any]], ...]] = {
+    id(dict): (dict.keys, dict.values),
+    id(list): (list.__iter__,),
+    id(tuple): (tuple.__iter__,),
+    id(set): (set.__iter__,),
+    id(frozenset): (frozenset.__iter__,),
+    id(collections.deque): (collections.deque.__iter__,),
+}
+_JSON_FIELD_READERS = {
+    id(collections.defaultdict): (
+        vars(collections.defaultdict)["default_factory"],
+    ),
+    id(datetime.datetime): (vars(datetime.datetime)["tzinfo"],),
+    id(datetime.time): (vars(datetime.time)["tzinfo"],),
+    id(functools.partial): tuple(
+        vars(functools.partial)[name] for name in ("func", "args", "keywords")
+    ),
+    id(property): tuple(
+        vars(property)[name] for name in ("fget", "fset", "fdel")
+    ),
+    id(types.BuiltinMethodType): (vars(types.BuiltinMethodType)["__self__"],),
+    id(types.MethodType): (vars(types.MethodType)["__self__"],),
+    id(types.MethodWrapperType): (vars(types.MethodWrapperType)["__self__"],),
+    id(weakref.ReferenceType): (vars(weakref.ReferenceType)["__callback__"],),
+}
+_JSON_LEAF_TYPE_IDS = frozenset(
+    map(
+        id,
+        (
+            type,
+            types.FunctionType,
+            types.BuiltinFunctionType,
+            types.ModuleType,
+            types.CodeType,
+            types.GeneratorType,
+            types.CoroutineType,
+            types.AsyncGeneratorType,
+        ),
+    )
+)
+
+
 def _is_json_scalar(kind: type) -> bool:
     """Return whether an exact scalar type is shared by the JSON copier."""
     return (
@@ -195,8 +249,83 @@ def _is_json_scalar(kind: type) -> bool:
         or kind is int
         or kind is float
         or kind is bool
-        or kind is type(None)
+        or kind is _NONE_TYPE
     )
+
+
+def _no_json_value(kind: type) -> TypeError:
+    """Return the error for a model object that is part of caller JSON.
+
+    Args:
+        kind: The concrete type of the model object.
+
+    Returns:
+        A ``TypeError`` that says that the object is no JSON value.
+    """
+    name = _TYPE_NAME.__get__(kind)
+    return TypeError(
+        f"A {name} object is no JSON value, so it cannot be "
+        "part of JSON that an object is given. Give its key, or its JSON "
+        "from obj.json."
+    )
+
+
+def _collect_json_members(stack: list[Any], value: Any, base: type) -> None:
+    """Queue the native container members defined by a base type.
+
+    Args:
+        stack: Values the ownership check has yet to visit.
+        value: The current container.
+        base: The type whose stored members to read.
+    """
+    for read in _JSON_MEMBER_READERS.get(id(base), ()):
+        stack.extend(read(value))
+
+
+def _refuse_models_in_json(value: Any, *, caller_json: bool) -> None:
+    """Refuse a model reached through the stored members of a JSON value.
+
+    A copy hook can skip a model its input holds, or introduce one into its
+    result. Inspect stored members without going through instance attribute
+    lookup. Some native types, such as datetime, hold references that the
+    garbage collector does not visit. Read the supported fields directly when
+    inspecting caller JSON.
+
+    Args:
+        value: Input to the copier or its completed result.
+        caller_json: Whether to include the supported native members of a
+            payload from a caller.
+
+    Raises:
+        TypeError: If a visited value is a model.
+    """
+    seen: set[int] = set()
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        kind = type(item)
+        if _is_json_scalar(kind):
+            continue
+        key = id(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        if kind is dict or kind is list:
+            _collect_json_members(stack, item, kind)
+            continue
+
+        bases = _TYPE_MRO.__get__(kind)
+        if any(base is JSONObject for base in bases):
+            raise _no_json_value(kind)
+        if caller_json:
+            for base in bases:
+                _collect_json_members(stack, item, base)
+                for field in _JSON_FIELD_READERS.get(id(base), ()):
+                    stack.append(field.__get__(item))
+        # Follow stored instance state as well as the known native members.
+        # Executable state is outside the payload.
+        if not any(id(base) in _JSON_LEAF_TYPE_IDS for base in bases):
+            stack.extend(gc.get_referents(item))
 
 
 @dataclass(slots=True)
@@ -208,7 +337,7 @@ class _JSONCopyFrame:
     key: Any = None
 
 
-def _copy_json(value: Any) -> Any:
+def _copy_json(value: Any, *, caller_json: bool = False) -> Any:
     """Copy the JSON in a dict or list.
 
     Plain dicts and lists are copied depth-first with an explicit stack, so a
@@ -217,11 +346,18 @@ def _copy_json(value: Any) -> Any:
     container that the value holds more than once is copied once. Other nested
     values follow ``copy.deepcopy()`` with the same memo.
 
+    Check the input before invoking a copy hook and the result after copying.
+    A hook can hide a model it holds or return one from elsewhere.
+
     Args:
         value: JSON value to copy.
+        caller_json: Whether to include the native members of caller JSON.
 
     Returns:
         A deep copy of a dict or list, and ``value`` itself otherwise.
+
+    Raises:
+        TypeError: If the input or the copy holds a model.
     """
     if not isinstance(value, (dict, list)):
         return value
@@ -253,6 +389,7 @@ def _copy_json(value: Any) -> Any:
         stack.append(frame)
         return pending
 
+    _refuse_models_in_json(value, caller_json=caller_json)
     result = copy_item(value)
     while stack:
         frame = stack[-1]
@@ -283,6 +420,7 @@ def _copy_json(value: Any) -> Any:
 
         if result is not pending:
             stack.pop()
+    _refuse_models_in_json(result, caller_json=caller_json)
     return result
 
 
@@ -1080,7 +1218,7 @@ class JSONObject:
         if isinstance(json, _OwnedJSON):
             self._json: Any = dict(json)
         elif json is not None:
-            self._json = _copy_json(dict(json))
+            self._json = _copy_json(dict(json), caller_json=True)
         else:
             self._json = None
 
