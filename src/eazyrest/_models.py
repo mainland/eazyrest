@@ -450,10 +450,14 @@ def _check_related_apis(
 
 @dataclass(frozen=True)
 class _Query:
-    """The client of a query and the API override its objects keep."""
+    """The APIs and request options of one query."""
 
     api: _AnyAPI | None
+    """The API that the query passed as ``api=``, which its objects keep."""
+
     client: _AnyAPI
+    """The client that sends the query's own requests, with its options."""
+
     prefetch_batch_size: int | None = None
     """The checked number of parents to prefetch in one batch.
 
@@ -769,6 +773,40 @@ def _hook_result(
             refuse=refuse,
         )
     return result
+
+
+def _adopt_hook_results(query: _Query, objects: Iterable[Any]) -> None:
+    """Give the objects that use the query's client the query's ``api=``.
+
+    Walks the objects that a bulk hook returned, their relation caches, and the
+    objects that they prefetched, to any depth. Each object that the walk
+    reaches and that uses the client that the query passed to the hook then
+    keeps the query's ``api=``, or none if the query has none, and so does not
+    keep the request options that the client carried. Any other object, such as
+    one that the hook built with another API, is left as it is.
+
+    Args:
+        query: The query that passed its client to the hook.
+        objects: What the hook returned, which may hold any value.
+    """
+    seen: set[int] = set()
+    stack: list[Any] = list(objects)
+    while stack:
+        value = stack.pop()
+        if isinstance(value, JSONObject):
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if value._api_override is query.client:
+                value._api_override = query.api
+            stack.extend(value._field_cache.values())
+            stack.extend(value._prefetched.values())
+        elif isinstance(value, Mapping):
+            stack.extend(value.values())
+        elif isinstance(
+            value, (list, tuple, set, frozenset, collections.deque)
+        ):
+            stack.extend(value)
 
 
 def _object_url(obj: JSONObject) -> str:
@@ -7979,7 +8017,30 @@ class JSONObject:
     def bulk_get_by_pks(
         cls, pks: set[Any], *, api: Client, **kwargs: Any
     ) -> Mapping[Any, Self]:
-        """Return the objects named by these keys using the supplied API."""
+        """Bulk-load objects by primary key for explicit prefetch support.
+
+        Prefetch gives the objects that this hook returns the API of the query
+        that prefetches. Build them with ``api``, which is that API.
+
+        Args:
+            pks: Primary keys to load.
+            api: The client to send the bulk request with: the API that the
+                query passed as ``api=``, or else the API registered for the
+                class that the query reads, with the query's request options.
+            **kwargs: Context that later 1.x releases may pass. An override
+                must accept it, and pass it on when it calls another hook.
+
+        Returns:
+            The loaded objects, in a mapping whose keys are not read. Prefetch
+            matches each object by the key that it holds, so the mapping may
+            key them as it likes. An object of another model, which is not an
+            instance of this class or of a subclass, raises ``TypeError``.
+
+        Raises:
+            PrefetchNotSupported: Always, unless overridden by a subclass.
+            UsageError: Raised by prefetch, if the class is registered on
+                another API than the model that holds the relation.
+        """
         raise PrefetchNotSupported(f"{cls.__name__} does not support prefetch")
 
     @classmethod
@@ -8207,9 +8268,14 @@ class JSONObject:
                             f"{cls.__name__}.{prop.field}"
                         )
                     by_key[_related_key(model, child.pk)] = child
+                # A hook builds its objects with the client that it was given,
+                # which carries the query's request options, and a relation
+                # that it reads gives the same client to the related object.
+                # Each object that uses that client keeps the query's API
+                # instead. The checks above come first, so a refused result
+                # changes no object.
+                _adopt_hook_results(query, by_key.values())
                 for child in by_key.values():
-                    if child._api_override is query.client:
-                        child._api_override = query.api
                     child.set_write_mode(batch[0].write_mode)
                 for parent in batch:
                     parent._prefetched[prop.field] = by_key

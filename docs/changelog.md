@@ -623,6 +623,16 @@ the hook. `cls.api` continues to return the registered API.
   of the object or query that sends it. A model with no registered API still
   takes the `api=` of its parent. Read the key of a relation to a model of
   another API and call that model's `get()`.
+- Prefetch raises `TypeError` when `bulk_get_by_pks()` returns an object that
+  is not an instance of the related model or of a subclass of it, naming the
+  hook, the model, the field, and the class returned. A parent whose key
+  matched such an object used to read it, an object of another model and
+  resource.
+- The objects that a bulk hook returns, and the objects that they reach, keep
+  the query's `api=` and none of its request options when they use the client
+  that the query passed to the hook, where `v1.0.0a5` kept the options on every
+  object that the hook built. An object that uses another client is left as it
+  is.
 
 ## New features
 

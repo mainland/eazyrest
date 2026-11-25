@@ -135,7 +135,12 @@ API, and a later release may check more. What holds is that each request goes
 through the client of the object or query that sends it. An object loads,
 saves, refreshes, and deletes through its own `api=`, or else the API
 registered for its class. A query sends its requests, those of a prefetch's
-bulk lookup and of a page's next link too, through its own client.
+bulk lookup and of a page's next link too, through its own client. A bulk hook
+should build its objects with the `api` that it receives. Each object of its
+result that uses that client, and each object that it reaches through relations
+and prefetches, then keeps the query's `api=`, or none if the query has none,
+so it keeps none of the query's request options. An object that uses another
+client is left as it is, and no result is refused for it.
 
 Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests

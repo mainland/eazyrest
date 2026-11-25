@@ -343,6 +343,34 @@ def test_models_on_one_api_send_every_request_through_the_graph_api(
             assert request.query_header == "q"
 
 
+@pytest.mark.parametrize("hook", ["plain", "prefetch", "read"])
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_a_hook_that_passes_its_api_on_keeps_the_graphs_api(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    given: bool,
+    hook: str,
+) -> None:
+    """The objects of a hook keep the query's API, or none if it has none.
+
+    Args:
+        given: Whether the query is given ``api=``.
+        hook: What the bulk hook of ``Owner`` does besides reading owners.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+    HOOK["mode"] = hook
+    own = world.apis["G"] if given else None
+
+    thing = next(
+        Thing.filter(prefetch="owner", request_options=QUERY_HEADER, api=own)
+    )
+
+    assert thing._api_override is own
+    assert thing.owner._api_override is own
+    assert thing.owner.org._api_override is own
+    assert thing.owner.org.api is (own or world.apis["A"])
+
+
 RELATION_READS: dict[str, Callable[[Any], Any]] = {
     "a key": lambda thing: thing.owner,
     "a collection of keys": lambda thing: thing.owners,
@@ -489,6 +517,67 @@ PREFETCHING_QUERIES: dict[str, Callable[..., Any]] = {
     "get_page()": lambda **kw: Thing.get_page(prefetch="owner", **kw),
     "a to-many relation": lambda **kw: Thing.filter(prefetch="owners", **kw),
 }
+
+
+@pytest.mark.parametrize("options", [None, QUERY_HEADER], ids=["bare", "opts"])
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+@pytest.mark.parametrize("query", PREFETCHING_QUERIES)
+def test_prefetch_across_apis_is_refused_before_any_request(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+    given: bool,
+    options: dict[str, Any] | None,
+) -> None:
+    """A prefetch of a class on another API sends nothing.
+
+    Args:
+        query: The query method that prefetches.
+        given: Whether the query is given ``api=``.
+        options: The query's ``request_options``, or ``None`` for none.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["B"])
+    kwargs: dict[str, Any] = {"request_options": options}
+    if given:
+        kwargs["api"] = world.apis["G"]
+
+    with pytest.raises(UsageError, match="different APIs"):
+        PREFETCHING_QUERIES[query](**kwargs)
+
+    assert world.log == []
+
+
+@pytest.mark.parametrize("hook", ["plain", "prefetch", "read"])
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_models_on_three_apis_are_refused_whatever_the_hook_does(
+    world: World, monkeypatch: pytest.MonkeyPatch, given: bool, hook: str
+) -> None:
+    """No hook is reached, so none can send a request to the wrong API.
+
+    Args:
+        given: Whether the query is given ``api=``.
+        hook: What the bulk hook of ``Owner`` would do.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["B"], world.apis["C"])
+    HOOK["mode"] = hook
+    kwargs: dict[str, Any] = {"api": world.apis["G"]} if given else {}
+
+    with pytest.raises(UsageError, match="different APIs"):
+        Thing.filter(prefetch="owner", **kwargs)
+
+    assert world.log == []
+
+
+def test_prefetch_inside_a_hook_across_apis_is_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The query that a bulk hook makes is checked as any other is."""
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["C"])
+
+    with pytest.raises(UsageError, match="different APIs"):
+        Owner.filter(prefetch="org")
+
+    assert world.log == []
 
 
 @pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
@@ -744,6 +833,12 @@ def test_a_view_of_the_parents_api_is_the_same_api(
     assert thing.owner.pk == 6
 
 
+class Hooked:
+    """Bulk hooks that build objects as a caller may write them."""
+
+    built_with: Any = None
+
+
 @json_object
 class Member(JSONObject):
     """A model whose bulk lookup builds its objects with a client it picks."""
@@ -753,6 +848,19 @@ class Member(JSONObject):
     label: str
     org: Org
 
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Any, **kwargs: Any
+    ) -> dict[Any, Member]:
+        """Build each member with the client that ``Hooked`` names."""
+        chosen = api if Hooked.built_with is None else Hooked.built_with
+        found = {}
+        for pk in sorted(pks):
+            member = cls(json=owner_json(pk), api=chosen)
+            _ = member.org.pk
+            found[pk] = member
+        return found
+
 
 @json_object(field_map={"member": "owner"})
 class Task(JSONObject):
@@ -761,6 +869,49 @@ class Task(JSONObject):
     class_url = "/things/"
     id: int
     member: Member
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_a_hook_that_builds_an_object_with_another_api_is_not_refused(
+    world: World, monkeypatch: pytest.MonkeyPatch, given: bool
+) -> None:
+    """An object that does not use the query's client keeps the API it has.
+
+    Args:
+        given: Whether the query is given ``api=``.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+    monkeypatch.setitem(_api_registry, Task, world.apis["A"])
+    monkeypatch.setitem(_api_registry, Member, world.apis["A"])
+    monkeypatch.setattr(Hooked, "built_with", world.apis["C"])
+    kwargs: dict[str, Any] = {"api": world.apis["G"]} if given else {}
+
+    task = next(Task.filter(prefetch="member", **kwargs))
+
+    assert task.member.api is world.apis["C"]
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_a_hook_that_builds_an_object_with_a_view_of_its_own_is_left_as_built(
+    world: World, monkeypatch: pytest.MonkeyPatch, given: bool
+) -> None:
+    """A view that is not the query's client keeps its options.
+
+    Args:
+        given: Whether the query is given ``api=``.
+    """
+    own = world.apis["G"] if given else None
+    served = own or world.apis["A"]
+    view = served._scoped(QUERY_HEADER)
+    monkeypatch.setitem(_api_registry, Task, world.apis["A"])
+    monkeypatch.setitem(_api_registry, Member, world.apis["A"])
+    monkeypatch.setitem(_api_registry, Org, world.apis["A"])
+    monkeypatch.setattr(Hooked, "built_with", view)
+
+    task = next(Task.filter(prefetch="member", api=own))
+
+    assert task.member._api_override is view
+    assert task.member.org._api_override is view
 
 
 QUERIES: dict[str, Callable[..., Any]] = {
@@ -850,3 +1001,67 @@ def test_a_missing_api_is_refused_before_a_refused_field_value(
         call()
 
     assert world.log == []
+
+
+@pytest.mark.parametrize(
+    "base", ["https://api.test/", "mock://api.test/", "mock:/"]
+)
+def test_a_prefetch_lookup_sends_the_query_request_options(base: str) -> None:
+    """A bulk lookup goes to the query's API, with the query's options.
+
+    This holds whatever the scheme of the API's base URL, including a base that
+    has no origin, so the options reach the lookup and no other host.
+    """
+    api = API(base)
+    seen: list[tuple[str, str | None]] = []
+    adapter = requests_mock.Adapter()
+
+    def answer(request: Any, context: Any) -> Any:
+        seen.append((request.url, request.headers.get("X-Trace")))
+        if "owners" in request.url:
+            return [{"id": 5}]
+        return [{"id": 1, "owner": 5}]
+
+    adapter.register_uri(requests_mock.ANY, requests_mock.ANY, json=answer)
+    for prefix in ("https://", "mock:"):
+        api.session.mount(prefix, adapter)
+
+    @json_object
+    class Lookup(JSONObject):
+        class_url = "owners/"
+        id: int
+
+        @classmethod
+        def bulk_get_by_pks(
+            cls, pks: set[Any], *, api: Any, **kwargs: Any
+        ) -> dict[Any, Lookup]:
+            """Read the owners with one request."""
+            response = api.get(
+                "owners/", params={"id__in": ",".join(map(str, pks))}
+            )
+            return {
+                item["id"]: cls(json=item, api=api) for item in response.json()
+            }
+
+    @json_object
+    class Holder(JSONObject):
+        class_url = "things/"
+        # The annotations are objects, because a local class is not found by
+        # the name of a string annotation.
+        __annotations__ = {"id": int, "owner": Lookup}
+
+    Lookup.register_api(api)
+    Holder.register_api(api)
+
+    list(
+        Holder.filter(
+            prefetch=["owner"], request_options={"headers": {"X-Trace": "1"}}
+        )
+    )
+
+    assert [trace for _, trace in seen] == ["1", "1"]
+    assert len(seen) == 2
+    assert "things" in seen[0][0]
+    assert "owners" in seen[1][0]
+    prefix = base.rstrip("/")
+    assert all(url.startswith(prefix) for url, _ in seen)
