@@ -479,6 +479,13 @@ the hook. `cls.api` continues to return the registered API.
 - The schema of a `Flag` or `IntFlag` field is `{"type": "integer"}`, because
   the field reads and writes the combinations of its members, such as `3` for
   `READ | WRITE`, which a list of the single members would reject.
+- A conversion's schema with `$schema`, or with a `$defs` at its root that is
+  no mapping, raises `TypeError` when the conversion is made, or when
+  `json_schema()` calls the function that returns it, as one with `$id` does.
+  `v1.0.0a5` accepted both, and `json_schema()` then raised the bare error of
+  `dict()`, in words that differ between Python versions, or embedded the
+  `$schema` below the root of the model's schema, which JSON Schema 2020-12
+  forbids.
 
 ## New features
 

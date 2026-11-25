@@ -86,16 +86,30 @@ class Conversion:
     returns it. The schema is a mapping, such as the schema of a default
     conversion, which may hold other mappings and tuples, and ``json_schema()``
     copies it into dictionaries and lists. The default, an empty schema, allows
-    any value."""
+    any value.
+
+    ``json_schema()`` embeds the schema in a model's, and moves its ``$defs``
+    into the model's, so its references may name only its own definitions, as
+    ``#/$defs/Name`` or a pointer into one. A schema with another reference,
+    such as ``#`` for a schema that refers to itself, or with ``$id``,
+    ``$schema``, an anchor, or ``$defs`` below its root, or ``$defs`` at its
+    root that is no mapping, raises ``TypeError``, when the conversion is made
+    or, for a function, when ``json_schema()`` calls it. So does a schema that
+    is no mapping, as ``True`` or ``"string"`` are. Put such a schema in
+    ``$defs`` and refer to it there. Only the keywords that JSON Schema defines
+    to hold schemas are read as schemas. The value of any other keyword, such
+    as ``example``, ``dependentRequired``, or an extension's, is data, and is
+    not checked."""
 
     def __post_init__(self) -> None:
         """Check a schema given as a mapping.
 
         Raises:
-            TypeError: If the schema is no mapping.
+            TypeError: If the schema is no mapping, or could not be embedded in
+                a model's.
         """
         if not callable(self.schema):
-            _plain_schema(self.schema)
+            _check_embeddable(_plain_schema(self.schema))
 
 
 # Keywords whose values are schemas or lists of them, and keywords whose values
@@ -132,6 +146,19 @@ _SCHEMA_MAPS = frozenset(
         "properties",
     }
 )
+# Keywords that a schema embedded in a model's cannot keep, since they name its
+# root or its resource.
+_UNEMBEDDABLE = frozenset(
+    {
+        "$id",
+        "$schema",
+        "$anchor",
+        "$dynamicAnchor",
+        "$dynamicRef",
+        "$recursiveAnchor",
+        "$recursiveRef",
+    }
+)
 
 
 def _plain_schema(schema: Any) -> dict[str, Any]:
@@ -140,8 +167,9 @@ def _plain_schema(schema: Any) -> dict[str, Any]:
     A schema may be any mapping, and may hold other mappings, such as the
     read-only mapping of a default conversion's schema, and tuples. The copy
     has dictionaries and lists only, which is the form that every later step
-    reads, so that the copy a model's schema embeds and the renaming of
-    definitions see one form. It shares no container with the schema.
+    reads, so that the check, the copy a model's schema embeds, and the
+    renaming of definitions all see one form. It shares no container with the
+    schema.
 
     Args:
         schema: A conversion's schema, or what its function returned.
@@ -271,6 +299,48 @@ def _renamed_references(schema: Any, rename: Callable[[Any], Any]) -> Any:
         if part.kind != "schema":
             part.holder[part.key] = rename(part.value)
     return copy
+
+
+def _check_embeddable(schema: Any) -> None:
+    """Check that a conversion's schema can be embedded in a model's.
+
+    Args:
+        schema: The schema, in dictionaries and lists, as ``_plain()`` gives.
+
+    Raises:
+        TypeError: If the schema has ``$id``, ``$schema``, an anchor, ``$defs``
+            below its root or at it that is no mapping, or a ``$ref`` other
+            than to one of its own definitions.
+    """
+    own = schema.get("$defs") if isinstance(schema, Mapping) else None
+    if (
+        isinstance(schema, Mapping)
+        and "$defs" in schema
+        and not isinstance(own, Mapping)
+    ):
+        raise TypeError(
+            "A conversion's schema may have $defs only as a mapping of "
+            f"definitions, not {type(own).__name__}"
+        )
+    for part in _schema_parts(schema):
+        if part.kind == "schema":
+            for key in part.value:
+                if key in _UNEMBEDDABLE:
+                    raise TypeError(
+                        f"A conversion's schema with {key} cannot be embedded "
+                        "in a model's schema"
+                    )
+                if key == "$defs" and part.value is not schema:
+                    raise TypeError(
+                        "A conversion's schema may have $defs only at its root"
+                    )
+        elif part.kind == "$ref" and not (
+            isinstance(part.value, str) and part.value.startswith("#/$defs/")
+        ):
+            raise TypeError(
+                f"A conversion's schema may refer only to its own $defs, as "
+                f"#/$defs/Name, not to {part.value!r}"
+            )
 
 
 _ONE_MINUTE = datetime.timedelta(minutes=1)
@@ -822,12 +892,15 @@ def _schema_of_entry(entry: Conversion, ty: Any, mode: str) -> dict[str, Any]:
         may change.
 
     Raises:
-        TypeError: If a function that makes the schema returns no mapping.
+        TypeError: If a function that makes the schema returns no mapping, or a
+            schema that could not be embedded in a model's.
     """
     if callable(entry.schema):
-        return _plain_schema(
+        schema = _plain_schema(
             entry.schema(ty, cast(Literal["read", "write"], mode))
         )
+        _check_embeddable(schema)
+        return schema
     return _plain_schema(entry.schema)
 
 

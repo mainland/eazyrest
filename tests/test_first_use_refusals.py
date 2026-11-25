@@ -301,6 +301,7 @@ def test_a_decorated_subclass_that_sets_conversions_is_used() -> None:
     obj = _Decorated(json={"id": 1, "value": "a"})
 
     assert obj.value == "a"
+    assert _Decorated.json_schema()["type"] == "object"
 
 
 def test_an_undecorated_subclass_without_conversions_is_used() -> None:

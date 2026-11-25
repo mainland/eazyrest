@@ -395,6 +395,73 @@ def test_subclasses_and_new_types_of_own_types_can_be_keys() -> None:
     assert price.id == 1
 
 
+class SchemaBase(JSONObject):
+    """Base whose conversions give schemas, as a mapping and a function."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        ipaddress.IPv4Address: Conversion(
+            decode=lambda value, cls: cls(value),
+            encode=lambda value, cls: str(value),
+            schema={"type": "string", "format": "ipv4"},
+        ),
+        Stamp: Conversion(
+            decode=lambda value, cls: value,
+            encode=lambda value, cls: value,
+            schema=lambda cls, mode: {"title": f"{cls.__name__} {mode}"},
+        ),
+    }
+
+
+@json_object
+class Schemas(SchemaBase):
+    """Model whose fields' schemas come from conversions."""
+
+    class_url = "/schemas/"
+
+    id: int
+    address: ipaddress.IPv4Address
+    addresses: list[ipaddress.IPv4Address]
+    stamp: Stamp
+    when: datetime.datetime
+    user: UserId
+    start: Start
+    plain: uuid.UUID
+
+
+def test_schemas_come_from_conversions() -> None:
+    """A conversion's schema, a mapping or a function of type and mode.
+
+    A ``NewType`` without an entry has its supertype's schema, and a type
+    with no schema in its conversion allows any value.
+    """
+    read = Schemas.json_schema()["properties"]
+    write = Schemas.json_schema("write")["properties"]
+
+    assert read["address"] == {"type": "string", "format": "ipv4"}
+    assert read["addresses"] == {
+        "type": "array",
+        "items": {"type": "string", "format": "ipv4"},
+    }
+    assert read["stamp"] == {"title": "Stamp read"}
+    assert write["stamp"] == {"title": "Stamp write"}
+    assert read["when"] == {
+        "anyOf": [
+            {"type": "string", "format": "date-time"},
+            {"type": "number"},
+        ]
+    }
+    assert read["user"] == {"type": "integer"}
+    assert read["start"] == {
+        "anyOf": [
+            {"type": "string", "format": "date-time"},
+            {"type": "number"},
+        ]
+    }
+    assert read["plain"] == {"type": "string", "format": "uuid"}
+    # The base's address conversion gives no schema.
+    assert Host.json_schema()["properties"]["address"] == {}
+
+
 def test_encode_json_converts_by_a_models_table() -> None:
     """``encode_json(model=)`` writes a value as that model's fields do."""
     address = ipaddress.IPv4Address("10.0.0.9")
@@ -893,3 +960,57 @@ def test_a_new_type_of_a_collection_without_an_entry_is_its_supertype() -> (
         "type": "array",
         "items": {"type": "integer"},
     }
+
+
+class Token:
+    """A value whose conversion's schema has a definition of its own."""
+
+    def __init__(self, part: int) -> None:
+        """Make a token.
+
+        Args:
+            part: Its part.
+        """
+        self.part = part
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "array", "items": {"$ref": "#"}},
+        {"$id": "https://example.com/tree", "type": "object"},
+        {"$anchor": "node", "type": "object"},
+        {"$defs": {"A": {"$defs": {"B": {}}}}, "$ref": "#/$defs/A"},
+        {"$ref": "other.json"},
+        {"items": {"$dynamicRef": "#node"}},
+    ],
+    ids=["root", "id", "anchor", "nested-defs", "external", "dynamic"],
+)
+def test_schemas_that_cannot_be_embedded_are_refused(
+    schema: dict[str, Any],
+) -> None:
+    """A conversion's schema may refer only to its own ``$defs``.
+
+    ``json_schema()`` moves its definitions into the model's, so any other
+    reference would name the model's root or nothing.
+
+    Args:
+        schema: A schema that could not be embedded.
+    """
+    with pytest.raises(TypeError, match="conversion's schema"):
+        Conversion(decode=lambda v, c: v, encode=lambda v, c: v, schema=schema)
+
+    @json_object
+    class Late(JSONObject):
+        conversions: ClassVar[Mapping[Any, Conversion]] = {
+            Token: Conversion(
+                decode=lambda v, c: v,
+                encode=lambda v, c: v,
+                schema=lambda cls, mode: schema,
+            )
+        }
+        id: int
+        token: Token
+
+    with pytest.raises(TypeError, match="conversion's schema"):
+        Late.json_schema()
