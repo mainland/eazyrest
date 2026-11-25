@@ -554,10 +554,86 @@ ASSIGNMENTS: dict[str, Callable[[Thing, Owner], None]] = {
     "a collection of them": lambda thing, owner: setattr(
         thing, "owners", [Owner(id=7, api=thing._api_override), owner]
     ),
+    "a tuple of them": lambda thing, owner: setattr(thing, "owners", (owner,)),
     "a write-only related object": lambda thing, owner: setattr(
         thing, "boss", owner
     ),
 }
+
+
+@pytest.mark.parametrize("assignment", ASSIGNMENTS)
+@pytest.mark.parametrize(
+    ("parent_api", "owner_api"),
+    [
+        (None, None),
+        ("G", "G"),
+        ("G", None),
+        (None, "G"),
+        ("G", "C"),
+        ("C", "G"),
+    ],
+    ids=[
+        "both registered",
+        "both given",
+        "parent given, owner registered",
+        "owner given, parent registered",
+        "parent given, owner on another",
+        "parent on another, owner given",
+    ],
+)
+def test_an_assigned_object_sends_its_requests_through_its_own_client(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    assignment: str,
+    parent_api: str | None,
+    owner_api: str | None,
+) -> None:
+    """An assigned object of another API is taken, and keeps its own client.
+
+    Args:
+        assignment: What is assigned.
+        parent_api: The ``api=`` of the parent, or ``None`` for none.
+        owner_api: The ``api=`` of the related object, or ``None`` for none.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+    apis = world.apis
+    thing = Thing(
+        json=dict(THING), api=apis[parent_api] if parent_api else None
+    )
+    thing.set_write_mode("eager")
+    owner = Owner(id=6, api=apis[owner_api] if owner_api else None)
+
+    ASSIGNMENTS[assignment](thing, owner)
+
+    assert world.reached() == {parent_api or "A"}
+    world.log.clear()
+    assert owner.label == "o6"
+    assert world.reached() == {owner_api or "A"}
+
+
+@pytest.mark.parametrize(
+    ("thing_api", "owner_api"), [(None, "G"), ("G", None), (None, None)]
+)
+def test_a_model_with_no_api_agrees_with_any_in_an_assignment(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    thing_api: str | None,
+    owner_api: str | None,
+) -> None:
+    """A parent or a related object that has no API is not refused.
+
+    Args:
+        thing_api: The ``api=`` of the parent, or ``None`` for none.
+        owner_api: The ``api=`` of the related object, or ``None`` for none.
+    """
+    register(monkeypatch, None, None, None)
+    apis = world.apis
+    thing = Thing(json=dict(THING), api=apis[thing_api] if thing_api else None)
+    owner = Owner(id=6, api=apis[owner_api] if owner_api else None)
+
+    thing.owner = owner
+
+    assert thing.owner is owner
 
 
 @pytest.mark.parametrize(
@@ -612,6 +688,47 @@ CREATIONS: dict[str, Callable[..., Any]] = {
         name="zzz", defaults={"owner": owner}, **kw
     ),
 }
+
+
+@pytest.mark.parametrize("creation", CREATIONS)
+@pytest.mark.parametrize("given", [False, True], ids=["registered", "given"])
+def test_a_creation_sends_every_request_through_its_own_client(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    creation: str,
+    given: bool,
+) -> None:
+    """A related object of another API is taken, and sends nothing.
+
+    Args:
+        creation: The call that creates, and is given the related object.
+        given: Whether the call is given ``api=``. The related object is built
+            with the other choice.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+    kwargs: dict[str, Any] = {"api": world.apis["G"]} if given else {}
+    owner = Owner(id=6, api=None if given else world.apis["G"])
+
+    CREATIONS[creation](owner, **kwargs)
+
+    assert world.reached() == {"G" if given else "A"}
+
+
+@pytest.mark.parametrize("creation", CREATIONS)
+def test_a_related_object_of_the_same_api_is_taken_in_a_creation(
+    world: World, monkeypatch: pytest.MonkeyPatch, creation: str
+) -> None:
+    """The same API passes, given or registered.
+
+    Args:
+        creation: The call that creates, and is given the related object.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+
+    CREATIONS[creation](Owner(id=6))
+    CREATIONS[creation](Owner(id=6, api=world.apis["G"]), api=world.apis["G"])
+
+    assert world.reached() == {"A", "G"}
 
 
 def test_a_view_of_the_parents_api_is_the_same_api(
@@ -671,6 +788,23 @@ def test_a_query_refuses_a_client_that_is_no_api_before_any_request(
         QUERIES[query](api=object())
 
     assert world.log == []
+
+
+@pytest.mark.parametrize("member", ["url", "absolute_url"])
+def test_a_url_is_refused_after_a_class_api_was_assigned(
+    world: World, monkeypatch: pytest.MonkeyPatch, member: str
+) -> None:
+    """The value of an assigned ``api`` is not the object's API.
+
+    Args:
+        member: The property that is read.
+    """
+    register(monkeypatch, world.apis["A"], world.apis["A"], world.apis["A"])
+    thing = Thing(id=1, api=world.apis["G"])
+    monkeypatch.setattr(Thing, "api", other_api(world), raising=False)
+
+    with pytest.raises(UsageError, match=r"register_api"):
+        getattr(thing, member)
 
 
 def test_absolute_url_is_refused_when_a_subclass_overrides_url(

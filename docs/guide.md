@@ -1922,17 +1922,24 @@ sends requests with different credentials, for example one `API` per user:
 todos = Todo.filter(api=user_api, completed=False)
 ```
 
+Prefetch passes the query's client to `bulk_get_by_pks(api=...)`, and the
+collection hooks receive it as `api`, so a hook such as
+`follow_next_links(api, payload)` reads later pages with it.
+
 Every object of a graph must use the graph's API: the `api=` that the query or
 the constructor was given, or else the API registered for the class that it
 reads. The library checks the classes of a relation, and not the API that each
 object was given. A relation between two models that are registered on
-different `API` objects raises `UsageError` when it is read, prefetched, or
-sent by `save(full=True)`, before any request, whether or not `api=` is given
-and whatever the field holds, `null`, an empty collection, or a bare key
-included. `save(full=True)` does not check a read-only relation, which it does
-not send. Read the key and call the other model's `get()` instead. A model with
-no registered API agrees with any, so `api=` serves a graph whose models are
-not registered.
+different `API` objects raises `UsageError` at every use, before any request,
+whether or not `api=` is given and whatever the field holds, `null`, an empty
+collection, or a bare key included. Reading it, assigning it, giving it to the
+constructor, `create()`, or `get_or_create()`, prefetching it, and
+`save(full=True)` all raise, but a full save does not check a read-only
+relation, which it does not send. `get_or_create()` sends its lookup first, so
+it raises only when it would create the object. A query that names the field as
+a parameter is not checked. Read the key and call the other model's `get()`
+instead. A model with no registered API agrees with any, so `api=` serves a
+graph whose models are not registered.
 
 A graph that mixes APIs in any other way is unsupported, and its outcome is
 unspecified. That covers objects built with an `api=` that is not the graph's,
