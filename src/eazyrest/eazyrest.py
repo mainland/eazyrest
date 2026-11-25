@@ -852,6 +852,31 @@ def _read_collection(kind: type[Any], items: list[Any]) -> Any:
     return kind(items)
 
 
+def _at_position(err: FieldConversionError, index: int) -> Exception:
+    """Add an item's position to the cause of a field's conversion error.
+
+    The error already names the field, so the position goes after it, and the
+    field is named once.
+
+    Args:
+        err: Error that converting an item of a collection field raised.
+        index: The item's position.
+
+    Returns:
+        ``err`` if it has no cause to carry the position. Otherwise an error
+        for the same field whose cause has the position before its message.
+    """
+    cause = err.__cause__
+    if not isinstance(cause, (TypeError, ValueError)):
+        return err
+    kind = TypeError if isinstance(cause, TypeError) else ValueError
+    indexed = kind(f"[{index}]: {err._detail}")
+    indexed.__cause__ = cause
+    error = FieldConversionError(err.model, err.field, indexed)
+    error.__cause__ = indexed
+    return error
+
+
 def _ordered_items(
     values: Iterable[Any], convert: Callable[[Any], Any]
 ) -> list[Any]:
@@ -861,15 +886,8 @@ def _ordered_items(
         try:
             item = convert(value)
         except FieldConversionError as err:
-            cause = err.__cause__
-            if not isinstance(cause, (TypeError, ValueError)):
-                raise
-            kind = TypeError if isinstance(cause, TypeError) else ValueError
-            indexed = kind(f"[{index}]: {cause}")
-            indexed.__cause__ = cause
-            raise FieldConversionError(
-                err.model, err.field, indexed
-            ) from indexed
+            error = _at_position(err, index)
+            raise error from error.__cause__
         except TypeError as err:
             raise TypeError(f"[{index}]: {err}") from err
         except ValueError as err:
@@ -953,38 +971,33 @@ def _check_declared_scalar(ty: Any) -> None:
         )
 
 
-def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
+def _check_field_type(ty: Any) -> None:
     """Check enum members and the hashability of set items."""
     field_type = _classify_type(ty)
     if field_type.container is None:
         scalar = field_type.value_type
-        try:
-            _check_declared_scalar(scalar)
-        except TypeError as error:
-            raise TypeError(f"{model.__name__}.{name}: {error}") from error
+        _check_declared_scalar(scalar)
         if typing.get_origin(scalar) is typing.Literal:
-            where = f"{model.__name__}.{name}"
             for option in typing.get_args(scalar):
                 value = option
                 if isinstance(option, enum.Enum):
                     value = option.value
                     if value is None:
                         raise TypeError(
-                            f"{where}: The member {type(option).__name__}."
+                            f"The member {type(option).__name__}."
                             f"{option.name} in a Literal has the value None, "
                             "which every field reads as no value"
                         )
-                _check_member_values(f"{where}: A Literal", (value,))
+                _check_member_values("A Literal", (value,))
         elif isinstance(scalar, type) and issubclass(scalar, enum.Enum):
-            where = f"{model.__name__}.{name}"
             _check_member_values(
-                f"{where}: {scalar.__name__}",
+                scalar.__name__,
                 (member.value for member in scalar),
             )
             for member in scalar:
                 if member.value is None:
                     raise TypeError(
-                        f"{where}: The member {member.name} of "
+                        f"The member {member.name} of "
                         f"{scalar.__name__} has the value None, which "
                         "every field reads as no value"
                     )
@@ -993,10 +1006,9 @@ def _check_field_type(ty: Any, model: type[JSONObject], name: str) -> None:
         kind = _unhashable_item(field_type.item_type)
         if kind is not None:
             raise TypeError(
-                f"{model.__name__}.{name}: A set holds items that have a "
-                f"hash, and {kind} has none"
+                f"A set holds items that have a hash, and {kind} has none"
             )
-    _check_field_type(field_type.item_type, model, name)
+    _check_field_type(field_type.item_type)
 
 
 # An unevaluated ClassVar annotation, such as "ClassVar[int]" or
@@ -1344,6 +1356,23 @@ def json_object(
     return wrap(cls)
 
 
+def _in_field(owner: type, field: str, detail: object) -> str:
+    """Name a field in front of what is wrong with it.
+
+    This is the one place that writes how an error names a field, as
+    ``Model.field: detail``.
+
+    Args:
+        owner: Model, or the structure, that declares the field.
+        field: Name of the field, or of the member of a structure.
+        detail: What is wrong with it.
+
+    Returns:
+        The message.
+    """
+    return f"{owner.__name__}.{field}: {detail}"
+
+
 class FieldConversionError(EazyrestError, TypeError, ValueError):
     """Raised when a field's value cannot be converted to or from JSON.
 
@@ -1367,9 +1396,10 @@ class FieldConversionError(EazyrestError, TypeError, ValueError):
             field: Python attribute name of the field.
             error: Error that the conversion raised.
         """
-        super().__init__(f"{model.__name__}.{field}: {error}")
+        super().__init__(_in_field(model, field, error))
         self.model = model
         self.field = field
+        self._detail = str(error)
 
 
 @contextlib.contextmanager
@@ -1506,17 +1536,20 @@ class JSONProperty:
             resolved = self._resolve_type(include_extras=False)
         except Exception:  # noqa: BLE001
             return
-        self._checked_type(resolved)
+        try:
+            self._checked_type(resolved)
+        except TypeError as error:
+            raise TypeError(_in_field(self.cls, self.field, error)) from error
 
     def _checked_type(self, resolved: Any) -> Any:
         """Check the resolved annotation for this field."""
         if resolved is None or resolved is type(None):
             raise TypeError(
-                f"{self.cls.__name__}.{self.field}: its annotation is None. "
+                "its annotation is None. "
                 "A field named like its type, as in date: date = None, "
                 "shadows that type. Rename the field or qualify its type."
             )
-        _check_field_type(resolved, self.cls, self.field)
+        _check_field_type(resolved)
         return resolved
 
     @cached_property
