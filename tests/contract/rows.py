@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ class Post(Base):
 
     class_url = "/posts/"
     id: int
+    title: str
     owner: Optional[User]
     tag: Tag
 
@@ -122,6 +124,68 @@ def collections_of_values_admitted(world: World) -> None:
     obj = Values(json={"id": 1, "items": [1, 2], "tags": ["a"]})
     assert obj.items == [1, 2]
     assert obj.tags == {"a"}
+
+
+EQ = "equality-hashing-and-copies"
+
+
+def assert_copy_refused(
+    attempt: Callable[[], Any], model: str = "Post"
+) -> None:
+    """Assert that a copy or a pickle raises ``TypeError``, naming the fix."""
+    with pytest.raises(TypeError) as caught:
+        attempt()
+    message = str(caught.value)
+    assert f"A {model} object cannot be copied or pickled" in message
+    assert f"{model}(json=obj.json)" in message
+    assert "api=" in message
+
+
+@row(EQ)
+def a_shallow_copy_is_refused(world: World) -> None:
+    original = post()
+    assert_copy_refused(lambda: copy.copy(original))
+    assert original.owner is not None
+    assert_copy_refused(lambda: copy.copy(original.owner), "User")
+
+
+@row(EQ)
+def a_deep_copy_is_refused(world: World) -> None:
+    original = post()
+    assert_copy_refused(lambda: copy.deepcopy(original))
+
+
+@row(EQ)
+def a_container_that_holds_an_object_refuses_a_deep_copy(
+    world: World,
+) -> None:
+    original = post()
+    assert original.owner is not None
+    for container in (
+        [original],
+        (original,),
+        {"post": original},
+        {original},
+        {"related": [original.owner]},
+    ):
+        with pytest.raises(TypeError, match=r"Build another with"):
+            copy.deepcopy(container)
+
+
+@row(EQ)
+def a_refused_copy_leaves_the_object_as_it_was(world: World) -> None:
+    original = post(title="old")
+    original.title = "changed"
+    json_before = original.json
+    attempts: tuple[Callable[[], Any], ...] = (
+        lambda: copy.copy(original),
+        lambda: copy.deepcopy(original),
+    )
+    for attempt in attempts:
+        with pytest.raises(TypeError):
+            attempt()
+    assert original.json == json_before
+    assert original.title == "changed"
 
 
 @row("assigning-a-relation")

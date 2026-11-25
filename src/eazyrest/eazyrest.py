@@ -38,6 +38,7 @@ from threading import local
 from typing import (
     Any,
     ClassVar,
+    NoReturn,
     Self,
     TypeAlias,
     TypeVar,
@@ -1643,6 +1644,41 @@ class JSONObject:
             self._field_cache.pop(field, None)
             self._field_snapshots.pop(field, None)
             self._prefetched_related.pop(field, None)
+
+    def _refuse_copy(self) -> NoReturn:
+        """Refuse a copy of this object.
+
+        Raises:
+            TypeError: Always, naming the replacement.
+        """
+        name = type(self).__name__
+        raise TypeError(
+            f"A {name} object cannot be copied or pickled. Build another "
+            f"with {name}(json=obj.json), given the same api=, or read it "
+            "from the server again."
+        )
+
+    def __copy__(self) -> NoReturn:
+        """Refuse a shallow copy.
+
+        Raises:
+            TypeError: Always. ``copy.copy()`` of an object is refused, since
+                what it should share with the original is not settled.
+                ``Model(json=obj.json)`` builds another object from the JSON.
+        """
+        self._refuse_copy()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> NoReturn:
+        """Refuse a deep copy.
+
+        Args:
+            memo: The copies that ``copy.deepcopy()`` has made so far.
+
+        Raises:
+            TypeError: Always. A container that holds an object cannot be
+                deep-copied either. Copy ``obj.json``, which is plain JSON.
+        """
+        self._refuse_copy()
 
     def create_related(self, arg: Any, ty: type[T]) -> T:
         """Create a related object from embedded JSON or a foreign key.

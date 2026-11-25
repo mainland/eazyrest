@@ -71,6 +71,11 @@ They also follow a `defaultdict` factory, a partial's callable and arguments,
 and the receiver of a bound method, including a method held by a property
 accessor or by a weak reference's callback.
 
+A model reached through one of those references raises a `TypeError` that says
+it is no JSON value. Give its key or its `json`. A copy hook that tries to copy
+an unrelated model gets the ordinary error that the model cannot be copied or
+pickled. Either failure leaves the update unapplied.
+
 Functions and classes shared by Python's copy protocol are kept by identity.
 The check leaves function closures and class state alone. It follows a weak
 reference's strongly held callback and leaves the weak target alone. It checks

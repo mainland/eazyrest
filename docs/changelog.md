@@ -83,3 +83,5 @@ newer.
   lowercase hyphenated strings.
 - A model takes a deep copy of the entries in its caller's JSON mapping.
 - A model object held by caller JSON raises `TypeError` during construction.
+- Model objects refuse shallow and deep copies with `TypeError`. Build another
+  object with `Model(json=obj.json, api=api)` or read it from the server.
