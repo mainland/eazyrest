@@ -237,9 +237,8 @@ class APIDescriptor:
 
             objtype = type(obj)
 
-        for cls in objtype.__mro__:
-            if cls in _api_registry:
-                return _api_registry[cls]
+        if (registered := _registered_api_of(objtype)) is not None:
+            return registered
 
         raise UsageError(f"No API registered for {objtype.__name__}")
 
@@ -395,12 +394,70 @@ def lenient_issubclass(cls: Any, class_or_tuple: Any) -> bool:
     return isinstance(cls, type) and issubclass(cls, class_or_tuple)
 
 
+def _registered_api_of(model: type[Any]) -> API | None:
+    """Return the API that a class is registered on, if it has one.
+
+    Args:
+        model: A model class.
+
+    Returns:
+        The API registered for the nearest class in the MRO of ``model``, or
+        ``None`` if no class in it is registered.
+    """
+    for cls in model.__mro__:
+        if cls in _api_registry:
+            return _api_registry[cls]
+    return None
+
+
+def _check_related_apis(
+    parent: type[Any], related: type[Any], *, required: bool = False
+) -> None:
+    """Refuse a relation to a model that is registered on another API.
+
+    A relation to a model that is registered on another API than the model that
+    holds it has no API to load through. A model with no registered API agrees
+    with any. The check reads the two classes' registrations and nothing else,
+    so it gives the same answer whatever the objects hold.
+
+    Args:
+        parent: The model that holds the relation.
+        related: The model that the relation names.
+        required: Whether ``related`` must be registered, as for a bulk lookup
+            that no ``api=`` gives a client for.
+
+    Raises:
+        UsageError: If ``parent`` and ``related`` are registered on different
+            ``API`` objects, or ``required`` and ``related`` is not registered.
+    """
+    parent_api = _registered_api_of(parent)
+    related_api = _registered_api_of(related)
+    if (
+        parent_api is not None
+        and related_api is not None
+        and parent_api is not related_api
+    ):
+        raise UsageError(
+            f"{parent.__name__} and {related.__name__} are registered on "
+            "different APIs, so a relation between them has no API to load "
+            f"through. Register {related.__name__} on the API of "
+            f"{parent.__name__}, or read the key and call "
+            f"{related.__name__}.get()"
+        )
+    if required and related_api is None:
+        raise UsageError(f"No API registered for {related.__name__}")
+
+
 @dataclass(frozen=True)
 class _Query:
-    """The client of a query and the API override its objects keep."""
+    """The APIs and request options of one query."""
 
     api: _AnyAPI | None
+    """The API that the query passed as ``api=``, which its objects keep."""
+
     client: _AnyAPI
+    """The client that sends the query's own requests, with its options."""
+
     prefetch_batch_size: int | None = None
     """The checked number of parents to prefetch in one batch.
 
@@ -416,7 +473,27 @@ class _Query:
         api: Client | None,
         options: Mapping[str, Any] | None = None,
     ) -> _Query:
-        """Select an explicit client or the model's registered API."""
+        """Choose the client of a query, which is the API of its whole graph.
+
+        Every object that the query builds, and every related object, a
+        prefetch, or a bulk hook reaches from one, uses this API: the ``api=``
+        that the query was given, or else the API registered for ``model``.
+
+        Args:
+            model: The class that the query reads or creates.
+            api: The ``api=`` that the query was given, if any.
+            options: Request options that the query's own requests send.
+
+        Returns:
+            The query, whose client is the chosen API with ``options``.
+
+        Raises:
+            TypeError: If ``api`` is neither an ``API`` nor a scoped view of
+                one.
+            UsageError: If a class in the MRO of ``model`` had ``api``
+                assigned, or no ``api=`` is given and no API is registered for
+                ``model``.
+        """
         _check_api_attribute(model, UsageError)
         given = None if api is None else _as_client(api)
         base = model.api if given is None else given
@@ -696,6 +773,40 @@ def _hook_result(
             refuse=refuse,
         )
     return result
+
+
+def _adopt_hook_results(query: _Query, objects: Iterable[Any]) -> None:
+    """Give the objects that use the query's client the query's ``api=``.
+
+    Walks the objects that a bulk hook returned, their relation caches, and the
+    objects that they prefetched, to any depth. Each object that the walk
+    reaches and that uses the client that the query passed to the hook then
+    keeps the query's ``api=``, or none if the query has none, and so does not
+    keep the request options that the client carried. Any other object, such as
+    one that the hook built with another API, is left as it is.
+
+    Args:
+        query: The query that passed its client to the hook.
+        objects: What the hook returned, which may hold any value.
+    """
+    seen: set[int] = set()
+    stack: list[Any] = list(objects)
+    while stack:
+        value = stack.pop()
+        if isinstance(value, JSONObject):
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if value._api_override is query.client:
+                value._api_override = query.api
+            stack.extend(value._field_cache.values())
+            stack.extend(value._prefetched.values())
+        elif isinstance(value, Mapping):
+            stack.extend(value.values())
+        elif isinstance(
+            value, (list, tuple, set, frozenset, collections.deque)
+        ):
+            stack.extend(value)
 
 
 def _object_url(obj: JSONObject) -> str:
@@ -5514,6 +5625,10 @@ class JSONProperty:
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
+        # A field that cannot be read, or a relation to a model of another API,
+        # is refused whatever the object holds, and before a load, so that it
+        # sends no request.
+        self._check_relation_apis(type(obj))
         if (raw := obj._json_having(self.json_field)) is _MISSING:
             raise _missing_field_error(obj, self.field, self.json_field)
         else:
@@ -5533,6 +5648,30 @@ class JSONProperty:
                     obj._field_cache[self.field] = value
             return obj._field_cache[self.field]
 
+    def _check_relation_apis(self, model: type[JSONObject]) -> None:
+        """Refuse a relation to another API's model, whatever the field holds.
+
+        Every use of a relation field checks its two classes here, before any
+        request: a read, whether the object is loaded or not, an assignment, a
+        creation, and a full write. So the field's type is resolved first, and
+        a field whose type cannot be resolved yet raises, relation or not,
+        without a request.
+
+        Args:
+            model: The model that holds the field.
+
+        Raises:
+            UsageError: If the field is a relation to a model that is
+                registered on another API than ``model``.
+            NameError: As ``analyzed_type`` raises it.
+            AttributeError: As ``analyzed_type`` raises it.
+            TypeError: As ``analyzed_type`` raises it.
+            FieldConversionError: As ``analyzed_type`` raises it.
+        """
+        relation = _relation_of(self.analyzed_type)
+        if relation is not None:
+            _check_related_apis(model, relation.related.model_type)
+
     def __set__(self, obj: JSONObject, value: Any) -> None:
         """Set a field using this object's write mode.
 
@@ -5541,6 +5680,8 @@ class JSONProperty:
             value: New Python value to assign.
 
         Raises:
+            UsageError: If the field is a relation to a model that is
+                registered on another API than ``obj``'s model.
             AttributeError: If the backing JSON does not contain this field.
         """
         if self._is_key_of(obj) and obj._json is None:
@@ -5617,6 +5758,7 @@ class JSONProperty:
             raise AttributeError(
                 f"{type(obj).__name__}.{self.field} is read-only"
             )
+        self._check_relation_apis(type(obj))
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
@@ -5951,7 +6093,8 @@ class JSONObject:
             json: Optional JSON payload for eager initialization. The object
                 keeps a deep copy of the mapping's entries. Other Python values
                 inside the payload follow their own copy protocol.
-            api: Optional API instance overriding the class-level API.
+            api: Optional API instance overriding the class-level API. Related
+                objects created from this object use the same override.
             write_mode: Per-object override of the API's default write mode.
                 Without a registered API, the default is lazy.
             **kwargs: Field values, typically including the primary key.
@@ -5961,7 +6104,8 @@ class JSONObject:
                 items of an unsupported relation iterable in ``json``.
             UsageError: If field values are given for a model without a
                 primary-key field. Its objects are read-only values, built with
-                ``json=``.
+                ``json=``. Also if a field that is given is a relation to a
+                model that is registered on another API than this model.
         """
         if json is not None and not isinstance(json, _OwnedJSON):
             _check_names_mapping(json, "json")
@@ -6970,7 +7114,10 @@ class JSONObject:
 
         Raises:
             UsageError: If the model has no primary-key field, even when
-                nothing is pending.
+                nothing is pending. Also, if ``full`` is true, if a field that
+                the object sends is a relation to a model that is registered on
+                another API than this model. Nothing is sent, and the pending
+                updates stay.
         """
         _check_files(files)
         _refuse_keyless_request(type(self), "save")
@@ -6990,7 +7137,23 @@ class JSONObject:
             )
 
     def _full_payload(self) -> dict[str, Any]:
-        """Encode writable fields of the complete object for a PUT."""
+        """Encode writable fields of the complete object for a PUT.
+
+        Raises:
+            UsageError: If a relation field names a model that is registered on
+                another API than this object's model, which is refused before
+                the load.
+        """
+        for field in sorted(getattr(self, "_json_fields", ())):
+            descriptor = getattr(type(self), field)
+            if descriptor.write_only or descriptor.read_only:
+                continue
+            # A field that the object lacks is skipped and needs no type, so
+            # one that cannot be resolved is left to the loop below.
+            with contextlib.suppress(
+                NameError, AttributeError, TypeError, FieldConversionError
+            ):
+                descriptor._check_relation_apis(type(self))
         if self._json_is_partial:
             self._load_json()
         current = self.json
@@ -7644,7 +7807,8 @@ class JSONObject:
         Raises:
             UsageError: If the model has no primary-key field, so there is
                 nothing to create. Post with the API and build the object with
-                ``json=`` instead.
+                ``json=`` instead. Also if a field that is given is a relation
+                to a model that is registered on another API than this model.
         """
         _check_files(files)
         _require_decorated(cls)
@@ -7853,7 +8017,30 @@ class JSONObject:
     def bulk_get_by_pks(
         cls, pks: set[Any], *, api: Client, **kwargs: Any
     ) -> Mapping[Any, Self]:
-        """Return the objects named by these keys using the supplied API."""
+        """Bulk-load objects by primary key for explicit prefetch support.
+
+        Prefetch gives the objects that this hook returns the API of the query
+        that prefetches. Build them with ``api``, which is that API.
+
+        Args:
+            pks: Primary keys to load.
+            api: The client to send the bulk request with: the API that the
+                query passed as ``api=``, or else the API registered for the
+                class that the query reads, with the query's request options.
+            **kwargs: Context that later 1.x releases may pass. An override
+                must accept it, and pass it on when it calls another hook.
+
+        Returns:
+            The loaded objects, in a mapping whose keys are not read. Prefetch
+            matches each object by the key that it holds, so the mapping may
+            key them as it likes. An object of another model, which is not an
+            instance of this class or of a subclass, raises ``TypeError``.
+
+        Raises:
+            PrefetchNotSupported: Always, unless overridden by a subclass.
+            UsageError: Raised by prefetch, if the class is registered on
+                another API than the model that holds the relation.
+        """
         raise PrefetchNotSupported(f"{cls.__name__} does not support prefetch")
 
     @classmethod
@@ -7927,11 +8114,12 @@ class JSONObject:
                 "a page's URL holds its query"
             )
         options = _checked_request_options(request_options, "query")
-        query = _Query.choose(cls, api)
         fields = [
-            cls._prefetch_field(name) for name in _normalize_prefetch(prefetch)
+            cls._prefetch_field(name, api)
+            for name in _normalize_prefetch(prefetch)
         ]
         batch_size = cls._checked_prefetch_batch_size() if fields else None
+        query = _Query.choose(cls, api)
         if fields:
             query = dataclasses.replace(query, prefetch_batch_size=batch_size)
         # The collection's URL is read whether or not a page's own URL is
@@ -7951,9 +8139,27 @@ class JSONObject:
 
     @classmethod
     def _prefetch_field(
-        cls, name: str
+        cls, name: str, api: Client | None
     ) -> tuple[JSONProperty, type[JSONObject], bool]:
-        """Find the related model and whether the field holds a collection."""
+        """Find the related model and whether the field holds a collection.
+
+        Args:
+            name: Name of the field to prefetch.
+            api: The ``api=`` of the query that prefetches, which the bulk
+                request goes through, or ``None`` if the query has none.
+
+        Returns:
+            The field's descriptor, its related model, and whether it holds a
+            collection.
+
+        Raises:
+            ValueError: If ``name`` is not a JSON-backed related-object field.
+            PrefetchNotSupported: If the related model does not override
+                ``bulk_get_by_pks()`` or has no integer or text key.
+            UsageError: If the related model is registered on another API than
+                this model, or the query has no ``api=`` and no API is
+                registered for the related model.
+        """
         prop = inspect.getattr_static(cls, name, None)
         if name not in getattr(cls, "_json_fields", ()) or not isinstance(
             prop, JSONProperty
@@ -7978,6 +8184,11 @@ class JSONObject:
             raise PrefetchNotSupported(
                 f"{cls.__name__}.{name} needs an integer or text key"
             )
+        # The bulk request goes through the query's API, so the related model
+        # is registered on it or on none. Without an ``api=``, the query's API
+        # is the one that the related model is registered on, which must exist
+        # before the request for the parents is sent.
+        _check_related_apis(cls, model, required=api is None)
         return prop, model, collection
 
     @classmethod
@@ -8057,9 +8268,14 @@ class JSONObject:
                             f"{cls.__name__}.{prop.field}"
                         )
                     by_key[_related_key(model, child.pk)] = child
+                # A hook builds its objects with the client that it was given,
+                # which carries the query's request options, and a relation
+                # that it reads gives the same client to the related object.
+                # Each object that uses that client keeps the query's API
+                # instead. The checks above come first, so a refused result
+                # changes no object.
+                _adopt_hook_results(query, by_key.values())
                 for child in by_key.values():
-                    if child._api_override is query.client:
-                        child._api_override = query.api
                     child.set_write_mode(batch[0].write_mode)
                 for parent in batch:
                     parent._prefetched[prop.field] = by_key
@@ -8210,8 +8426,9 @@ class JSONObject:
                 ``prefetch`` is given.
             UsageError: If the model declares no ``class_url``, so it has no
                 collection to read, or no API is registered for it and no
-                ``api=`` is given, or a class had ``api`` assigned. No request
-                is sent.
+                ``api=`` is given, or a ``prefetch`` field's related model has
+                none or is registered on another API, or a class had ``api``
+                assigned. No request is sent.
             PrefetchNotSupported: If the related model of a ``prefetch`` field
                 does not implement its bulk lookup.
             PaginationError: If ``url`` has another origin, or is a URL that
@@ -8310,7 +8527,9 @@ class JSONObject:
 
         Raises:
             UsageError: If the model has no primary-key field, so there is
-                nothing to create. No request is sent.
+                nothing to create. No request is sent. Also if a field that the
+                creation would send is a relation to a model that is registered
+                on another API than this model, which the creation refuses.
             MultipleObjectsReturned: If lookup matches multiple objects.
             PaginationError: If a next-page link of the lookup leads to another
                 origin, or to a page that was already read.

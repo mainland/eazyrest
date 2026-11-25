@@ -273,6 +273,7 @@ def test_related_assignment_uses_the_parent_write_mode(
     opposite: WriteMode = "eager" if mode == "lazy" else "lazy"
     service = API("https://bulk.example/", default_write_mode=mode)
     monkeypatch.setitem(_api_registry, Group, service)
+    monkeypatch.setitem(_api_registry, Member, service)
 
     def members(
         cls: type[Member], keys: set[Any], *, api: API

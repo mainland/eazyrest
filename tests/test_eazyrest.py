@@ -49,7 +49,7 @@ from eazyrest import (
     encode_json,
     json_object,
 )
-from eazyrest._models import analyze_type
+from eazyrest._models import _api_registry, analyze_type
 
 if TYPE_CHECKING:
     from builtins import int as LaterOwner
@@ -75,6 +75,12 @@ class User(JSONObject):
     class_url = "/users/"
     id: int
     name: str
+
+
+@pytest.fixture
+def user_with_no_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leave ``User`` with no registered API, which agrees with any."""
+    monkeypatch.delitem(_api_registry, User, raising=False)
 
 
 @json_object(field_map={"owner": "userId"}, exclude={"other"})
@@ -2440,6 +2446,7 @@ class AnnotatedTimeline(JSONObject):
     ]
 
 
+@pytest.mark.usefixtures("user_with_no_api")
 def test_annotated_field_types_convert_like_their_types(
     requests_mock: Any,
 ) -> None:
@@ -3295,6 +3302,7 @@ CREW_JSON = {
 }
 
 
+@pytest.mark.usefixtures("user_with_no_api")
 @pytest.mark.parametrize("server_name", ["old", "new"])
 def test_load_keeps_unchanged_related_objects(
     requests_mock: Any, server_name: str
@@ -3330,6 +3338,7 @@ def test_load_keeps_unchanged_related_objects(
     assert lead._pending_updates == {"name": "local"}
 
 
+@pytest.mark.usefixtures("user_with_no_api")
 def test_assigning_a_related_list_keeps_its_objects(
     requests_mock: Any,
 ) -> None:
@@ -3990,6 +3999,7 @@ def _model_with_field(annotation: Any) -> Any:
         (frozenset[User], [2]),
     ],
 )
+@pytest.mark.usefixtures("user_with_no_api")
 def test_other_collections_of_relations_are_accepted(
     annotation: Any, links: list[Any], requests_mock: Any
 ) -> None:
@@ -4057,3 +4067,43 @@ def test_prefetch_keeps_str_keys_of_another_case_apart(
     assert second.label.url == "/bulk-labels/A/"
     assert first.label.name == second.label.name == "bulk"
     assert requests_mock.call_count == 1
+
+
+class AccountBase(JSONObject):
+    """Base object for test models served by a second API."""
+
+
+accounts_api = API("https://accounts.example.com/")
+AccountBase.register_api(accounts_api)
+
+
+@json_object
+class Account(AccountBase):
+    """Model served by the second API."""
+
+    class_url = "/accounts/"
+
+    id: int
+    name: str
+
+
+@json_object
+class Invoice(ModelBase):
+    """Model served by the first API with a related account."""
+
+    class_url = "/invoices/"
+
+    id: int
+    account: Account
+
+
+def test_relation_to_a_model_of_another_api_is_refused(
+    requests_mock: Any,
+) -> None:
+    """A related model registered on another API has no API to load through."""
+    invoice = Invoice(json={"id": 1, "account": 5})
+
+    with pytest.raises(UsageError, match="different APIs"):
+        _ = invoice.account
+
+    assert requests_mock.call_count == 0
