@@ -1769,15 +1769,6 @@ def test_a_refused_assignment_keeps_the_cached_value(
     assert task._pending_updates == {}
 
 
-def test_failed_read_leaves_no_cached_value() -> None:
-    """A failed conversion is retried on the next read."""
-    event = Event(json={"id": 1, "starts_at": "invalid"})
-    for _ in range(2):
-        with pytest.raises(TypeError):
-            _ = event.starts_at
-    assert "starts_at" not in event._field_cache
-
-
 def test_eager_assignment_reads_the_returned_embedding(
     requests_mock: Any,
 ) -> None:

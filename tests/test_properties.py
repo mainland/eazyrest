@@ -15,11 +15,12 @@ import http.server
 import importlib.util
 import itertools
 import json
+import re
 import threading
 import time
 import typing
 import uuid
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 from urllib.parse import urljoin
 
 import isodate
@@ -33,11 +34,14 @@ from urllib3.util import Retry
 
 from eazyrest import (
     API,
+    DEFAULT_CONVERSIONS,
+    Conversion,
     FieldConversionError,
     JSONObject,
     LimitExceeded,
     PaginationError,
     ResponseShapeError,
+    WriteMode,
     follow_link_headers,
     follow_next_links,
     json_object,
@@ -51,7 +55,7 @@ from eazyrest._models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
 HAVE_ANNOTATED_TYPES = importlib.util.find_spec("annotated_types") is not None
 if HAVE_ANNOTATED_TYPES:
@@ -280,12 +284,179 @@ def test_parse_duration_reads_iso_8601_durations(
 
 
 @json_object
-class Owner(JSONObject):
-    """A model that the generated types may relate to."""
+class Owner(PropertyBase):
+    """Related model that ``Synced`` refers to by primary key."""
 
     class_url = "/owners/"
 
     id: int
+    name: str
+
+
+@json_object
+class Synced(PropertyBase):
+    """Model whose fields both write modes change."""
+
+    class_url = "/synced/"
+
+    id: int
+    title: str
+    tags: list[str]
+    meta: dict[str, int]
+    owner: Owner
+
+
+SYNCED_JSON: dict[str, Any] = {
+    "id": 1,
+    "title": "t",
+    "tags": ["a"],
+    "meta": {},
+    "owner": 1,
+}
+
+# An operation on a Synced object: an assignment of a field, or an in-place
+# change of a value read from a field.
+_SYNC_OPERATIONS = st.one_of(
+    st.tuples(st.just("title"), st.text(max_size=3)),
+    st.tuples(st.just("tags"), st.lists(st.text(max_size=2), max_size=3)),
+    st.tuples(
+        st.just("meta"),
+        st.dictionaries(st.text(max_size=2), st.integers(), max_size=2),
+    ),
+    st.tuples(st.just("owner"), st.integers(min_value=1, max_value=3)),
+    st.tuples(st.just("append"), st.text(max_size=2)),
+    st.tuples(st.just("put"), st.tuples(st.text(max_size=2), st.integers())),
+)
+
+
+def _serve_synced(
+    mock: requests_mock.Mocker, store: dict[int, dict[str, Any]], body: str
+) -> None:
+    """Serve ``Synced`` objects from ``store``, applying each ``PATCH``.
+
+    Args:
+        mock: Mocker to register the server's routes with.
+        store: Server objects, keyed by primary key. A ``PATCH`` that changes
+            the key moves its object.
+        body: ``"object"`` to answer a ``PATCH`` with the stored object, or
+            ``"empty"`` to answer it with ``204 No Content``.
+    """
+    pattern = re.compile(re.escape(f"{BASE_URL}synced/") + r"(\d+)/$")
+
+    def key(request: Any) -> int:
+        """Return the primary key in a request's URL."""
+        match = pattern.match(request.url)
+        assert match is not None
+        return int(match.group(1))
+
+    def get(request: Any, context: Any) -> str:
+        """Answer a ``GET`` with the stored object."""
+        return json.dumps(store[key(request)])
+
+    def patch(request: Any, context: Any) -> str:
+        """Apply a ``PATCH`` to the stored object and answer it."""
+        obj = store.pop(key(request))
+        obj.update(request.json())
+        store[obj["id"]] = obj
+        if body == "empty":
+            context.status_code = 204
+            return ""
+        return json.dumps(obj)
+
+    mock.get(pattern, text=get)
+    mock.patch(pattern, text=patch)
+
+
+def _run_synced(
+    mode: WriteMode,
+    start: str,
+    body: str,
+    operations: list[tuple[str, Any]],
+) -> tuple[Synced, dict[int, dict[str, Any]], tuple[Any, ...]]:
+    """Apply operations to a ``Synced`` object in one write mode and save it.
+
+    Args:
+        mode: ``"lazy"`` or ``"eager"``.
+        start: ``"loaded"`` to start from the object's JSON, or ``"lazy"`` to
+            start from its primary key.
+        body: Body of the server's ``PATCH`` responses, as for
+            ``_serve_synced()``.
+        operations: Operations to apply, in order.
+
+    Returns:
+        The object, the server's objects after the final ``save()``, and the
+        object's field values then, with the owner as its primary key.
+    """
+    store = {1: copy.deepcopy(SYNCED_JSON)}
+    with requests_mock.Mocker() as mock:
+        _serve_synced(mock, store, body)
+        if start == "loaded":
+            obj = Synced(json=copy.deepcopy(SYNCED_JSON), write_mode=mode)
+        else:
+            obj = Synced(id=1, write_mode=mode)
+        for kind, value in operations:
+            if kind == "append":
+                obj.tags.append(value)
+            elif kind == "put":
+                obj.meta[value[0]] = value[1]
+            elif kind == "owner":
+                obj.owner = Owner(id=value)
+            else:
+                setattr(obj, kind, value)
+            if mode == "eager" and kind not in ("append", "put"):
+                # An eager assignment is sent at once.
+                assert obj._pending_updates == {}
+                (server,) = store.values()
+                assert server[kind] == value
+        # An in-place change is detected only by save() or by the next eager
+        # PATCH, as the guide and save() say, so an eager object also saves.
+        obj.save()
+        state = (obj.id, obj.title, obj.tags, obj.meta, obj.owner.pk)
+        assert obj._pending_updates == {}
+        assert obj.json == store[obj.id]
+    return obj, store, state
+
+
+@settings(max_examples=150)
+@given(
+    start=st.sampled_from(["loaded", "lazy"]),
+    body=st.sampled_from(["object", "empty"]),
+    operations=st.lists(_SYNC_OPERATIONS, max_size=6),
+)
+def test_eager_and_lazy_writes_converge(
+    start: str, body: str, operations: list[tuple[str, Any]]
+) -> None:
+    """Eager and lazy objects that make the same changes end the same.
+
+    A lazy object sends its changes in one ``PATCH`` at ``save()``. An eager
+    object sends each assignment at once, and a change made in place to a
+    value read from a field at its next ``PATCH`` or at ``save()``. Either way,
+    the server and the object end with the same state, whether a ``PATCH``
+    answers with the object or with no body.
+
+    Args:
+        start: Whether the object starts loaded or from its primary key.
+        body: Body of the server's ``PATCH`` responses.
+        operations: Assignments and in-place changes to make.
+    """
+    lazy, lazy_store, lazy_state = _run_synced("lazy", start, body, operations)
+    eager, eager_store, eager_state = _run_synced(
+        "eager", start, body, operations
+    )
+
+    # Both modes deliver every change, in-place changes included.
+    expected = copy.deepcopy(SYNCED_JSON)
+    for kind, value in operations:
+        if kind == "append":
+            expected["tags"].append(value)
+        elif kind == "put":
+            expected["meta"][value[0]] = value[1]
+        else:
+            expected[kind] = copy.deepcopy(value)
+    assert lazy_store == {expected["id"]: expected}
+    assert lazy_store == eager_store
+    assert lazy_state == eager_state
+    assert lazy.json == eager.json
 
 
 _ALIAS_NAMES = (f"Alias{n}" for n in itertools.count())
@@ -503,9 +674,10 @@ def _read_outcome(model: Any, value: Any) -> tuple[str, Any]:
         writing raised.
     """
     obj = model(json={"id": 1, "value": copy.deepcopy(value)})
+    conversion = model.value.analyzed_type
     try:
         read = obj.value
-        written = obj._to_json(read, vars(model)["value"].analyzed_type)
+        written = model._to_json(read, conversion, api=None)
         reread = model(json={"id": 1, "value": written}).value
         return "ok", (_plain(read), _plain(reread))
     except (FieldConversionError, TypeError, ValueError) as err:
@@ -640,6 +812,124 @@ def test_neutral_metadata_leaves_conversion_unchanged(
     annotated = _field_model(pair.aliased)
     bare = _field_model(pair.expanded)
     assert _read_outcome(annotated, value) == _read_outcome(bare, value)
+
+
+_UNWRITABLE_DATE = datetime.date(2000, 1, 1)
+"""Date that ``Fragile`` reads but cannot write."""
+
+
+def _encode_fragile_date(value: datetime.date) -> str:
+    """Write a date, except the one that ``Fragile`` cannot write.
+
+    Args:
+        value: The date.
+
+    Returns:
+        Its ISO 8601 form.
+
+    Raises:
+        ValueError: If ``value`` is the unwritable date.
+    """
+    if value == _UNWRITABLE_DATE:
+        raise ValueError("This date cannot be written")
+    return value.isoformat()
+
+
+@json_object
+class Fragile(PropertyBase):
+    """Model whose fields can fail to read, by decoding or by encoding."""
+
+    class_url = "/fragile/"
+
+    id: int
+    name: str
+    day: datetime.date
+    when: datetime.datetime
+    token: uuid.UUID
+    length: datetime.timedelta
+    color: Color
+    owner: Owner
+    days: list[datetime.date]
+    lengths: list[datetime.timedelta]
+
+    # A changeable value, such as a list, is encoded when it is read, to
+    # record its encoding for change detection, so a date that cannot be
+    # written makes a read fail after decoding.
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        datetime.date: Conversion(
+            decode=DEFAULT_CONVERSIONS[datetime.date].decode,
+            encode=lambda value, cls: _encode_fragile_date(value),
+        )
+    }
+
+
+_FRAGILE_FIELDS = (
+    "day",
+    "when",
+    "token",
+    "length",
+    "color",
+    "owner",
+    "days",
+    "lengths",
+)
+
+# Values that fields read, fail to decode, or decode but fail to encode.
+_FRAGILE_LEAVES = st.one_of(
+    _JSON_SCALARS,
+    st.sampled_from(
+        [
+            "2000-01-01",
+            "2024-02-30",
+            "2024-01-01",
+            "2024-01-01T00:00:00Z",
+            "red",
+            "P1D",
+            "1:30",
+            str(uuid.UUID(int=1)),
+            "x",
+        ]
+    ),
+)
+_FRAGILE_VALUES = st.one_of(
+    _FRAGILE_LEAVES,
+    st.lists(_FRAGILE_LEAVES, max_size=3),
+    st.dictionaries(st.text(max_size=2), _FRAGILE_LEAVES, max_size=2),
+)
+
+
+@settings(max_examples=200)
+@given(field=st.sampled_from(_FRAGILE_FIELDS), value=_FRAGILE_VALUES)
+def test_failed_read_leaves_no_cached_value(field: str, value: Any) -> None:
+    """A read that fails caches nothing, and fails again the next time.
+
+    A value is cached, with the snapshot that detects changes to it, only
+    once it has been decoded and, if it can be changed in place, encoded.
+    Either step can fail, and then the field's next read must fail the same
+    way rather than return a value that ``save()`` would mishandle.
+
+    Args:
+        field: Name of the ``Fragile`` field to read.
+        value: JSON value of the field.
+    """
+    obj = Fragile(json={"id": 1, "name": "n", field: value})
+
+    try:
+        getattr(obj, field)
+    except FieldConversionError:
+        pass
+    else:
+        assert field in obj._field_cache
+        return
+
+    assert field not in obj._field_cache
+    assert field not in obj._field_snapshots
+    with pytest.raises(
+        FieldConversionError, match=re.escape(f"Fragile.{field}")
+    ):
+        getattr(obj, field)
+    assert obj.name == "n"
+    assert obj._pending_updates == {}
 
 
 _PAGES_ORIGIN = "https://pages.example"
