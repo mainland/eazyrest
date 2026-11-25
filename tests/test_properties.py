@@ -1,7 +1,7 @@
-"""Hypothesis properties of the request limits and of conversion.
+"""Hypothesis properties of conversion, writes, and error messages.
 
 The example-based tests check chosen cases of these contracts. The properties
-here check them over generated values.
+here check them over generated values, payloads, and declarations.
 """
 
 from __future__ import annotations
@@ -9,41 +9,1192 @@ from __future__ import annotations
 import copy
 import dataclasses
 import datetime
+import decimal
+import enum
 import http.server
 import importlib.util
 import itertools
+import json
+import re
 import threading
 import time
+import types
 import typing
-from typing import TYPE_CHECKING, Any, TypeVar
-from urllib.parse import urljoin
+import uuid
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
+from urllib.parse import parse_qsl, urljoin, urlparse
 
+import isodate
 import pytest
 import requests
 import requests_mock
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from typing_extensions import TypeAliasType
 from urllib3.util import Retry
 
 from eazyrest import (
     API,
+    DEFAULT_CONVERSIONS,
+    Conversion,
     FieldConversionError,
     JSONObject,
     LimitExceeded,
     PaginationError,
+    ResponseShapeError,
+    WriteMode,
     follow_link_headers,
     follow_next_links,
     json_object,
+    parse_duration,
 )
-from eazyrest._models import CollectionType, OptionalType, analyze_type
+from eazyrest._models import (
+    CollectionType,
+    OptionalType,
+    _json_equal,
+    analyze_type,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
 HAVE_ANNOTATED_TYPES = importlib.util.find_spec("annotated_types") is not None
 if HAVE_ANNOTATED_TYPES:
     import annotated_types
+
+BASE_URL = "https://properties.example/"
+
+
+class PropertyBase(JSONObject):
+    """Models served by this module's mocked API."""
+
+
+PropertyBase.register_api(API(BASE_URL))
+
+
+# JSON values as Python's decoder produces them. The decoder that responses use
+# rejects NaN and the infinities, so they are not JSON values here.
+_JSON_SCALARS = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(),
+    st.floats(allow_nan=False, allow_infinity=False),
+    st.text(max_size=5),
+)
+_JSON_VALUES = st.recursive(
+    _JSON_SCALARS,
+    lambda items: st.one_of(
+        st.lists(items, max_size=4),
+        st.dictionaries(st.text(max_size=3), items, max_size=4),
+    ),
+    max_leaves=12,
+)
+
+# JSON number text, including exponents that overflow a float, and the
+# non-finite constants that Python's decoder accepts although JSON has none.
+_JSON_NUMBER_TEXT = st.one_of(
+    st.from_regex(
+        r"-?(0|[1-9][0-9]{0,5})(\.[0-9]{1,5})?([eE][+-]?[0-9]{1,4})?",
+        fullmatch=True,
+    ),
+    st.sampled_from(["NaN", "Infinity", "-Infinity"]),
+)
+
+
+def _response(body: str) -> requests.Response:
+    """Return a successful response that holds ``body``.
+
+    Args:
+        body: Response body text.
+
+    Returns:
+        Response to a ``GET`` of the base URL, with the body already read.
+    """
+    resp = requests.Response()
+    resp.status_code = 200
+    resp.url = BASE_URL
+    resp.request = requests.Request("GET", BASE_URL).prepare()
+    resp._content = body.encode()
+    return resp
+
+
+@json_object
+class Holder(PropertyBase):
+    """Model with a field that holds any JSON value."""
+
+    class_url = "/holders/"
+
+    id: int
+    data: Any
+
+
+@settings(max_examples=100)
+@given(value=_JSON_VALUES)
+def test_decoded_json_equals_itself(value: Any) -> None:
+    """Every decoded JSON value equals itself, so it is never a change.
+
+    ``NaN`` once made a field's value unequal to itself, so every ``save()``
+    sent it again. A value read from a field and saved unchanged must send
+    nothing.
+
+    Args:
+        value: Generated JSON value.
+    """
+    decoded = Holder.api.json(_response(json.dumps(value)))
+
+    assert _json_equal(decoded, decoded)
+    assert _json_equal(decoded, copy.deepcopy(decoded))
+
+    holder = Holder(json={"id": 1, "data": decoded})
+    _ = holder.data
+    with requests_mock.Mocker() as mock:
+        holder.save()
+
+    assert not mock.called
+
+
+@settings(max_examples=100)
+@given(text=_JSON_NUMBER_TEXT)
+def test_json_numbers_decode_to_equal_values_or_raise(text: str) -> None:
+    """A JSON number decodes to a value equal to itself, or raises.
+
+    ``NaN`` is unequal to itself, so a field that held it would be sent by
+    every ``save()``. The response decoder rejects it, the infinities, and an
+    exponent too large for a float, such as ``1e400``.
+
+    Args:
+        text: Generated JSON number.
+    """
+    try:
+        decoded = Holder.api.json(_response(f"[{text}]"))
+    except ResponseShapeError:
+        return
+
+    assert _json_equal(decoded, decoded)
+
+
+class Color(enum.Enum):
+    """Enum with values of two JSON types."""
+
+    RED = "red"
+    ONE = 1
+
+
+@json_object
+class Codecs(PropertyBase):
+    """Model with a field of each type that has a built-in conversion."""
+
+    class_url = "/codecs/"
+
+    id: int
+    when: datetime.datetime
+    day: datetime.date
+    token: uuid.UUID
+    length: datetime.timedelta
+    color: Color
+    opens: datetime.time
+    price: decimal.Decimal
+
+
+# Every UTC offset that Python allows, including offsets with seconds and
+# microseconds, which ISO 8601 cannot write. Whole minutes are drawn often,
+# since they are the offsets that encode.
+_ONE_MICROSECOND = datetime.timedelta(microseconds=1)
+
+_UTC_OFFSETS = st.one_of(
+    st.integers(min_value=-(24 * 60 - 1), max_value=24 * 60 - 1).map(
+        lambda minutes: datetime.timedelta(minutes=minutes)
+    ),
+    st.timedeltas(
+        min_value=-datetime.timedelta(hours=24) + _ONE_MICROSECOND,
+        max_value=datetime.timedelta(hours=24) - _ONE_MICROSECOND,
+    ),
+).map(datetime.timezone)
+
+_CODEC_VALUES = st.one_of(
+    st.tuples(
+        st.just("when"), st.datetimes(timezones=st.none() | _UTC_OFFSETS)
+    ),
+    st.tuples(st.just("day"), st.dates()),
+    st.tuples(st.just("token"), st.uuids()),
+    st.tuples(st.just("length"), st.timedeltas()),
+    st.tuples(st.just("color"), st.sampled_from(Color)),
+    st.tuples(st.just("opens"), st.times(timezones=st.none() | _UTC_OFFSETS)),
+    st.tuples(
+        st.just("price"),
+        st.decimals(
+            min_value=-(10**30),
+            max_value=10**30,
+            allow_nan=False,
+            allow_infinity=False,
+        ),
+    ),
+)
+
+
+@settings(max_examples=200)
+@given(field_and_value=_CODEC_VALUES)
+def test_built_in_conversions_read_back_what_they_write(
+    field_and_value: tuple[str, Any],
+) -> None:
+    """A field reads back the value whose JSON it writes, or refuses it.
+
+    A datetime or time whose UTC offset is not a whole number of minutes has
+    no ISO 8601 form, so encoding it raises. A decimal reads back equal, with
+    the same digits unless it had an exponent.
+
+    Args:
+        field_and_value: Name of a ``Codecs`` field and a value of its type.
+    """
+    field, value = field_and_value
+    conversion = getattr(Codecs, field).analyzed_type
+    offset = (
+        value.utcoffset()
+        if isinstance(value, (datetime.datetime, datetime.time))
+        else None
+    )
+    if offset is not None and offset % datetime.timedelta(minutes=1):
+        with pytest.raises(ValueError, match="whole minutes"):
+            Codecs._to_json(value, conversion)
+        return
+
+    encoded = Codecs._to_json(value, conversion)
+    json.dumps(encoded)
+
+    decoded = getattr(Codecs(json={"id": 1, field: encoded}), field)
+
+    assert decoded == value
+    assert type(decoded) is type(value)
+    if isinstance(value, (datetime.datetime, datetime.time)):
+        assert decoded.utcoffset() == value.utcoffset()
+    if isinstance(value, decimal.Decimal) and "E" not in str(value):
+        assert str(decoded) == str(value)
+
+
+@settings(max_examples=200)
+@given(delta=st.timedeltas())
+def test_parse_duration_reads_iso_8601_durations(
+    delta: datetime.timedelta,
+) -> None:
+    """``parse_duration()`` reads every duration that isodate writes.
+
+    Args:
+        delta: Generated duration.
+    """
+    assert parse_duration(isodate.duration_isoformat(delta)) == delta
+
+
+@json_object(
+    read_only={"stamp"},
+    field_map={"title": "titleText"},
+    write_map={"rank": "rank_id"},
+)
+class Replaceable(PropertyBase):
+    """Model whose full save renames, maps, and omits fields."""
+
+    class_url = "/replaceables/"
+
+    id: int
+    count: int
+    title: str
+    rank: int | None
+    stamp: str
+
+
+# Each writable field's JSON key, write key, and value strategy.
+_WRITABLE: dict[str, tuple[str, str, st.SearchStrategy[Any]]] = {
+    "count": ("count", "count", st.integers()),
+    "title": ("titleText", "titleText", st.text(max_size=4)),
+    "rank": ("rank", "rank_id", st.none() | st.integers()),
+}
+
+
+@st.composite
+def _full_save_cases(
+    draw: st.DrawFn,
+) -> tuple[dict[str, Any], str, frozenset[str], dict[str, Any]]:
+    """Draw a server object, a partial state, and local changes.
+
+    Args:
+        draw: Hypothesis draw function.
+
+    Returns:
+        The server's JSON, how the object starts, the fields whose server
+        values the object was pushed, and assignments to make before saving.
+    """
+    server: dict[str, Any] = {"id": 1}
+    for json_key, _, values in _WRITABLE.values():
+        if draw(st.booleans()):
+            server[json_key] = draw(values)
+    if draw(st.booleans()):
+        server["stamp"] = draw(st.text(max_size=4))
+
+    start = draw(st.sampled_from(["unloaded", "pushed", "created"]))
+    known = frozenset(draw(st.sets(st.sampled_from(sorted(server)))))
+    # A field that the server's JSON lacks cannot be assigned.
+    changes = {
+        field: draw(values)
+        for field, (json_key, _, values) in _WRITABLE.items()
+        if json_key in server and draw(st.booleans())
+    }
+    return server, start, known, changes
+
+
+@settings(max_examples=100)
+@given(case=_full_save_cases())
+def test_full_save_sends_every_writable_field(
+    case: tuple[dict[str, Any], str, frozenset[str], dict[str, Any]],
+) -> None:
+    """A full save sends every writable field that the server holds.
+
+    The object may know only some of its fields, from a push or from a
+    creation response that holds only its key. A full save loads the rest
+    before it sends the replacement, so an API that replaces the whole object
+    keeps the fields that the object had not read. Local changes take the
+    place of the server's values, and a read-only field is never sent.
+
+    Args:
+        case: Server JSON, starting state, pushed keys, and assignments.
+    """
+    server, start, known, changes = case
+    url = f"{BASE_URL}replaceables/1/"
+    with requests_mock.Mocker() as mock:
+        mock.get(url, json=server)
+        mock.post(f"{BASE_URL}replaceables/", json={"id": 1})
+        put = mock.put(url, json={})
+
+        if start == "created":
+            obj = Replaceable.create(id=1)
+        else:
+            obj = Replaceable(id=1)
+            if start == "pushed":
+                obj.update_from_json({key: server[key] for key in known})
+        for field, value in changes.items():
+            setattr(obj, field, value)
+        obj.save(full=True)
+
+        sent = put.last_request.json()
+
+    expected = {"id": 1}
+    for field, (json_key, write_key, _) in _WRITABLE.items():
+        if field in changes:
+            expected[write_key] = changes[field]
+        elif json_key in server:
+            expected[write_key] = server[json_key]
+    assert sent == expected
+
+
+@json_object
+class Owner(PropertyBase):
+    """Related model that ``Synced`` refers to by primary key."""
+
+    class_url = "/owners/"
+
+    id: int
+    name: str
+
+
+@json_object
+class Synced(PropertyBase):
+    """Model whose fields both write modes change."""
+
+    class_url = "/synced/"
+
+    id: int
+    title: str
+    tags: list[str]
+    meta: dict[str, int]
+    owner: Owner
+
+
+SYNCED_JSON: dict[str, Any] = {
+    "id": 1,
+    "title": "t",
+    "tags": ["a"],
+    "meta": {},
+    "owner": 1,
+}
+
+# An operation on a Synced object: an assignment of a field, or an in-place
+# change of a value read from a field.
+_SYNC_OPERATIONS = st.one_of(
+    st.tuples(st.just("title"), st.text(max_size=3)),
+    st.tuples(st.just("tags"), st.lists(st.text(max_size=2), max_size=3)),
+    st.tuples(
+        st.just("meta"),
+        st.dictionaries(st.text(max_size=2), st.integers(), max_size=2),
+    ),
+    st.tuples(st.just("owner"), st.integers(min_value=1, max_value=3)),
+    st.tuples(st.just("append"), st.text(max_size=2)),
+    st.tuples(st.just("put"), st.tuples(st.text(max_size=2), st.integers())),
+)
+
+
+def _serve_synced(
+    mock: requests_mock.Mocker, store: dict[int, dict[str, Any]], body: str
+) -> None:
+    """Serve ``Synced`` objects from ``store``, applying each ``PATCH``.
+
+    Args:
+        mock: Mocker to register the server's routes with.
+        store: Server objects, keyed by primary key. A ``PATCH`` that changes
+            the key moves its object.
+        body: ``"object"`` to answer a ``PATCH`` with the stored object, or
+            ``"empty"`` to answer it with ``204 No Content``.
+    """
+    pattern = re.compile(re.escape(f"{BASE_URL}synced/") + r"(\d+)/$")
+
+    def key(request: Any) -> int:
+        """Return the primary key in a request's URL."""
+        match = pattern.match(request.url)
+        assert match is not None
+        return int(match.group(1))
+
+    def get(request: Any, context: Any) -> str:
+        """Answer a ``GET`` with the stored object."""
+        return json.dumps(store[key(request)])
+
+    def patch(request: Any, context: Any) -> str:
+        """Apply a ``PATCH`` to the stored object and answer it."""
+        obj = store.pop(key(request))
+        obj.update(request.json())
+        store[obj["id"]] = obj
+        if body == "empty":
+            context.status_code = 204
+            return ""
+        return json.dumps(obj)
+
+    mock.get(pattern, text=get)
+    mock.patch(pattern, text=patch)
+
+
+def _run_synced(
+    mode: WriteMode,
+    start: str,
+    body: str,
+    operations: list[tuple[str, Any]],
+) -> tuple[Synced, dict[int, dict[str, Any]], tuple[Any, ...]]:
+    """Apply operations to a ``Synced`` object in one write mode and save it.
+
+    Args:
+        mode: ``"lazy"`` or ``"eager"``.
+        start: ``"loaded"`` to start from the object's JSON, or ``"lazy"`` to
+            start from its primary key.
+        body: Body of the server's ``PATCH`` responses, as for
+            ``_serve_synced()``.
+        operations: Operations to apply, in order.
+
+    Returns:
+        The object, the server's objects after the final ``save()``, and the
+        object's field values then, with the owner as its primary key.
+    """
+    store = {1: copy.deepcopy(SYNCED_JSON)}
+    with requests_mock.Mocker() as mock:
+        _serve_synced(mock, store, body)
+        if start == "loaded":
+            obj = Synced(json=copy.deepcopy(SYNCED_JSON), write_mode=mode)
+        else:
+            obj = Synced(id=1, write_mode=mode)
+        for kind, value in operations:
+            if kind == "append":
+                obj.tags.append(value)
+            elif kind == "put":
+                obj.meta[value[0]] = value[1]
+            elif kind == "owner":
+                obj.owner = Owner(id=value)
+            else:
+                setattr(obj, kind, value)
+            if mode == "eager" and kind not in ("append", "put"):
+                # An eager assignment is sent at once.
+                assert obj._pending_updates == {}
+                (server,) = store.values()
+                assert server[kind] == value
+        # An in-place change is detected only by save() or by the next eager
+        # PATCH, as the guide and save() say, so an eager object also saves.
+        obj.save()
+        state = (obj.id, obj.title, obj.tags, obj.meta, obj.owner.pk)
+        assert obj._pending_updates == {}
+        assert obj.json == store[obj.id]
+    return obj, store, state
+
+
+@settings(max_examples=150)
+@given(
+    start=st.sampled_from(["loaded", "lazy"]),
+    body=st.sampled_from(["object", "empty"]),
+    operations=st.lists(_SYNC_OPERATIONS, max_size=6),
+)
+def test_eager_and_lazy_writes_converge(
+    start: str, body: str, operations: list[tuple[str, Any]]
+) -> None:
+    """Eager and lazy objects that make the same changes end the same.
+
+    A lazy object sends its changes in one ``PATCH`` at ``save()``. An eager
+    object sends each assignment at once, and a change made in place to a
+    value read from a field at its next ``PATCH`` or at ``save()``. Either way,
+    the server and the object end with the same state, whether a ``PATCH``
+    answers with the object or with no body.
+
+    Args:
+        start: Whether the object starts loaded or from its primary key.
+        body: Body of the server's ``PATCH`` responses.
+        operations: Assignments and in-place changes to make.
+    """
+    lazy, lazy_store, lazy_state = _run_synced("lazy", start, body, operations)
+    eager, eager_store, eager_state = _run_synced(
+        "eager", start, body, operations
+    )
+
+    # Both modes deliver every change, in-place changes included.
+    expected = copy.deepcopy(SYNCED_JSON)
+    for kind, value in operations:
+        if kind == "append":
+            expected["tags"].append(value)
+        elif kind == "put":
+            expected["meta"][value[0]] = value[1]
+        else:
+            expected[kind] = copy.deepcopy(value)
+    assert lazy_store == {expected["id"]: expected}
+    assert lazy_store == eager_store
+    assert lazy_state == eager_state
+    assert lazy.json == eager.json
+
+
+# Python names of the declared fields, and other names that a call can pass.
+_DECLARED = ("f0", "f1", "f2")
+_NAMES = st.sampled_from([*_DECLARED, "k0", "k1", "x"])
+
+
+@st.composite
+def _wire_declarations(
+    draw: st.DrawFn,
+) -> tuple[dict[str, str], dict[str, str], dict[str, int]]:
+    """Draw read and write key mappings and the keys of one call.
+
+    Args:
+        draw: Hypothesis draw function.
+
+    Returns:
+        A ``field_map``, a ``write_map``, and keyword arguments for a call.
+    """
+    field_map = draw(
+        st.dictionaries(st.sampled_from(_DECLARED), _NAMES, max_size=3)
+    )
+    write_map = draw(
+        st.dictionaries(st.sampled_from(_DECLARED), _NAMES, max_size=3)
+    )
+    call = draw(st.dictionaries(_NAMES, st.integers(0, 9), max_size=4))
+    return field_map, write_map, call
+
+
+def _declare(
+    field_map: Mapping[str, str], write_map: Mapping[str, str]
+) -> type[PropertyBase] | None:
+    """Declare a model with three integer fields and the given mappings.
+
+    Args:
+        field_map: Read keys of the fields.
+        write_map: Write keys of the fields.
+
+    Returns:
+        The model, or ``None`` if the decorator rejects the mappings.
+    """
+
+    class Mapped(PropertyBase):
+        class_url = "/mapped/"
+
+        id: int
+        f0: int
+        f1: int
+        f2: int
+
+    try:
+        return json_object(
+            field_map=dict(field_map), write_map=dict(write_map)
+        )(Mapped)
+    except (TypeError, ValueError):
+        return None
+
+
+@settings(max_examples=150)
+@given(case=_wire_declarations())
+def test_create_sends_each_name_under_its_own_key(
+    case: tuple[dict[str, str], dict[str, str], dict[str, int]],
+) -> None:
+    """``create()`` sends distinct names under distinct keys, or raises.
+
+    A field's write key and a name passed as is can be the same string. One
+    value must not then replace the other in the body. The call must raise
+    before anything is sent instead.
+
+    Args:
+        case: Mappings and the fields passed to ``create()``.
+    """
+    field_map, write_map, call = case
+    model = _declare(field_map, write_map)
+    assume(model is not None)
+    assert model is not None
+
+    with requests_mock.Mocker() as mock:
+        mock.post(f"{BASE_URL}mapped/", json={"id": 1})
+        try:
+            model.create(fields=call)
+        except (TypeError, ValueError, AttributeError):
+            assert not mock.called
+            return
+
+        sent = mock.last_request.json()
+
+    assert len(sent) == len(call)
+    assert sorted(sent.values()) == sorted(call.values())
+
+
+@settings(max_examples=150)
+@given(case=_wire_declarations())
+def test_query_sends_each_name_under_its_own_key(
+    case: tuple[dict[str, str], dict[str, str], dict[str, int]],
+) -> None:
+    """A query sends distinct names under distinct parameters, or raises.
+
+    Args:
+        case: Mappings and the parameters passed to ``filter()``.
+    """
+    field_map, write_map, call = case
+    model = _declare(field_map, write_map)
+    assume(model is not None)
+    assert model is not None
+
+    with requests_mock.Mocker() as mock:
+        mock.get(f"{BASE_URL}mapped/", json=[])
+        try:
+            list(model.filter(params=call))
+        except (TypeError, ValueError):
+            assert not mock.called
+            return
+
+        query = parse_qsl(urlparse(mock.last_request.url).query)
+
+    assert len(query) == len(call)
+    assert len({name for name, _ in query}) == len(call)
+    assert sorted(int(value) for _, value in query) == sorted(call.values())
+
+
+_ALIAS_NAMES = (f"Alias{n}" for n in itertools.count())
+"""Names for the aliases that the type strategies create."""
+
+_T = TypeVar("_T")
+_Box = TypeAliasType("_Box", list[_T], type_params=(_T,))
+"""Generic alias, which expands to a list of its argument."""
+
+# Recursive aliases, whose quoted references resolve in this module. A field
+# that reaches one cannot be converted.
+_Loop = TypeAliasType("_Loop", "list[_Loop] | int")
+_Ping = TypeAliasType("_Ping", "list[_Pong]")
+_Pong = TypeAliasType("_Pong", "_Ping | None")
+
+
+class _TypePair(typing.NamedTuple):
+    """A type that may use aliases, and the same type with them expanded."""
+
+    aliased: Any
+    expanded: Any
+    recursive: bool
+
+
+_LEAF_TYPES = st.sampled_from(
+    [
+        _TypePair(int, int, False),
+        _TypePair(str, str, False),
+        _TypePair(datetime.date, datetime.date, False),
+        _TypePair(Owner, Owner, False),
+    ]
+)
+_RECURSIVE_LEAVES = st.sampled_from(
+    [_TypePair(_Loop, None, True), _TypePair(_Ping, None, True)]
+)
+
+
+# Type constructors applied to types built at run time, which a type checker
+# would otherwise read as type expressions.
+_LIST: Any = list
+_TUPLE: Any = tuple
+_SET: Any = set
+_UNION: Any = typing.Union
+_ALIAS: Any = TypeAliasType
+_BOX: Any = _Box
+
+_CONSTRUCTORS = st.sampled_from(
+    [
+        lambda ty: _LIST[ty],
+        lambda ty: _TUPLE[ty, ...],
+        lambda ty: _SET[ty],
+        lambda ty: _UNION[ty, None],
+    ]
+)
+
+
+def _type_nodes(
+    children: st.SearchStrategy[_TypePair],
+) -> st.SearchStrategy[_TypePair]:
+    """Return pairs built from smaller pairs by one type constructor.
+
+    Args:
+        children: Strategy for the pairs to build on.
+
+    Returns:
+        Strategy for lists, tuples, sets, and optional types of the children,
+        each as written and as expanded.
+    """
+    return st.tuples(_CONSTRUCTORS, children).map(
+        lambda t: _TypePair(
+            t[0](t[1].aliased), t[0](t[1].expanded), t[1].recursive
+        )
+    )
+
+
+def _aliased(pair: _TypePair, how: str) -> _TypePair:
+    """Return a pair whose written type is wrapped in an alias.
+
+    Args:
+        pair: Pair to wrap.
+        how: ``"plain"`` for a named alias of the type, ``"generic"`` for the
+            generic list alias applied to it, or ``"none"`` to leave it.
+
+    Returns:
+        The wrapped pair, with the same expansion as the alias.
+    """
+    if how == "plain":
+        alias = _ALIAS(next(_ALIAS_NAMES), pair.aliased)
+        return _TypePair(alias, pair.expanded, pair.recursive)
+    if how == "generic":
+        return _TypePair(
+            _BOX[pair.aliased], _LIST[pair.expanded], pair.recursive
+        )
+    return pair
+
+
+def _holds_relation(ty: Any) -> bool:
+    """Return whether a type is a relation, or holds one at any depth.
+
+    Args:
+        ty: A type built from ``_LEAF_TYPES`` and the type constructors.
+
+    Returns:
+        Whether ``ty`` mentions ``Owner``.
+    """
+    return ty is Owner or any(
+        _holds_relation(arg) for arg in typing.get_args(ty)
+    )
+
+
+def _has_no_hash(ty: Any) -> bool:
+    """Return whether the values of a type have no hash.
+
+    Args:
+        ty: A type built from ``_LEAF_TYPES`` and the type constructors.
+
+    Returns:
+        Whether ``ty`` is a list or a set, or a tuple or an optional type that
+        holds one.
+    """
+    if typing.get_origin(ty) in (list, set):
+        return True
+    return any(
+        _has_no_hash(arg) for arg in typing.get_args(ty) if arg is not Ellipsis
+    )
+
+
+def _is_declarable(ty: Any) -> bool:
+    """Return whether a class may declare a field of a type.
+
+    A collection of relations holds relations that are not optional, and no
+    collection of relations, so such a type is refused when its class is
+    decorated. So is a set whose items have no hash.
+
+    Args:
+        ty: A type built from ``_LEAF_TYPES`` and the type constructors.
+
+    Returns:
+        Whether the type holds no optional relation or collection of relations
+        as an item of a collection, and no set of items without a hash.
+    """
+    args = typing.get_args(ty)
+    if typing.get_origin(ty) is set and _has_no_hash(args[0]):
+        return False
+    if typing.get_origin(ty) in (list, tuple, set):
+        item = args[0]
+        inside = [a for a in typing.get_args(item) if a is not type(None)]
+        if typing.get_origin(item) in (typing.Union, types.UnionType):
+            if any(_holds_relation(a) for a in inside):
+                return False
+        elif typing.get_origin(item) in (list, tuple, set) and (
+            _holds_relation(item)
+        ):
+            return False
+    return all(_is_declarable(arg) for arg in args)
+
+
+def _declarable(
+    trees: st.SearchStrategy[_TypePair],
+) -> st.SearchStrategy[_TypePair]:
+    """Return the pairs of a strategy that a class may declare.
+
+    Args:
+        trees: Strategy for type pairs.
+
+    Returns:
+        The pairs that are recursive, which have no expansion to check, or
+        whose expanded type ``_is_declarable()``.
+    """
+    return trees.filter(
+        lambda pair: pair.recursive or _is_declarable(pair.expanded)
+    )
+
+
+def _alias_trees() -> st.SearchStrategy[_TypePair]:
+    """Return type pairs of up to three levels, with aliases at any level.
+
+    Returns:
+        Strategy for pairs whose written type uses aliases.
+    """
+    hows = st.sampled_from(["plain", "generic", "none", "none"])
+    leaves = st.one_of(_LEAF_TYPES, _RECURSIVE_LEAVES)
+    return _declarable(
+        st.recursive(
+            st.tuples(leaves, hows).map(lambda t: _aliased(*t)),
+            lambda children: st.tuples(_type_nodes(children), hows).map(
+                lambda t: _aliased(*t)
+            ),
+            max_leaves=3,
+        )
+    )
+
+
+def _field_model(annotation: Any) -> Any:
+    """Return a model whose ``value`` field has a type.
+
+    Args:
+        annotation: Type of the field.
+
+    Returns:
+        A decorated model with the fields ``id`` and ``value``.
+    """
+    return json_object(
+        type(
+            "Generated",
+            (PropertyBase,),
+            {
+                "__annotations__": {"id": int, "value": annotation},
+                "class_url": "/generated/",
+            },
+        )
+    )
+
+
+# JSON values that the leaf types accept, and some that they reject, nested in
+# lists as the collection types read them.
+_ALIAS_JSON = st.recursive(
+    st.one_of(
+        st.none(),
+        st.integers(-3, 3),
+        st.sampled_from(["a", "2024-01-01", "not a date", "1"]),
+    ),
+    lambda items: st.lists(items, max_size=3),
+    max_leaves=6,
+)
+
+
+def _plain(value: Any) -> Any:
+    """Return a value read from a field in a form that compares by content.
+
+    Args:
+        value: Value read from a field.
+
+    Returns:
+        ``value``, with each related object replaced by its class name and
+        primary key, and each collection tagged with its type, so that a list
+        and a tuple of the same items differ.
+    """
+    if isinstance(value, JSONObject):
+        return type(value).__name__, value.pk
+    if isinstance(value, (set, frozenset)):
+        return "set", sorted(repr(_plain(item)) for item in value)
+    if isinstance(value, (list, tuple)):
+        return type(value).__name__, [_plain(item) for item in value]
+    return value
+
+
+def _read_outcome(model: Any, value: Any) -> tuple[str, Any]:
+    """Read a ``value`` field, then write the result back as JSON.
+
+    Args:
+        model: Model from ``_field_model()``.
+        value: JSON value of the field.
+
+    Returns:
+        ``("ok", (read, reread))`` with the value read and the value read
+        again from the JSON that writing it gives, each in ``_plain()`` form,
+        so that a set compares regardless of its JSON order, or
+        ``("raise", type)`` with the type of the exception that reading or
+        writing raised.
+    """
+    obj = model(json={"id": 1, "value": copy.deepcopy(value)})
+    conversion = model.value.analyzed_type
+    try:
+        read = obj.value
+        written = model._to_json(read, conversion, api=None)
+        reread = model(json={"id": 1, "value": written}).value
+        return "ok", (_plain(read), _plain(reread))
+    except (FieldConversionError, TypeError, ValueError) as err:
+        return "raise", type(err)
+
+
+@settings(max_examples=150)
+@given(pair=_alias_trees(), value=_ALIAS_JSON)
+def test_named_type_aliases_convert_as_their_expansions(
+    pair: _TypePair, value: Any
+) -> None:
+    """A field typed by aliases converts as one typed by their expansion.
+
+    Named aliases, generic aliases, and aliases inside other types expand
+    before conversion. A field that reaches a recursive alias cannot be
+    converted, and its class is refused when it is decorated.
+
+    Args:
+        pair: Type as written with aliases and as expanded.
+        value: JSON value of the field.
+    """
+    if pair.recursive:
+        with pytest.raises(TypeError, match="refers to itself"):
+            _field_model(pair.aliased)
+        return
+
+    aliased = _field_model(pair.aliased)
+    expanded = _field_model(pair.expanded)
+    assert _read_outcome(aliased, value) == _read_outcome(expanded, value)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Note:
+    """Metadata of another library, which eazyrest must ignore."""
+
+    text: str
+
+
+_ANNOTATED: Any = typing.Annotated
+
+# Metadata of other libraries, including annotated_types constraints.
+_NEUTRAL_METADATA = st.one_of(
+    st.text(max_size=3),
+    st.integers(),
+    st.builds(_Note, st.text(max_size=3)),
+    *(
+        [st.sampled_from([annotated_types.Gt(0), annotated_types.MaxLen(3)])]
+        if HAVE_ANNOTATED_TYPES
+        else []
+    ),
+)
+
+
+def _annotated(pair: _TypePair, metadata: list[Any]) -> _TypePair:
+    """Return a pair whose written type carries neutral metadata.
+
+    Args:
+        pair: Pair to annotate, whose written type is the bare type.
+        metadata: Metadata to add, or nothing to leave the type bare.
+
+    Returns:
+        The pair, with its written type annotated and its bare type unchanged.
+    """
+    if not metadata:
+        return pair
+    return _TypePair(
+        _ANNOTATED[(pair.aliased, *metadata)], pair.expanded, pair.recursive
+    )
+
+
+def _annotated_trees() -> st.SearchStrategy[_TypePair]:
+    """Return type pairs of up to three levels, with metadata at any level.
+
+    Returns:
+        Strategy for pairs whose written type is annotated and whose other
+        type is the bare type.
+    """
+    metadata = st.lists(_NEUTRAL_METADATA, max_size=2)
+    return _declarable(
+        st.recursive(
+            st.tuples(_LEAF_TYPES, metadata).map(lambda t: _annotated(*t)),
+            lambda children: st.tuples(_type_nodes(children), metadata).map(
+                lambda t: _annotated(*t)
+            ),
+            max_leaves=3,
+        )
+    )
+
+
+def _collapsed(analyzed: Any) -> Any:
+    """Return analyzed type metadata with nested optional types collapsed.
+
+    ``Annotated`` keeps ``(T | None) | None`` from flattening as the bare union
+    does, and both convert the same way.
+
+    Args:
+        analyzed: Result of ``analyze_type()``.
+
+    Returns:
+        ``analyzed`` with each optional of an optional made one optional.
+    """
+    if isinstance(analyzed, OptionalType):
+        inner = _collapsed(analyzed.inner_type)
+        return (
+            inner if isinstance(inner, OptionalType) else OptionalType(inner)
+        )
+    if isinstance(analyzed, CollectionType):
+        return CollectionType(
+            analyzed.collection_type, _collapsed(analyzed.item_type)
+        )
+    return analyzed
+
+
+@settings(max_examples=150)
+@given(pair=_annotated_trees(), value=_ALIAS_JSON)
+def test_neutral_metadata_leaves_conversion_unchanged(
+    pair: _TypePair, value: Any
+) -> None:
+    """``Annotated`` metadata changes nothing.
+
+    A field typed ``Annotated[T, m]`` analyzes as ``T``, and it reads and
+    writes every value as ``T`` does.
+
+    Args:
+        pair: Type as written with metadata and as bare.
+        value: JSON value of the field.
+    """
+    assert _collapsed(analyze_type(pair.aliased)) == _collapsed(
+        analyze_type(pair.expanded)
+    )
+
+    annotated = _field_model(pair.aliased)
+    bare = _field_model(pair.expanded)
+    assert _read_outcome(annotated, value) == _read_outcome(bare, value)
+
+
+_UNWRITABLE_DATE = datetime.date(2000, 1, 1)
+"""Date that ``Fragile`` reads but cannot write."""
+
+
+def _encode_fragile_date(value: datetime.date) -> str:
+    """Write a date, except the one that ``Fragile`` cannot write.
+
+    Args:
+        value: The date.
+
+    Returns:
+        Its ISO 8601 form.
+
+    Raises:
+        ValueError: If ``value`` is the unwritable date.
+    """
+    if value == _UNWRITABLE_DATE:
+        raise ValueError("This date cannot be written")
+    return value.isoformat()
+
+
+@json_object
+class Fragile(PropertyBase):
+    """Model whose fields can fail to read, by decoding or by encoding."""
+
+    class_url = "/fragile/"
+
+    id: int
+    name: str
+    day: datetime.date
+    when: datetime.datetime
+    token: uuid.UUID
+    length: datetime.timedelta
+    color: Color
+    owner: Owner
+    days: list[datetime.date]
+    lengths: list[datetime.timedelta]
+
+    # A changeable value, such as a list, is encoded when it is read, to
+    # record its encoding for change detection, so a date that cannot be
+    # written makes a read fail after decoding.
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        datetime.date: Conversion(
+            decode=DEFAULT_CONVERSIONS[datetime.date].decode,
+            encode=lambda value, cls: _encode_fragile_date(value),
+        )
+    }
+
+
+_FRAGILE_FIELDS = (
+    "day",
+    "when",
+    "token",
+    "length",
+    "color",
+    "owner",
+    "days",
+    "lengths",
+)
+
+# Values that fields read, fail to decode, or decode but fail to encode.
+_FRAGILE_LEAVES = st.one_of(
+    _JSON_SCALARS,
+    st.sampled_from(
+        [
+            "2000-01-01",
+            "2024-02-30",
+            "2024-01-01",
+            "2024-01-01T00:00:00Z",
+            "red",
+            "P1D",
+            "1:30",
+            str(uuid.UUID(int=1)),
+            "x",
+        ]
+    ),
+)
+_FRAGILE_VALUES = st.one_of(
+    _FRAGILE_LEAVES,
+    st.lists(_FRAGILE_LEAVES, max_size=3),
+    st.dictionaries(st.text(max_size=2), _FRAGILE_LEAVES, max_size=2),
+)
+
+
+@settings(max_examples=200)
+@given(field=st.sampled_from(_FRAGILE_FIELDS), value=_FRAGILE_VALUES)
+def test_failed_read_leaves_no_cached_value(field: str, value: Any) -> None:
+    """A read that fails caches nothing, and fails again the next time.
+
+    A value is cached, with the snapshot that detects changes to it, only
+    once it has been decoded and, if it can be changed in place, encoded.
+    Either step can fail, and then the field's next read must fail the same
+    way rather than return a value that ``save()`` would mishandle.
+
+    Args:
+        field: Name of the ``Fragile`` field to read.
+        value: JSON value of the field.
+    """
+    obj = Fragile(json={"id": 1, "name": "n", field: value})
+
+    try:
+        getattr(obj, field)
+    except FieldConversionError:
+        pass
+    else:
+        assert field in obj._field_cache
+        return
+
+    assert field not in obj._field_cache
+    assert field not in obj._field_snapshots
+    with pytest.raises(
+        FieldConversionError, match=re.escape(f"Fragile.{field}")
+    ):
+        getattr(obj, field)
+    assert obj.name == "n"
+    assert obj._pending_updates == {}
 
 
 _PAGES_ORIGIN = "https://pages.example"
@@ -416,365 +1567,3 @@ def test_retries_stay_within_the_request_budget(
     else:
         assert outcome is without_limit
         assert server.attempts == min(failures, total) + 1
-
-
-@json_object
-class Owner(JSONObject):
-    """A model that the generated types may relate to."""
-
-    class_url = "/owners/"
-    id: int
-
-
-_ALIAS_NAMES = (f"Alias{n}" for n in itertools.count())
-"""Names for the aliases that the type strategies create."""
-
-_T = TypeVar("_T")
-_Box = TypeAliasType("_Box", list[_T], type_params=(_T,))
-"""Generic alias, which expands to a list of its argument."""
-
-# Recursive aliases, whose quoted references resolve in this module. A field
-# that reaches one cannot be converted.
-_Loop = TypeAliasType("_Loop", "list[_Loop] | int")
-_Ping = TypeAliasType("_Ping", "list[_Pong]")
-_Pong = TypeAliasType("_Pong", "_Ping | None")
-
-
-class _TypePair(typing.NamedTuple):
-    """A type that may use aliases, and the same type with them expanded."""
-
-    aliased: Any
-    expanded: Any
-    recursive: bool
-
-
-_LEAF_TYPES = st.sampled_from(
-    [
-        _TypePair(int, int, False),
-        _TypePair(str, str, False),
-        _TypePair(datetime.date, datetime.date, False),
-        _TypePair(Owner, Owner, False),
-    ]
-)
-_RECURSIVE_LEAVES = st.sampled_from(
-    [_TypePair(_Loop, None, True), _TypePair(_Ping, None, True)]
-)
-
-
-# Type constructors applied to types built at run time, which a type checker
-# would otherwise read as type expressions.
-_LIST: Any = list
-_TUPLE: Any = tuple
-_SET: Any = set
-_UNION: Any = typing.Union
-_ALIAS: Any = TypeAliasType
-_BOX: Any = _Box
-
-_CONSTRUCTORS = st.sampled_from(
-    [
-        lambda ty: _LIST[ty],
-        lambda ty: _TUPLE[ty, ...],
-        lambda ty: _SET[ty],
-        lambda ty: _UNION[ty, None],
-    ]
-)
-
-
-def _type_nodes(
-    children: st.SearchStrategy[_TypePair],
-) -> st.SearchStrategy[_TypePair]:
-    """Return pairs built from smaller pairs by one type constructor.
-
-    Args:
-        children: Strategy for the pairs to build on.
-
-    Returns:
-        Strategy for lists, tuples, sets, and optional types of the children,
-        each as written and as expanded.
-    """
-    return st.tuples(_CONSTRUCTORS, children).map(
-        lambda t: _TypePair(
-            t[0](t[1].aliased), t[0](t[1].expanded), t[1].recursive
-        )
-    )
-
-
-def _aliased(pair: _TypePair, how: str) -> _TypePair:
-    """Return a pair whose written type is wrapped in an alias.
-
-    Args:
-        pair: Pair to wrap.
-        how: ``"plain"`` for a named alias of the type, ``"generic"`` for the
-            generic list alias applied to it, or ``"none"`` to leave it.
-
-    Returns:
-        The wrapped pair, with the same expansion as the alias.
-    """
-    if how == "plain":
-        alias = _ALIAS(next(_ALIAS_NAMES), pair.aliased)
-        return _TypePair(alias, pair.expanded, pair.recursive)
-    if how == "generic":
-        return _TypePair(
-            _BOX[pair.aliased], _LIST[pair.expanded], pair.recursive
-        )
-    return pair
-
-
-def _field_model(annotation: Any) -> Any:
-    """Return a model whose ``value`` field has a type.
-
-    Args:
-        annotation: Type of the field.
-
-    Returns:
-        A decorated model with the fields ``id`` and ``value``.
-    """
-    return json_object(
-        type(
-            "Generated",
-            (JSONObject,),
-            {
-                "__annotations__": {"id": int, "value": annotation},
-                "class_url": "/generated/",
-            },
-        )
-    )
-
-
-def _is_declarable(ty: Any) -> bool:
-    """Return whether a class may declare a field of a type.
-
-    Args:
-        ty: A type built from ``_LEAF_TYPES`` and the type constructors.
-
-    Returns:
-        Whether decorating a class with a field of ``ty`` succeeds.
-    """
-    try:
-        _field_model(ty)
-    except TypeError:
-        return False
-    return True
-
-
-def _declarable(
-    trees: st.SearchStrategy[_TypePair],
-) -> st.SearchStrategy[_TypePair]:
-    """Return the pairs of a strategy that a class may declare.
-
-    Args:
-        trees: Strategy for type pairs.
-
-    Returns:
-        The pairs that are recursive, which have no expansion to check, or
-        whose expanded type ``_is_declarable()``.
-    """
-    return trees.filter(
-        lambda pair: pair.recursive or _is_declarable(pair.expanded)
-    )
-
-
-def _alias_trees() -> st.SearchStrategy[_TypePair]:
-    """Return type pairs of up to three levels, with aliases at any level.
-
-    Returns:
-        Strategy for pairs whose written type uses aliases.
-    """
-    hows = st.sampled_from(["plain", "generic", "none", "none"])
-    leaves = st.one_of(_LEAF_TYPES, _RECURSIVE_LEAVES)
-    return _declarable(
-        st.recursive(
-            st.tuples(leaves, hows).map(lambda t: _aliased(*t)),
-            lambda children: st.tuples(_type_nodes(children), hows).map(
-                lambda t: _aliased(*t)
-            ),
-            max_leaves=3,
-        )
-    )
-
-
-# JSON values that the leaf types accept, and some that they reject, nested in
-# lists as the collection types read them.
-_ALIAS_JSON = st.recursive(
-    st.one_of(
-        st.none(),
-        st.integers(-3, 3),
-        st.sampled_from(["a", "2024-01-01", "not a date", "1"]),
-    ),
-    lambda items: st.lists(items, max_size=3),
-    max_leaves=6,
-)
-
-
-def _plain(value: Any) -> Any:
-    """Return a value read from a field in a form that compares by content.
-
-    Args:
-        value: Value read from a field.
-
-    Returns:
-        ``value``, with each related object replaced by its class name and
-        primary key, and each collection tagged with its type, so that a list
-        and a tuple of the same items differ.
-    """
-    if isinstance(value, JSONObject):
-        return type(value).__name__, value.pk
-    if isinstance(value, (set, frozenset)):
-        return "set", sorted(repr(_plain(item)) for item in value)
-    if isinstance(value, (list, tuple)):
-        return type(value).__name__, [_plain(item) for item in value]
-    return value
-
-
-def _read_outcome(model: Any, value: Any) -> tuple[str, Any]:
-    """Read a ``value`` field, then write the result back as JSON.
-
-    Args:
-        model: Model from ``_field_model()``.
-        value: JSON value of the field.
-
-    Returns:
-        ``("ok", (read, reread))`` with the value read and the value read
-        again from the JSON that writing it gives, each in ``_plain()`` form,
-        so that a set compares regardless of its JSON order, or
-        ``("raise", type)`` with the type of the exception that reading or
-        writing raised.
-    """
-    obj = model(json={"id": 1, "value": copy.deepcopy(value)})
-    try:
-        read = obj.value
-        written = obj._to_json(read, vars(model)["value"].analyzed_type)
-        reread = model(json={"id": 1, "value": written}).value
-        return "ok", (_plain(read), _plain(reread))
-    except (FieldConversionError, TypeError, ValueError) as err:
-        return "raise", type(err)
-
-
-@settings(max_examples=150)
-@given(pair=_alias_trees(), value=_ALIAS_JSON)
-def test_named_type_aliases_convert_as_their_expansions(
-    pair: _TypePair, value: Any
-) -> None:
-    """A field typed by aliases converts as one typed by their expansion.
-
-    Named aliases, generic aliases, and aliases inside other types expand
-    before conversion. A field that reaches a recursive alias cannot be
-    converted, and its class is refused when it is decorated.
-
-    Args:
-        pair: Type as written with aliases and as expanded.
-        value: JSON value of the field.
-    """
-    if pair.recursive:
-        with pytest.raises(TypeError, match="refers to itself"):
-            _field_model(pair.aliased)
-        return
-
-    aliased = _field_model(pair.aliased)
-    expanded = _field_model(pair.expanded)
-    assert _read_outcome(aliased, value) == _read_outcome(expanded, value)
-
-
-@dataclasses.dataclass(frozen=True)
-class _Note:
-    """Metadata of another library, which eazyrest must ignore."""
-
-    text: str
-
-
-_ANNOTATED: Any = typing.Annotated
-
-# Metadata of other libraries, including annotated_types constraints.
-_NEUTRAL_METADATA = st.one_of(
-    st.text(max_size=3),
-    st.integers(),
-    st.builds(_Note, st.text(max_size=3)),
-    *(
-        [st.sampled_from([annotated_types.Gt(0), annotated_types.MaxLen(3)])]
-        if HAVE_ANNOTATED_TYPES
-        else []
-    ),
-)
-
-
-def _annotated(pair: _TypePair, metadata: list[Any]) -> _TypePair:
-    """Return a pair whose written type carries neutral metadata.
-
-    Args:
-        pair: Pair to annotate, whose written type is the bare type.
-        metadata: Metadata to add, or nothing to leave the type bare.
-
-    Returns:
-        The pair, with its written type annotated and its bare type unchanged.
-    """
-    if not metadata:
-        return pair
-    return _TypePair(
-        _ANNOTATED[(pair.aliased, *metadata)], pair.expanded, pair.recursive
-    )
-
-
-def _annotated_trees() -> st.SearchStrategy[_TypePair]:
-    """Return type pairs of up to three levels, with metadata at any level.
-
-    Returns:
-        Strategy for pairs whose written type is annotated and whose other
-        type is the bare type.
-    """
-    metadata = st.lists(_NEUTRAL_METADATA, max_size=2)
-    return _declarable(
-        st.recursive(
-            st.tuples(_LEAF_TYPES, metadata).map(lambda t: _annotated(*t)),
-            lambda children: st.tuples(_type_nodes(children), metadata).map(
-                lambda t: _annotated(*t)
-            ),
-            max_leaves=3,
-        )
-    )
-
-
-def _collapsed(analyzed: Any) -> Any:
-    """Return analyzed type metadata with nested optional types collapsed.
-
-    ``Annotated`` keeps ``(T | None) | None`` from flattening as the bare union
-    does, and both convert the same way.
-
-    Args:
-        analyzed: Result of ``analyze_type()``.
-
-    Returns:
-        ``analyzed`` with each optional of an optional made one optional.
-    """
-    if isinstance(analyzed, OptionalType):
-        inner = _collapsed(analyzed.inner_type)
-        return (
-            inner if isinstance(inner, OptionalType) else OptionalType(inner)
-        )
-    if isinstance(analyzed, CollectionType):
-        return CollectionType(
-            analyzed.collection_type, _collapsed(analyzed.item_type)
-        )
-    return analyzed
-
-
-@settings(max_examples=150)
-@given(pair=_annotated_trees(), value=_ALIAS_JSON)
-def test_neutral_metadata_leaves_conversion_unchanged(
-    pair: _TypePair, value: Any
-) -> None:
-    """``Annotated`` metadata changes nothing.
-
-    A field typed ``Annotated[T, m]`` analyzes as ``T``, and it reads and
-    writes every value as ``T`` does.
-
-    Args:
-        pair: Type as written with metadata and as bare.
-        value: JSON value of the field.
-    """
-    assert _collapsed(analyze_type(pair.aliased)) == _collapsed(
-        analyze_type(pair.expanded)
-    )
-
-    annotated = _field_model(pair.aliased)
-    bare = _field_model(pair.expanded)
-    assert _read_outcome(annotated, value) == _read_outcome(bare, value)
