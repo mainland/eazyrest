@@ -1,11 +1,21 @@
 """HTTP API client primitives for eazyrest."""
 
-from collections.abc import Callable
+from __future__ import annotations
+
+from collections.abc import (
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+)
 from http.cookiejar import CookieJar
+from types import MappingProxyType
 from typing import Any, Self
 from urllib.parse import urlparse
 
 import requests
+from requests.structures import CaseInsensitiveDict
 
 from ._urls import _check_uri_type, _uri_text
 from .write_mode import WriteMode, validate_write_mode
@@ -25,6 +35,248 @@ _SESSION_SETTINGS = (
     "trust_env",
     "max_redirects",
 )
+
+
+_REQUEST_OPTION_NAMES = frozenset(
+    {
+        "allow_redirects",
+        "auth",
+        "cert",
+        "cookies",
+        "data",
+        "files",
+        "headers",
+        "hooks",
+        "json",
+        "params",
+        "proxies",
+        "stream",
+        "timeout",
+        "verify",
+    }
+)
+
+
+def _response_hooks(hooks: Any) -> list[Callable[..., Any]]:
+    """Return response hooks as a list, as requests accepts them.
+
+    Args:
+        hooks: A response hook, a sequence of them, or ``None``.
+
+    Returns:
+        A new list of the hooks.
+    """
+    if hooks is None:
+        return []
+    if callable(hooks):
+        return [hooks]
+    return list(hooks)
+
+
+class _DeferredResponseHooks:
+    """Let a lookup and creation share callbacks read by the lookup."""
+
+    def __init__(self, source: Iterable[Callable[..., Any]]) -> None:
+        """Keep the source available until a request asks for its callbacks.
+
+        Args:
+            source: A response-hook iterable shared by the two requests.
+        """
+        self._source = source
+        self._callbacks: list[Callable[..., Any]] | None = None
+
+    def __iter__(self) -> Iterator[Callable[..., Any]]:
+        """Return the callbacks, capturing them on the first enumeration."""
+        callbacks = self._callbacks
+        if callbacks is None:
+            callbacks = _response_hooks(self._source)
+            self._callbacks = callbacks
+        return iter(callbacks)
+
+
+def _reusable_response_hooks(
+    options: Mapping[str, Any], *, defer: bool = False
+) -> dict[str, Any]:
+    """Keep hooks that a single-pass iterable supplies for multiple requests.
+
+    Args:
+        options: Checked options that more than one request may use.
+        defer: Read the iterable on its first use, after lookup validation.
+
+    Returns:
+        A copy of the options with reusable response hooks.
+    """
+    reusable = dict(options)
+    hooks = reusable.get("hooks")
+    if hooks is not None:
+        response = hooks.get("response")
+        kind = type(response)
+        if (
+            response is not None
+            and kind is not list
+            and kind is not tuple
+            and not callable(response)
+        ):
+            response = (
+                _DeferredResponseHooks(response)
+                if defer
+                else _response_hooks(response)
+            )
+            reusable["hooks"] = {**hooks, "response": response}
+    return reusable
+
+
+# Headers merge by name and hooks by event. Both require a mapping.
+_MERGED_OPTION_NAMES = ("headers", "hooks")
+
+
+def _check_mergeable_options(options: Mapping[str, Any]) -> None:
+    """Refuse a ``headers`` or ``hooks`` option that cannot be merged.
+
+    This is the one check of which values merge. ``None`` stays allowed, as it
+    means the option is absent. Other values of the options that ``requests``
+    refuses itself, such as a header value of the wrong type or an unknown hook
+    event, are left to it.
+
+    Args:
+        options: Options for a request or a scoped client.
+
+    Raises:
+        TypeError: If ``headers`` or ``hooks`` is set to something other than a
+            mapping or ``None``, a header's name is neither ``str`` nor
+            ``bytes``, or an entry of ``hooks`` is neither ``None``, a
+            callable, nor an iterable.
+    """
+    for name in _MERGED_OPTION_NAMES:
+        value = options.get(name)
+        if value is None:
+            continue
+        if not isinstance(value, Mapping):
+            raise TypeError(
+                f"The {name} request option must be a mapping, got "
+                f"{type(value).__name__}"
+            )
+        if name == "headers":
+            for header in value:
+                if not isinstance(header, str | bytes):
+                    raise TypeError(
+                        "The headers request option must be a mapping from "
+                        "names that are str or bytes, got a name of type "
+                        f"{type(header).__name__}"
+                    )
+        else:
+            for event, entry in value.items():
+                if entry is None or callable(entry):
+                    continue
+                if not isinstance(entry, Iterable):
+                    raise TypeError(
+                        "The hooks request option must map each event to a "
+                        f"callable or an iterable of callables, got "
+                        f"{type(entry).__name__} for {event!r}"
+                    )
+
+
+def _header_name_key(name: str | bytes) -> str | bytes:
+    """Return the case-insensitive key for a text or byte header name.
+
+    Requests converts byte names to text when preparing headers. Compare
+    earlier layers the same way. Leave undecodable names for Requests to
+    validate if they reach the prepared request.
+
+    Args:
+        name: Header name from an option or the session.
+
+    Returns:
+        A common key for case variants of an ASCII name.
+    """
+    if isinstance(name, bytes) and name.isascii():
+        name = name.decode("ascii")
+    return name.lower()
+
+
+def _remove_session_header_aliases(
+    headers: MutableMapping[str | bytes, Any],
+    session_headers: Mapping[Any, Any],
+) -> None:
+    """Remove an overridden session spelling that Requests keeps separate.
+
+    Requests drops ``None`` entries before converting byte names to text. Mark
+    the session's spelling for removal if the request uses the other type,
+    while preserving the caller's chosen spelling and value.
+
+    Args:
+        headers: The merged request headers that this request owns.
+        session_headers: The lower header settings, which stay in the session.
+    """
+    request_names = {_header_name_key(name): name.lower() for name in headers}
+    for name in session_headers:
+        if isinstance(name, str | bytes):
+            session_name = name.lower()
+            if (
+                request_names.get(_header_name_key(name), session_name)
+                != session_name
+            ):
+                headers[name] = None
+
+
+def _merge_request_options(
+    base: Mapping[str, Any], override: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Return request options with ``override`` applied over ``base``.
+
+    ASCII text and byte header names match without regard to case. Hooks are
+    combined per event, with ``base``'s first. Both are merged whenever
+    ``override`` holds a mapping, an empty one included. A value of ``None``
+    means the option is absent, whichever option it is, so ``override``'s
+    ``None`` keeps ``base``'s value, as requests does with the options of a
+    session. For any other option, ``override``'s value wins. An option whose
+    merged value is ``None`` is left out, whether or not ``base`` holds a value
+    for it. Requests would treat ``allow_redirects=None`` as false and
+    ``timeout=None`` as unlimited. Unknown options pass through to requests. A
+    header whose value is ``None`` is kept, so requests still removes that
+    header from the session's.
+
+    Args:
+        base: Options that apply unless ``override`` sets them.
+        override: Options that take precedence.
+
+    Returns:
+        A new dictionary of the options to pass to the request.
+
+    Raises:
+        TypeError: If either holds ``headers`` or ``hooks`` that is neither a
+            mapping nor ``None``, so that it cannot be merged, or a header name
+            or hook entry of the wrong type.
+    """
+    _check_mergeable_options(base)
+    _check_mergeable_options(override)
+    merged = {
+        name: value
+        for layer in (base, override)
+        for name, value in layer.items()
+        if value is not None or name not in _REQUEST_OPTION_NAMES
+    }
+    header_layers = [
+        layer["headers"]
+        for layer in (base, override)
+        if layer.get("headers") is not None
+    ]
+    if header_layers:
+        entries = {
+            _header_name_key(name): (name, value)
+            for headers in header_layers
+            for name, value in headers.items()
+        }
+        merged["headers"] = CaseInsensitiveDict(entries.values())
+    if base.get("hooks") is not None and override.get("hooks") is not None:
+        merged["hooks"] = {
+            event: [
+                *_response_hooks(base["hooks"].get(event)),
+                *_response_hooks(override["hooks"].get(event)),
+            ]
+            for event in {*base["hooks"], *override["hooks"]}
+        }
+    return merged
 
 
 class API:
@@ -233,10 +485,16 @@ class API:
             return text
         return f"{self.base_url.rstrip('/')}/{text.lstrip('/')}"
 
+    def _scoped(self, options: Mapping[str, Any]) -> _ScopedAPI:
+        """Return a view that sends its requests through this API."""
+        _check_mergeable_options(options)
+        return _ScopedAPI(self, options)
+
     def _send(
         self,
         send: Callable[..., requests.Response],
         uri: str,
+        /,
         *args: Any,
         **kwargs: Any,
     ) -> requests.Response:
@@ -251,20 +509,29 @@ class API:
         Returns:
             Validated HTTP response.
         """
-        kwargs.setdefault("timeout", self.timeout)
+        defaults: dict[str, Any] = {"timeout": self.timeout}
         if self.session.verify is not True:
             # With trust_env, requests replaces a verify setting of True with
             # the CA bundle that REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE names,
             # and then prefers it over the session's setting. Only a setting
             # passed with the request is kept.
-            kwargs.setdefault("verify", self.session.verify)
+            defaults["verify"] = self.session.verify
         if self.session.proxies:
             # requests lets proxy environment variables override session
             # proxies, but not proxies passed with the request. requests adds
             # environment proxies to the dict it receives, so pass a copy.
-            kwargs.setdefault("proxies", dict(self.session.proxies))
+            defaults["proxies"] = dict(self.session.proxies)
 
-        resp = send(self.resolve_url(uri), *args, **kwargs)
+        options = _merge_request_options(defaults, kwargs)
+        headers = options.get("headers")
+        if headers and isinstance(self.session.headers, Mapping):
+            _remove_session_header_aliases(headers, self.session.headers)
+        url = self.resolve_url(uri)
+        hooks = options.get("hooks")
+        if hooks is not None:
+            callbacks = _response_hooks(hooks.get("response"))
+            options["hooks"] = {**hooks, "response": callbacks}
+        resp = send(url, *args, **options)
         return self._check_response(resp)
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
@@ -337,3 +604,173 @@ class API:
             Validated HTTP response.
         """
         return self._send(self.session.delete, uri, *args, **kwargs)
+
+
+class _ScopedAPI:
+    """A view that adds request options and delegates to the original API."""
+
+    __slots__ = ("_api", "_request_options")
+
+    _api: API
+    _request_options: Mapping[str, Any]
+
+    def __init__(self, api: API, options: Mapping[str, Any]) -> None:
+        """Wrap ``api`` with the options that its requests send.
+
+        Args:
+            api: The client that sends the requests.
+            options: Request options that every request sends.
+        """
+        object.__setattr__(self, "_api", api)
+        object.__setattr__(
+            self,
+            "_request_options",
+            MappingProxyType(_reusable_response_hooks(options)),
+        )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Refuse to assign an attribute, which the ``API`` would not see.
+
+        Args:
+            name: Attribute name.
+            value: Value that was assigned.
+
+        Raises:
+            AttributeError: Always.
+        """
+        raise AttributeError(
+            f"cannot assign {name!r} on a request-scoped view of an API. "
+            "Assign it on the API"
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        """Read an attribute that the view does not define from the ``API``.
+
+        Args:
+            name: Attribute name.
+
+        Returns:
+            The ``API``'s attribute.
+        """
+        return getattr(object.__getattribute__(self, "_api"), name)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Rebuild the view from its ``API`` and a plain dict of its options.
+
+        Copying, deep-copying, and pickling use this, since the options are
+        held in a read-only mapping that cannot be pickled. A deep copy
+        deep-copies the ``API``, as for any object that holds one.
+
+        Returns:
+            The class and the arguments that build an equal view.
+        """
+        return (_ScopedAPI, (self._api, dict(self._request_options)))
+
+    def __repr__(self) -> str:
+        """Return the view's API.
+
+        Returns:
+            Representation of the view.
+        """
+        return f"<request-scoped view of {self._api!r}>"
+
+    def _scoped(self, options: Mapping[str, Any]) -> _ScopedAPI:
+        """Return a view of the same API with more options.
+
+        Args:
+            options: Request options that take precedence over this view's.
+
+        Returns:
+            The view, whose options are these merged over this view's.
+        """
+        return _ScopedAPI(
+            self._api, _merge_request_options(self._request_options, options)
+        )
+
+    def _send(
+        self,
+        send: Callable[..., requests.Response],
+        uri: str,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> requests.Response:
+        """Send a request with the API's method, adding this view's options.
+
+        Args:
+            send: The API's method for the request's HTTP method.
+            uri: Relative or absolute request URI.
+            args: Positional arguments for the method.
+            kwargs: Keyword arguments for the method, which take precedence
+                over this view's options.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return send(
+            uri, *args, **_merge_request_options(self._request_options, kwargs)
+        )
+
+    def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``GET`` request through the API with this view's options.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``API.get``.
+            **kwargs: Keyword arguments forwarded to ``API.get``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self._api.get, uri, args, kwargs)
+
+    def post(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``POST`` request through the API with this view's options.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``API.post``.
+            **kwargs: Keyword arguments forwarded to ``API.post``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self._api.post, uri, args, kwargs)
+
+    def patch(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``PATCH`` request through the API with this view's options.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``API.patch``.
+            **kwargs: Keyword arguments forwarded to ``API.patch``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self._api.patch, uri, args, kwargs)
+
+    def put(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``PUT`` request through the API with this view's options.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``API.put``.
+            **kwargs: Keyword arguments forwarded to ``API.put``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self._api.put, uri, args, kwargs)
+
+    def delete(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
+        """Issue a ``DELETE`` request through the API with this view's options.
+
+        Args:
+            uri: Relative or absolute request URI.
+            *args: Positional arguments forwarded to ``API.delete``.
+            **kwargs: Keyword arguments forwarded to ``API.delete``.
+
+        Returns:
+            Validated HTTP response.
+        """
+        return self._send(self._api.delete, uri, args, kwargs)

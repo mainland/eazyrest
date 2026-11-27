@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from eazyrest import API, JSONObject, WriteMode, json_object
-from eazyrest._models import _api_registry
+from eazyrest._models import _api_registry, _Client
 
 
 class Base(JSONObject):
@@ -29,7 +29,7 @@ class Member(Base):
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: API, **kwargs: Any
+        cls, pks: set[Any], *, api: _Client, **kwargs: Any
     ) -> dict[Any, Member]:
         """Load all the distinct member keys in one GET."""
         response = api.get(cls.class_url, params={"slug": sorted(pks)})
@@ -331,8 +331,9 @@ def test_optional_relations_use_the_same_keys_for_reads_writes_and_prefetch(
 
 
 @pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize("scoped", [False, True])
 def test_prefetch_passes_the_query_api_to_bulk_lookup(
-    requests_mock: Any, override: bool
+    requests_mock: Any, override: bool, scoped: bool
 ) -> None:
     """Bulk lookup uses the query client and its result keeps the override."""
     selected = API("https://selected.example/") if override else None
@@ -343,7 +344,13 @@ def test_prefetch_passes_the_query_api_to_bulk_lookup(
     bulk = requests_mock.get(
         client.resolve_url("/members/"), json=[{"slug": "a", "name": "Ada"}]
     )
-    group = Group.get(api=selected, prefetch="lead")
+    options = {"timeout": 3} if scoped else None
+    group = Group.get(api=selected, prefetch="lead", request_options=options)
+    expected = 3 if scoped else client.timeout
+    assert [req.timeout for req in requests_mock.request_history] == [
+        expected,
+        expected,
+    ]
     assert group._api_override is selected
     assert group.lead.name == "Ada"
     assert group.lead._api_override is selected

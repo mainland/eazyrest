@@ -34,9 +34,11 @@ Either `verify=` setting takes precedence over the `REQUESTS_CA_BUNDLE` and
 requests uses the bundle that those variables name, if any.
 
 Requests time out after 10 seconds by default. Set the `timeout` attribute to
-change the default, or pass `timeout=` to a single request. Extra keyword
-arguments to `API()` configure a `requests.adapters.HTTPAdapter` for the base
-URL's scheme, such as `max_retries=` for retries:
+change the default, or pass `timeout=` to a single request. Passing `None` to a
+request uses the client's timeout. Set `api.timeout = None` to wait
+indefinitely. Extra keyword arguments to `API()` configure a
+`requests.adapters.HTTPAdapter` for the base URL's scheme, such as
+`max_retries=` for retries:
 
 ```python
 from urllib3.util import Retry
@@ -126,6 +128,32 @@ on headers. Each item must be a mapping with string keys. Both hooks receive
 the client that sent the request as `api=`. Use it for additional requests,
 including requests made while iterating a generator returned by the hook.
 `cls.api` still refers to the class's registered API.
+
+Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
+to set headers, a timeout, or other transport options for the query. The
+collection request, requests sent by collection and bulk hooks through their
+`api`, and the POST after an empty lookup use these options. Returned objects
+use their original API on subsequent requests. Hooks can call the view's
+request methods, which send through the original API. A query builds its own
+parameters and reads its response, so its options cannot supply a body or
+parameters, or enable streaming.
+
+Direct creation accepts `request_options=` for its POST. It accepts `params` in
+those options because the creation fields go in the JSON body. Pass a wire
+field named `request_options` in `fields=`. The creation hook and the new
+object keep the original API.
+
+Header names match without regard to case across ASCII text and bytes. A
+request header replaces the same header from a view or the session. Set its
+value to `None` to remove it from that request.
+
+Supply response callbacks in `hooks={"response": callbacks}`. A request that
+supplies callbacks runs them in place of the session's response hooks. An empty
+iterable leaves the session hooks in effect. A query reads a response hook
+iterator once and uses its callbacks on each request, including the POST when
+`get_or_create()` creates an object. A lookup using the model's collection
+requires a string `class_url`. A missing or non-string declaration raises
+`UsageError` before the lookup reads the callbacks.
 
 A field assignment converts the value before it loads a missing record. A
 conversion error leaves the object unloaded. A valid value assigned to a field
