@@ -385,6 +385,7 @@ class API:
         self,
         send: Callable[..., requests.Response],
         uri: str,
+        /,
         *args: Any,
         **kwargs: Any,
     ) -> requests.Response:

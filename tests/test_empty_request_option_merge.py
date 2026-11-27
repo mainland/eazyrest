@@ -1,6 +1,9 @@
 """Check how direct requests and scoped clients combine request options."""
 
+import subprocess
+import sys
 from collections.abc import Callable
+from textwrap import dedent
 from typing import Any
 
 import pytest
@@ -323,3 +326,69 @@ def test_none_for_proxies_leaves_the_sessions_proxies_in_force(
     run(server, {}, {"proxies": None})
 
     assert server.last_request.proxies["https"] == "http://session:1"
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["stock", "wrapped"])
+def test_request_options_are_independent_of_the_method_at_import(
+    wrapped: bool,
+) -> None:
+    """A wrapper at import cannot drop the timeout or an invalid keyword."""
+    script = dedent("""\
+        import sys
+        from contextlib import nullcontext
+        from unittest.mock import patch
+
+        import pytest
+        import requests
+        from requests_mock import Mocker
+
+        stock = requests.Session.request
+
+        def forward(self, *args, **kwargs):
+            return stock(self, *args, **kwargs)
+
+        wrapped = sys.argv[1] == "True"
+        method = patch.object(requests.Session, "request", forward)
+        with method if wrapped else nullcontext():
+            from eazyrest import API
+
+        url = "https://request-option.example/items/"
+        api = API(url)
+        api.timeout = 3.5
+        with Mocker() as mock:
+            mock.get(url, json=[])
+            mock.post(url, status_code=201)
+            api.get(url, timeout=None)
+            assert mock.last_request.timeout == 3.5
+
+            with pytest.raises(TypeError, match="unexpected keyword argument"):
+                api.post(url, json={"id": 1}, kwargs=None)
+            assert mock.call_count == 1
+        """)
+    subprocess.run(
+        [sys.executable, "-c", script, str(wrapped)], check=True, timeout=30
+    )
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["direct", "scoped"])
+def test_private_parameter_names_reach_a_custom_sender(
+    server: Any, monkeypatch: pytest.MonkeyPatch, scoped: bool
+) -> None:
+    """Transport helper arguments do not capture sender keywords."""
+    client = _view({"timeout": 4}) if scoped else SERVER
+    stock_post = SERVER.session.post
+    options: list[tuple[Any, Any]] = []
+
+    def post(uri: str, *, send: Any, method: Any, **kwargs: Any) -> Any:
+        options.append((send, method))
+        return stock_post(uri, **kwargs)
+
+    with pytest.raises(TypeError, match="unexpected keyword argument 'send'"):
+        client.post(SBASE + "items/1/", send=None)
+    assert not server.called
+
+    monkeypatch.setattr(SERVER.session, "post", post)
+    client.post(SBASE + "items/1/", send=None, method="extension")
+
+    assert server.call_count == 1
+    assert options == [(None, "extension")]
