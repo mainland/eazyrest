@@ -10,6 +10,11 @@ lazy_user = User(id=1)
 loaded_user = User(json={"id": 1, "name": "Ada"})
 ```
 
+An object constructed with `json=` copies the mapping's entries. Later edits to
+a nested dict or list stay with the caller. The copy preserves shared
+references within the entries. Other Python values use their own
+`copy.deepcopy()` behavior.
+
 Reading the primary key of a related object needs no request. Reading another
 field can fetch its details. Assign keys or related objects to update a
 relation.
@@ -23,6 +28,21 @@ same exceptions as one, such as `requests.HTTPError` or
 `todo.user.name` can send one request for the todo and another for its user.
 `hasattr()` also loads the object, and it propagates request errors instead of
 returning `False`.
+
+A model object inside caller JSON raises `TypeError`. Supply its key or JSON
+instead. The constructor checks the supplied entries and their copies, so a
+custom copy hook cannot hide a model in its input or return one in its result.
+The check follows stored values, including bound callbacks and the timezone of
+a time or datetime. It checks the stored slots of a module subclass, including
+a slot whose descriptor is wrapped.
+
+Functions and classes shared by Python's copy protocol are kept by identity.
+The check leaves function closures and class state alone. It follows a weak
+reference's strongly held callback and leaves the weak target alone. It checks
+Python slots declared by module subclasses, including slots exposed through a
+property. The module's own reference to its namespace is outside the payload. A
+slot that holds that dictionary is checked like any other slot. Other state
+hidden inside extension types is subject to normal Python copy behavior.
 
 Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
