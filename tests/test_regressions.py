@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -14,6 +14,9 @@ from eazyrest import (
     UsageError,
     json_object,
 )
+
+if TYPE_CHECKING:
+    from eazyrest._models import _Client
 
 
 class MockedBase(JSONObject):
@@ -34,7 +37,7 @@ class MockedUser(MockedBase):
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: API | None = None, **kwargs: Any
+        cls, pks: set[Any], *, api: _Client | None = None, **kwargs: Any
     ) -> dict[Any, MockedUser]:
         """Return loaded users for the requested keys.
 
@@ -70,6 +73,29 @@ DOC_JSON = {
     "tags": ["a"],
     "owner": 2,
 }
+
+
+@pytest.mark.parametrize("operation", ["create"])
+def test_model_writes_refuse_streaming(
+    requests_mock: Any, operation: str
+) -> None:
+    """Model operations consume responses themselves and must keep limits.
+
+    Args:
+        operation: Model write to perform.
+    """
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+
+    def write() -> None:
+        """Perform the requested operation."""
+        MockedDoc.create(title="new", request_options={"stream": True})
+
+    with pytest.raises(TypeError, match="stream"):
+        write()
+
+    assert not requests_mock.called
+    assert doc._pending_updates == {"title": "new"}
 
 
 def test_prefetch_refuses_an_unhashable_key_naming_the_field(
@@ -112,7 +138,7 @@ class CountingUser(MockedBase):
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: API | None = None, **kwargs: Any
+        cls, pks: set[Any], *, api: _Client | None = None, **kwargs: Any
     ) -> dict[Any, CountingUser]:
         """Return loaded users for every key except 99.
 
@@ -141,7 +167,7 @@ class Profile(MockedBase):
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: API | None = None, **kwargs: Any
+        cls, pks: set[Any], *, api: _Client | None = None, **kwargs: Any
     ) -> dict[Any, Profile]:
         """Return loaded profiles for the requested keys.
 

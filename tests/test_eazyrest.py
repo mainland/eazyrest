@@ -23,6 +23,7 @@ from collections.abc import (
 from copy import deepcopy
 from http.cookiejar import CookieJar
 from typing import Annotated, Any, ClassVar, Optional, cast
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
@@ -46,6 +47,8 @@ if typing.TYPE_CHECKING:
     from builtins import int as LaterOwner
     from fractions import Fraction
 
+    from eazyrest._models import _Client
+
 ROOT = "https://example.com/"
 URL = ROOT + "users/"
 
@@ -64,7 +67,7 @@ class User(JSONObject):
         cls,
         pks: set[Any],
         *,
-        api: API | None = None,
+        api: _Client | None = None,
         **kwargs: Any,
     ) -> dict[Any, User]:
         """Load users in one request for explicit prefetch support.
@@ -144,7 +147,9 @@ class SearchResult(JSONObject):
     name: str
 
     @classmethod
-    def collection_items(cls, payload: Any, *, api: API, **kwargs: Any) -> Any:
+    def collection_items(
+        cls, payload: Any, *, api: _Client, **kwargs: Any
+    ) -> Any:
         """Extract wrapped collection items for this test model.
 
         Args:
@@ -1444,7 +1449,7 @@ def test_prefetch_accepts_a_subclass_from_bulk_get_by_pks(
     User.register_api(Todo.api)
 
     def bulk_get_by_pks(
-        cls: type[User], /, pks: set[Any], *, api: API, **kwargs: Any
+        cls: type[User], /, pks: set[Any], *, api: _Client, **kwargs: Any
     ) -> dict[int, User]:
         return {
             pk: Admin(json={"id": pk, "name": "root"}, api=api) for pk in pks
@@ -3558,12 +3563,12 @@ def test_class_api_is_the_registered_api_inside_a_hook(
     """Both collection hooks receive the selected client."""
     registered = API(ROOT)
     selected = API("https://tenant.example.com/") if explicit else registered
-    seen: list[tuple[str, API, API]] = []
+    seen: list[tuple[str, API, _Client]] = []
 
     class Probe(User):
         @classmethod
         def collection_items_from_response(
-            cls, resp: requests.Response, *, api: API, **kwargs: Any
+            cls, resp: requests.Response, *, api: _Client, **kwargs: Any
         ) -> Iterable[Any]:
             seen.append(("response", cls.api, api))
             return super().collection_items_from_response(
@@ -3572,7 +3577,7 @@ def test_class_api_is_the_registered_api_inside_a_hook(
 
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: API, **kwargs: Any
+            cls, payload: Any, *, api: _Client, **kwargs: Any
         ) -> Iterable[Any]:
             seen.append(("items", cls.api, api))
             return super().collection_items(payload, api=api, **kwargs)
@@ -3594,12 +3599,12 @@ def test_class_api_is_the_registered_api_in_a_lazy_hook(
     """A generator can use the query's client after the hook returns."""
     registered = API(ROOT)
     selected = API("https://tenant.example.com/")
-    seen: list[tuple[API, API]] = []
+    seen: list[tuple[API, _Client]] = []
 
     class Probe(User):
         @classmethod
         def collection_items(
-            cls, payload: Any, *, api: API, **kwargs: Any
+            cls, payload: Any, *, api: _Client, **kwargs: Any
         ) -> Iterable[Any]:
             for item in payload:
                 seen.append((cls.api, api))
@@ -3819,6 +3824,156 @@ def test_name_given_both_ways_raises(requests_mock: Any) -> None:
     assert requests_mock.call_count == 0
 
 
+def test_query_request_options_reach_the_query_and_bulk_lookup(
+    requests_mock: Any,
+) -> None:
+    """A query's options reach its own request and a same-origin bulk lookup.
+
+    The objects that the query returns, and their related objects, do not
+    keep the options.
+    """
+    User.register_api(Todo.api)
+    todos = requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+    users = requests_mock.get(
+        "https://example.com/v1/users/", json=[{"id": 2, "name": "Ada"}]
+    )
+    options = {"headers": {"X-Trace": "t1"}, "timeout": 5}
+
+    (todo,) = Todo.filter(prefetch="user", request_options=options)
+
+    assert todos.last_request.headers["X-Trace"] == "t1"
+    assert todos.last_request.timeout == 5
+    assert users.last_request.headers["X-Trace"] == "t1"
+    assert todo.user.name == "Ada"
+    assert todo._api_override is None
+    assert todo.user._api_override is None
+
+    detail = requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+    todo.refresh()
+    assert todo.title == "a"
+    assert "X-Trace" not in detail.last_request.headers
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"json": {}}, "cannot set json"),
+        ({"data": "x"}, "cannot set data"),
+        ({"files": {}}, "cannot set files"),
+        ({"params": {"a": 1}}, "cannot set params"),
+        ({"stream": True}, "stream"),
+        ({"method": "POST"}, "cannot set method"),
+        ([("headers", {})], "must be a mapping"),
+    ],
+)
+def test_query_rejects_invalid_request_options(
+    requests_mock: Any, options: Any, match: str
+) -> None:
+    """Options that a query cannot send raise before any request.
+
+    Args:
+        options: Request options that a query rejects.
+        match: Pattern that the ``TypeError`` message should match.
+    """
+    for call in (
+        lambda: Todo.filter(request_options=options),
+        lambda: Todo.all(request_options=options),
+        lambda: Todo.get(request_options=options),
+        lambda: Todo.get_or_create(title="a", request_options=options),
+    ):
+        with pytest.raises(TypeError, match=match):
+            call()
+
+    assert requests_mock.call_count == 0
+
+
+def test_query_accepts_stream_false(requests_mock: Any) -> None:
+    """``stream=False`` asks for what a query does anyway, so it is allowed."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+
+    (todo,) = Todo.filter(request_options={"stream": False})
+
+    assert todo.title == "a"
+
+
+@pytest.mark.parametrize("options", [None, {"timeout": 5}])
+def test_hook_that_does_not_follow_a_redirect_gets_it_back(
+    requests_mock: Any, options: dict[str, Any] | None
+) -> None:
+    """A hook's client returns a 3xx, in a query with options and without.
+
+    Args:
+        options: The query's ``request_options``, or ``None`` for none.
+    """
+    statuses: list[int] = []
+
+    @json_object
+    class Probe(JSONObject):
+        class_url = "/probes/"
+
+        id: int
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: _Client, **kwargs: Any
+        ) -> Any:
+            statuses.append(
+                api.get("/moved/", allow_redirects=False).status_code
+            )
+            return super().collection_items(payload, api=api, **kwargs)
+
+    Probe.register_api(API("https://example.com/v1/"))
+    requests_mock.get("https://example.com/v1/probes/", json=[{"id": 1}])
+    requests_mock.get(
+        "https://example.com/v1/moved/",
+        status_code=301,
+        headers={"Location": "/v1/elsewhere/"},
+    )
+
+    list(Probe.filter(request_options=options))
+
+    assert statuses == [301]
+
+
+def test_get_or_create_sends_request_options_to_both_requests(
+    requests_mock: Any,
+) -> None:
+    """``get_or_create()`` sends its options with the lookup and creation."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+    post = requests_mock.post(
+        "https://example.com/v1/todos/", json={"id": 3, "title": "a"}
+    )
+
+    todo, created = Todo.get_or_create(
+        title="a", request_options={"headers": {"X-Trace": "t2"}}
+    )
+
+    assert created
+    assert todo.id == 3
+    assert lookup.last_request.headers["X-Trace"] == "t2"
+    assert post.last_request.headers["X-Trace"] == "t2"
+
+
+def test_params_sends_request_options_parameter(requests_mock: Any) -> None:
+    """``params=`` sends a parameter named ``request_options``."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    list(Todo.filter(params={"request_options": "x"}))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "request_options": ["x"]
+    }
+
+
 def test_get_or_create_sends_reserved_names(requests_mock: Any) -> None:
     """Defaults and lookup fields keep their wire names during creation."""
     User.register_api(API(ROOT))
@@ -3889,6 +4044,20 @@ def test_prefetch_skips_missing_null_and_malformed_relations(
     assert todos[2].user.name == "Eve"
     assert users.call_count == 1
     assert len(teams) == 2
+
+
+def test_create_sends_request_options(requests_mock: Any) -> None:
+    """``create(request_options=...)`` adds headers to the POST."""
+    post = requests_mock.post(
+        "https://example.com/v1/todos/", json={"id": 3, "title": "a"}
+    )
+
+    Todo.create(
+        title="a", request_options={"headers": {"Idempotency-Key": "k"}}
+    )
+
+    assert post.last_request.headers["Idempotency-Key"] == "k"
+    assert post.last_request.json() == {"title": "a"}
 
 
 def test_json_shows_a_pending_value_over_the_servers() -> None:

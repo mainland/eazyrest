@@ -205,10 +205,6 @@ a field that the object's JSON lacks raises `AttributeError` too, and a lazy
 object sends its `GET` before it raises. Call `refresh()` first to load the
 detail, and assign the field after it.
 
-Override `object_json(payload, **kwargs)` to extract a single object from an
-envelope. For example, return `payload["item"]` for a response of the form
-`{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
-
 With the default conversion methods, assigning a related object to a single
 related field keeps that object and its unsaved changes. If the server returns
 a different key or an embedded record, the field reads the returned value.
@@ -496,13 +492,6 @@ both before any request. Prefetched related objects may be shared by identity
 across parent objects in the same batch, similar to Django's
 `prefetch_related()`.
 
-Override `collection_items(payload, **kwargs)` to return the items of a
-collection envelope. Override `collection_items_from_response(resp)` when the
-items depend on headers. Each item must be a mapping with string keys. Both
-hooks receive the client that sent the request as `api=`. Use it for additional
-requests, including requests made while iterating a generator returned by the
-hook. `cls.api` still refers to the class's registered API.
-
 ## Prefetching related objects
 
 Related fields are lazy by default. If a JSON payload stores a related object
@@ -560,6 +549,27 @@ def bulk_get_by_pks(cls, pks, *, api, **kwargs):
 the wrong JSON type for an integer or text key raises before the call. Reading
 an embedded related object sends no bulk request for it. If `bulk_get_by_pks()`
 omits a key, that object loads on demand.
+
+## Response-shape hooks
+
+Override these hooks if an API wraps responses in envelopes:
+
+- `collection_items()` for collection endpoints
+- `collection_items_from_response()` for collection endpoints whose items or
+  later pages depend on the response itself, such as its headers or URL
+- `object_json()` for single-object endpoints
+
+The collection hooks receive the query's client as `api`, the API that the
+query passed as `api=` or the class's registered API. Send any request for
+later pages with it, so that a query with `api=` reads every page from that
+API.
+
+`cls.api` is the class's registered API, also inside a hook and inside the
+generator that a hook returns. A hook sends its requests through its `api`
+argument, which is the query's `api=` or its scoped client. A hook that sends
+them through `cls.api` ignores the query's `api=` and `request_options=`.
+
+Each item must be a mapping with string keys.
 
 ## Write modes
 
@@ -663,9 +673,11 @@ Either `verify=` setting takes precedence over the `REQUESTS_CA_BUNDLE` and
 requests uses the bundle that those variables name, if any.
 
 Requests time out after 10 seconds by default. Set the `timeout` attribute to
-change the default, or pass `timeout=` to a single request. Extra keyword
-arguments to `API()` configure a `requests.adapters.HTTPAdapter` for the base
-URL's scheme, such as `max_retries=` for retries:
+change the default, or pass `timeout=` to a single request. Passing `None` to a
+request uses the client's timeout. Set `api.timeout = None` to wait
+indefinitely. Extra keyword arguments to `API()` configure a
+`requests.adapters.HTTPAdapter` for the base URL's scheme, such as
+`max_retries=` for retries:
 
 ```python
 from urllib3.util import Retry
@@ -694,6 +706,32 @@ Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
+
+Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
+to set headers, a timeout, or other transport options for the query. The
+collection request, requests sent by collection and bulk hooks through their
+`api`, and the POST after an empty lookup use these options. Returned objects
+use their original API on subsequent requests. The hooks' `api` is a view of
+the original API that adds these options. A query builds its own parameters and
+reads its response, so its options cannot supply a body or parameters, or
+enable streaming.
+
+Direct creation accepts `request_options=` for its POST. It accepts `params` in
+those options because the creation fields go in the JSON body. Pass a wire
+field named `request_options` in `fields=`. The creation hook and the new
+object keep the original API.
+
+Header names match without regard to case across ASCII text and bytes. A
+request header replaces the same header from a view or the session. Set its
+value to `None` to remove it from that request.
+
+Supply response callbacks in `hooks={"response": callbacks}`. A request that
+supplies callbacks runs them in place of the session's response hooks. An empty
+iterable leaves the session hooks in effect. A query reads a response hook
+iterator once and uses its callbacks on each request, including the POST when
+`get_or_create()` creates an object. A lookup using the model's collection
+requires a string `class_url`. A missing or non-string declaration raises
+`UsageError` before the lookup reads the callbacks.
 
 Pass a mapping to `filter(params=...)`, `get(params=...)`, or
 `get_or_create(params=...)` to send a query parameter whose name is also a
