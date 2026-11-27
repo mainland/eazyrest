@@ -567,7 +567,7 @@ API.
 `cls.api` is the class's registered API, also inside a hook and inside the
 generator that a hook returns. A hook sends its requests through its `api`
 argument, which is the query's `api=` or its scoped client. A hook that sends
-them through `cls.api` ignores the query's `api=`.
+them through `cls.api` ignores the query's `api=` and `request_options=`.
 
 Each item must be a mapping with string keys.
 
