@@ -334,7 +334,8 @@ def test_keyword_arguments_set_primary_key_first(
     get = requests_mock.get(user_url, json={"id": 1, "name": "Ada"})
     patch = requests_mock.patch(user_url, json={"id": 1, "name": "Grace"})
 
-    obj = User(api=API(ROOT), write_mode="eager", **{"name": "Grace", key: 1})
+    fields: dict[str, Any] = {"name": "Grace", key: 1}
+    obj = User(api=API(ROOT), write_mode="eager", **fields)
 
     assert obj.pk == 1
     assert get.call_count == patch.call_count == 1
@@ -1589,3 +1590,33 @@ def test_decimal_field_refuses_to_write_non_finite_values(
 
     assert shop.price == decimal.Decimal("1.10")
     assert requests_mock.call_count == 0
+
+
+def test_json_payload_is_copied() -> None:
+    """Field assignment leaves the caller's JSON mapping intact."""
+    payload = {"id": 1, "name": "Ada"}
+    user = User(json=payload)
+    user.name = "Grace"
+    assert payload == {"id": 1, "name": "Ada"}
+    assert user.name == "Grace"
+
+
+def test_nested_json_payload_is_copied(requests_mock: Any) -> None:
+    """Editing the caller's nested value leaves the stored value intact."""
+    contacts = [{"n": 1}]
+    profile = Profile(json={"id": 1, "contacts": contacts}, api=API(ROOT))
+    contacts[0]["n"] = 2
+    assert profile.contacts == [{"n": 1}]
+    patch = requests_mock.patch(
+        ROOT + "profiles/1/", json={"id": 1, "contacts": contacts}
+    )
+    profile.contacts = contacts
+    profile.save()
+    assert patch.last_request.json() == {"contacts": [{"n": 2}]}
+
+
+def test_embedded_related_object_does_not_share_parent_json() -> None:
+    """An unsaved assignment on an embedded object leaves its parent alone."""
+    task = Task(json={"id": 1, "userId": {"id": 2, "name": "Ada"}})
+    task.owner.name = "Grace"
+    assert task.json["userId"] == {"id": 2, "name": "Ada"}
