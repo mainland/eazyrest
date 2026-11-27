@@ -33,7 +33,16 @@ A model object inside caller JSON raises `TypeError`. Supply its key or JSON
 instead. The constructor checks the supplied entries and their copies, so a
 custom copy hook cannot hide a model in its input or return one in its result.
 The check follows stored values, including bound callbacks and the timezone of
-a time or datetime. It leaves function closures and weak targets alone.
+a time or datetime. It checks the stored slots of a module subclass, including
+a slot whose descriptor is wrapped.
+
+Functions and classes shared by Python's copy protocol are kept by identity.
+The check leaves function closures and class state alone. It follows a weak
+reference's strongly held callback and leaves the weak target alone. It checks
+Python slots declared by module subclasses, including slots exposed through a
+property. The module's own reference to its namespace is outside the payload. A
+slot that holds that dictionary is checked like any other slot. Other state
+hidden inside extension types is subject to normal Python copy behavior.
 
 Override `object_json(payload)` to extract a single object from an envelope.
 For example, return `payload["item"]` for a response of the form
