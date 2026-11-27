@@ -87,7 +87,10 @@ A model object inside caller JSON raises `TypeError`. Supply its key or JSON
 instead. The constructor checks the supplied entries and their copies, so a
 custom copy hook cannot hide a model in its input or return one in its result.
 The check follows stored values, including bound callbacks and the timezone of
-a time or datetime. It leaves function closures and weak targets alone.
+a time or datetime. It checks the stored slots of a module subclass, including
+a slot whose descriptor is wrapped. It leaves the module namespace, function
+closures, and weak targets alone. A slot that holds the namespace explicitly is
+checked like any other slot.
 
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.

@@ -196,6 +196,7 @@ class _OwnedJSON(dict[str, Any]):
 _NONE_TYPE = type(None)
 _TYPE_MRO = vars(type)["__mro__"]
 _TYPE_NAME = vars(type)["__name__"]
+_MODULE_NAMESPACE = vars(types.ModuleType)["__dict__"]
 
 # Base methods and descriptors read stored members even when a subclass
 # overrides iteration or attribute lookup. Index readers by type identity to
@@ -282,6 +283,27 @@ def _collect_json_members(stack: list[Any], value: Any, base: type) -> None:
         stack.extend(read(value))
 
 
+def _module_slot_values(value: types.ModuleType) -> list[Any]:
+    """Read module subclass storage even when slot descriptors are replaced.
+
+    The collector visits each stored slot and the native module namespace.
+    Remove one reference to that dictionary because a slot can also hold it.
+
+    Args:
+        value: A module object.
+
+    Returns:
+        The collector referents without the native namespace edge.
+    """
+    namespace = _MODULE_NAMESPACE.__get__(value)
+    members = gc.get_referents(value)
+    for index, member in enumerate(members):
+        if member is namespace:
+            del members[index]
+            break
+    return members
+
+
 def _refuse_models_in_json(value: Any, *, caller_json: bool) -> None:
     """Refuse a model reached through the stored members of a JSON value.
 
@@ -322,6 +344,8 @@ def _refuse_models_in_json(value: Any, *, caller_json: bool) -> None:
                 _collect_json_members(stack, item, base)
                 for field in _JSON_FIELD_READERS.get(id(base), ()):
                     stack.append(field.__get__(item))
+                if base is types.ModuleType:
+                    stack.extend(_module_slot_values(item))
         # Follow stored instance state as well as the known native members.
         # Executable state is outside the payload.
         if not any(id(base) in _JSON_LEAF_TYPE_IDS for base in bases):

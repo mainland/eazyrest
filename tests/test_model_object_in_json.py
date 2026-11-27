@@ -8,6 +8,7 @@ import datetime
 import functools
 import weakref
 from collections.abc import Callable, Iterator
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -112,6 +113,54 @@ class SlottedShallowHolder:
         return type(self)(self.value)
 
 
+class ModuleHolder(ModuleType):
+    """A module subclass that can copy an ordinary declared slot."""
+
+    __slots__ = ("stored", "unset")
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> ModuleHolder:
+        """Copy the namespace and retain the slot unless asked to omit it."""
+        result = type(self)(self.__name__)
+        vars(result).update(vars(self))
+        if not vars(self).get("omit_slot"):
+            MODULE_SLOT.__set__(result, MODULE_SLOT.__get__(self))
+        return result
+
+
+MODULE_SLOT = vars(ModuleHolder)["stored"]
+
+
+class ShadowedModuleHolder(ModuleHolder):
+    """A module subclass whose class attribute shadows an inherited slot."""
+
+    __slots__ = ()
+    stored = "shadow"
+
+
+def _module_with_slot(holder: type[ModuleHolder], value: Any) -> ModuleHolder:
+    """Set the stored slot even when ordinary lookup is shadowed."""
+    module = holder("example")
+    MODULE_SLOT.__set__(module, value)
+    return module
+
+
+@pytest.fixture(params=[False, True], ids=["descriptor", "property wrapper"])
+def module_slot_exposure(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """Expose the same storage directly or through a property."""
+    reads: list[ModuleHolder] = []
+
+    def read(module: ModuleHolder) -> Any:
+        reads.append(module)
+        return MODULE_SLOT.__get__(module)
+
+    if request.param:
+        monkeypatch.setattr(ModuleHolder, "stored", property(read))
+    yield
+    assert not reads
+
+
 EXTERNAL_OWNER = Owner(pk=7)
 
 
@@ -121,6 +170,14 @@ class ReturnsExternalObject:
     def __deepcopy__(self, memo: dict[int, Any]) -> Owner:
         """Return the external model without copying it."""
         return EXTERNAL_OWNER
+
+
+class ReturnsModuleWithModel:
+    """A copy hook that puts an external model into a module's slot."""
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> ModuleHolder:
+        """Put the model in a slot that is hidden by a class attribute."""
+        return _module_with_slot(ShadowedModuleHolder, EXTERNAL_OWNER)
 
 
 SHALLOW_HOLDERS: dict[str, Callable[[Any], Any]] = {
@@ -556,3 +613,50 @@ def test_a_copy_inside_the_copy_of_caller_json_leaves_the_rule_in_force() -> (
 
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
         Thing(json={"id": 2, "tags": [BuildsAnObjectWhenCopied(), owner]})
+
+
+@pytest.mark.parametrize("holder", [ModuleHolder, ShadowedModuleHolder])
+@pytest.mark.usefixtures("module_slot_exposure")
+def test_a_model_in_a_module_subclass_slot_is_no_json_value(
+    holder: type[ModuleHolder],
+) -> None:
+    """An original slot is checked even when the copy hook would omit it."""
+    module = _module_with_slot(holder, EXTERNAL_OWNER)
+    vars(module)["omit_slot"] = True
+
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(module)
+
+
+@pytest.mark.usefixtures("module_slot_exposure")
+def test_a_copy_hook_cannot_add_a_model_in_a_module_slot() -> None:
+    """The completed copy's shadowed slot is subject to the same check."""
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(ReturnsModuleWithModel())
+
+
+@pytest.mark.usefixtures("module_slot_exposure")
+def test_copying_a_module_slot_leaves_the_module_namespace_alone() -> None:
+    """A module's regular slot copies even when its namespace holds a model."""
+    module = _module_with_slot(ShadowedModuleHolder, "plain")
+    vars(module)["in_module_namespace"] = EXTERNAL_OWNER
+
+    result = _given(module).json["tags"]
+
+    assert result is not module
+    assert MODULE_SLOT.__get__(result) == "plain"
+    assert result.in_module_namespace is EXTERNAL_OWNER
+    assert not hasattr(result, "unset")
+
+
+@pytest.mark.usefixtures("module_slot_exposure")
+def test_a_slot_can_hold_the_module_namespace_as_a_value() -> None:
+    """The ordinary slot edge reaches a model in the native namespace."""
+    module = ModuleHolder("example")
+    namespace = vars(module)
+    namespace["held"] = EXTERNAL_OWNER
+    namespace["omit_slot"] = True
+    MODULE_SLOT.__set__(module, namespace)
+
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(module)
