@@ -147,6 +147,14 @@ Header names match without regard to case across ASCII text and bytes. A
 request header replaces the same header from a view or the session. Set its
 value to `None` to remove it from that request.
 
+Supply response callbacks in `hooks={"response": callbacks}`. A request that
+supplies callbacks runs them in place of the session's response hooks. An empty
+iterable leaves the session hooks in effect. A query reads a response hook
+iterator once and uses its callbacks on each request, including the POST when
+`get_or_create()` creates an object. A lookup using the model's collection
+requires a string `class_url`. A missing or non-string declaration raises
+`UsageError` before the lookup reads the callbacks.
+
 A field assignment converts the value before it loads a missing record. A
 conversion error leaves the object unloaded. A valid value assigned to a field
 that the loaded record omits raises `AttributeError` naming the field. Public

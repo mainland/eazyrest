@@ -71,6 +71,7 @@ from .api import (
     _REQUEST_OPTION_NAMES,
     API,
     _check_mergeable_options,
+    _reusable_response_hooks,
     _ScopedAPI,
 )
 from .write_mode import WriteMode, validate_write_mode
@@ -186,6 +187,38 @@ def _check_hook_signatures(cls: type[JSONObject]) -> None:
         )
 
 
+def _class_url_of(cls: type[JSONObject]) -> str:
+    """Return the URL of a model's collection.
+
+    Args:
+        cls: Model class.
+
+    Returns:
+        The class's ``class_url``.
+
+    Raises:
+        UsageError: If the class declares no ``class_url``, or its
+            ``class_url`` is not a ``str``, as ``None`` is in a base class that
+            leaves it to its subclasses, so it has no collection to request.
+            Unlike an ``AttributeError``, it is not swallowed by ``hasattr()``
+            or by ``getattr()`` with a default.
+    """
+    try:
+        url = cls.class_url
+    except AttributeError:
+        raise UsageError(
+            f"{cls.__name__} declares no class_url, so it has no URL to "
+            'request. Declare it, as class_url = "/things/"'
+        ) from None
+    if not isinstance(url, str):
+        raise UsageError(
+            f"{cls.__name__}.class_url is a {type(url).__name__}, not a str, "
+            "so it has no URL to request. Declare it, as "
+            'class_url = "/things/"'
+        )
+    return url
+
+
 def _check_api_attribute(
     cls: type[JSONObject], error: type[Exception]
 ) -> None:
@@ -273,7 +306,13 @@ class _Query:
                 f"{type(api).__name__}"
             )
         base = model.api if api is None else api
-        return cls(api, base._scoped(options) if options else base)
+        return cls(api, base).with_options(options)
+
+    def with_options(self, options: Mapping[str, Any] | None) -> _Query:
+        """Scope this query's requests after checking its arguments."""
+        if not options:
+            return self
+        return dataclasses.replace(self, client=self.client._scoped(options))
 
 
 def _checked_request_options(
@@ -2797,18 +2836,17 @@ class JSONObject:
         """
         _check_inherited_fields(cls)
         parameters = _query_params(params, kwargs)
-        if url is None:
-            url = cls.class_url
-
-        query = _Query.choose(
-            cls, api, _checked_request_options(request_options, "query")
-        )
+        options = _checked_request_options(request_options, "query")
+        query = _Query.choose(cls, api)
         fields = [
             cls._prefetch_field(name) for name in _normalize_prefetch(prefetch)
         ]
         batch_size = cls._checked_prefetch_batch_size() if fields else None
         if fields:
             query = dataclasses.replace(query, prefetch_batch_size=batch_size)
+        if url is None:
+            url = _class_url_of(cls)
+        query = query.with_options(options)
         resp = query.client.get(url, params=parameters)
         items = cls.collection_items_from_response(resp, api=query.client)
         objects = cls._collection_objects(items, query.api)
@@ -2916,6 +2954,12 @@ class JSONObject:
         query = _query_params(params, kwargs)
         options = _checked_request_options(request_options, "query")
         lookup: dict[str, Any] = {"api": api, "params": query}
+        if request_options is not None:
+            request_options = _reusable_response_hooks(
+                request_options, defer=True
+            )
+            if "hooks" in options:
+                options["hooks"] = request_options["hooks"]
         if options:
             lookup["request_options"] = options
         results = iter(cls.filter(**lookup))

@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, MutableMapping
+from collections.abc import (
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+)
 from http.cookiejar import CookieJar
 from types import MappingProxyType
 from typing import Any, Self
@@ -65,6 +71,59 @@ def _response_hooks(hooks: Any) -> list[Callable[..., Any]]:
     if callable(hooks):
         return [hooks]
     return list(hooks)
+
+
+class _DeferredResponseHooks:
+    """Let a lookup and creation share callbacks read by the lookup."""
+
+    def __init__(self, source: Iterable[Callable[..., Any]]) -> None:
+        """Keep the source available until a request asks for its callbacks.
+
+        Args:
+            source: A response-hook iterable shared by the two requests.
+        """
+        self._source = source
+        self._callbacks: list[Callable[..., Any]] | None = None
+
+    def __iter__(self) -> Iterator[Callable[..., Any]]:
+        """Return the callbacks, capturing them on the first enumeration."""
+        callbacks = self._callbacks
+        if callbacks is None:
+            callbacks = _response_hooks(self._source)
+            self._callbacks = callbacks
+        return iter(callbacks)
+
+
+def _reusable_response_hooks(
+    options: Mapping[str, Any], *, defer: bool = False
+) -> dict[str, Any]:
+    """Keep hooks that a single-pass iterable supplies for multiple requests.
+
+    Args:
+        options: Checked options that more than one request may use.
+        defer: Read the iterable on its first use, after lookup validation.
+
+    Returns:
+        A copy of the options with reusable response hooks.
+    """
+    reusable = dict(options)
+    hooks = reusable.get("hooks")
+    if hooks is not None:
+        response = hooks.get("response")
+        kind = type(response)
+        if (
+            response is not None
+            and kind is not list
+            and kind is not tuple
+            and not callable(response)
+        ):
+            response = (
+                _DeferredResponseHooks(response)
+                if defer
+                else _response_hooks(response)
+            )
+            reusable["hooks"] = {**hooks, "response": response}
+    return reusable
 
 
 # Headers merge by name and hooks by event. Both require a mapping.
@@ -429,7 +488,7 @@ class API:
     def _scoped(self, options: Mapping[str, Any]) -> _ScopedAPI:
         """Return a view that sends its requests through this API."""
         _check_mergeable_options(options)
-        return _ScopedAPI(self, dict(options))
+        return _ScopedAPI(self, options)
 
     def _send(
         self,
@@ -467,7 +526,12 @@ class API:
         headers = options.get("headers")
         if headers and isinstance(self.session.headers, Mapping):
             _remove_session_header_aliases(headers, self.session.headers)
-        resp = send(self.resolve_url(uri), *args, **options)
+        url = self.resolve_url(uri)
+        hooks = options.get("hooks")
+        if hooks is not None:
+            callbacks = _response_hooks(hooks.get("response"))
+            options["hooks"] = {**hooks, "response": callbacks}
+        resp = send(url, *args, **options)
         return self._check_response(resp)
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:
@@ -558,7 +622,11 @@ class _ScopedAPI:
             options: Request options that every request sends.
         """
         object.__setattr__(self, "_api", api)
-        object.__setattr__(self, "_request_options", MappingProxyType(options))
+        object.__setattr__(
+            self,
+            "_request_options",
+            MappingProxyType(_reusable_response_hooks(options)),
+        )
 
     def __setattr__(self, name: str, value: Any) -> None:
         """Refuse to assign an attribute, which the ``API`` would not see.
