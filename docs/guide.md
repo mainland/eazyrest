@@ -721,6 +721,10 @@ those options because the creation fields go in the JSON body. Pass a wire
 field named `request_options` in `fields=`. The creation hook and the new
 object keep the original API.
 
+Header names match without regard to case across ASCII text and bytes. A
+request header replaces the same header from a view or the session. Set its
+value to `None` to remove it from that request.
+
 Pass a mapping to `filter(params=...)`, `get(params=...)`, or
 `get_or_create(params=...)` to send a query parameter whose name is also a
 method argument. A name in the mapping goes to the server even when it is
