@@ -71,6 +71,7 @@ from .api import (
     _REQUEST_OPTION_NAMES,
     API,
     _check_mergeable_options,
+    _reusable_response_hooks,
     _ScopedAPI,
 )
 from .write_mode import WriteMode, validate_write_mode
@@ -264,7 +265,21 @@ class _Query:
                 f"{type(api).__name__}"
             )
         base = model.api if api is None else api
-        return cls(api, base._scoped(options) if options else base)
+        return cls(api, base).with_options(options)
+
+    def with_options(self, options: Mapping[str, Any] | None) -> _Query:
+        """Scope this query's requests while keeping the API its objects use.
+
+        Args:
+            options: Request options to capture for the query.
+
+        Returns:
+            The query with its scoped client, or this query if no options were
+            provided.
+        """
+        if not options:
+            return self
+        return dataclasses.replace(self, client=self.client._scoped(options))
 
 
 class APIDescriptor:
@@ -3282,7 +3297,7 @@ class JSONObject:
         if url is None:
             url = cls.class_url
 
-        query = _Query.choose(cls, api, options)
+        query = _Query.choose(cls, api)
         prefetch_fields = _normalize_prefetch(prefetch)
         for field in prefetch_fields:
             cls._prefetch_info(field)
@@ -3291,6 +3306,9 @@ class JSONObject:
         )
         if prefetch_fields:
             query = dataclasses.replace(query, prefetch_batch_size=batch_size)
+        # A refused lookup leaves a single-pass hook unread so a corrected
+        # query can use the same options.
+        query = query.with_options(options)
         resp = query.client.get(url, params=parameters)
         items: object = cls.collection_items_from_response(
             resp, api=query.client
@@ -3422,12 +3440,18 @@ class JSONObject:
         Raises:
             MultipleObjectsReturned: If lookup matches multiple objects.
         """
+        # Check the options for both requests before sending either.
+        _checked_request_options(request_options, "query")
+        _checked_request_options(request_options, "write")
+
         query = _query_params(params, kwargs)
-        options = _checked_request_options(request_options, "query")
-        lookup: dict[str, Any] = {"api": api, "params": query}
-        if options:
-            lookup["request_options"] = options
-        results = iter(cls.filter(**lookup))
+        if request_options is not None:
+            request_options = _reusable_response_hooks(
+                request_options, defer=True
+            )
+        results = iter(
+            cls.filter(api=api, request_options=request_options, params=query)
+        )
         obj = next(results, None)
         if obj is not None:
             if next(results, None) is not None:

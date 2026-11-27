@@ -725,6 +725,12 @@ Header names match without regard to case across ASCII text and bytes. A
 request header replaces the same header from a view or the session. Set its
 value to `None` to remove it from that request.
 
+Supply response callbacks in `hooks={"response": callbacks}`. A request that
+supplies callbacks runs them in place of the session's response hooks. An empty
+iterable leaves the session hooks in effect. A query reads a response hook
+iterator once and uses its callbacks on each request, including the POST when
+`get_or_create()` creates an object.
+
 Pass a mapping to `filter(params=...)`, `get(params=...)`, or
 `get_or_create(params=...)` to send a query parameter whose name is also a
 method argument. A name in the mapping goes to the server even when it is

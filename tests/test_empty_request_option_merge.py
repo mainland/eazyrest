@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from textwrap import dedent
 from typing import Any
 
 import pytest
 
-from eazyrest import API
+from eazyrest import API, JSONObject, json_object
 from eazyrest.api import _merge_request_options
 
 BASE = "https://option-merge.example/v1/"
@@ -85,6 +85,44 @@ def test_if_match_survives_empty_headers(
     )
 
     assert request.headers["If-Match"] == '"v1"'
+
+
+HOOKS = {
+    "an empty mapping": ({}, ["base"]),
+    "None": (None, ["base"]),
+    "a mapping": ({"response": ["top"]}, ["base", "top"]),
+}
+
+
+@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
+@pytest.mark.parametrize(("top", "expected"), HOOKS.values(), ids=HOOKS)
+def test_hooks_are_merged_when_the_top_options_hold_a_mapping(
+    requests_mock: Any,
+    merge: Merge,
+    top: dict[str, list[str]] | None,
+    expected: list[str],
+) -> None:
+    """A hook of the base still runs, and the top's runs after it."""
+    calls: list[str] = []
+
+    def hook(name: str) -> Callable[..., None]:
+        def run(resp: Any, **kwargs: Any) -> None:
+            calls.append(name)
+
+        return run
+
+    top_hooks = (
+        None
+        if top is None
+        else {event: [hook(n) for n in names] for event, names in top.items()}
+    )
+    merge(
+        requests_mock,
+        {"hooks": {"response": [hook("base")]}},
+        {"hooks": top_hooks},
+    )
+
+    assert calls == expected
 
 
 def test_headers_that_differ_in_case_are_one_header() -> None:
@@ -224,6 +262,29 @@ SERVER.session.headers["X-Session"] = "s"
 RAN: list[str] = []
 
 
+@json_object
+class Item(JSONObject):
+    """Model whose lookup and creation share their response callbacks."""
+
+    class_url = "/items/"
+
+    id: int
+
+
+Item.register_api(SERVER)
+
+
+def test_refused_prefetch_leaves_response_hooks_unread(server: Any) -> None:
+    """A valid retry can reuse the callbacks supplied to an invalid query."""
+    hooks = iter([_ran])
+    options = {"hooks": {"response": hooks}}
+    with pytest.raises(ValueError, match="missing is not a JSON field"):
+        list(Item.filter(prefetch="missing", request_options=options))
+    assert not server.called
+    list(Item.filter(request_options=options))
+    assert RAN == ["ran"]
+
+
 def _ran(resp: Any, **kwargs: Any) -> None:
     """Response hook that records that it ran."""
     RAN.append("ran")
@@ -232,6 +293,7 @@ def _ran(resp: Any, **kwargs: Any) -> None:
 @pytest.fixture
 def server(requests_mock: Any) -> Any:
     """Serve the model's collection, object, and writes without a redirect."""
+    RAN.clear()
     item = {"id": 1, "text": "a"}
     requests_mock.get(SBASE + "items/", json=[item])
     requests_mock.post(SBASE + "items/", json=item)
@@ -534,6 +596,129 @@ def test_text_and_bytes_names_match_against_session_headers(
         for request in server.request_history
     )
     assert session_headers[session_name] == "old"
+
+
+class FalseResponseHooks:
+    """A false-valued iterable that supplies a response hook."""
+
+    def __bool__(self) -> bool:
+        """Return false despite holding a hook."""
+        return False
+
+    def __iter__(self) -> Iterator[Callable[..., None]]:
+        """Yield the explicit response hook."""
+        yield _ran
+
+
+class FalseResponseHook:
+    """A response callback whose truth value is false."""
+
+    def __bool__(self) -> bool:
+        """Return false although the callback can run."""
+        return False
+
+    def __call__(self, response: Any, **kwargs: Any) -> None:
+        """Record that the explicit callback ran."""
+        _ran(response, **kwargs)
+
+
+class FalseHooksMapping(dict[str, Any]):
+    """A hooks mapping whose truth value is false even with entries."""
+
+    def __bool__(self) -> bool:
+        """Return false independently of the mapping's contents."""
+        return False
+
+
+@pytest.mark.parametrize("send", ENTRY_POINTS.values(), ids=ENTRY_POINTS)
+@pytest.mark.parametrize(
+    "make_hooks",
+    [
+        pytest.param(lambda: _ran, id="callable"),
+        pytest.param(lambda: [_ran], id="list"),
+        pytest.param(lambda: iter([_ran]), id="iterator"),
+    ],
+)
+def test_a_false_valued_hooks_mapping_supplies_its_callbacks(
+    server: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    send: Merge,
+    make_hooks: Callable[[], Any],
+) -> None:
+    """Callback selection uses the supplied mapping's response entry."""
+
+    def session_hook(response: Any, **kwargs: Any) -> None:
+        RAN.append("session")
+
+    monkeypatch.setitem(SERVER.session.hooks, "response", [session_hook])
+    send(server, {}, {"hooks": FalseHooksMapping(response=make_hooks())})
+
+    assert server.called
+    assert ["ran"] * server.call_count == RAN
+
+
+@pytest.mark.parametrize("entry", ["direct", "query", "create"])
+@pytest.mark.parametrize(
+    ("make_hooks", "expected"),
+    [
+        pytest.param(list, "session", id="empty-list"),
+        pytest.param(lambda: iter(()), "session", id="empty-iterator"),
+        pytest.param(FalseResponseHooks, "ran", id="false-iterable"),
+        pytest.param(FalseResponseHook, "ran", id="false-callable"),
+    ],
+)
+def test_response_hook_selection_uses_the_callbacks(
+    server: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    make_hooks: Callable[[], Any],
+    expected: str,
+) -> None:
+    """The session supplies hooks when the request supplies none."""
+
+    def session_hook(response: Any, **kwargs: Any) -> None:
+        RAN.append("session")
+
+    monkeypatch.setitem(SERVER.session.hooks, "response", [session_hook])
+    options = {"hooks": {"response": make_hooks()}}
+    if entry == "direct":
+        SERVER.get(SBASE + "items/1/", **options)
+    elif entry == "query":
+        list(Item.filter(request_options=options))
+    else:
+        server.post(SBASE + "items/", json={"id": 1})
+        Item.create(id=1, request_options=options)
+    assert server.call_count == 1
+    assert [expected] == RAN
+
+
+def test_a_view_reuses_hooks_from_an_iterator(server: Any) -> None:
+    """An iterator gives the view a hook for each of its requests."""
+    view = _view({"hooks": {"response": iter([_ran])}})
+
+    view.get(SBASE + "items/1/")
+    view.get(SBASE + "items/1/")
+
+    assert server.call_count == len(RAN) == 2
+
+
+def test_get_or_create_reuses_hooks_between_the_lookup_and_creation(
+    server: Any,
+) -> None:
+    """The POST uses the hooks from the same options as the lookup."""
+    server.get(SBASE + "items/", json=[])
+    server.post(SBASE + "items/", json={"id": 1})
+
+    _, created = Item.get_or_create(
+        id=1, request_options={"hooks": {"response": iter([_ran])}}
+    )
+
+    assert created
+    assert [request.method for request in server.request_history] == [
+        "GET",
+        "POST",
+    ]
+    assert len(RAN) == 2
 
 
 @pytest.mark.parametrize("scoped", [False, True], ids=["direct", "scoped"])
