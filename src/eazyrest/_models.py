@@ -1334,6 +1334,38 @@ def _check_hook_signatures(cls: type[JSONObject]) -> None:
             )
 
 
+def _class_url_of(cls: type[JSONObject]) -> str:
+    """Return the URL of a model's collection.
+
+    Args:
+        cls: Model class.
+
+    Returns:
+        The class's ``class_url``.
+
+    Raises:
+        UsageError: If the class declares no ``class_url``, or its
+            ``class_url`` is not a ``str``, as ``None`` is in a base class that
+            leaves it to its subclasses, so it has no collection to request.
+            Unlike an ``AttributeError``, it is not swallowed by ``hasattr()``
+            or by ``getattr()`` with a default.
+    """
+    try:
+        url = cls.class_url
+    except AttributeError:
+        raise UsageError(
+            f"{cls.__name__} declares no class_url, so it has no URL to "
+            'request. Declare it, as class_url = "/things/"'
+        ) from None
+    if not isinstance(url, str):
+        raise UsageError(
+            f"{cls.__name__}.class_url is a {type(url).__name__}, not a str, "
+            "so it has no URL to request. Declare it, as "
+            'class_url = "/things/"'
+        )
+    return url
+
+
 def _refuse_unassignable_name(obj: JSONObject, name: str) -> None:
     """Refuse the assignment of a public name that is no field.
 
@@ -3294,9 +3326,6 @@ class JSONObject:
         _check_inherited_fields(cls)
         options = _checked_request_options(request_options, "query")
         parameters = _query_params(params, kwargs)
-        if url is None:
-            url = cls.class_url
-
         query = _Query.choose(cls, api)
         prefetch_fields = _normalize_prefetch(prefetch)
         for field in prefetch_fields:
@@ -3306,6 +3335,8 @@ class JSONObject:
         )
         if prefetch_fields:
             query = dataclasses.replace(query, prefetch_batch_size=batch_size)
+        if url is None:
+            url = _class_url_of(cls)
         # A refused lookup leaves a single-pass hook unread so a corrected
         # query can use the same options.
         query = query.with_options(options)
