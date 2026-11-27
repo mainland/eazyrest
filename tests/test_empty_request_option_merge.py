@@ -392,3 +392,145 @@ def test_private_parameter_names_reach_a_custom_sender(
 
     assert server.call_count == 1
     assert options == [(None, "extension")]
+
+
+HEADERS = {
+    "an empty mapping": ({}, {"X-Base": "b"}),
+    "None": (None, {"X-Base": "b"}),
+    "a mapping": ({"X-Top": "t"}, {"X-Base": "b", "X-Top": "t"}),
+    "a mapping that names a header of the base": (
+        {"x-base": "t"},
+        {"X-Base": "t"},
+    ),
+}
+
+
+@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
+@pytest.mark.parametrize(("top", "expected"), HEADERS.values(), ids=HEADERS)
+def test_headers_are_merged_when_the_top_options_hold_a_mapping(
+    requests_mock: Any,
+    merge: Merge,
+    top: dict[str, str] | None,
+    expected: dict[str, str],
+) -> None:
+    """An empty mapping adds nothing, and ``None`` is absent."""
+    request = merge(
+        requests_mock, {"headers": {"X-Base": "b"}}, {"headers": top}
+    )
+
+    for name, value in expected.items():
+        assert request.headers[name] == value
+
+
+@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
+@pytest.mark.parametrize("top", [{}, None], ids=["empty", "none"])
+def test_if_match_survives_empty_headers(
+    requests_mock: Any, merge: Merge, top: dict[str, Any] | None
+) -> None:
+    """A precondition from a lower layer is still sent."""
+    request = merge(
+        requests_mock,
+        {"headers": {"If-Match": '"v1"'}},
+        {"headers": top},
+    )
+
+    assert request.headers["If-Match"] == '"v1"'
+
+
+def test_headers_that_differ_in_case_are_one_header() -> None:
+    """The top's value replaces the base's for the same name."""
+    merged = _merge_request_options(
+        {"headers": {"X-Base": "b", "X-Keep": "k"}},
+        {"headers": {"x-base": "t"}},
+    )
+
+    assert dict(merged["headers"].lower_items()) == {
+        "x-base": "t",
+        "x-keep": "k",
+    }
+
+
+@pytest.mark.parametrize("run", ENTRY_POINTS.values(), ids=ENTRY_POINTS)
+def test_a_header_set_to_none_removes_the_sessions_header(
+    server: Any, run: Merge
+) -> None:
+    """Only an option's own ``None`` is absent. A header's ``None`` stays."""
+    run(server, {}, {})
+    assert server.last_request.headers["X-Session"] == "s"
+
+    run(server, {}, {"headers": {"X-Session": None}})
+    assert "X-Session" not in server.last_request.headers
+
+
+@pytest.mark.parametrize("run", LAYERED.values(), ids=LAYERED)
+def test_a_header_set_to_none_removes_a_header_that_a_lower_option_set(
+    server: Any, run: Merge
+) -> None:
+    """The header is dropped from the request, not sent as ``None``."""
+    run(server, {"headers": {"X-Base": "b", "X-Keep": "k"}}, {})
+    assert server.last_request.headers["X-Base"] == "b"
+
+    run(
+        server,
+        {"headers": {"X-Base": "b", "X-Keep": "k"}},
+        {"headers": {"X-Base": None}},
+    )
+    assert "X-Base" not in server.last_request.headers
+    assert server.last_request.headers["X-Keep"] == "k"
+
+
+@pytest.mark.parametrize("run", LAYERED.values(), ids=LAYERED)
+@pytest.mark.parametrize(
+    ("lower_name", "top_name"),
+    [("X-Layer", b"x-layer"), (b"X-Layer", "x-layer")],
+    ids=["text-below", "bytes-below"],
+)
+@pytest.mark.parametrize("value", [None, "new"], ids=["remove", "replace"])
+def test_text_and_bytes_names_match_in_layered_headers(
+    server: Any,
+    run: Merge,
+    lower_name: str | bytes,
+    top_name: str | bytes,
+    value: str | None,
+) -> None:
+    """The higher layer wins when both names identify the same header."""
+    run(
+        server,
+        {"headers": {lower_name: "old"}},
+        {"headers": {top_name: value}},
+    )
+
+    assert server.called
+    assert all(
+        request.headers.get("X-Layer") == value
+        for request in server.request_history
+    )
+
+
+@pytest.mark.parametrize("run", ENTRY_POINTS.values(), ids=ENTRY_POINTS)
+@pytest.mark.parametrize(
+    ("session_name", "option_name"),
+    [("X-Default", b"x-default"), (b"X-Default", "x-default")],
+    ids=["text-in-session", "bytes-in-session"],
+)
+@pytest.mark.parametrize("value", [None, "new"], ids=["remove", "replace"])
+def test_text_and_bytes_names_match_against_session_headers(
+    server: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    run: Merge,
+    session_name: str | bytes,
+    option_name: str | bytes,
+    value: str | None,
+) -> None:
+    """A request overrides its session header without modifying the session."""
+    session_headers: Any = SERVER.session.headers
+    monkeypatch.setitem(session_headers, session_name, "old")
+
+    run(server, {}, {"headers": {option_name: value}})
+
+    assert server.called
+    assert all(
+        request.headers.get("X-Default") == value
+        for request in server.request_history
+    )
+    assert session_headers[session_name] == "old"

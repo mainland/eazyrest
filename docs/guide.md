@@ -143,6 +143,10 @@ those options because the creation fields go in the JSON body. Pass a wire
 field named `request_options` in `fields=`. The creation hook and the new
 object keep the original API.
 
+Header names match without regard to case across ASCII text and bytes. A
+request header replaces the same header from a view or the session. Set its
+value to `None` to remove it from that request.
+
 A field assignment converts the value before it loads a missing record. A
 conversion error leaves the object unloaded. A valid value assigned to a field
 that the loaded record omits raises `AttributeError` naming the field. Public

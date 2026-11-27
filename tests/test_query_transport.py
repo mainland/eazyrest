@@ -234,3 +234,26 @@ def test_lookup_keeps_an_explicit_false_stream_for_the_post(
     )
     assert created
     assert seen == [{"json": {"id": 1}, "stream": False}]
+
+
+def test_collection_hook_uses_current_header_values(
+    requests_mock: Any,
+) -> None:
+    """Each request reads the values in the query's supplied headers."""
+    headers = {"X-Trace": "first"}
+
+    class Rows(Note):
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: _Client, **kwargs: Any
+        ) -> Any:
+            headers["X-Trace"] = "second"
+            return api.get(payload["next"]).json()
+
+    requests_mock.get(BASE + "notes/", json={"next": "more/"})
+    requests_mock.get(BASE + "more/", json=[{"id": 3}])
+    assert Rows.get(request_options={"headers": headers}).id == 3
+    assert [r.headers["X-Trace"] for r in requests_mock.request_history] == [
+        "first",
+        "second",
+    ]
