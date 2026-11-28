@@ -2015,8 +2015,11 @@ class API:
         # keep the session's when the request has none. Run the guard last,
         # after any hook that might change the response.
         merged = dict(hooks or {})
-        response = merged.get("response") or self.session.hooks.get("response")
-        merged["response"] = [*_response_hooks(response), check_redirect]
+        response = _response_hooks(merged.get("response"))
+        if not response:
+            response = _response_hooks(self.session.hooks.get("response"))
+        response.append(check_redirect)
+        merged["response"] = response
         return merged
 
     def get(self, uri: str, *args: Any, **kwargs: Any) -> requests.Response:

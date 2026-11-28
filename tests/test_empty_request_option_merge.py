@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from textwrap import dedent
 from typing import Any
 
@@ -761,6 +761,70 @@ def test_text_and_bytes_names_match_against_session_headers(
         for request in server.request_history
     )
     assert session_headers[session_name] == "old"
+
+
+class FalseResponseHooks:
+    """A false-valued iterable that supplies a response hook."""
+
+    def __bool__(self) -> bool:
+        """Return false despite holding a hook."""
+        return False
+
+    def __iter__(self) -> Iterator[Callable[..., None]]:
+        """Yield the explicit response hook."""
+        yield _ran
+
+
+class FalseResponseHook:
+    """A response callback whose truth value is false."""
+
+    def __bool__(self) -> bool:
+        """Return false although the callback can run."""
+        return False
+
+    def __call__(self, response: Any, **kwargs: Any) -> None:
+        """Record that the explicit callback ran."""
+        _ran(response, **kwargs)
+
+
+@pytest.mark.parametrize("entry", ["direct", "save", "query", "write block"])
+@pytest.mark.parametrize(
+    ("make_hooks", "expected"),
+    [
+        pytest.param(list, "session", id="empty list"),
+        pytest.param(lambda: iter(()), "session", id="empty iterator"),
+        pytest.param(lambda: [_ran], "ran", id="nonempty list"),
+        pytest.param(FalseResponseHooks, "ran", id="false-valued iterable"),
+        pytest.param(FalseResponseHook, "ran", id="false-valued callable"),
+    ],
+)
+def test_response_hook_selection_uses_the_callbacks(
+    server: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    make_hooks: Callable[[], Any],
+    expected: str,
+) -> None:
+    """The session supplies hooks when the request supplies none."""
+
+    def session_hook(response: Any, **kwargs: Any) -> None:
+        RAN.append("session")
+
+    monkeypatch.setitem(SERVER.session.hooks, "response", [session_hook])
+    options = {"hooks": {"response": make_hooks()}}
+    if entry == "direct":
+        SERVER.get(SBASE + "items/1/", **options)
+    elif entry == "save":
+        _lazy_item().save(request_options=options)
+    elif entry == "query":
+        Item.get_page(request_options=options)
+    else:
+        item = _lazy_item()
+        with item.write_options(**options):
+            item.save()
+
+    assert server.call_count == 1
+    assert [expected] == RAN
 
 
 def test_a_view_reuses_hooks_from_an_iterator(server: Any) -> None:

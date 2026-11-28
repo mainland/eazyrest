@@ -2084,8 +2084,11 @@ todos = Todo.filter(
 unfollowed final 3xx raises `RedirectError`, as for writes, and so does a
 collection request answered with one, such as a `304 Not Modified`.
 
-A response-hook iterator is read once for a query, `get_or_create()`, or a
-`write_options()` block. Each request covered by those options runs its hooks.
+A request with explicit response callbacks runs them in place of the session's
+response hooks. An empty response-hook iterable leaves the session's hooks in
+effect. A response-hook iterator is read once for a query, `get_or_create()`,
+or a `write_options()` block. Each request covered by those options runs its
+hooks.
 
 ### Write responses
 
