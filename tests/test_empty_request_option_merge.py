@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from eazyrest import API, JSONObject, UsageError, json_object
+from eazyrest import API, JSONObject, PaginationError, UsageError, json_object
 from eazyrest.api import _merge_request_options
 
 BASE = "https://option-merge.example/v1/"
@@ -825,6 +825,47 @@ def test_response_hook_selection_uses_the_callbacks(
 
     assert server.call_count == 1
     assert [expected] == RAN
+
+
+def test_a_refused_query_leaves_its_response_hook_iterator_unread(
+    server: Any,
+) -> None:
+    """A corrected query can reuse the options of a refused lookup."""
+    reads = []
+
+    def hooks() -> Iterator[Callable[..., None]]:
+        reads.append("read")
+        yield _ran
+
+    options = {"hooks": {"response": hooks()}}
+    with pytest.raises(ValueError, match="value is None"):
+        Item.filter(id=None, request_options=options)
+
+    assert not server.called
+    assert not reads
+
+    list(Item.filter(id=1, request_options=options))
+
+    assert server.call_count == 2
+    assert reads == ["read"]
+    assert RAN == ["ran", "ran"]
+
+
+def test_an_unreadable_page_leaves_its_response_hook_iterator_unread(
+    server: Any,
+) -> None:
+    """Resolving the page URL precedes capturing the query's callbacks."""
+    hooks = iter([_ran])
+    options = {"hooks": {"response": hooks}}
+    with pytest.raises(PaginationError, match="page URL cannot be parsed"):
+        Item.get_page(url="//\\[", request_options=options)
+
+    assert not server.called
+
+    Item.get_page(url="items/?page=2", request_options=options)
+
+    assert server.call_count == 1
+    assert RAN == ["ran"]
 
 
 def test_a_view_reuses_hooks_from_an_iterator(server: Any) -> None:

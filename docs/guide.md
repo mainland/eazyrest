@@ -2088,7 +2088,8 @@ A request with explicit response callbacks runs them in place of the session's
 response hooks. An empty response-hook iterable leaves the session's hooks in
 effect. A response-hook iterator is read once for a query, `get_or_create()`,
 or a `write_options()` block. Each request covered by those options runs its
-hooks.
+hooks. A query validates its lookup parameters or resolves its page URL before
+reading the iterator.
 
 ### Write responses
 

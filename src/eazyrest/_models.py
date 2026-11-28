@@ -604,7 +604,7 @@ class _Query:
         cls,
         model: type[JSONObject],
         api: Client | None,
-        options: Mapping[str, Any],
+        options: Mapping[str, Any] | None = None,
     ) -> _Query:
         """Choose the client of a query, which is the API of its whole graph.
 
@@ -632,7 +632,21 @@ class _Query:
         _check_api_attribute(model, UsageError)
         given = None if api is None else _as_client(api)
         base = model.api if given is None else given
-        return cls(given, base._scoped(options) if options else base)
+        return cls(given, base).with_options(options)
+
+    def with_options(self, options: Mapping[str, Any] | None) -> _Query:
+        """Scope this query's requests while keeping the API its objects use.
+
+        Args:
+            options: Request options to capture for the query.
+
+        Returns:
+            The query with its scoped client, or this query if no options were
+            provided.
+        """
+        if not options:
+            return self
+        return dataclasses.replace(self, client=self.client._scoped(options))
 
 
 class _ModelPageSource(_PageSource[Any]):
@@ -10314,7 +10328,7 @@ class JSONObject:
         # resolved or is refused must raise before the request.
         _resolve_key(cls)
         options = _checked_request_options(request_options, "write")
-        query = _Query.choose(cls, api, {})
+        query = _Query.choose(cls, api)
         payload = cls._encode_fields(
             _query_params(
                 fields, kwargs, "Field", "fields", reserved=frozenset()
@@ -10921,21 +10935,26 @@ class JSONObject:
         if prefetch_fields:
             cls._check_prefetch_batch_size()
 
-        context = _Query.choose(cls, api, options)
+        context = _Query.choose(cls, api)
         client = context.client
         # The collection's URL is read whether or not a page's own URL is
         # given, so that a class that cannot name its collection sends nothing.
         collection = _class_url_of(cls)
         if url is None:
+            request_params = cls._encode_query(query, client)
+        else:
+            url = _resolve_page_url(client, url)
+        # A refused lookup leaves a single-pass hook unread so a corrected
+        # query can use the same options.
+        context = context.with_options(options)
+        client = context.client
+        if url is None:
             resp = _check_final_response(
-                client.get(
-                    collection, params=cls._encode_query(query, client)
-                ),
+                client.get(collection, params=request_params),
                 "the query has no collection to read",
             )
         else:
-            page_url = _resolve_page_url(client, url)
-            resp = _request_page(client, page_url, allow_other_origins=False)
+            resp = _request_page(client, url, allow_other_origins=False)
         return context, prefetch_fields, resp
 
     @classmethod
@@ -11781,7 +11800,7 @@ class JSONObject:
         # payload's, so the outcome does not depend on what the server holds.
         # filter() sends its request when it is called, so its checks are made
         # here, ahead of the payload's.
-        chosen = _Query.choose(cls, api, {})
+        chosen = _Query.choose(cls, api)
         cls._encode_query(kwargs, chosen.client)
         _checked_payload(cls, cls._encode_fields(create_kwargs))
         # The creation sends the key as it is built, so the lookup does too,
