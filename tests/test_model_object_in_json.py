@@ -138,9 +138,11 @@ class ModuleHolder(ModuleType):
         result = type(self)(self.__name__)
         vars(result).update(vars(self))
         if not vars(self).get("omit_slot"):
-            slot = vars(ModuleHolder)["stored"]
-            slot.__set__(result, slot.__get__(self))
+            MODULE_SLOT.__set__(result, MODULE_SLOT.__get__(self))
         return result
+
+
+MODULE_SLOT = vars(ModuleHolder)["stored"]
 
 
 class ShadowedModuleHolder(ModuleHolder):
@@ -153,8 +155,25 @@ class ShadowedModuleHolder(ModuleHolder):
 def _module_with_slot(holder: type[ModuleHolder], value: Any) -> ModuleHolder:
     """Set the stored slot even when ordinary lookup is shadowed."""
     module = holder("example")
-    vars(ModuleHolder)["stored"].__set__(module, value)
+    MODULE_SLOT.__set__(module, value)
     return module
+
+
+@pytest.fixture(params=[False, True], ids=["descriptor", "property wrapper"])
+def module_slot_exposure(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """Expose the same storage directly or through a property."""
+    reads: list[ModuleHolder] = []
+
+    def read(module: ModuleHolder) -> Any:
+        reads.append(module)
+        return MODULE_SLOT.__get__(module)
+
+    if request.param:
+        monkeypatch.setattr(ModuleHolder, "stored", property(read))
+    yield
+    assert not reads
 
 
 EXTERNAL_OWNER = Owner(pk=7)
@@ -355,6 +374,7 @@ def test_a_deep_plain_branch_can_be_copied_alongside_a_hook(
 
 @pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize("holder", [ModuleHolder, ShadowedModuleHolder])
+@pytest.mark.usefixtures("module_slot_exposure")
 def test_a_model_in_a_module_subclass_slot_is_no_json_value(
     entry: str, holder: type[ModuleHolder]
 ) -> None:
@@ -367,12 +387,14 @@ def test_a_model_in_a_module_subclass_slot_is_no_json_value(
 
 
 @pytest.mark.parametrize("entry", ENTRY_POINTS)
+@pytest.mark.usefixtures("module_slot_exposure")
 def test_a_copy_hook_cannot_add_a_model_in_a_module_slot(entry: str) -> None:
     """The completed copy's shadowed slot is subject to the same check."""
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
         _given(entry, ReturnsModuleWithModel())
 
 
+@pytest.mark.usefixtures("module_slot_exposure")
 def test_refusing_a_module_slot_preserves_pending_changes() -> None:
     """A refused update leaves the stored payload and pending field intact."""
     thing = Thing(json={"id": 2, "name": "before", "tags": ["original"]})
@@ -389,6 +411,7 @@ def test_refusing_a_module_slot_preserves_pending_changes() -> None:
 
 
 @pytest.mark.parametrize("entry", ENTRY_POINTS)
+@pytest.mark.usefixtures("module_slot_exposure")
 def test_copying_a_module_slot_leaves_the_module_namespace_alone(
     entry: str,
 ) -> None:
@@ -399,9 +422,23 @@ def test_copying_a_module_slot_leaves_the_module_namespace_alone(
     result = _given(entry, module).json["tags"]
 
     assert result is not module
-    assert vars(ModuleHolder)["stored"].__get__(result) == "plain"
+    assert MODULE_SLOT.__get__(result) == "plain"
     assert result.in_module_namespace is EXTERNAL_OWNER
     assert not hasattr(result, "unset")
+
+
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+@pytest.mark.usefixtures("module_slot_exposure")
+def test_a_slot_can_hold_the_module_namespace_as_a_value(entry: str) -> None:
+    """The ordinary slot edge reaches a model in the native namespace."""
+    module = ModuleHolder("example")
+    namespace = vars(module)
+    namespace["held"] = EXTERNAL_OWNER
+    namespace["omit_slot"] = True
+    MODULE_SLOT.__set__(module, namespace)
+
+    with pytest.raises(TypeError, match="Owner object is no JSON value"):
+        _given(entry, module)
 
 
 @pytest.mark.parametrize("entry", ENTRY_POINTS)

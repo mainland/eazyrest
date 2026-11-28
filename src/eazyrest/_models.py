@@ -3464,9 +3464,9 @@ def _form_value(name: str, value: Any, place: str = "[key]") -> Any:
 
 
 _NONE_TYPE = type(None)
-_TYPE_NAMESPACE = vars(type)["__dict__"]
 _TYPE_MRO = vars(type)["__mro__"]
 _TYPE_NAME = vars(type)["__name__"]
+_MODULE_NAMESPACE = vars(types.ModuleType)["__dict__"]
 
 # Base methods and descriptors read stored members even when a subclass
 # overrides iteration or attribute lookup. Index readers by type identity to
@@ -3553,33 +3553,25 @@ def _collect_json_members(stack: list[Any], value: Any, base: type) -> None:
         stack.extend(read(value))
 
 
-def _module_slot_values(value: Any, bases: Sequence[type]) -> Iterator[Any]:
-    """Read declared member slots above the module's native type.
+def _module_slot_values(value: types.ModuleType) -> list[Any]:
+    """Read module subclass storage even when slot descriptors are replaced.
 
-    Read each slot through its own descriptor. A derived class can shadow an
-    inherited slot, and the module's execution namespace is outside the
-    payload.
+    The collector visits each stored slot and the native module namespace.
+    Remove one reference to that dictionary because a slot can also hold it.
 
     Args:
         value: A module object.
-        bases: The concrete type's method resolution order.
 
-    Yields:
-        The initialized declared slots of the module's subclass.
+    Returns:
+        The collector referents without the native namespace edge.
     """
-    for owner in bases:
-        if owner is types.ModuleType:
-            return
-        for field in _TYPE_NAMESPACE.__get__(owner).values():
-            if (
-                type(field) is types.MemberDescriptorType
-                and field.__objclass__ is owner
-            ):
-                try:
-                    member = field.__get__(value)
-                except AttributeError:
-                    continue
-                yield member
+    namespace = _MODULE_NAMESPACE.__get__(value)
+    members = gc.get_referents(value)
+    for index, member in enumerate(members):
+        if member is namespace:
+            del members[index]
+            break
+    return members
 
 
 def _refuse_models_in_json(value: Any, *, caller_json: bool) -> None:
@@ -3623,7 +3615,7 @@ def _refuse_models_in_json(value: Any, *, caller_json: bool) -> None:
                 for field in _JSON_FIELD_READERS.get(id(base), ()):
                     stack.append(field.__get__(item))
                 if base is types.ModuleType:
-                    stack.extend(_module_slot_values(item, bases))
+                    stack.extend(_module_slot_values(item))
         # Follow stored instance state as well as the known native members.
         # Executable state is outside the payload.
         if not any(id(base) in _JSON_LEAF_TYPE_IDS for base in bases):
