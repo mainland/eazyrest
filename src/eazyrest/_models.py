@@ -6503,6 +6503,10 @@ class JSONObject:
     def _forget_fields(self, fields: Iterable[str] | None = None) -> None:
         """Drop the cached state of fields, so the next read decodes anew.
 
+        A field's cached value, its snapshot and repeated-key positions, and
+        its prefetched related objects go together, since a value that outlives
+        the others would be read stale or saved wrongly.
+
         Args:
             fields: Python attribute names of the fields to drop, or ``None``
                 for every field.
@@ -6510,12 +6514,14 @@ class JSONObject:
         if fields is None:
             self._field_cache.clear()
             self._field_snapshots.clear()
+            self._field_occurrences.clear()
             self._prefetched_related.clear()
             return
 
         for field in fields:
             self._field_cache.pop(field, None)
             self._field_snapshots.pop(field, None)
+            self._field_occurrences.pop(field, None)
             self._prefetched_related.pop(field, None)
 
     def _create_related(
@@ -7365,7 +7371,7 @@ class JSONObject:
         read-only value that can never be written, before it asks.
         """
         changes = {}
-        snapshots = {}
+        snapshots = []
         for field, snapshot in self._field_snapshots.items():
             descriptor = getattr(type(self), field)
             name = descriptor.json_field
@@ -7380,9 +7386,12 @@ class JSONObject:
                 if not _json_equal(snapshot, encoded):
                     _check_write_depth(encoded, "")
                     changes[name] = _copy_json(encoded)
-                    snapshots[field] = _copy_json(encoded)
+                    snapshots.append((field, descriptor, encoded))
         self._pending_updates.update(changes)
-        self._field_snapshots.update(snapshots)
+        for field, descriptor, encoded in snapshots:
+            descriptor._record_snapshot(
+                self, self._field_cache[field], encoded
+            )
 
     def _apply_patch_response(
         self,

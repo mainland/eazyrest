@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from typing import Any, Literal
 
 import pytest
+import requests
 import requests_mock
 
 from eazyrest import API, Client, JSONObject, json_object
@@ -146,6 +147,38 @@ def test_explicit_replacement_sets_new_positions_for_repeated_keys() -> None:
         assert obj.members[2] is third
         obj.save()
         assert mocker.call_count == 0
+
+
+def test_queued_changes_set_new_positions_for_repeated_keys() -> None:
+    """A failed save leaves the queued order as the working order."""
+    obj = Team(json={**BODY, "members": REPEATED_MEMBERS})
+    first, second, third = obj.members
+    first.name = "edited first"
+    obj.members[:] = [third, second, first]
+
+    with requests_mock.Mocker() as mocker:
+        url = "https://merge-keys.example/teams/1/"
+        patch = mocker.patch(url, status_code=503)
+        with pytest.raises(requests.HTTPError, match="503"):
+            obj.save()
+        assert patch.last_request.json() == {"members": [9, 7, 7]}
+        assert obj.json["members"] == [9, 7, 7]
+
+        obj.members.pop(1)
+        obj.members = [9, 7, 7]  # type: ignore[list-item]
+        assert obj.members[0] is third
+        assert obj.members[1] is not first
+        assert obj.members[1] is not second
+        assert obj.members[1].pk == 7
+        assert obj.members[2] is first
+        assert obj.members[2].name == "edited first"
+        assert mocker.call_count == 1
+
+        patch = mocker.patch(url, json={})
+        obj.save()
+        obj.save()
+        assert patch.call_count == 1
+        assert patch.last_request.json() == {"members": [9, 7, 7]}
 
 
 def test_a_shared_object_is_retained_once_per_surviving_occurrence() -> None:
