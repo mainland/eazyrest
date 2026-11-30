@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import inspect
 import typing
-from collections.abc import Callable, Iterable, Mapping, MutableSet
+from collections.abc import Callable, Iterable, Mapping, MutableSet, Sequence
 from collections.abc import Set as AbstractSet
 from functools import cached_property
 from typing import (
@@ -136,6 +137,23 @@ def lenient_issubclass(cls: Any, class_or_tuple: Any) -> bool:
         ``False``.
     """
     return isinstance(cls, type) and issubclass(cls, class_or_tuple)
+
+
+def _copy_json(value: Any) -> Any:
+    """Copy mutable JSON containers before sharing a field value."""
+    return copy.deepcopy(value) if isinstance(value, (dict, list)) else value
+
+
+def _related_container(origin: Any, args: tuple[Any, ...]) -> type[Any] | None:
+    """Return the read type of a homogeneous collection of related objects."""
+    if origin is tuple:
+        if len(args) != 2 or args[1] is not Ellipsis:
+            return None
+    elif origin not in (list, set, frozenset, Sequence) or len(args) != 1:
+        return None
+    if not lenient_issubclass(args[0], JSONObject):
+        return None
+    return tuple if origin is Sequence else cast(type[Any], origin)
 
 
 def get_annotations(obj: Any) -> dict[str, type]:
@@ -350,7 +368,11 @@ class JSONProperty:
             raise AttributeError
         else:
             assert self.ty is not None
-            return obj.from_json(obj.json[self.json_field], self.ty)
+            if self.field not in obj._field_cache:
+                obj._field_cache[self.field] = obj.from_json(
+                    obj.json[self.json_field], self.ty
+                )
+            return obj._field_cache[self.field]
 
     def __set__(self, obj: JSONObject, value: Any) -> None:
         """Set a field using this object's write mode.
@@ -374,7 +396,8 @@ class JSONProperty:
                 obj.write_mode == "eager"
                 and self.json_field in obj._pending_updates
             ):
-                obj._update_json_field(self.json_field, new_value)
+                obj._update_json_field(self.json_field, _copy_json(new_value))
+                obj._field_cache.pop(self.field, None)
 
 
 class JSONObject:
@@ -443,6 +466,7 @@ class JSONObject:
             except UsageError:
                 write_mode = "lazy"
         self._write_mode = validate_write_mode(write_mode)
+        self._field_cache: dict[str, Any] = {}
         self._pending_updates: dict[str, Any] = {}
         self._json = json
 
@@ -470,10 +494,8 @@ class JSONObject:
                 json=arg, api=self._api_override, write_mode=self.write_mode
             )
         else:
-            assert issubclass(ty, JSONObject)
-            kwargs = {ty._pk_json_field: arg}  # pylint: disable=protected-access
             return ty(
-                api=self._api_override, write_mode=self.write_mode, **kwargs
+                pk=arg, api=self._api_override, write_mode=self.write_mode
             )
 
     def from_json(self, value: Any, ty: type[Any]) -> Any:
@@ -498,13 +520,17 @@ class JSONObject:
         elif lenient_issubclass(ty, JSONObject):
             assert issubclass(ty, JSONObject)
             return self.create_related(value, ty)
-        # List[T]
-        elif (
-            ty_origin is list
-            and len(ty_args) == 1
-            and lenient_issubclass(ty_args[0], JSONObject)
-        ):
-            return [self.create_related(arg, ty_args[0]) for arg in value]
+        elif (container := _related_container(ty_origin, ty_args)) is not None:
+            if isinstance(value, (str, bytes, Mapping)) or not isinstance(
+                value, Iterable
+            ):
+                raise TypeError(
+                    "Expected a collection of related objects, "
+                    f"got {type(value).__name__}"
+                )
+            return container(
+                self.create_related(arg, ty_args[0]) for arg in value
+            )
         # Optional[T]
         elif (
             ty_origin is Union
@@ -513,7 +539,7 @@ class JSONObject:
         ):
             return self.from_json(value, ty_args[0])
         else:
-            return value
+            return _copy_json(value)
 
     def to_json(self, value: Any, ty: type[Any]) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
@@ -529,22 +555,13 @@ class JSONObject:
         ty_args = typing.get_args(ty)
 
         if lenient_issubclass(ty, JSONObject):
-            # If value is an int, assume it is a primary key already
-            if isinstance(value, int):
-                return value
-            else:
-                return value.pk
+            return value.pk if isinstance(value, JSONObject) else value
         elif ty is datetime.datetime:
             return value.timestamp()
         elif ty is datetime.timedelta:
             return str(value)
-        # List[T]
-        elif (
-            ty_origin is list
-            and len(ty_args) == 1
-            and lenient_issubclass(ty_args[0], JSONObject)
-        ):
-            return [arg.pk for arg in value]
+        elif _related_container(ty_origin, ty_args) is not None:
+            return [self.to_json(arg, ty_args[0]) for arg in value]
         # Optional[T]
         elif (
             ty_origin is Union
@@ -590,6 +607,7 @@ class JSONObject:
         resp = self._request_api().patch(self.url, json=changes)
         self._json = self._object_from_response(resp.json())
         self._pending_updates.clear()
+        self._field_cache.clear()
 
     def save(self) -> None:
         """Send pending fields in one PATCH if the object has changes."""
@@ -601,6 +619,7 @@ class JSONObject:
         # Store value of primary key
         self._pk_value = self.pk
         self._pending_updates.clear()
+        self._field_cache.clear()
         # Clear JSON
         self._json = None
 

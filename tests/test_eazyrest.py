@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+from collections.abc import Sequence
 from http.cookiejar import CookieJar
 from typing import Any, Optional
 
@@ -16,6 +17,7 @@ from eazyrest import (
     JSONObject,
     MultipleObjectsReturned,
     UsageError,
+    WriteMode,
     json_object,
 )
 from eazyrest.dateparse import parse_datetime, parse_duration
@@ -493,3 +495,274 @@ def test_collection_hook_requires_items(
     User.register_api(API(ROOT))
     with pytest.raises(TypeError, match="expected a list"):
         list(User.filter())
+
+
+@json_object
+class Team(JSONObject):
+    """Team with its members declared as Sequence[User]."""
+
+    class_url = "/teams/"
+    id: int
+    members: Sequence[User]
+
+
+@json_object
+class TupleTeam(JSONObject):
+    """Team with its members declared as tuple[User, ...]."""
+
+    class_url = "/tuple-teams/"
+    id: int
+    members: tuple[User, ...]
+
+
+@json_object
+class SetTeam(JSONObject):
+    """Team with its members declared as set[User]."""
+
+    class_url = "/set-teams/"
+    id: int
+    members: set[User]
+
+
+def test_related_collection_is_loaded_lazily(
+    requests_mock: Any,
+) -> None:
+    """Related objects are not fetched until a field of one is read."""
+    requests_mock.get(
+        "https://example.com/v1/teams/1/",
+        json={"id": 1, "members": [2, 3]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/", json={"id": 2, "name": "Ada"}
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/3/",
+        json={"id": 3, "name": "Grace"},
+    )
+
+    team = Team(id=1, api=API("https://example.com/v1/"))
+    members = team.members
+
+    assert requests_mock.call_count == 1
+    assert isinstance(members, tuple)
+
+    loaded = list(members)
+
+    assert [member.pk for member in members] == [2, 3]
+    assert requests_mock.call_count == 1
+    assert [member.name for member in loaded] == ["Ada", "Grace"]
+    assert requests_mock.call_count == 3
+
+
+def test_related_tuple_is_materialized(
+    requests_mock: Any,
+) -> None:
+    """Concrete tuple annotations should materialize related collections."""
+    requests_mock.get(
+        "https://example.com/v1/tuple-teams/1/",
+        json={"id": 1, "members": [2, 3]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/",
+        json={"id": 2, "name": "Ada"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/3/",
+        json={"id": 3, "name": "Grace"},
+    )
+
+    team = TupleTeam(id=1, api=API("https://example.com/v1/"))
+    members = team.members
+
+    assert isinstance(members, tuple)
+    assert [member.name for member in members] == ["Ada", "Grace"]
+    assert requests_mock.call_count == 3
+
+
+def test_related_set_is_materialized(
+    requests_mock: Any,
+) -> None:
+    """Concrete set annotations should materialize related collections."""
+    requests_mock.get(
+        "https://example.com/v1/set-teams/1/",
+        json={"id": 1, "members": [2, 3]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/",
+        json={"id": 2, "name": "Ada"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/3/",
+        json={"id": 3, "name": "Grace"},
+    )
+
+    team = SetTeam(id=1, api=API("https://example.com/v1/"))
+    members = team.members
+
+    assert isinstance(members, set)
+    assert {member.name for member in members} == {"Ada", "Grace"}
+    assert requests_mock.call_count == 3
+
+
+def test_writing_related_members_sends_their_keys(requests_mock: Any) -> None:
+    """A sequence can be assigned a mixture of keys and related objects."""
+    url = ROOT + "teams/1/"
+    patch = requests_mock.patch(url, json={})
+    team = Team(json={"id": 1, "members": []}, api=API(ROOT))
+    members: Any = [User(id=2), 3]
+    team.members = members
+    team.save()
+    assert patch.last_request.json() == {"members": [2, 3]}
+    assert requests_mock.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("payload", "value_type"),
+    [
+        ("23", "str"),
+        ({"id": 2}, "dict"),
+    ],
+)
+def test_invalid_related_collection_payload_raises_type_error(
+    requests_mock: Any,
+    payload: Any,
+    value_type: str,
+) -> None:
+    """Malformed related collections should fail fast.
+
+    Args:
+        payload: JSON value of the related collection, which is not a list.
+        value_type: Name of the type of ``payload`` that the error reports.
+    """
+    requests_mock.get(
+        "https://example.com/v1/teams/1/",
+        json={"id": 1, "members": payload},
+    )
+
+    team = Team(id=1, api=API("https://example.com/v1/"))
+
+    with pytest.raises(
+        TypeError,
+        match=rf"Expected a collection of related objects, got {value_type}",
+    ):
+        _ = team.members
+
+
+@json_object
+class Event(JSONObject):
+    """An event with a timestamp decoded on access."""
+
+    class_url = "/events/"
+    id: int
+    starts_at: datetime.datetime
+
+
+def test_repeated_related_field_access_returns_cached_instance(
+    requests_mock: Any,
+) -> None:
+    """Two reads of a relation share its converted instance."""
+    get = requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 2})
+    task = Task(id=1, api=API(ROOT))
+    first = task.owner
+    assert task.owner is first
+    assert first.pk == 2
+    assert get.call_count == 1
+
+
+def test_repeated_datetime_access_returns_cached_instance() -> None:
+    """A timestamp is converted once."""
+    event = Event(json={"id": 1, "starts_at": 1711972800.0})
+    first = event.starts_at
+    assert event.starts_at is first
+    assert first == datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC)
+
+
+def test_assignment_and_refresh_replace_cached_relations(
+    requests_mock: Any,
+) -> None:
+    """A new local or remote key replaces the cached related object."""
+    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="lazy")
+    first = task.owner
+    task.owner = User(id=3)
+    assert first.pk == 2
+    assert task.owner.pk == 3
+    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 4})
+    task.save()
+    assert task.owner.pk == 4
+    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 5})
+    task.refresh()
+    assert task.owner.pk == 5
+
+
+def test_a_refused_assignment_keeps_the_cached_value(
+    requests_mock: Any,
+) -> None:
+    """A failed PATCH preserves the previous converted relation."""
+    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="eager")
+    original = task.owner
+    requests_mock.patch(ROOT + "tasks/1/", status_code=500)
+    with pytest.raises(requests.HTTPError):
+        task.owner = User(id=3)
+    assert task.owner is original
+    assert task._pending_updates == {}
+
+
+def test_failed_read_leaves_no_cached_value() -> None:
+    """A failed conversion is retried on the next read."""
+    event = Event(json={"id": 1, "starts_at": "invalid"})
+    for _ in range(2):
+        with pytest.raises(TypeError):
+            _ = event.starts_at
+    assert "starts_at" not in event._field_cache
+
+
+@json_object
+class Profile(JSONObject):
+    """A profile containing an ordinary JSON list."""
+
+    class_url = "/profiles/"
+    id: int
+    contacts: list[dict[str, int]]
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_assigning_value_changed_in_place_sends_patch(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """Editing a nested item before reassignment sends its new value."""
+    profile = Profile(
+        json={"id": 1, "contacts": [{"n": 1}]},
+        api=API(ROOT),
+        write_mode=write_mode,
+    )
+    patch = requests_mock.patch(
+        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
+    )
+    contacts = profile.contacts
+    contacts[0]["n"] = 2
+    assert profile.json["contacts"] == [{"n": 1}]
+    profile.contacts = contacts
+    profile.save()
+    assert [request.json() for request in patch.request_history] == [
+        {"contacts": [{"n": 2}]}
+    ]
+
+
+def test_mutating_an_assigned_list_preserves_the_queued_patch(
+    requests_mock: Any,
+) -> None:
+    """A queued write owns its nested items."""
+    patch = requests_mock.patch(
+        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
+    )
+    profile = Profile(
+        json={"id": 1, "contacts": []}, api=API(ROOT), write_mode="lazy"
+    )
+    contacts = [{"n": 2}]
+    profile.contacts = contacts
+    contacts[0]["n"] = 3
+    profile.save()
+    assert patch.last_request.json() == {"contacts": [{"n": 2}]}
+    profile.contacts = contacts
+    profile.save()
+    assert patch.last_request.json() == {"contacts": [{"n": 3}]}

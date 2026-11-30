@@ -101,3 +101,23 @@ changes in one PATCH. `obj.refresh()` discards them. Set
 `API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to send
 changes as fields are assigned. Related objects inherit the mode of the object
 that reads them.
+
+A single related field reads a key using the related model's declared primary
+key, even when that field has a different JSON name. Assign the key or a
+related object to send the key on the next update.
+
+A field declared as `Sequence[User]` or `tuple[User, ...]` reads as a tuple of
+users. A list, set, or frozenset of users reads as the declared container.
+Reading a member’s primary key needs no request. Reading another field can
+fetch the member’s details. Assign keys or related objects to update the field.
+
+A related collection in a JSON response must be an array. Reading a string,
+object, or number as the collection raises `TypeError`.
+
+Repeated reads of a converted field return the same Python object. Assigning a
+different value invalidates that field after the write succeeds. A refresh
+clears cached fields, as does a successful PATCH.
+
+For fields that contain ordinary JSON dictionaries or lists, assignment copies
+the value. To write an edit to a nested item, assign the edited container back
+to the field.
