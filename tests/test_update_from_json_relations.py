@@ -6,13 +6,15 @@ field's own collection, and a pending update of the field, still go.
 
 from __future__ import annotations
 
+import gc
+import weakref
 from collections.abc import Iterator
 from typing import Any, Literal
 
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, Client, JSONObject, json_object
 
 api = API("https://merge-keys.example/")
 
@@ -24,6 +26,22 @@ class Member(JSONObject):
     class_url = "/members/"
     id: int
     name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, Member]:
+        """Load members for a prefetched team.
+
+        Args:
+            pks: Primary keys of the members to load.
+            api: API to load from, or ``None`` for the model's own.
+
+        Returns:
+            The members keyed by primary key.
+        """
+        members = cls.filter(id__in=sorted(pks), api=api)
+        return {member.pk: member for member in members}
 
 
 @json_object
@@ -78,6 +96,123 @@ def test_a_single_relation_assigned_its_key_keeps_the_loaded_child(
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("edit", ["remove", "reverse"])
+def test_keys_restore_embedded_occurrences_to_their_positions(
+    mode: Literal["lazy", "eager"], edit: str
+) -> None:
+    """Keep an edited survivor and restore the missing or moved child."""
+    obj = Team(json={**BODY, "members": REPEATED_MEMBERS}, write_mode=mode)
+    first = weakref.ref(obj.members[0])
+    second = obj.members[1]
+    third = obj.members[2]
+    if edit == "remove":
+        obj.members.pop(0)
+        gc.collect()
+        assert first() is None
+    else:
+        obj.members.reverse()
+    second.set_write_mode("lazy")
+    second.name = "edited"
+
+    with requests_mock.Mocker() as mocker:
+        member = mocker.patch("https://merge-keys.example/members/7/", json={})
+        obj.members = [7, 7, 9]  # type: ignore[list-item]
+        assert obj.members[1] is second
+        assert obj.members[2] is third
+        if edit == "reverse":
+            assert obj.members[0] is first()
+        assert [m.name for m in obj.members] == ["first", "edited", "third"]
+        assert obj.json["members"] == REPEATED_MEMBERS
+        obj.save()
+        assert mocker.call_count == 0
+        second.save()
+        assert mocker.call_count == 1
+        assert member.last_request.json() == {"name": "edited"}
+
+
+def test_explicit_replacement_sets_new_positions_for_repeated_keys() -> None:
+    """An explicit child occupies the slot it was assigned."""
+    obj = Team(json={**BODY, "members": REPEATED_MEMBERS})
+    first, second, third = obj.members
+    obj.members = [second, first, third]
+    obj.members.pop(0)
+
+    with requests_mock.Mocker() as mocker:
+        obj.members = [7, 7, 9]  # type: ignore[list-item]
+        assert obj.members[0] is not first
+        assert obj.members[0] is not second
+        assert obj.members[0].name == "first"
+        assert obj.members[1] is first
+        assert obj.members[2] is third
+        obj.save()
+        assert mocker.call_count == 0
+
+
+def test_a_shared_object_is_retained_once_per_surviving_occurrence() -> None:
+    """Use the first stored position when only one occurrence remains."""
+    obj = Team(json={**BODY, "members": REPEATED_MEMBERS})
+    first, _, third = obj.members
+    obj.members = [first, first, third]
+    obj.members.pop(0)
+
+    with requests_mock.Mocker() as mocker:
+        obj.members = [7, 7, 9]  # type: ignore[list-item]
+        assert obj.members[0] is first
+        assert obj.members[1] is not first
+        assert obj.members[1].name == "second"
+        assert obj.members[2] is third
+        obj.save()
+        assert mocker.call_count == 0
+
+
+def test_changed_embedded_json_replaces_repeated_occurrences() -> None:
+    """The new payload supplies the original of each occurrence."""
+    obj = Team(json={**BODY, "members": REPEATED_MEMBERS})
+    old_first, old_second, third = obj.members
+    obj.update_from_json(
+        {"members": [{"id": 7, "name": "new first"}, *REPEATED_MEMBERS[1:]]}
+    )
+    new_first, new_second, new_third = obj.members
+    assert new_first is not old_first
+    assert new_second is not old_second
+    assert new_third is not third
+    obj.members.pop(0)
+
+    with requests_mock.Mocker() as mocker:
+        obj.members = [7, 7, 9]  # type: ignore[list-item]
+        assert obj.members[0].name == "new first"
+        assert obj.members[1] is new_second
+        assert obj.members[2] is new_third
+        obj.save()
+        assert mocker.call_count == 0
+
+
+def test_prefetched_and_embedded_occurrences_share_a_key() -> None:
+    """Repeated bare keys share a prefetched child around an embedded one."""
+    with requests_mock.Mocker() as mocker:
+        mocker.get(
+            "https://merge-keys.example/teams/",
+            json=[{**BODY, "members": [7, REPEATED_MEMBERS[1], 7]}],
+        )
+        mocker.get(
+            "https://merge-keys.example/members/",
+            json=[{"id": 7, "name": "prefetched"}],
+        )
+        (obj,) = Team.filter(prefetch="members")
+        prefetched, embedded, again = obj.members
+        assert again is prefetched
+        assert embedded is not prefetched
+
+        obj.members.pop(0)
+        obj.members = [7, 7, 7]  # type: ignore[list-item]
+        assert obj.members[0] is prefetched
+        assert obj.members[1] is embedded
+        assert obj.members[2] is prefetched
+        obj.save()
+        assert mocker.call_count == 2
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
 def test_ordered_assignment_keeps_the_children_it_encodes(
     mode: Literal["lazy", "eager"],
 ) -> None:
@@ -107,6 +242,46 @@ def test_ordered_assignment_keeps_the_children_it_encodes(
     assert supplied.reads == 1
     assert patch.call_count == 1
     assert patch.last_request.json() == {"members": [7, 7]}
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("bare_index", [0, 1])
+def test_no_op_keys_restore_an_occurrence_after_a_varying_assignment(
+    mode: Literal["lazy", "eager"], bare_index: int
+) -> None:
+    """A later iteration cannot displace a child at another position."""
+
+    class Members(list[Member | int]):
+        reads = 0
+
+        def __iter__(self) -> Iterator[Member | int]:
+            self.reads += 1
+            if self.reads >= 3:
+                items = self[:]
+                items[bare_index] = 7
+                return iter(items)
+            return super().__iter__()
+
+    obj = Team(json={**BODY, "members": REPEATED_MEMBERS}, write_mode=mode)
+    supplied = Members(obj.members)
+    survivor_index = 1 - bare_index
+    survivor = obj.members[survivor_index]
+    survivor.set_write_mode("lazy")
+    survivor.name = "edited"
+
+    with requests_mock.Mocker() as mocker:
+        obj.members = supplied  # type: ignore[assignment]
+        obj.members.pop(bare_index)
+        obj.members = [7, 7, 9]  # type: ignore[list-item]
+        assert obj.members[survivor_index] is survivor
+        assert obj.members[bare_index] is not survivor
+        assert (
+            obj.members[bare_index].name
+            == REPEATED_MEMBERS[bare_index]["name"]
+        )
+        assert obj.json["members"] == REPEATED_MEMBERS
+        obj.save()
+        assert mocker.call_count == 0
 
 
 def test_ordered_assignment_accepts_a_one_shot_iterator() -> None:

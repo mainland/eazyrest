@@ -1040,6 +1040,17 @@ def a_tuple_assigned_to_a_set_field_reads_as_the_declared_type(
 
 
 @row(SET)
+def a_repeated_stored_key_is_not_a_change(world: World) -> None:
+    for field in SETS:
+        obj = post(**{field: ["a", "a"]})
+
+        def assign_own_value(p: Post) -> None:
+            setattr(p, field, getattr(p, field))
+
+        assert patch_after(world, obj, assign_own_value) is None
+
+
+@row(SET)
 def an_assigned_set_is_copied(world: World) -> None:
     first, second = post(), post(postId=2)
     second.tagset = first.tagset

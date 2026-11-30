@@ -5776,32 +5776,71 @@ class JSONProperty:
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
             self._admit(type(obj))
-        if (raw := obj._json_having(self.json_field)) is _MISSING:
-            raise _missing_field_error(obj, self.field, self.json_field)
-        else:
-            if self.field not in obj._field_cache:
-                with _reading(type(obj), self.field, conversion):
-                    value = obj._from_json(raw, conversion, field=self.field)
-                    # A related object saves its own changes. A read-only value
-                    # cannot be sent, so a change made to it in place is not
-                    # tracked, and it would otherwise make every later write
-                    # fail.
-                    if not self.read_only and not isinstance(
-                        value, (*_UNCHANGEABLE_VALUES, JSONObject)
-                    ):
-                        # The caller can change this value in place. Record its
-                        # encoding, so that save() can detect the change.
-                        # Encoding the value rather than copying the JSON keeps
-                        # a different spelling of the same value, such as "Z"
-                        # for "+00:00", from counting as a change.
-                        encoded = obj._to_json(value, conversion, reading=True)
-                        obj._field_snapshots[self.field] = _copy_json(encoded)
-                    # Cache the value only once its encoding is known, so that
-                    # a field whose value cannot be encoded fails on every
-                    # read, rather than returning a value whose changes save()
-                    # would miss.
-                    obj._field_cache[self.field] = value
+        raw = obj._working_value(self.json_field)
+        if raw is _MISSING:
+            raw = obj._json_having(self.json_field)
+            if raw is _MISSING:
+                raise _missing_field_error(obj, self.field, self.json_field)
+
+        if self.field in obj._field_cache:
             return obj._field_cache[self.field]
+
+        with _reading(type(obj), self.field, conversion):
+            value = obj._from_json(raw, conversion, field=self.field)
+        # A related object saves its own changes. A read-only value cannot be
+        # sent, so a change made to it in place is not tracked, and it would
+        # otherwise make every later write fail.
+        changeable = not self.read_only and not isinstance(
+            value, (*_UNCHANGEABLE_VALUES, JSONObject)
+        )
+        if changeable:
+            # The caller can change this value in place. Record its encoding,
+            # so that save() can detect the change. Encoding the value rather
+            # than copying the JSON keeps a different spelling of the same
+            # value, such as "Z" for "+00:00", from counting as a change.
+            with _reading(type(obj), self.field, conversion):
+                encoded = obj._to_json(value, conversion, reading=True)
+
+        # Cache the value only once its encoding is known, so that a field
+        # whose value cannot be encoded fails on every read, rather than
+        # returning a value whose changes save() would miss.
+        obj._field_cache[self.field] = value
+        if changeable:
+            self._record_snapshot(obj, value, encoded)
+
+        return value
+
+    def _record_snapshot(
+        self, obj: JSONObject, value: Any, encoded: Any
+    ) -> None:
+        """Record the working JSON's encoding and repeated child positions.
+
+        Args:
+            obj: Object that holds the field.
+            value: The cached field value in working JSON order for a sequence.
+            encoded: The cached value's encoding.
+        """
+        obj._field_snapshots[self.field] = _copy_json(encoded)
+        obj._field_occurrences.pop(self.field, None)
+        if not isinstance(encoded, list) or len(encoded) < 2:
+            return
+        relation = _relation_of(self.analyzed_type)
+        if relation is None or not relation.ordered_collection:
+            return
+        # A cached collection can change before its encoding is installed.
+        if len(value) != len(encoded):
+            return
+
+        counts = collections.Counter(encoded)
+        positions = {
+            index: weakref.ref(child)
+            for index, (key, child) in enumerate(
+                zip(encoded, value, strict=True)
+            )
+            if counts[key] > 1 and isinstance(child, JSONObject)
+        }
+        if positions:
+            obj._field_occurrences[self.field] = positions
 
     def __set__(self, obj: JSONObject, value: Any) -> None:
         """Set a field value using the object's configured write mode.
@@ -5945,7 +5984,7 @@ class JSONProperty:
             if not isinstance(kept, JSONObject):
                 # The caller can change a collection in place, as one read
                 # from JSON.
-                obj._field_snapshots[self.field] = _copy_json(new_value)
+                self._record_snapshot(obj, kept, new_value)
 
     def _retain_related_assignment(
         self,
@@ -5973,6 +6012,16 @@ class JSONProperty:
             return cached
 
         model = relation.related.model_type
+        positions = obj._field_occurrences.get(self.field, {})
+        # Encoded sets already have distinct keys.
+        repeated = {
+            key
+            for key, count in collections.Counter(assigned).items()
+            if count > 1
+        }
+        survivors: collections.Counter[tuple[int | str, int]] = (
+            collections.Counter()
+        )
         children: dict[Any, collections.deque[JSONObject]] = (
             collections.defaultdict(collections.deque)
         )
@@ -5980,7 +6029,10 @@ class JSONProperty:
             if isinstance(child, model) and _has_key_of(type(child), model):
                 key = _relation_item_key(child.pk, model)
                 if isinstance(key, (int, str)):
-                    children[key].append(child)
+                    if key in repeated:
+                        survivors[key, id(child)] += 1
+                    else:
+                        children[key].append(child)
 
         originals: dict[Any, collections.deque[Any]] = collections.defaultdict(
             collections.deque
@@ -5991,9 +6043,22 @@ class JSONProperty:
 
         items = []
         with _reading(type(obj), self.field, self.analyzed_type):
-            for key in assigned:
+            for index, key in enumerate(assigned):
                 raw = originals[key].popleft()
-                child = children[key].popleft() if children[key] else None
+                if key in repeated:
+                    # A position without a survivor reads its own stored item.
+                    occurrence = positions.get(index)
+                    child = occurrence() if occurrence is not None else None
+                    if child is not None:
+                        # One object can occupy several positions. Keep only as
+                        # many occurrences as the collection still holds.
+                        identity = (key, id(child))
+                        if survivors[identity]:
+                            survivors[identity] -= 1
+                        else:
+                            child = None
+                else:
+                    child = children[key].popleft() if children[key] else None
                 if child is None:
                     child = obj._from_json(
                         raw, relation.collection.item_type, field=self.field
@@ -6172,6 +6237,9 @@ class JSONObject:
     place, and ``save()`` sends the change.
     """
 
+    _field_occurrences: dict[str, dict[int, weakref.ReferenceType[JSONObject]]]
+    """Children at repeated-key positions in each ordered relation snapshot."""
+
     _prefetched_related: PrefetchMap
     """Prefetched related objects keyed by field name and primary key."""
 
@@ -6290,10 +6358,11 @@ class JSONObject:
             except UsageError:
                 write_mode = "lazy"
         self._write_mode = validate_write_mode(write_mode)
-        self._prefetched_related = {}
+        self._pending_updates = {}
         self._field_cache = {}
         self._field_snapshots = {}
-        self._pending_updates = {}
+        self._field_occurrences = {}
+        self._prefetched_related = {}
         if isinstance(json, _OwnedJSON):
             # The library owns this JSON, such as an item of a collection
             # response or an embedded object in a parent's JSON. It never
@@ -6305,12 +6374,12 @@ class JSONObject:
             self._json = _copy_json(dict(json), caller_json=True)
         else:
             self._json = None
-        self._json_is_partial = False
         if self._json is not None:
             self._json = self._readable_json(self._json)
         elif _pk_property_of(type(self)) is None:
             # An object without a key has no URL, so nothing to load.
             self._json = {}
+        self._json_is_partial = False
 
         # Other assignments may load the object, so its key comes first.
         primary = _pk_property_of(type(self))
