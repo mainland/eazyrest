@@ -19,7 +19,7 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, NewType, Optional
 
 import pytest
 import requests_mock
@@ -399,6 +399,25 @@ def refused_form(annotation: Any, *named: str) -> str:
 
 
 @row(DECL)
+def collection_refused(world: World) -> None:
+    refused_form(Collection[Tag], "sequence", "set", "list[Tag]", "set[Tag]")
+
+
+@row(DECL)
+def iterable_refused(world: World) -> None:
+    message = refused_form(Iterable[Tag], "Sequence[Tag]", "set[Tag]")
+    assert message.index("Sequence[Tag]") < message.index("set[Tag]")
+
+
+@row(DECL)
+def wrapped_refused_forms_refused(world: World) -> None:
+    refused_form(Optional[Collection[Tag]], "sequence", "set")
+    refused_form(Optional[Iterable[Tag]], "Sequence[Tag]")
+    refused_form(NewType("Tags", Collection[Tag]), "sequence", "set")
+    refused_form(NewType("TagIter", Iterable[Tag]), "Sequence[Tag]")
+
+
+@row(DECL)
 def optional_items_refused(world: World) -> None:
     for annotation in (
         list[Optional[Tag]],
@@ -407,6 +426,19 @@ def optional_items_refused(world: World) -> None:
         tuple[Tag | None, ...],
     ):
         refused_form(annotation, "every item has a key")
+
+
+@row(DECL)
+def collections_of_relation_collections_refused(world: World) -> None:
+    for annotation in (
+        list[list[Tag]],
+        list[set[Tag]],
+        tuple[list[Tag], ...],
+        Collection[list[Tag]],
+        Iterable[set[Tag]],
+        list[Collection[Tag]],
+    ):
+        refused_form(annotation)
 
 
 @row(DECL)

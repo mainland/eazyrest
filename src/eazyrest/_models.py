@@ -785,6 +785,19 @@ _MAPPING_TYPES = (dict, Mapping, MutableMapping)
 """Mapping types whose values eazyrest converts, which read as a ``dict``."""
 
 
+def _is_collection_type(ty: Any) -> bool:
+    """Return whether a type represents a collection.
+
+    Args:
+        ty: Declared type to test.
+
+    Returns:
+        Whether ``ty`` is a collection type whose items eazyrest converts,
+        such as ``list``, ``set``, ``Sequence``, or ``deque``.
+    """
+    return ty in _READ_AS
+
+
 def _is_collection_value(value: Any) -> bool:
     """Return whether a value is a collection of items.
 
@@ -1131,14 +1144,10 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
             _check_no_models(item_type, ty)
         return FixedTupleType(item_types)
 
-    if ty_origin in _READ_AS and len(ty_args) == 1:
-        item_type = analyze_type(ty_args[0])
-        if ty_origin in (Collection, Iterable) and lenient_issubclass(
-            ty_args[0], JSONObject
-        ):
-            return BaseType(ty)
+    if _is_collection_type(ty_origin) and len(ty_args) == 1:
         return CollectionType(
-            collection_type=cast(type[Any], ty_origin), item_type=item_type
+            collection_type=cast(type[Any], ty_origin),
+            item_type=analyze_type(ty_args[0]),
         )
 
     if (
@@ -3698,11 +3707,14 @@ def _declaration_error(message: str) -> TypeError:
 
 
 def _check_relation_collection(subject: str, analyzed: AnalyzedType) -> None:
-    """Refuse a collection of relations whose items are optional.
+    """Refuse a collection of relations that cannot be compared by its keys.
 
-    Every item of a collection of relations has a key, so no item is ``None``.
-    A collection that is itself optional, and a collection of values that are
-    not models, are not refused.
+    A change made in place to a collection of relations is found by comparing
+    the items' keys, in order for a sequence and without order for a set, so
+    the annotation must name one of the two. ``Collection`` and ``Iterable`` do
+    not, and ``Iterable`` is left free for a related collection that a query
+    loads. Every item has a key, so an item is not optional, and an item is not
+    itself a collection of relations.
 
     Args:
         subject: What is declared, for the message, as ``Post.tags`` for a
@@ -3710,14 +3722,23 @@ def _check_relation_collection(subject: str, analyzed: AnalyzedType) -> None:
         analyzed: Analyzed type of the field or the annotation.
 
     Raises:
-        TypeError: If the type, inside any optional or ``NewType``, is a
-            collection of relations whose item type is optional.
+        TypeError: If the field, inside any optional or ``NewType``, is a
+            ``Collection`` or an ``Iterable`` of relations, or its item type is
+            optional, or its item is a collection of relations.
     """
     analyzed = _inside_wrappers(analyzed)
     if not isinstance(analyzed, CollectionType):
         return
     relation = _relation_of(analyzed)
     if relation is None:
+        item = _inside_wrappers(analyzed.item_type)
+        if isinstance(item, CollectionType) and _holds_model(item):
+            raise _declaration_error(
+                f"{subject} is a collection of collections of "
+                "relations. A collection of relations holds relations and "
+                "nothing else, so declare one collection, such as a list of "
+                "the related model."
+            )
         return
     model = relation.related.model_type.__name__
     if isinstance(analyzed.item_type, OptionalType):
@@ -3727,6 +3748,23 @@ def _check_relation_collection(subject: str, analyzed: AnalyzedType) -> None:
             f"{model} as the item type, and the collection optional if the "
             "server may send none."
         )
+    kind = analyzed.collection_type
+    if kind not in (Collection, Iterable):
+        return
+    name, article = (
+        ("Collection", "a") if kind is Collection else ("Iterable", "an")
+    )
+    advice = (
+        f"a sequence, such as list[{model}], or a set, such as set[{model}]"
+        if kind is Collection
+        else f"a sequence, such as Sequence[{model}], or a set, such as "
+        f"set[{model}]"
+    )
+    raise _declaration_error(
+        f"{subject} is {article} {name} of {model}, which does "
+        "not say whether the order of its items counts, so eazyrest cannot "
+        f"tell a change made in place from none. Declare {advice}."
+    )
 
 
 def _check_api_attribute(
@@ -4225,26 +4263,26 @@ def _literal_member(
 
 
 def _check_field_type(
-    ty: Any, table: Mapping[Any, Conversion]
-) -> AnalyzedType:
-    """Check enum members, the hashability of set items, and the conversion.
+    ty: Any, table: Mapping[Any, Conversion], subject: str
+) -> None:
+    """Check a collection of relations, enum members, set items, conversions.
 
     Args:
         ty: Type of a field.
         table: Conversion table of the model that owns the field.
-
-    Returns:
-        The field's analyzed type.
+        subject: The field, for the message, as ``Post.tags``.
 
     Raises:
-        TypeError: If an enum or a ``Literal`` has a value that cannot be read,
-            if a set holds items that have no hash, or if eazyrest has no
-            conversion for the type or an item of it.
+        TypeError: If the type is a collection of relations that is refused, as
+            ``_check_relation_collection()`` describes, if an enum or a
+            ``Literal`` has a value that cannot be read, if a set holds items
+            that have no hash, or if eazyrest has no conversion for the type or
+            an item of it.
     """
     analyzed = analyze_type(ty)
+    _check_relation_collection(subject, analyzed)
     _check_field_unions(analyzed, table)
     _check_admitted(analyzed, table)
-    return analyzed
 
 
 def _checked_json(value: Any, path: str = "") -> Any:
@@ -5299,12 +5337,15 @@ class JSONProperty:
             return
         try:
             self._checked_type(resolved)
-            analyzed = _check_field_type(resolved, _table_of(model))
+            _check_field_type(
+                resolved,
+                _table_of(model),
+                f"{self.cls.__name__}.{self.field}",
+            )
         except TypeError as error:
+            if getattr(error, _RAISED_AS_IS, False):
+                raise
             raise TypeError(_in_field(model, self.field, error)) from error
-        _check_relation_collection(
-            f"{self.cls.__name__}.{self.field}", analyzed
-        )
 
     def _admit(self, model: type[JSONObject]) -> None:
         """Check once that a model can have this field.
@@ -5321,11 +5362,17 @@ class JSONProperty:
             TypeError: If the type has no conversion in the model's table, or
                 an enum or a ``Literal`` of the type has a value that cannot be
                 read.
+            FieldConversionError: If the type is a collection of relations that
+                declaring the model would have refused, such as a
+                ``Collection`` of a class that was not defined then.
         """
         if model not in self._admitted:
-            _check_relation_collection(
-                f"{self.cls.__name__}.{self.field}", self.analyzed_type
-            )
+            try:
+                _check_relation_collection(
+                    f"{self.cls.__name__}.{self.field}", self.analyzed_type
+                )
+            except TypeError as err:
+                raise FieldConversionError(self.cls, self.field, err) from err
             _check_admitted(self.analyzed_type, _table_of(model), late=True)
             self._admitted.add(model)
 

@@ -551,6 +551,20 @@ the hook. `cls.api` continues to return the registered API.
   primary key, or as an embedded object. A relation by key is read, written,
   queried, and prefetched with `bulk_get_by_pks()`. An object that is known
   only by its URL no longer exists.
+- A field that is a collection of related objects must say whether the order of
+  its items counts. `Collection[User]` and `Iterable[User]`, also optional or
+  in a `NewType`, raise `TypeError` when the class is decorated, naming the
+  field, where `v1.0.0a5` read the first as a tuple and the second as a lazy
+  collection that could be iterated once. Declare a sequence, such as
+  `list[User]` or `Sequence[User]`, or a set, such as `set[User]`. A set is
+  sent as its distinct keys, sorted.
+- The items of a collection of related objects are not optional and are not
+  collections of related objects. `list[User | None]`, `set[User | None]`, and
+  `tuple[User | None, ...]` raise `TypeError` when the class is decorated,
+  naming the field, as do `list[list[User]]`, `list[set[User]]`, and any other
+  collection of such collections. `v1.0.0a5` admitted both, and read a `null`
+  item as `None`, though the server's serializer never sends one. Declare the
+  items as `User`, and the collection optional if the server may send none.
 
 ## New features
 

@@ -8,6 +8,7 @@ wrapper.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Iterable
 from typing import Any, NewType
 
 import pytest
@@ -75,6 +76,17 @@ def test_a_wrapped_item_type_is_read_as_the_model_is(
     """The outcome does not depend on a wrapper around the item type."""
     plain = _outcome(lambda: read(_collection(list, False)))
     assert _outcome(lambda: read(_collection(list, wrapped))) == plain
+
+
+@WRAPPED
+@pytest.mark.parametrize("kind", [Collection, Iterable])
+def test_a_collection_of_relations_that_has_no_order_is_refused(
+    kind: type, wrapped: bool
+) -> None:
+    """The declaration check sees the relation inside a wrapper."""
+    analyzed = _collection(kind, wrapped)
+    with pytest.raises(TypeError, match="does not say whether"):
+        _check_relation_collection("The field", analyzed)
 
 
 @WRAPPED
