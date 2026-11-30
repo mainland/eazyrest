@@ -694,6 +694,44 @@ def test_assignment_and_refresh_replace_cached_relations(
     assert task.owner.pk == 5
 
 
+@pytest.mark.parametrize("mode", ["eager", "lazy"])
+def test_reassigning_related_object_keeps_its_unsaved_changes(
+    requests_mock: Any, mode: WriteMode
+) -> None:
+    """Keep an assigned child across a response confirming its key."""
+    api = API(ROOT)
+    task = Task(json={"id": 1, "userId": 2}, api=api, write_mode=mode)
+    child = User(json={"id": 2, "name": "Ada"}, api=api, write_mode="lazy")
+    child.name = "Hopper"
+    task.owner = child
+    assert task.owner is child
+    assert requests_mock.call_count == 0
+    patch = requests_mock.patch(URL + "2/", json={"id": 2, "name": "Hopper"})
+    task.owner.save()
+    assert patch.last_request.json() == {"name": "Hopper"}
+    grace = User(json={"id": 3, "name": "Grace"}, api=api)
+    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 3})
+    task.owner = grace
+    task.save()
+    assert task.owner is grace
+
+
+def test_eager_assignment_reads_the_returned_embedding(
+    requests_mock: Any,
+) -> None:
+    """The server can return more than the key the assignment sent."""
+    api = API(ROOT)
+    task = Task(json={"id": 1, "userId": 2}, api=api, write_mode="eager")
+    child = User(json={"id": 3, "name": "local"}, api=api)
+    requests_mock.patch(
+        ROOT + "tasks/1/",
+        json={"id": 1, "userId": {"id": 3, "name": "remote"}},
+    )
+    task.owner = child
+    assert task.owner is not child
+    assert task.owner.name == "remote"
+
+
 def test_a_refused_assignment_keeps_the_cached_value(
     requests_mock: Any,
 ) -> None:

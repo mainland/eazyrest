@@ -128,9 +128,16 @@ fetch the member’s details. Assign keys or related objects to update the field
 A related collection in a JSON response must be an array. Reading a string,
 object, or number as the collection raises `TypeError`.
 
-Repeated reads of a converted field return the same Python object. Assigning a
-different value invalidates that field after the write succeeds. A refresh
-clears cached fields, as does a successful PATCH.
+Repeated reads of a converted field return the same Python object. A PATCH
+response keeps that object when its JSON has the same representation, including
+the types of values and the sharing of lists or dictionaries. A change from `7`
+to `7.0` makes an `Any` field read as a float. A refresh clears cached fields.
+A model that overrides `from_json()` or `create_related()` decodes fields again
+after a PATCH because its reader can also use other fields.
+
+With the default conversion methods, assigning a related object to a single
+related field keeps that object and its unsaved changes. If the server returns
+a different key or an embedded record, the field reads the returned value.
 
 For fields that contain ordinary JSON dictionaries or lists, assignment copies
 the value. To write an edit to a nested item, assign the edited container back
