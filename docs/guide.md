@@ -716,6 +716,19 @@ includes edits to other fields in the same PATCH. Reading a missing field from
 a partial object keeps those edits for the next save. Refreshing the object
 discards them.
 
+The object detects such a change by comparing the value's encoding with its
+encoding when it was read. A collection of related objects, such as
+`list[User]`, is compared by its items' keys instead. Adding or removing an
+item, reordering a sequence, and replacing an item with an object of another
+key change the collection, and replacing it with an object of the same key,
+such as one of a subclass, or a change to an item's own fields, does not. The
+change is found only when `save()` runs, when an eager assignment sends a
+`PATCH`, or before the object loads missing fields, so `json` does not show the
+change before then. In eager mode, a change made in place is therefore sent by
+the next `save()` or eager assignment, not immediately. Assigning the field,
+`refresh()`, and an `update_from_json()` payload that holds the field each
+discard a change made in place that has not been sent.
+
 ## Custom field conversion
 
 A model converts field values by a table of conversions, keyed by type. The

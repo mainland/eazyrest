@@ -5658,6 +5658,50 @@ def test_a_field_that_is_not_the_key_raises_the_name_error_of_a_later_alias(
     assert getattr(obj, field) == values[field]
 
 
+def _model_with_field(annotation: Any) -> Any:
+    """Decorate a model whose ``links`` field has the given annotation.
+
+    Args:
+        annotation: Type of the field.
+
+    Returns:
+        The decorated model class.
+    """
+    namespace: dict[str, Any] = {
+        "class_url": "/linked-teams/",
+        "__annotations__": {"id": int, "links": annotation},
+    }
+    cls = types.new_class(
+        "LinkedTeam", (JSONObject,), exec_body=lambda ns: ns.update(namespace)
+    )
+    return json_object(cls)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "links"),
+    [
+        (list[User], [2]),
+        (tuple[User, ...], [2]),
+        (Optional[list[User]], [2]),  # noqa: UP045
+        (set[User], [2]),
+        (frozenset[User], [2]),
+    ],
+)
+def test_other_collections_of_relations_are_accepted(
+    annotation: Any, links: list[Any], requests_mock: Any
+) -> None:
+    """A list, a tuple, and a set of relations are fine.
+
+    Args:
+        annotation: A collection type of relations.
+        links: JSON value of the field, with one related object.
+    """
+    team = _model_with_field(annotation)(json={"id": 1, "links": links})
+
+    assert len(list(team.links)) == 1
+    assert requests_mock.call_count == 0
+
+
 @pytest.mark.parametrize("status", [300, 304])
 def test_filter_refuses_a_collection_redirect(
     requests_mock: Any, status: int
