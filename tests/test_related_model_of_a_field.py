@@ -159,6 +159,11 @@ def test_the_relation_is_found_inside_every_wrapper(
     assert (relation.collection is not None) is many
 
 
+def test_a_collection_of_collections_names_no_relation() -> None:
+    """Such a type is refused at declaration, so it names none."""
+    assert _relation_of(CollectionType(list, _MANY)) is None
+
+
 @pytest.mark.parametrize(
     "field", [name for name, (named, _) in RELATIONS.items() if named]
 )

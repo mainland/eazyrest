@@ -944,7 +944,7 @@ def test_invalid_related_collection_payload_raises_type_error(
 
     with pytest.raises(
         TypeError,
-        match=rf"Expected a collection of related objects, got {value_type}",
+        match=rf"Related collection values must be an exact.*{value_type}",
     ):
         _ = team.members
 
