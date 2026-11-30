@@ -13,6 +13,7 @@ import inspect
 import itertools
 import json
 import re
+import struct
 import sys
 import types
 import typing
@@ -281,6 +282,61 @@ _JSON_LEAF_TYPE_IDS = frozenset(
         ),
     )
 )
+
+
+_RAW_COLLECTION_TYPE_IDS = frozenset(
+    map(id, (list, tuple, collections.deque, set, frozenset))
+)
+
+
+def _same_representation(roots: Iterable[tuple[Any, Any]]) -> bool:
+    """Compare the representation and sharing visible to a field reader.
+
+    Args:
+        roots: Corresponding inputs to the reader, in one field's graph.
+
+    Returns:
+        Whether every pair has the same exact types, values, and container
+        edges. An opaque leaf matches only itself.
+    """
+    pending = list(roots)
+    matching_left: dict[int, int] = {}
+    matching_right: dict[int, int] = {}
+    while pending:
+        left, right = pending.pop()
+        kind = type(left)
+        if kind is not type(right):
+            return False
+        if kind is dict or id(kind) in _RAW_COLLECTION_TYPE_IDS:
+            left_id, right_id = id(left), id(right)
+            if left_id in matching_left:
+                if matching_left[left_id] != right_id:
+                    return False
+                continue
+            if right_id in matching_right or len(left) != len(right):
+                return False
+            matching_left[left_id] = right_id
+            matching_right[right_id] = left_id
+            # Even a common subtree must be walked to check aliases into it.
+            if kind is dict:
+                for (left_key, left_item), (right_key, right_item) in zip(
+                    left.items(), right.items(), strict=True
+                ):
+                    pending.append((left_key, right_key))
+                    pending.append((left_item, right_item))
+            else:
+                if kind is collections.deque and left.maxlen != right.maxlen:
+                    return False
+                pending.extend(zip(left, right, strict=True))
+        elif kind is float:
+            if struct.pack(">d", left) != struct.pack(">d", right):
+                return False
+        elif _is_json_scalar(kind):
+            if left != right:
+                return False
+        elif left is not right:
+            return False
+    return True
 
 
 def _is_json_scalar(kind: type) -> bool:
@@ -1530,13 +1586,36 @@ class JSONObject:
             self.json[name] = value
             self._pending_updates[name] = value
 
+    def _uses_default_reader(self) -> bool:
+        """Return whether field reads use the built-in conversion methods."""
+        return (
+            type(self).from_json is JSONObject.from_json
+            and type(self).create_related is JSONObject.create_related
+        )
+
     def _patch_fields(self, changes: dict[str, Any]) -> None:
         """Replace the local state after a successful update."""
         resp = self._request_api().patch(self.url, json=changes)
-        self._json = self._object_from_response(resp.json())
+        result = self._object_from_response(resp.json())
+        current = self.json
+        default_reader = self._uses_default_reader()
+        stale = []
+        for field in (
+            self._field_cache.keys() | self._prefetched_related.keys()
+        ):
+            name = getattr(type(self), field).json_field
+            if (
+                not default_reader
+                or name not in current
+                or name not in result
+                or not _same_representation(((current[name], result[name]),))
+            ):
+                stale.append(field)
+        self._json = result
         self._pending_updates.clear()
-        self._field_cache.clear()
-        self._prefetched_related.clear()
+        for field in stale:
+            self._field_cache.pop(field, None)
+            self._prefetched_related.pop(field, None)
 
     def save(self) -> None:
         """Send pending fields in one PATCH if the object has changes."""
