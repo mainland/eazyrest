@@ -14,11 +14,18 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from textwrap import dedent
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
-from eazyrest import API, JSONObject, PaginationError, UsageError, json_object
+from eazyrest import (
+    API,
+    JSONObject,
+    PaginationError,
+    Results,
+    UsageError,
+    json_object,
+)
 from eazyrest.api import _merge_request_options
 
 BASE = "https://option-merge.example/v1/"
@@ -938,6 +945,100 @@ def test_get_or_create_reuses_hooks_between_the_lookup_and_creation(
         "POST",
     ]
     assert len(RAN) == 2
+
+
+@pytest.mark.parametrize(
+    "scoped", [False, True], ids=["direct", "nested view"]
+)
+@pytest.mark.parametrize("explicit", [False, True], ids=["empty", "explicit"])
+@pytest.mark.parametrize(
+    "expect_creation", [False, True], ids=["found", "created"]
+)
+def test_get_or_create_captures_hooks_after_checking_the_collection_url(
+    server: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    scoped: bool,
+    explicit: bool,
+    expect_creation: bool,
+) -> None:
+    """A corrected lookup can replay its original iterator for any creation."""
+    calls: list[str] = []
+    reads: list[str] = []
+    callbacks = iter([_ran] if explicit else [])
+
+    @json_object
+    class UnconfiguredItem(JSONObject):
+        """Model whose collection becomes available for the retry."""
+
+        id: int
+        text: str
+
+        @classmethod
+        def filter(cls, **kwargs: Any) -> Results[Self]:
+            """Record the lookup before delegating to the model query."""
+            calls.append("filter")
+            return super().filter(**kwargs)
+
+        @classmethod
+        def create(cls, **kwargs: Any) -> Self:
+            """Record the creation before delegating to the model write."""
+            calls.append("create")
+            return super().create(**kwargs)
+
+    class HookSource:
+        """An iterable that returns the same iterator each time."""
+
+        def __iter__(self) -> Iterator[Callable[..., None]]:
+            """Record each attempt to enumerate the callbacks."""
+            reads.append("read")
+            return callbacks
+
+    def session_hook(response: Any, **kwargs: Any) -> None:
+        RAN.append("session")
+
+    source = HookSource()
+    options = {"hooks": {"response": source}}
+    monkeypatch.setitem(SERVER.session.hooks, "response", [session_hook])
+    results = [] if expect_creation else [{"id": 1, "text": "a"}]
+    server.get(SBASE + "items/", json={"results": results, "next": None})
+    client = SERVER
+    if scoped:
+        client = _view({"headers": {"X-Outer": "outer"}})._scoped(
+            {"headers": {"X-Inner": "inner"}}
+        )
+
+    with pytest.raises(UsageError, match="declares no class_url"):
+        UnconfiguredItem.get_or_create(
+            id=1, api=client, request_options=options
+        )
+
+    assert not server.called
+    assert not reads
+    assert calls == ["filter"]
+
+    monkeypatch.setattr(
+        UnconfiguredItem, "class_url", Item.class_url, raising=False
+    )
+    item, created = UnconfiguredItem.get_or_create(
+        id=1, api=client, request_options=options
+    )
+
+    assert created is expect_creation
+    assert item.id == 1
+    methods = ["GET", "POST"] if expect_creation else ["GET"]
+    assert methods == [request.method for request in server.request_history]
+    assert reads == ["read"]
+    assert ["ran" if explicit else "session"] * len(methods) == RAN
+    assert [
+        "filter",
+        "filter",
+        *(["create"] if expect_creation else []),
+    ] == calls
+    assert options["hooks"]["response"] is source
+    if scoped:
+        for request in server.request_history:
+            assert request.headers["X-Outer"] == "outer"
+            assert request.headers["X-Inner"] == "inner"
 
 
 def test_a_write_block_reuses_hooks_from_an_iterator(server: Any) -> None:

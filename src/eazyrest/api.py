@@ -9,6 +9,7 @@ from collections.abc import (
     Callable,
     Collection,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
 )
@@ -302,17 +303,41 @@ def _response_hooks(hooks: Any) -> list[Callable[..., Any]]:
     return list(hooks)
 
 
-def _capture_response_hooks(options: Mapping[str, Any]) -> dict[str, Any]:
+class _DeferredResponseHooks:
+    """Let a lookup and creation share callbacks read by the lookup."""
+
+    def __init__(self, source: Iterable[Callable[..., Any]]) -> None:
+        """Keep the source available until a request asks for its callbacks.
+
+        Args:
+            source: A response-hook iterable shared by the two requests.
+        """
+        self._source = source
+        self._callbacks: list[Callable[..., Any]] | None = None
+
+    def __iter__(self) -> Iterator[Callable[..., Any]]:
+        """Return the callbacks, capturing them on the first enumeration."""
+        callbacks = self._callbacks
+        if callbacks is None:
+            callbacks = _response_hooks(self._source)
+            self._callbacks = callbacks
+        return iter(callbacks)
+
+
+def _reusable_response_hooks(
+    options: Mapping[str, Any], *, defer: bool = False
+) -> dict[str, Any]:
     """Keep hooks that a single-pass iterable supplies for multiple requests.
 
     Args:
         options: Checked options that more than one request may use.
+        defer: Read the iterable on its first use, after lookup validation.
 
     Returns:
         A copy of the options with reusable response hooks.
     """
-    captured = dict(options)
-    hooks = captured.get("hooks")
+    reusable = dict(options)
+    hooks = reusable.get("hooks")
     if hooks is not None:
         response = hooks.get("response")
         kind = type(response)
@@ -322,11 +347,13 @@ def _capture_response_hooks(options: Mapping[str, Any]) -> dict[str, Any]:
             and kind is not tuple
             and not callable(response)
         ):
-            captured["hooks"] = {
-                **hooks,
-                "response": _response_hooks(response),
-            }
-    return captured
+            response = (
+                _DeferredResponseHooks(response)
+                if defer
+                else _response_hooks(response)
+            )
+            reusable["hooks"] = {**hooks, "response": response}
+    return reusable
 
 
 # Request options that are merged by name or by event, so that a value of
@@ -2191,7 +2218,7 @@ class _ScopedAPI:
         object.__setattr__(
             self,
             "_request_options",
-            MappingProxyType(_capture_response_hooks(options)),
+            MappingProxyType(_reusable_response_hooks(options)),
         )
 
     def __setattr__(self, name: str, value: Any) -> None:
