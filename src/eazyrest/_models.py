@@ -921,7 +921,9 @@ _JSON_LEAF_TYPE_IDS = frozenset(
 )
 
 
-_ORDERED_COLLECTION_TYPE_IDS = frozenset(map(id, (list, tuple, deque)))
+_ORDERED_COLLECTION_TYPE_IDS = frozenset(
+    map(id, (list, tuple, collections.deque))
+)
 _RAW_COLLECTION_TYPE_IDS = _ORDERED_COLLECTION_TYPE_IDS | {
     id(set),
     id(frozenset),
@@ -4806,6 +4808,81 @@ def _pk_property_of(cls: type[JSONObject]) -> JSONProperty | None:
     return getattr(cls, "_pk", None)
 
 
+def _key_in(json: Mapping[str, Any], prop: JSONProperty) -> Any:
+    """Return the key that a model's JSON holds.
+
+    JSON that holds no key, or ``null`` for it, names no object of the model.
+    This is the one place that decides so.
+
+    Args:
+        json: The JSON of an object, an embedded object, or an item.
+        prop: The model's key field.
+
+    Returns:
+        The key as the JSON spells it, or ``None`` if it holds none.
+    """
+    return json.get(prop.json_field)
+
+
+def _required_key(
+    json: Mapping[str, Any],
+    prop: JSONProperty,
+    model: type[JSONObject],
+    subject: str,
+    advice: str = "",
+) -> Any:
+    """Return the key that a model's JSON holds, or refuse JSON without one.
+
+    Args:
+        json: The JSON of an object, an embedded object, or an item.
+        prop: The model's key field.
+        model: The model that the JSON would name an object of.
+        subject: What the error calls the JSON, as the start of its sentence.
+        advice: What the error says after it, if anything.
+
+    Returns:
+        The key as the JSON spells it.
+
+    Raises:
+        ValueError: If the JSON holds no key, or holds ``null`` for it.
+    """
+    key = _key_in(json, prop)
+    if key is None:
+        held = "null for its key" if prop.json_field in json else "no key"
+        raise ValueError(
+            f"{subject} holds {held}, so it names no {model.__name__}{advice}"
+        )
+    return key
+
+
+def _require_item_key(item: Any, model: type[JSONObject]) -> None:
+    """Refuse an item of a collection of relations that names no key.
+
+    A collection of relations is compared and written by its items' keys, so an
+    item is a key, or a JSON object that names its own, and is never ``null``.
+
+    Args:
+        item: The item's JSON.
+        model: The model that the collection's items relate to.
+
+    Raises:
+        ValueError: If the item is ``null``, or an object without the model's
+            key or with a key of ``null``.
+    """
+    if item is None:
+        raise ValueError(_NULL_ITEM)
+    prop = _pk_property_of(model)
+    if isinstance(item, dict) and prop is not None:
+        _required_key(
+            item,
+            prop,
+            model,
+            "The item",
+            ". Declare items that have no key as a TypedDict or a "
+            "dataclass, which need none",
+        )
+
+
 def _relation_item_key(stored: Any, model: type[JSONObject]) -> Any:
     """Return a stored item's canonical key, or mark an invalid item.
 
@@ -4821,7 +4898,7 @@ def _relation_item_key(stored: Any, model: type[JSONObject]) -> Any:
         prop = _pk_property_of(model)
         if prop is None:
             return None
-        stored = stored.get(prop.json_field)
+        stored = _key_in(stored, prop)
     if stored is None:
         return _MISSING
     try:
@@ -5099,6 +5176,38 @@ class JSONProperty:
             for (_, old_item), (_, new_item) in zip(before, after, strict=True)
         )
 
+    def _record_snapshot(
+        self, obj: JSONObject, value: Any, encoded: Any
+    ) -> None:
+        """Record the working JSON's encoding and repeated child positions.
+
+        Args:
+            obj: Object that holds the field.
+            value: The cached field value in working JSON order for a sequence.
+            encoded: The cached value's encoding.
+        """
+        obj._field_snapshots[self.field] = _copy_json(encoded)
+        obj._field_occurrences.pop(self.field, None)
+        if not isinstance(encoded, list) or len(encoded) < 2:
+            return
+        relation = _relation_of(self.analyzed_type)
+        if relation is None or not relation.ordered_collection:
+            return
+        # A cached collection can change before its encoding is installed.
+        if len(value) != len(encoded):
+            return
+
+        counts = collections.Counter(encoded)
+        positions = {
+            index: weakref.ref(child)
+            for index, (key, child) in enumerate(
+                zip(encoded, value, strict=True)
+            )
+            if counts[key] > 1 and isinstance(child, JSONObject)
+        }
+        if positions:
+            obj._field_occurrences[self.field] = positions
+
     def _is_key_of(self, obj: JSONObject) -> bool:
         """Return whether this property is the primary key of ``obj``.
 
@@ -5316,7 +5425,7 @@ class JSONProperty:
                         # Compare encodings so that alternate spellings of
                         # unchanged values do not cause writes.
                         encoded = obj._to_json(value, conversion, reading=True)
-                        obj._field_snapshots[self.field] = _copy_json(encoded)
+                        self._record_snapshot(obj, value, encoded)
                     obj._field_cache[self.field] = value
             return obj._field_cache[self.field]
 
@@ -5333,7 +5442,40 @@ class JSONProperty:
         if self._is_key_of(obj) and obj._json is None:
             obj._pk_value = value
             return
-        self._apply_assignment(obj, value, self._encode_value(obj, value))
+        kept, encoded = self._encode_assigned(obj, value)
+        self._apply_assignment(obj, kept, encoded)
+
+    def _encode_assigned(
+        self, obj: JSONObject, value: Any, *, check_stored: bool = False
+    ) -> tuple[Any, Any]:
+        """Encode an assigned value and capture the items that it encodes.
+
+        An iterable of items can differ from one iteration to the next, so the
+        collection that the field keeps holds the items that were encoded.
+
+        Args:
+            obj: The object whose field it is.
+            value: The value that a caller gives to be written.
+            check_stored: Whether to check an already loaded relation carrier
+                before the constructor applies any assignments.
+
+        Returns:
+            The value that the field keeps its related objects from, which is
+            the items that were encoded for a collection of relations, and the
+            encoding.
+        """
+        relation = _relation_of(self.analyzed_type)
+        captured: list[Any] | None = None
+        if (
+            relation is not None
+            and relation.collection is not None
+            and isinstance(value, Collection)
+        ):
+            captured = []
+        encoded = self._encode_value(
+            obj, value, check_stored=check_stored, captured_items=captured
+        )
+        return (value if captured is None else captured), encoded
 
     def _encode_value(
         self,
@@ -5342,6 +5484,7 @@ class JSONProperty:
         *,
         count_depth: bool = True,
         check_stored: bool = False,
+        captured_items: list[Any] | None = None,
     ) -> Any:
         """Check the write policy and encode a value for the field.
 
@@ -5353,6 +5496,8 @@ class JSONProperty:
                 the value that was read counts it only for a change.
             check_stored: Whether to check an already loaded relation carrier
                 before the constructor applies any assignments.
+            captured_items: Where to keep the items of the outer collection as
+                they are encoded, if requested.
 
         Returns:
             The encoding of ``value``, as plain JSON.
@@ -5372,9 +5517,13 @@ class JSONProperty:
             conversion = self.analyzed_type
             self._admit(type(obj))
             if count_depth:
-                new_value = obj._to_written_json(value, conversion)
+                new_value = obj._to_written_json(
+                    value, conversion, captured_items=captured_items
+                )
             else:
-                new_value = obj._to_reduced_json(value, conversion)
+                new_value = obj._to_reduced_json(
+                    value, conversion, captured_items=captured_items
+                )
         relation = _relation_of(conversion)
         if (
             check_stored
@@ -5452,7 +5601,7 @@ class JSONProperty:
             if not isinstance(kept, JSONObject):
                 # The caller can change a collection in place, as one read
                 # from JSON.
-                obj._field_snapshots[self.field] = _copy_json(new_value)
+                self._record_snapshot(obj, kept, new_value)
 
     def _retain_related_assignment(
         self,
@@ -5480,6 +5629,16 @@ class JSONProperty:
             return cached
 
         model = relation.related.model_type
+        positions = obj._field_occurrences.get(self.field, {})
+        # Encoded sets already have distinct keys.
+        repeated = {
+            key
+            for key, count in collections.Counter(assigned).items()
+            if count > 1
+        }
+        survivors: collections.Counter[tuple[int | str, int]] = (
+            collections.Counter()
+        )
         children: dict[Any, collections.deque[JSONObject]] = (
             collections.defaultdict(collections.deque)
         )
@@ -5487,7 +5646,10 @@ class JSONProperty:
             if isinstance(child, model) and _has_key_of(type(child), model):
                 key = _relation_item_key(child.pk, model)
                 if isinstance(key, (int, str)):
-                    children[key].append(child)
+                    if key in repeated:
+                        survivors[key, id(child)] += 1
+                    else:
+                        children[key].append(child)
 
         originals: dict[Any, collections.deque[Any]] = collections.defaultdict(
             collections.deque
@@ -5501,9 +5663,22 @@ class JSONProperty:
             _reading_field(obj, self.field),
             _reading(type(obj), self.field, self.analyzed_type),
         ):
-            for key in assigned:
+            for index, key in enumerate(assigned):
                 raw = originals[key].popleft()
-                child = children[key].popleft() if children[key] else None
+                if key in repeated:
+                    # A position without a survivor reads its own stored item.
+                    occurrence = positions.get(index)
+                    child = occurrence() if occurrence is not None else None
+                    if child is not None:
+                        # One object can occupy several positions. Keep only as
+                        # many occurrences as the collection still holds.
+                        identity = (key, id(child))
+                        if survivors[identity]:
+                            survivors[identity] -= 1
+                        else:
+                            child = None
+                else:
+                    child = children[key].popleft() if children[key] else None
                 if child is None:
                     child = obj._from_json(raw, relation.collection.item_type)
                 items.append(child)
@@ -5700,6 +5875,9 @@ class JSONObject:
         self._prefetched: dict[str, dict[Any, JSONObject]] = {}
         self._field_cache: dict[str, Any] = {}
         self._field_snapshots: dict[str, Any] = {}
+        self._field_occurrences: dict[
+            str, dict[int, weakref.ReferenceType[JSONObject]]
+        ] = {}
         self._pending_updates: dict[str, Any] = {}
         self._json_is_partial = False
         if isinstance(json, _OwnedJSON):
@@ -5731,8 +5909,10 @@ class JSONObject:
                 if prop is primary and self._json is None:
                     self._pk_value = value
                     continue
-                encoded = prop._encode_value(self, value, check_stored=True)
-                assignments.append((name, value, prop, encoded))
+                kept, encoded = prop._encode_assigned(
+                    self, value, check_stored=True
+                )
+                assignments.append((name, kept, prop, encoded))
             else:
                 assignments.append((name, value, None, None))
 
@@ -5949,8 +6129,7 @@ class JSONObject:
 
                 def read_item(item: Any) -> Any:
                     if relation is not None:
-                        if item is None:
-                            raise ValueError(_NULL_ITEM)
+                        _require_item_key(item, relation.related.model_type)
                         return self.create_related(
                             item, relation.related.model_type
                         )
@@ -5973,7 +6152,12 @@ class JSONObject:
 
     @classmethod
     def _to_json(
-        cls, value: Any, conversion: AnalyzedType, *, reading: bool = False
+        cls,
+        value: Any,
+        conversion: AnalyzedType,
+        *,
+        reading: bool = False,
+        captured_items: list[Any] | None = None,
     ) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
 
@@ -5991,6 +6175,8 @@ class JSONObject:
             reading: Whether ``value`` was just read from JSON, so that it
                 cannot hold itself, and a stack that gives out is not its
                 fault.
+            captured_items: Where to keep the items of the outer collection as
+                they are encoded, if requested.
 
         Returns:
             JSON-serializable representation of ``value``.
@@ -6005,19 +6191,29 @@ class JSONObject:
                 that a read meets, propagates unchanged.
         """
         try:
-            return cls._encode_value(value, conversion)
+            return cls._encode_value(
+                value, conversion, captured_items=captured_items
+            )
         except RecursionError as err:
             if reading or getattr(err, _CONVERSION_RECURSION, False):
                 raise
             raise _too_deep("") from None
 
     @classmethod
-    def _to_written_json(cls, value: Any, conversion: AnalyzedType) -> Any:
+    def _to_written_json(
+        cls,
+        value: Any,
+        conversion: AnalyzedType,
+        *,
+        captured_items: list[Any] | None = None,
+    ) -> Any:
         """Convert a value that a caller gives to be written.
 
         Args:
             value: Python value to serialize.
             conversion: Analyzed type metadata that guides conversion.
+            captured_items: Where to keep the items of the outer collection as
+                they are encoded, if requested.
 
         Returns:
             JSON-serializable representation of ``value``, which nests no more
@@ -6028,12 +6224,20 @@ class JSONObject:
             ValueError: As for ``_to_json()``, if the encoding nests more
                 deeply than ``_MAX_WRITE_DEPTH``.
         """
-        encoded = cls._to_reduced_json(value, conversion)
+        encoded = cls._to_reduced_json(
+            value, conversion, captured_items=captured_items
+        )
         _check_write_depth(encoded, "")
         return encoded
 
     @classmethod
-    def _to_reduced_json(cls, value: Any, conversion: AnalyzedType) -> Any:
+    def _to_reduced_json(
+        cls,
+        value: Any,
+        conversion: AnalyzedType,
+        *,
+        captured_items: list[Any] | None = None,
+    ) -> Any:
         """Encode a value that a caller gives to be written, as plain JSON.
 
         This is the one place that reduces what is written to plain types, so
@@ -6044,6 +6248,8 @@ class JSONObject:
         Args:
             value: Python value to serialize.
             conversion: Analyzed type metadata that guides conversion.
+            captured_items: Where to keep the items of the outer collection as
+                they are encoded, if requested.
 
         Returns:
             The encoding, with each scalar and key reduced to its plain type.
@@ -6053,15 +6259,25 @@ class JSONObject:
             TypeError: As for ``_to_json()``.
             ValueError: As for ``_to_written_json()``, except for the depth.
         """
-        return _checked_json(cls._to_json(value, conversion))
+        return _checked_json(
+            cls._to_json(value, conversion, captured_items=captured_items)
+        )
 
     @classmethod
-    def _encode_value(cls, value: Any, conversion: AnalyzedType) -> Any:
+    def _encode_value(
+        cls,
+        value: Any,
+        conversion: AnalyzedType,
+        *,
+        captured_items: list[Any] | None = None,
+    ) -> Any:
         """Convert a value and each item of it, as ``_to_json()`` does.
 
         Args:
             value: Python value to serialize.
             conversion: Analyzed type metadata that guides conversion.
+            captured_items: Where to keep the items of the outer collection as
+                they are encoded, if requested.
 
         Returns:
             JSON-serializable representation of ``value``.
@@ -6084,7 +6300,9 @@ class JSONObject:
             return _checked_json(value)
         match conversion:
             case OptionalType(inner_type) | NewTypeType(_, inner_type):
-                return cls._encode_value(value, inner_type)
+                return cls._encode_value(
+                    value, inner_type, captured_items=captured_items
+                )
 
             case UnionType():
                 return _checked_json(value)
@@ -6183,6 +6401,8 @@ class JSONObject:
                 def write_item(item: Any) -> Any:
                     if relation is not None and item is None:
                         raise ValueError(_NULL_ITEM)
+                    if captured_items is not None:
+                        captured_items.append(item)
                     return cls._encode_value(item, item_type)
 
                 if _READ_AS[collection_type] in (set, frozenset):
@@ -6594,12 +6814,13 @@ class JSONObject:
         """Drop a field's cached value, snapshot, and prefetched objects."""
         self._field_cache.pop(field, None)
         self._field_snapshots.pop(field, None)
+        self._field_occurrences.pop(field, None)
         self._prefetched.pop(field, None)
 
     def _queue_in_place_changes(self, *, replacing: str | None = None) -> None:
         """Queue changed encodings only after every value can be prepared."""
         changes = {}
-        snapshots = {}
+        snapshots = []
         for field, snapshot in list(self._field_snapshots.items()):
             descriptor = getattr(type(self), field)
             name = descriptor.json_field
@@ -6614,9 +6835,12 @@ class JSONObject:
                 if not _json_equal(snapshot, encoded):
                     _check_write_depth(encoded, "")
                     changes[name] = _copy_json(encoded)
-                    snapshots[field] = _copy_json(encoded)
+                    snapshots.append((field, descriptor, encoded))
         self._pending_updates.update(changes)
-        self._field_snapshots.update(snapshots)
+        for field, descriptor, encoded in snapshots:
+            descriptor._record_snapshot(
+                self, self._field_cache[field], encoded
+            )
 
     def save(
         self,
@@ -6733,14 +6957,8 @@ class JSONObject:
             name = descriptor.json_field
             if default_reader and name not in payload:
                 continue
-            relation = _relation_of(descriptor.analyzed_type)
-            if (
-                default_reader
-                and name in backing
-                and name not in self._pending_updates
-                and relation is not None
-                and relation.collection is None
-                and _same_representation(((backing[name], payload[name]),))
+            if default_reader and self._keeps_related_objects(
+                descriptor, backing.get(name, _MISSING), payload[name]
             ):
                 continue
             stale.append(field)
@@ -6751,6 +6969,44 @@ class JSONObject:
             self._forget_field(field)
         for name in payload:
             self._pending_updates.pop(name, None)
+
+    def _keeps_related_objects(
+        self, prop: JSONProperty, old: Any, new: Any
+    ) -> bool:
+        """Check whether a direct merge may keep a field's related objects.
+
+        Args:
+            prop: The descriptor of the named field.
+            old: Stored JSON before the merge.
+            new: The input supplied by the merge.
+
+        Returns:
+            Whether a cached or prefetched relation still represents the raw
+            input and has no pending update or in-place collection change.
+        """
+        field = prop.field
+        if prop.json_field in self._pending_updates or (
+            field not in self._field_cache and field not in self._prefetched
+        ):
+            return False
+        try:
+            if not _holds_model(prop.analyzed_type):
+                return False
+        except (NameError, AttributeError, TypeError):
+            return False
+        if not prop._same_cached_input(old, new):
+            return False
+
+        snapshot = self._field_snapshots.get(field, _MISSING)
+        if snapshot is _MISSING:
+            return True
+        try:
+            with _converting(type(self), field):
+                current = self._field_cache[field]
+                encoded = self._to_json(current, prop.analyzed_type)
+        except (NameError, AttributeError, TypeError):
+            return False
+        return _json_equal(encoded, snapshot)
 
     def refresh(self) -> None:
         """Discard pending changes and reload on the next field read.
@@ -6771,6 +7027,7 @@ class JSONObject:
         self._pending_updates.clear()
         self._field_cache.clear()
         self._field_snapshots.clear()
+        self._field_occurrences.clear()
         self._prefetched.clear()
         # Clear JSON
         self._json = None

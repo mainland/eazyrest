@@ -1,0 +1,155 @@
+"""Tests of the keys that a relation reads, writes, and compares."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import pytest
+
+from eazyrest import API, FieldConversionError, JSONObject, json_object
+
+
+class RelatedBase(JSONObject):
+    """Models served by the mocked API."""
+
+
+RelatedBase.register_api(API("https://related.example/"))
+
+
+@json_object
+class User(RelatedBase):
+    """Model keyed by an ``int``."""
+
+    class_url = "/users/"
+
+    id: int
+
+
+@json_object
+class Post(RelatedBase):
+    """Model with a relation and a list of relations."""
+
+    class_url = "/posts/"
+
+    id: int
+    owner: User
+    readers: list[User]
+
+
+@json_object
+class Feed(RelatedBase):
+    """Model with a sequence of relations."""
+
+    class_url = "/feeds/"
+
+    id: int
+    readers: Sequence[User]
+
+
+@json_object
+class Roster(RelatedBase):
+    """Model with a list of relations, a set, and a plain field."""
+
+    class_url = "/rosters/"
+
+    id: int
+    title: str
+    staff: list[User]
+    crew: set[User]
+
+
+def _roster(requests_mock: Any, **over: Any) -> Roster:
+    """Return a lazy roster read from JSON, and serve its saves.
+
+    Args:
+        requests_mock: The mocked transport.
+        **over: Members of the JSON to replace.
+
+    Returns:
+        The roster.
+    """
+    requests_mock.patch("https://related.example/rosters/1/", json={})
+    return Roster(
+        json={
+            "id": 1,
+            "title": "t",
+            "staff": [1, 2],
+            "crew": [5, 6],
+            **over,
+        },
+        write_mode="lazy",
+    )
+
+
+def _sent_bodies(requests_mock: Any) -> list[Any]:
+    """Return the JSON body of each write that the transport received."""
+    return [
+        r.json() for r in requests_mock.request_history if r.method == "PATCH"
+    ]
+
+
+def test_a_list_relation_refuses_an_embedded_object_without_a_key() -> None:
+    """An item of a collection has a key, as a single relation has."""
+    post = Post(json={"id": 1, "owner": 2, "readers": [3, {"x": 1}]})
+    feed = Feed(json={"id": 1, "readers": [{"id": None}]})
+
+    with pytest.raises(
+        FieldConversionError,
+        match=(
+            r"Post\.readers: \[1\]: The item holds no key, "
+            r"so it names no User"
+        ),
+    ):
+        post.readers  # noqa: B018
+    with pytest.raises(FieldConversionError, match=r"Feed\.readers: \[0\]"):
+        feed.readers  # noqa: B018
+
+
+def test_an_unread_list_with_a_keyless_item_does_not_stop_a_save(
+    requests_mock: Any,
+) -> None:
+    """A list that the program did not read is not sent."""
+    patch = requests_mock.patch("https://related.example/posts/1/", json={})
+    post = Post(
+        json={"id": 1, "owner": 2, "readers": [{"x": 1}, 3]},
+        write_mode="lazy",
+    )
+
+    post.owner = User(id=5)
+    post.save()
+
+    assert patch.last_request.json() == {"owner": 5}
+
+
+def test_an_item_without_a_key_names_its_position(
+    requests_mock: Any,
+) -> None:
+    """The error names the position, and a save of another field is sent."""
+    roster = _roster(requests_mock, staff=[1, {"x": 1}])
+
+    roster.title = "u"
+    roster.save()
+
+    assert _sent_bodies(requests_mock) == [{"title": "u"}]
+    with pytest.raises(
+        FieldConversionError, match=r"Roster\.staff: \[1\]: The item"
+    ):
+        roster.staff  # noqa: B018
+
+
+def test_a_saved_list_is_not_sent_with_the_next_save(
+    requests_mock: Any,
+) -> None:
+    """After a save, the list that was sent is the one that the server has."""
+    roster = _roster(requests_mock)
+
+    roster.staff.append(User(id=4))
+    roster.save()
+    roster.title = "z"
+    roster.save()
+
+    assert _sent_bodies(requests_mock) == [
+        {"staff": [1, 2, 4]},
+        {"title": "z"},
+    ]

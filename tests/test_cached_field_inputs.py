@@ -4,7 +4,8 @@ import struct
 import subprocess
 import sys
 from collections import deque
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Literal
 
 import pytest
 import requests_mock
@@ -32,6 +33,7 @@ class Parent(JSONObject):
     name: str
     raw: Any
     child: Child
+    many: list[Child]
 
 
 def save_cyclic_field() -> None:
@@ -173,6 +175,34 @@ def test_eager_comparison_failure_preserves_backing_state() -> None:
         parent.child = assigned
         assert parent.child is assigned
         assert http.call_count == 2
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("carrier", [list, tuple, deque])
+def test_same_keys_keep_stored_occurrences_without_a_write(
+    mode: Literal["lazy", "eager"],
+    carrier: Callable[[list[dict[str, Any]]], Any],
+) -> None:
+    """Compare and recover keys from the same view of the original items."""
+    records = [{"id": 7, "name": "first"}, {"id": 7, "name": "second"}]
+    parent = Parent(
+        json={"id": 1, "name": "old", "many": carrier(records)},
+        api=API(ROOT),
+        write_mode=mode,
+    )
+    first, second = parent.many
+    with requests_mock.Mocker() as http:
+        http.patch(URL, status_code=204)
+        parent.many = [7, 7]  # type: ignore[list-item]
+        parent.save()
+        assert http.call_count == 0
+        assert parent.many[0] is first
+        assert parent.many[1] is second
+
+        parent.many = [7, 8]  # type: ignore[list-item]
+        parent.save()
+        assert http.call_count == 1
+        assert http.last_request.json() == {"many": [7, 8]}
 
 
 if __name__ == "__main__":

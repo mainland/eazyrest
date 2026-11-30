@@ -450,6 +450,14 @@ With the default `create_related()`, assigning a related object to a single
 related field keeps that object and its unsaved changes. If the server returns
 a different key or an embedded record, the field reads the returned value.
 
+A field that is a collection of related objects, such as `members: list[User]`,
+reads each item as a related object, and `save()` finds a change made in place
+by comparing the items' keys, which is what it would send. The annotation must
+say whether the order of the items counts. A sequence, a `list`, a `tuple`, a
+`deque`, `Sequence`, or `MutableSequence`, compares its keys in order. A set,
+`set`, `frozenset`, `Set`, or `MutableSet`, compares them without order and is
+sent as its distinct keys, sorted.
+
 A related object that a field returns keeps your unsaved changes for as long as
 the field's JSON is unchanged. Loading missing fields and merging a payload
 with `update_from_json()` keep related objects whose JSON is unchanged. An
@@ -458,14 +466,17 @@ references. An opaque Python value, such as an instance of a user-defined
 class, matches only the same instance.
 
 Assigning a related object or a collection of them keeps the objects you
-assigned. Assigning a field the object or the collection that it holds, as in
-`post.owner = post.owner`, sends nothing, also when the server embedded the
-object, since an assignment compares the keys. Assigning the same bare key or
-collection of keys also keeps the matching related objects the field holds. For
-a collection, the assignment supplies the membership and, for a sequence, the
-order and multiplicity. When the server changes a relation, the field reads new
-related objects, and an object that you still hold keeps its own changes, which
-its `save()` sends.
+assigned. The keys an assignment writes and the objects it keeps come from the
+same iteration. Assigning a field the object or the collection that it holds,
+as in `post.owner = post.owner`, sends nothing, also when the server embedded
+the object, since an assignment compares the keys. Assigning the same bare key
+or collection of keys also keeps the matching related objects the field holds.
+For a collection, the assignment supplies the membership and, for a sequence,
+the order and multiplicity. If a key appears more than once in a sequence, each
+retained object keeps its position in the stored sequence. The field reads a
+missing occurrence from the JSON for that position. When the server changes a
+relation, the field reads new related objects, and an object that you still
+hold keeps its own changes, which its `save()` sends.
 
 The stored value of a collection of relations must be an exact `list`, `tuple`,
 or `collections.deque`. A set field also accepts an exact `set` or `frozenset`.

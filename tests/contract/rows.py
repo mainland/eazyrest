@@ -1037,6 +1037,21 @@ def an_unordered_relation_accepts_exact_set_carriers(world: World) -> None:
 
 
 @row(COLL)
+def an_item_without_a_key_is_refused_when_read(world: World) -> None:
+    for field in SEQUENCES:
+        obj = post(**{field: ["a", {"x": 1}]})
+        raises(
+            world,
+            FieldConversionError,
+            lambda: getattr(obj, field),
+            f"Post.{field}",
+            "[1]",
+            "TypedDict",
+            "dataclass",
+        )
+
+
+@row(COLL)
 def an_assigned_collection_is_sent_as_keys(world: World) -> None:
     for field in SEQUENCES:
         for value in ([tag("b")], (tag("b"),)):
@@ -1209,6 +1224,17 @@ def an_assigned_set_is_copied(world: World) -> None:
         "tagset": ["a", "b", "c"]
     }
     assert patch_after(world, second, lambda p: None) is None
+
+
+@row(SET)
+def a_repeated_stored_key_is_not_a_change(world: World) -> None:
+    for field in SETS:
+        obj = post(**{field: ["a", "a"]})
+
+        def assign_own_value(p: Post) -> None:
+            setattr(p, field, getattr(p, field))
+
+        assert patch_after(world, obj, assign_own_value) is None
 
 
 @row(OWNER)
