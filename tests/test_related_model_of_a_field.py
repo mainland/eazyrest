@@ -15,6 +15,7 @@ import requests_mock
 
 from eazyrest import (
     API,
+    FieldConversionError,
     JSONObject,
     PrefetchNotSupported,
     json_object,
@@ -122,6 +123,29 @@ def test_prefetch_reads_a_relation_where_the_type_names_one(
     assert (type(caught.value) is PrefetchNotSupported) is RELATIONS[field][0]
 
 
+@pytest.mark.parametrize(
+    "field", [name for name, (named, _) in RELATIONS.items() if named]
+)
+def test_an_assigned_related_object_is_kept_where_the_type_names_one(
+    field: str,
+) -> None:
+    """Reading the field returns the objects that were assigned."""
+    thing = Thing(json=FULL)
+    owner = Owner(id=2)
+    many = RELATIONS[field][1]
+    with requests_mock.Mocker() as mock:
+        mock.get(BASE + "things/1/", json={"id": 1})
+        mock.patch(BASE + "things/1/", json={"id": 1})
+        setattr(
+            thing,
+            field,
+            {owner} if field == "as_set" else ([owner] if many else owner),
+        )
+        value = getattr(thing, field)
+    kept = list(value) if many else [value]
+    assert kept[0] is owner
+
+
 _RELATED = RelatedType(Owner)
 _MANY = CollectionType(list, _RELATED)
 
@@ -162,6 +186,25 @@ def test_the_relation_is_found_inside_every_wrapper(
 def test_a_collection_of_collections_names_no_relation() -> None:
     """Such a type is refused at declaration, so it names none."""
     assert _relation_of(CollectionType(list, _MANY)) is None
+
+
+@pytest.mark.parametrize(
+    "field", [name for name, (_, many) in RELATIONS.items() if many]
+)
+def test_a_bare_key_added_in_place_to_a_collection_is_refused(
+    field: str,
+) -> None:
+    """Only a collection of relations holds relations, so only it refuses."""
+    thing = Thing(json={**FULL, field: [2]})
+    items = getattr(thing, field)
+    if isinstance(items, set):
+        items.add(5)
+    else:
+        items.append(5)
+    with requests_mock.Mocker() as mock:
+        with pytest.raises(FieldConversionError, match=field):
+            thing.save()
+        assert mock.call_count == 0
 
 
 @pytest.mark.parametrize(

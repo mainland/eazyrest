@@ -171,7 +171,9 @@ references within the entries. Other Python values use their own
 Reading the primary key of a related object needs no request.
 
 You may give constructor fields in any order. eazyrest sets the primary key
-before assigning a field that may need to load the object.
+before assigning a field that may need to load the object. Before the first
+request, the constructor also checks the stored container in `json=` for each
+relation collection whose keyword assignment compares its items.
 
 A field assignment converts the value before it loads a missing record. A
 conversion error leaves the object unloaded. A valid value assigned to a field
@@ -315,16 +317,6 @@ response with `json=`. `url` raises `ValueError`. It cannot be the type of a
 field, also inside an optional, a collection, or a `NewType`, and such a field
 raises `TypeError`. Declare nested JSON that has no key as a `TypedDict` or a
 dataclass instead, or declare the key field.
-
-Use `obj.update_from_json(payload)` to apply a full or partial server record,
-for example one received over a websocket. The object copies the payload. Its
-members replace pending writes to the same fields. Other pending writes
-survive. A supplied key must identify the same object. An unchanged single
-relation keeps its related object, including unsaved edits to that object.
-
-Merging a payload into an unloaded object makes the supplied fields available
-without a request. Reading a missing field fetches the full record once. A
-detail response that omits the key keeps the key used for the request.
 
 Creation also keeps sent JSON fields that the response omits. Extra request
 parameters are sent but only declared fields from the request become part of
@@ -535,6 +527,80 @@ in a different order leaves the field unchanged. A set's item type must have a
 hash. A known unhashable item type is refused at decoration, and a forward
 reference is checked when it resolves.
 
+A field that is a collection of related objects, such as `members: list[User]`,
+reads each item as a related object, and `save()` finds a change made in place
+by comparing the items' keys, which is what it would send. The annotation must
+say whether the order of the items counts. A sequence, a `list`, a `tuple`, a
+`deque`, `Sequence`, or `MutableSequence`, compares its keys in order. A set,
+`set`, `frozenset`, `Set`, or `MutableSet`, compares them without order and is
+sent as its distinct keys, sorted. A set field may hold two objects of one key,
+such as `User(id=7)` and `Admin(id=7)`, and sends the key once. A sequence of
+relations takes no set, as any sequence field takes none, which the paragraph
+on collection annotations above describes. Replacing an item with an object of
+the same key, such as one of a subclass, is not a change. `Collection[User]`
+and `Iterable[User]`, also optional or in a `NewType`, raise `TypeError` when
+the class is decorated, naming the field, because neither says. Declare
+`list[User]` or `set[User]` instead. Every item has a key, so no item is `None`
+and no item is a collection of related objects: `list[User | None]` and
+`list[list[User]]`, also optional, in a `NewType`, or under another collection
+type, raise `TypeError` when the class is decorated, naming the field. An item
+that the server embeds without one raises `FieldConversionError` naming the
+field and the item's position when the field is read, and so does a `null`
+item. A `None` item in a list, tuple, deque, or set that you assign, add in
+place and save, or pass to `create()` raises `FieldConversionError` naming the
+field, and for a sequence the item's position, before any request. An item that
+you add in place is a related object, as in `team.members.append(user)`. A bare
+key added so, as in `team.members.append(7)`, raises the same error when you
+save, where an assignment such as `team.members = [7]` takes the keys. A save
+of another field does not read or send a collection that you did not read.
+Declare items that have no key as a `TypedDict` or a dataclass, which need
+none.
+
+A related object that a field returns keeps your unsaved changes for as long as
+the field's JSON is unchanged. Loading missing fields and merging a payload
+with `update_from_json()` keep related objects whose JSON is unchanged. An
+embedded record must keep its raw values, including their types and shared
+references. An opaque Python value, such as an instance of a user-defined
+class, matches only the same instance.
+
+Assigning a related object or a collection of them keeps the objects you
+assigned. The keys an assignment writes and the objects it keeps come from the
+same iteration. Assigning a field the object or the collection that it holds,
+as in `post.owner = post.owner`, sends nothing, also when the server embedded
+the object, since an assignment compares the keys. Assigning the same bare key
+or collection of keys also keeps the matching related objects the field holds.
+For a collection, the assignment supplies the membership and, for a sequence,
+the order and multiplicity. If a key appears more than once in a sequence, each
+retained object keeps its position in the stored sequence. The field reads a
+missing occurrence from the JSON for that position. When the server changes a
+relation, the field reads new related objects, and an object that you still
+hold keeps its own changes, which its `save()` sends.
+
+The stored value of a collection of relations must be an exact `list`, `tuple`,
+or `collections.deque`. A set field also accepts an exact `set` or `frozenset`.
+A JSON array meets this rule. For caller-supplied JSON and collection hooks,
+materialize each relation field before returning or passing the record,
+including fields in embedded records. Put the items of a sequence field in
+their intended order. If a producer reuses a mutable record, copy the record
+and any descendants it changes at each yield before advancing the producer. The
+outer collection hook may still stream records, and you may still assign an
+iterable to a relation.
+
+Reading or fully saving a relation raises `FieldConversionError` for an
+unsupported carrier without iterating it. Prefetch and assignment also refuse
+an unsupported iterable, other than a string, a bytes-like value, or a JSON
+object, before scanning the stored relation for keys. A partial save of another
+field can leave an unread relation in place, and assigning `None` to an
+optional field can replace its unread value.
+
+Other collection payloads must be JSON arrays or another iterable collection
+shape. Strings, bytes-like values (`bytes`, `bytearray`, and `memoryview`), and
+dictionaries are rejected for collection fields so malformed payloads fail
+before they can be interpreted item by item. The same holds for values assigned
+to collection fields or passed to `create()`, which raise `TypeError` unless
+they are collections. A single model object is refused for a collection of
+related objects even if it defines `__iter__`, so pass `[user]` and not `user`.
+
 A `TypedDict` field reads a JSON object whose declared keys convert by their
 annotations, as fields do, and writes each declared key in its JSON form. A key
 that the `TypedDict` does not declare is kept as JSON, so that writing the
@@ -671,8 +737,18 @@ includes edits to other fields in the same PATCH. Reading a missing field from
 a partial object keeps those edits for the next save. Refreshing the object
 discards them.
 
-A related collection in a JSON response must be an array. Reading a string,
-object, or number as the collection raises `TypeError`.
+The object detects such a change by comparing the value's encoding with its
+encoding when it was read. A collection of related objects, such as
+`list[User]`, is compared by its items' keys instead. Adding or removing an
+item, reordering a sequence, and replacing an item with an object of another
+key change the collection, and replacing it with an object of the same key,
+such as one of a subclass, or a change to an item's own fields, does not. The
+change is found only when `save()` runs, when an eager assignment sends a
+`PATCH`, or before the object loads missing fields, so `json` does not show the
+change before then. In eager mode, a change made in place is therefore sent by
+the next `save()` or eager assignment, not immediately. Assigning the field,
+`refresh()`, and an `update_from_json()` payload that holds the field each
+discard a change made in place that has not been sent.
 
 ## Custom field conversion
 
@@ -1518,6 +1594,21 @@ class StatusObject(JSONObject):
 
 An empty list or a list containing several objects raises `ResponseShapeError`
 with the response attached.
+
+For out-of-band updates, such as a websocket message carrying a full or partial
+object payload, call `update_from_json()` to merge server state into an
+existing object without refetching it:
+
+```python
+todo.update_from_json({"id": 1, "completed": True})
+```
+
+Incoming fields are treated as authoritative server state, so queued lazy
+updates for those same JSON fields are discarded. If the object has not been
+loaded, the payload becomes its JSON without a request. Reading a field that
+the payload lacks then loads the full object. A payload that repeats the JSON
+of a relation field leaves its related objects as they are, with their unsaved
+changes, as a load does.
 
 ## API client
 

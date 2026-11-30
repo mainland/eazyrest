@@ -57,7 +57,7 @@ def post() -> Post:
     return Post(json={"id": 1, "tags": ["a"], "first": "a", "tagset": ["a"]})
 
 
-def test_a_newtype_of_a_model_reads_and_takes_an_assigned_object() -> None:
+def test_a_newtype_of_a_model_reads_and_keeps_an_assigned_object() -> None:
     """A ``NewType`` of a model, or of a collection of models, is its type."""
     obj = post()
     assert isinstance(obj.first, Tag)
@@ -68,8 +68,23 @@ def test_a_newtype_of_a_model_reads_and_takes_an_assigned_object() -> None:
     tag = Tag(slug="b")
     obj.tags = Tags([tag])
     obj.first = OneTag(tag)
-    assert [item.pk for item in obj.tags] == ["b"]
+    assert obj.tags[0] is tag
     assert obj.first is tag
+
+
+@pytest.mark.parametrize("field", ["tags", "tagset"])
+def test_a_bare_key_added_in_place_to_a_newtype_collection_is_refused(
+    field: str,
+) -> None:
+    """The collection's items are objects, as they are without the alias."""
+    obj = post()
+    if field == "tags":
+        obj.tags.append("b")  # type: ignore[arg-type]
+    else:
+        assert obj.tagset is not None
+        obj.tagset.add("b")
+    with pytest.raises(FieldConversionError, match="added in place"):
+        obj.save()
 
 
 def test_a_newtype_of_a_model_is_prefetched_in_one_request() -> None:
@@ -82,6 +97,14 @@ def test_a_newtype_of_a_model_is_prefetched_in_one_request() -> None:
         (obj,) = Post.filter(prefetch=["tags", "first", "tagset"])
     assert mocker.call_count == 1
     assert obj.first.json == {"slug": "a"}
+
+
+def test_a_merge_keeps_the_objects_of_a_newtype_collection() -> None:
+    """The alias does not hide the relation from a merge."""
+    obj = post()
+    tag = obj.tags[0]
+    obj.update_from_json({"tags": ["a"]})
+    assert obj.tags[0] is tag
 
 
 class Point(NamedTuple):
