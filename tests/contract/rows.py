@@ -840,6 +840,21 @@ def an_embedded_item_is_read_by_its_key(world: World) -> None:
 
 
 @row(COLL)
+def an_item_without_a_key_is_refused_when_read(world: World) -> None:
+    for field in SEQUENCES:
+        obj = post(**{field: ["a", {"x": 1}]})
+        raises(
+            world,
+            FieldConversionError,
+            lambda: getattr(obj, field),
+            f"Post.{field}",
+            "[1]",
+            "TypedDict",
+            "dataclass",
+        )
+
+
+@row(COLL)
 def an_assigned_collection_is_sent_as_keys(world: World) -> None:
     for field in SEQUENCES:
         for value in ([tag("b")], (tag("b"),)):

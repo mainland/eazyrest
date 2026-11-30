@@ -3755,6 +3755,53 @@ def _refuse_unassignable_name(obj: JSONObject, name: str) -> None:
         )
 
 
+def _key_in(json: Mapping[str, Any], prop: JSONProperty) -> Any:
+    """Return the key that a model's JSON holds.
+
+    JSON that holds no key, or ``null`` for it, names no object of the model.
+    This is the one place that decides so.
+
+    Args:
+        json: The JSON of an object, an embedded object, or an item.
+        prop: The model's key field.
+
+    Returns:
+        The key as the JSON spells it, or ``None`` if it holds none.
+    """
+    return json.get(prop.json_field)
+
+
+def _required_key(
+    json: Mapping[str, Any],
+    prop: JSONProperty,
+    model: type[JSONObject],
+    subject: str,
+    advice: str = "",
+) -> Any:
+    """Return the key that a model's JSON holds, or refuse JSON without one.
+
+    Args:
+        json: The JSON of an object, an embedded object, or an item.
+        prop: The model's key field.
+        model: The model that the JSON would name an object of.
+        subject: What the error calls the JSON, as the start of its sentence.
+        advice: What the error says after it, if anything.
+
+    Returns:
+        The key as the JSON spells it.
+
+    Raises:
+        ValueError: If the JSON holds no key, or holds ``null`` for it.
+    """
+    key = _key_in(json, prop)
+    if key is None:
+        held = "null for its key" if prop.json_field in json else "no key"
+        raise ValueError(
+            f"{subject} holds {held}, so it names no {model.__name__}{advice}"
+        )
+    return key
+
+
 def _relation_item_key(stored: Any, model: type[JSONObject]) -> Any:
     """Return a stored item's canonical key, or mark an invalid item.
 
@@ -3770,7 +3817,7 @@ def _relation_item_key(stored: Any, model: type[JSONObject]) -> Any:
         prop = _pk_property_of(model)
         if prop is None:
             return None
-        stored = stored.get(prop.json_field)
+        stored = _key_in(stored, prop)
     if stored is None:
         return _MISSING
     try:
@@ -3818,6 +3865,34 @@ def _same_relation_inputs(pairs: Iterable[tuple[Any, Any]]) -> bool:
         if embedded:
             records.append((left, right))
     return _same_representation(records)
+
+
+def _require_item_key(item: Any, model: type[JSONObject]) -> None:
+    """Refuse an item of a collection of relations that names no key.
+
+    A collection of relations is compared and written by its items' keys, so an
+    item is a key, or a JSON object that names its own, and is never ``null``.
+
+    Args:
+        item: The item's JSON.
+        model: The model that the collection's items relate to.
+
+    Raises:
+        ValueError: If the item is ``null``, or an object without the model's
+            key or with a key of ``null``.
+    """
+    if item is None:
+        raise ValueError(_NULL_ITEM)
+    prop = _pk_property_of(model)
+    if isinstance(item, dict) and prop is not None:
+        _required_key(
+            item,
+            prop,
+            model,
+            "The item",
+            ". Declare items that have no key as a TypedDict or a "
+            "dataclass, which need none",
+        )
 
 
 _NULL_ITEM = (
@@ -6526,8 +6601,7 @@ class JSONObject:
 
                 def read_item(item: Any) -> Any:
                     if relation is not None:
-                        if item is None:
-                            raise ValueError(_NULL_ITEM)
+                        _require_item_key(item, relation.related.model_type)
                         return self._create_related(
                             item, relation.related.model_type, field=field
                         )
