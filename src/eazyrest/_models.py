@@ -5820,7 +5820,8 @@ class JSONProperty:
         if self._is_key_of(obj) and obj._json is None:
             obj._pk_value = value
             return
-        self._apply_assignment(obj, value, self._encode_value(obj, value))
+        checked = self._check_assignment(obj, value)
+        self._apply_assignment(obj, *checked)
 
     def _encode_value(
         self,
@@ -5829,6 +5830,7 @@ class JSONProperty:
         *,
         count_depth: bool = True,
         check_stored: bool = False,
+        captured_items: list[Any] | None = None,
     ) -> Any:
         """Check the write policy and encode a value for the field.
 
@@ -5840,6 +5842,8 @@ class JSONProperty:
                 the value that was read counts it only for a change.
             check_stored: Whether to check an already loaded relation carrier
                 before the constructor applies any assignments.
+            captured_items: Where to keep the items of the outer collection as
+                they are encoded, if requested.
 
         Returns:
             The encoding of ``value``, as plain JSON.
@@ -5859,9 +5863,13 @@ class JSONProperty:
             conversion = self.analyzed_type
             self._admit(type(obj))
             if count_depth:
-                new_value = obj._to_written_json(value, conversion)
+                new_value = obj._to_written_json(
+                    value, conversion, captured_items=captured_items
+                )
             else:
-                new_value = obj._to_reduced_json(value, conversion)
+                new_value = obj._to_reduced_json(
+                    value, conversion, captured_items=captured_items
+                )
         relation = _relation_of(conversion)
         if (
             check_stored
@@ -5875,19 +5883,25 @@ class JSONProperty:
         return new_value
 
     def _apply_assignment(
-        self, obj: JSONObject, value: Any, new_value: Any
+        self, obj: JSONObject, new_value: Any, kept: Any
     ) -> None:
-        """Compare and write a value whose conversion has succeeded."""
+        """Assign a value that ``_check_assignment()`` returned.
+
+        This is the one place that writes an assignment. ``__set__()`` and the
+        constructor both call it, so that a value is converted once and a
+        keyword writes what an assignment of the same value writes.
+
+        Args:
+            obj: ``JSONObject`` instance that the value is assigned to.
+            new_value: The JSON value to store.
+            kept: The collection of related objects that the field keeps, or
+                ``_MISSING`` if the field reads its value from its JSON.
+        """
         if self.write_only:
             obj._update_json_field(self.json_field, _copy_json(new_value))
             return
 
         stored = obj._json_with_field(self.json_field, self.field)
-
-        # Build the collection that the field keeps before anything is sent or
-        # queued, so that a value it cannot hold, such as an object that has no
-        # hash for a set, writes nothing.
-        kept = self._assigned_related(value)
 
         # A pending update is not on the server, even though the working JSON
         # holds it. In eager mode, assigning the same value must send it.
@@ -5988,6 +6002,52 @@ class JSONProperty:
             return _read_collection(
                 _READ_AS[relation.collection.collection_type], items
             )
+
+    def _check_assignment(
+        self, obj: JSONObject, value: Any, *, check_stored: bool = False
+    ) -> tuple[Any, Any]:
+        """Refuse the value that assigning to this field would refuse.
+
+        This is the one place that decides what an assignment refuses, and it
+        checks before anything is read from the server or sent. ``__set__()``
+        assigns what it returns. The constructor calls it for each keyword
+        before it assigns any, so that a keyword that is refused sends nothing,
+        not even the requests of the keywords before it.
+
+        Args:
+            obj: ``JSONObject`` instance that the value would be assigned to.
+            value: Python value to assign.
+            check_stored: Whether to check an already loaded relation carrier
+                before the constructor applies any assignments.
+
+        Returns:
+            The value that the field keeps its related objects from, which is
+            the items that were encoded for a collection of relations, and the
+            encoding.
+        """
+        _refuse_keyless_assignment(type(obj))
+        if self.write_only:
+            with _converting(type(obj), self.field):
+                self._admit(type(obj))
+                return obj._to_written_json(
+                    value, self.analyzed_type
+                ), _MISSING
+        relation = _relation_of(self.analyzed_type)
+        captured: list[Any] | None = None
+        if (
+            relation is not None
+            and relation.collection is not None
+            and isinstance(value, Collection)
+        ):
+            captured = []
+        encoded = self._encode_value(
+            obj, value, check_stored=check_stored, captured_items=captured
+        )
+        # Build the collection that the field keeps before anything is sent or
+        # queued, so that a value it cannot hold, such as an object that has no
+        # hash for a set, writes nothing.
+        kept = self._assigned_related(value if captured is None else captured)
+        return encoded, kept
 
     def _assigned_related(self, value: Any) -> Any:
         """Return the field value that keeps assigned related objects.
@@ -6271,17 +6331,23 @@ class JSONObject:
                 if descriptor is primary and self._json is None:
                     self._pk_value = value
                     continue
-                encoded = descriptor._encode_value(
-                    self, value, check_stored=True
+                assignments.append(
+                    (
+                        name,
+                        value,
+                        descriptor,
+                        descriptor._check_assignment(
+                            self, value, check_stored=True
+                        ),
+                    )
                 )
-                assignments.append((name, value, descriptor, encoded))
             else:
                 assignments.append((name, value, None, None))
-        for name, value, descriptor, encoded in assignments:
+        for name, value, descriptor, checked in assignments:
             if descriptor is None:
                 setattr(self, name, value)
             else:
-                descriptor._apply_assignment(self, value, encoded)
+                descriptor._apply_assignment(self, *checked)
 
     def _refuse_copy(self) -> NoReturn:
         """Refuse a copy or a pickle of this object.
@@ -6617,7 +6683,12 @@ class JSONObject:
 
     @classmethod
     def _to_json(
-        cls, value: Any, conversion: AnalyzedType, *, reading: bool = False
+        cls,
+        value: Any,
+        conversion: AnalyzedType,
+        *,
+        reading: bool = False,
+        captured_items: list[Any] | None = None,
     ) -> Any:
         """Convert a typed Python value to a JSON-serializable value.
 
@@ -6635,6 +6706,8 @@ class JSONObject:
             reading: Whether ``value`` was just read from JSON, so that it
                 cannot hold itself, and a stack that gives out is not its
                 fault.
+            captured_items: Where to keep the items of the outer collection as
+                they are encoded, if requested.
 
         Returns:
             JSON-serializable representation of ``value``.
@@ -6650,19 +6723,29 @@ class JSONObject:
                 that a read meets, propagates unchanged.
         """
         try:
-            return cls._encode_value(value, conversion)
+            return cls._encode_value(
+                value, conversion, captured_items=captured_items
+            )
         except RecursionError as err:
             if reading or getattr(err, _CONVERSION_RECURSION, False):
                 raise
             raise _too_deep("") from None
 
     @classmethod
-    def _to_written_json(cls, value: Any, conversion: AnalyzedType) -> Any:
+    def _to_written_json(
+        cls,
+        value: Any,
+        conversion: AnalyzedType,
+        *,
+        captured_items: list[Any] | None = None,
+    ) -> Any:
         """Convert a value that a caller gives to be written.
 
         Args:
             value: Python value to serialize.
             conversion: Analyzed type metadata that guides conversion.
+            captured_items: Where to keep the items of the outer collection as
+                they are encoded, if requested.
 
         Returns:
             JSON-serializable representation of ``value``, which nests no more
@@ -6673,12 +6756,20 @@ class JSONObject:
             ValueError: As for ``_to_json()``, if the encoding nests more
                 deeply than ``_MAX_WRITE_DEPTH``.
         """
-        encoded = cls._to_reduced_json(value, conversion)
+        encoded = cls._to_reduced_json(
+            value, conversion, captured_items=captured_items
+        )
         _check_write_depth(encoded, "")
         return encoded
 
     @classmethod
-    def _to_reduced_json(cls, value: Any, conversion: AnalyzedType) -> Any:
+    def _to_reduced_json(
+        cls,
+        value: Any,
+        conversion: AnalyzedType,
+        *,
+        captured_items: list[Any] | None = None,
+    ) -> Any:
         """Encode a value that a caller gives to be written, as plain JSON.
 
         This is the one place that reduces what is written to plain types, so
@@ -6689,6 +6780,8 @@ class JSONObject:
         Args:
             value: Python value to serialize.
             conversion: Analyzed type metadata that guides conversion.
+            captured_items: Where to keep the items of the outer collection as
+                they are encoded, if requested.
 
         Returns:
             The encoding, with each scalar and key reduced to its plain type.
@@ -6698,15 +6791,25 @@ class JSONObject:
             TypeError: As for ``_to_json()``.
             ValueError: As for ``_to_written_json()``, except for the depth.
         """
-        return _checked_json(cls._to_json(value, conversion))
+        return _checked_json(
+            cls._to_json(value, conversion, captured_items=captured_items)
+        )
 
     @classmethod
-    def _encode_value(cls, value: Any, conversion: AnalyzedType) -> Any:
+    def _encode_value(
+        cls,
+        value: Any,
+        conversion: AnalyzedType,
+        *,
+        captured_items: list[Any] | None = None,
+    ) -> Any:
         """Convert a value and each item of it, as ``_to_json()`` does.
 
         Args:
             value: Python value to serialize.
             conversion: Analyzed type metadata that guides conversion.
+            captured_items: Where to keep the items of the outer collection as
+                they are encoded, if requested.
 
         Returns:
             JSON-serializable representation of ``value``.
@@ -6731,9 +6834,13 @@ class JSONObject:
 
         match conversion:
             case OptionalType(inner_type):
-                return cls._encode_value(value, inner_type)
+                return cls._encode_value(
+                    value, inner_type, captured_items=captured_items
+                )
             case NewTypeType(_, inner_type):
-                return cls._encode_value(value, inner_type)
+                return cls._encode_value(
+                    value, inner_type, captured_items=captured_items
+                )
             case RelatedType(model_type):
                 if isinstance(value, JSONObject):
                     _check_related_class(value, model_type)
@@ -6838,6 +6945,8 @@ class JSONObject:
                 def write_item(item: Any) -> Any:
                     if relation is not None and item is None:
                         raise ValueError(_NULL_ITEM)
+                    if captured_items is not None:
+                        captured_items.append(item)
                     return cls._encode_value(item, item_type)
 
                 if _READ_AS[collection_type] in (set, frozenset):

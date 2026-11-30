@@ -6,6 +6,7 @@ field's own collection, and a pending update of the field, still go.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any, Literal
 
 import pytest
@@ -46,6 +47,12 @@ BODY: dict[str, Any] = {
     "guests": [{"id": 9, "name": "c"}],
 }
 
+REPEATED_MEMBERS = [
+    {"id": 7, "name": "first"},
+    {"id": 7, "name": "second"},
+    {"id": 9, "name": "third"},
+]
+
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
 def test_a_single_relation_assigned_its_key_keeps_the_loaded_child(
@@ -68,6 +75,53 @@ def test_a_single_relation_assigned_its_key_keeps_the_loaded_child(
 
     assert mocker.call_count == 1
     assert mocker.last_request.json() == {"name": "edited"}
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+def test_ordered_assignment_keeps_the_children_it_encodes(
+    mode: Literal["lazy", "eager"],
+) -> None:
+    """The write and the cached collection come from the same iteration."""
+
+    class Members(list[Member | int]):
+        reads = 0
+
+        def __iter__(self) -> Iterator[Member | int]:
+            self.reads += 1
+            if self.reads >= 3:
+                return iter((7, Member(id=8)))
+            return super().__iter__()
+
+    obj = Team(json=BODY, write_mode=mode)
+    first, second = Member(id=7), Member(id=7)
+    supplied = Members([first, second])
+    with requests_mock.Mocker() as mocker:
+        patch = mocker.patch(
+            "https://merge-keys.example/teams/1/", status_code=204
+        )
+        obj.members = supplied  # type: ignore[assignment]
+        assert obj.members[0] is first
+        assert obj.members[1] is second
+        obj.save()
+
+    assert supplied.reads == 1
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"members": [7, 7]}
+
+
+def test_ordered_assignment_accepts_a_one_shot_iterator() -> None:
+    """An iterator supplies the keys without replacing the cached children."""
+    obj = Team(json={**BODY, "members": REPEATED_MEMBERS})
+    before = obj.members[:]
+
+    with requests_mock.Mocker() as mocker:
+        obj.members = iter(before)  # type: ignore[assignment]
+        assert all(
+            member is original
+            for member, original in zip(obj.members, before, strict=True)
+        )
+        obj.save()
+        assert mocker.call_count == 0
 
 
 @json_object(pk="badge")
