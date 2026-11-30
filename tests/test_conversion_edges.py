@@ -99,6 +99,14 @@ def test_a_newtype_of_a_model_is_prefetched_in_one_request() -> None:
     assert obj.first.json == {"slug": "a"}
 
 
+def test_a_merge_keeps_the_objects_of_a_newtype_collection() -> None:
+    """The alias does not hide the relation from a merge."""
+    obj = post()
+    tag = obj.tags[0]
+    obj.update_from_json({"tags": ["a"]})
+    assert obj.tags[0] is tag
+
+
 class Point(NamedTuple):
     """A tuple class with fields."""
 

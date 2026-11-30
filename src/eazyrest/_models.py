@@ -6871,9 +6871,6 @@ class JSONObject:
                 def read_item(item: Any) -> Any:
                     if relation is not None:
                         _require_item_key(item, relation.related.model_type)
-                        return self._create_related(
-                            item, relation.related.model_type, field=field
-                        )
                     return self._from_json(item, item_type, field=field)
 
                 converted_items = _each_item(read_item, value)
@@ -7583,16 +7580,8 @@ class JSONObject:
             self._pending_updates.clear()
             return True
 
-        current = {
-            name: _copy_json(value, collection_root=True)
-            for name, value in self.json.items()
-        }
-        sent = {
-            name: _copy_json(value, collection_root=True)
-            for name, value in sent.items()
-        }
         return self._replace_json(
-            self._merged_response(resp, current, sent),
+            self._merged_response(resp, self.json, sent),
             clear_pending=True,
             assigned=assigned,
         )
@@ -7603,19 +7592,51 @@ class JSONObject:
         current: Mapping[str, Any],
         sent: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Check the hook's result before installing its fields."""
-        merged = _hook_result(
-            type(self),
-            "merge_response",
-            self.merge_response(resp, current, sent),
-            resp=resp,
+        """Return what ``merge_response()`` gives for a write's response.
+
+        Args:
+            resp: Successful response to the write.
+            current: The object's JSON before the write.
+            sent: JSON fields that the write sent.
+
+        Returns:
+            The object's JSON after the write.
+
+        Raises:
+            ResponseShapeError: If the response is an empty list or a list of
+                several objects, or ``merge_response()`` returns something that
+                is not a mapping. Its ``response`` is the response, and nothing
+                has changed. Any other error of ``merge_response()`` reaches
+                the caller unchanged.
+        """
+        # The hook may change what it is given, as an override that sorts a
+        # list does, so it gets copies. The object's own JSON and the values
+        # that it sent stay as they were, whatever the hook does or raises.
+        merged = cast(
+            "dict[str, Any]",
+            _hook_result(
+                type(self),
+                "merge_response",
+                self.merge_response(
+                    resp,
+                    {
+                        key: _copy_json(value, collection_root=True)
+                        for key, value in current.items()
+                    },
+                    {
+                        key: _copy_json(value, collection_root=True)
+                        for key, value in sent.items()
+                    },
+                ),
+                resp=resp,
+            ),
         )
         if type(self)._overrides_hook("merge_response"):
             # An override may keep what it returns and change it during a later
             # write, which would change this object's JSON under its cached
             # fields.
             return _copy_json_members(merged)
-        return dict(merged)
+        return merged
 
     def _replace_json(
         self,
@@ -7680,11 +7701,14 @@ class JSONObject:
     ) -> dict[str, Any]:
         """Return the state to install after a successful write.
 
-        The object keeps a copy of an override's result, with any container
-        that two of its values share copied once, so the hook may keep what it
-        returns and change it during a later write. A model object in an
-        override's result raises ``TypeError`` before the object changes, as
-        one in ``json=`` does, and a write's updates stay pending.
+        Each exact dict, list, tuple, deque, set, or frozenset value in
+        ``current`` and ``sent`` is copied separately. Nested opaque values
+        follow their copy protocol. The hook can edit the copies to produce its
+        result. The object keeps an override's result copied the same way, with
+        any container that two of its values share copied once, so the hook may
+        keep what it returns and change it during a later write. A model object
+        in an override's result raises ``TypeError`` before the object changes,
+        as one in ``json=`` does, and a write's updates stay pending.
 
         Override this hook for an API whose write responses hold something
         other than the object, such as a status message. Raise before changing
@@ -7839,9 +7863,10 @@ class JSONObject:
     def update_from_json(self, json: Mapping[str, Any]) -> None:
         """Merge a full or partial server payload without making a request.
 
-        Incoming members replace pending writes to those fields. An unchanged
-        relation keeps its related object and that object's unsaved changes.
-        On an unloaded object, reading a missing field loads the full record.
+        Incoming members replace pending writes to those fields. A relation
+        field whose JSON the payload leaves unchanged keeps its related
+        objects, with their unsaved changes, as a load does. On an unloaded
+        object, reading a missing field loads the full record.
 
         Args:
             json: Full or partial JSON object for this instance. The object
