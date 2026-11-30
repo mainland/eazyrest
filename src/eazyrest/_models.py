@@ -7734,13 +7734,8 @@ class JSONObject:
             name = descriptor.json_field
             if name not in payload:
                 continue
-            relation = _relation_of(descriptor.analyzed_type)
-            if (
-                name in backing
-                and name not in self._pending_updates
-                and relation is not None
-                and relation.collection is None
-                and _same_representation(((backing[name], payload[name]),))
+            if self._keeps_related_objects(
+                descriptor, backing.get(name, _MISSING), payload[name]
             ):
                 continue
             stale.append(field)
@@ -7750,6 +7745,45 @@ class JSONObject:
         self._forget_fields(stale)
         for name in payload:
             self._pending_updates.pop(name, None)
+
+    def _keeps_related_objects(
+        self, prop: JSONProperty, old: Any, new: Any
+    ) -> bool:
+        """Check whether a direct merge may keep a field's related objects.
+
+        Args:
+            prop: The descriptor of the named field.
+            old: Stored JSON before the merge.
+            new: The input supplied by the merge.
+
+        Returns:
+            Whether a cached or prefetched relation still represents the raw
+            input and has no pending update or in-place collection change.
+        """
+        field = prop.field
+        if prop.json_field in self._pending_updates or (
+            field not in self._field_cache
+            and field not in self._prefetched_related
+        ):
+            return False
+        try:
+            if not _holds_model(prop.analyzed_type):
+                return False
+        except (NameError, AttributeError, TypeError):
+            return False
+        if not prop._same_cached_input(old, new):
+            return False
+
+        snapshot = self._field_snapshots.get(field, _MISSING)
+        if snapshot is _MISSING:
+            return True
+        try:
+            with _converting(type(self), field):
+                current = self._field_cache[field]
+                encoded = self._to_json(current, prop.analyzed_type)
+        except (NameError, AttributeError, TypeError):
+            return False
+        return _json_equal(encoded, snapshot)
 
     def refresh(self) -> None:
         """Mark this object stale and discard pending local updates.

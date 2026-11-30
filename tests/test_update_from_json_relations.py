@@ -73,6 +73,27 @@ REPEATED_MEMBERS = [
 ]
 
 
+def team() -> Team:
+    """Return a loaded team."""
+    return Team(json=BODY)
+
+
+def test_a_list_and_a_set_keep_their_objects() -> None:
+    """The items of a collection keep their unsaved changes too."""
+    obj = team()
+    first = obj.members[0]
+    guest = next(iter(obj.guests))
+    first.name = "edited"
+    guest.name = "edited"
+    obj.update_from_json(
+        {"members": BODY["members"], "guests": BODY["guests"]}
+    )
+    assert obj.members[0] is first
+    assert next(iter(obj.guests)) is guest
+    assert first.name == "edited"
+    assert guest.name == "edited"
+
+
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
 def test_a_single_relation_assigned_its_key_keeps_the_loaded_child(
     mode: Literal["lazy", "eager"],

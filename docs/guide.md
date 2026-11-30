@@ -536,13 +536,11 @@ say whether the order of the items counts. A sequence, a `list`, a `tuple`, a
 sent as its distinct keys, sorted.
 
 A related object that a field returns keeps your unsaved changes for as long as
-the field's JSON is unchanged, except that `update_from_json()` reads the items
-of a collection anew if the payload holds the collection. Loading missing
-fields and merging a payload with `update_from_json()` keep the related object
-of a single relation whose JSON is unchanged. An embedded record must keep its
-raw values, including their types and shared references. An opaque Python
-value, such as an instance of a user-defined class, matches only the same
-instance.
+the field's JSON is unchanged. Loading missing fields and merging a payload
+with `update_from_json()` keep related objects whose JSON is unchanged. An
+embedded record must keep its raw values, including their types and shared
+references. An opaque Python value, such as an instance of a user-defined
+class, matches only the same instance.
 
 Assigning a related object or a collection of them keeps the objects you
 assigned. The keys an assignment writes and the objects it keeps come from the
@@ -1575,7 +1573,7 @@ Incoming fields are treated as authoritative server state, so queued lazy
 updates for those same JSON fields are discarded. If the object has not been
 loaded, the payload becomes its JSON without a request. Reading a field that
 the payload lacks then loads the full object. A payload that repeats the JSON
-of a single relation leaves its related object as it is, with its unsaved
+of a relation field leaves its related objects as they are, with their unsaved
 changes, as a load does.
 
 ## API client
