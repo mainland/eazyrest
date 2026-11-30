@@ -10,7 +10,7 @@ from typing import Any, Literal
 import pytest
 import requests_mock
 
-from eazyrest import API, Client, JSONObject, json_object
+from eazyrest import API, Client, FieldConversionError, JSONObject, json_object
 
 ROOT = "https://cache.example/"
 URL = ROOT + "parents/1/"
@@ -240,6 +240,60 @@ def test_assignment_keeps_the_set_items_it_encodes() -> None:
     assert supplied.iterations == 1
     assert parent.json["members"] == [7]
     assert next(iter(parent.members)) is first
+
+
+@pytest.mark.parametrize("carrier", [list, iter])
+def test_nested_relation_after_an_unrelated_patch(
+    carrier: Callable[[list[int]], Any],
+) -> None:
+    """Preserve a materialized child relation across a copy of its record."""
+
+    @json_object
+    class Outer(JSONObject):
+        """The outer record copies its embedded parent after the write."""
+
+        class_url = "outer/"
+        id: int
+        name: str
+        nested: Parent
+
+    outer = Outer(
+        json={
+            "id": 2,
+            "name": "old",
+            "nested": {"id": 1, "many": carrier([7, 8])},
+        },
+        api=API(ROOT),
+    )
+    if carrier is list:
+        assert [child.pk for child in outer.nested.many] == [7, 8]
+
+    with requests_mock.Mocker() as http:
+        http.patch(f"{ROOT}outer/2/", status_code=204)
+        http.put(URL, status_code=204)
+        outer.name = "new"
+        outer.save()
+        assert http.last_request.json() == {"name": "new"}
+        if carrier is list:
+            outer.nested.save(full=True)
+            assert http.last_request.json() == {"id": 1, "many": [7, 8]}
+        else:
+            with pytest.raises(FieldConversionError, match=r"Parent.many:"):
+                outer.nested.save(full=True)
+            assert http.call_count == 1
+            assert list(outer.nested.json["many"]) == [7, 8]
+
+
+def test_eager_response_embedding_replaces_the_assigned_key() -> None:
+    """A response can supply a new embedded record for the very key sent."""
+    parent = parent_from(mode="eager", child={"id": 8, "name": "before"})
+    assigned = Child(json={"id": 7, "name": "assigned"})
+    with requests_mock.Mocker() as http:
+        http.patch(URL, json={"child": {"id": 7, "name": "server"}})
+        parent.child = assigned
+        assert http.last_request.json() == {"child": 7}
+    assert parent.child is not assigned
+    assert parent.child.name == "server"
 
 
 def test_eager_comparison_failure_preserves_backing_state() -> None:

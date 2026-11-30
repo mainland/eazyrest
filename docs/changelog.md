@@ -595,6 +595,14 @@ the hook. `cls.api` continues to return the registered API.
   bare key was added in place to a collection of related objects, as in
   `post.tags.append("b")`. `v1.0.0a5` sent the key and kept the bare value in
   the list. Add the related object, or assign the keys.
+- `update_from_json()` keeps the related objects of a relation field whose JSON
+  the payload leaves unchanged, as a load does, so that a related object keeps
+  its unsaved changes when a payload repeats the field's JSON, where `v1.0.0a5`
+  read new related objects and dropped the changes. A payload that names
+  another key, or that embeds the same key with another member changed, or
+  gives the bare key where an object was embedded, still gives new objects, and
+  a change made in place to the field's own collection and a pending update of
+  the field are still discarded.
 
 ## New features
 

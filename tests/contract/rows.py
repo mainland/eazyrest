@@ -1411,6 +1411,45 @@ def a_full_save_answered_with_204_replaces_an_embedded_owner_by_its_key(
     assert world.count == sent
 
 
+@row(FULL)
+def a_merge_keeps_a_related_object_whose_key_is_unchanged(
+    world: World,
+) -> None:
+    embedded = {"ID": 7, "name": "a"}
+    obj = post(owner=embedded)
+    owner = obj.owner
+    assert owner is not None
+    owner.name = "b"
+    obj.update_from_json({"owner": {"ID": 7, "name": "a"}})
+    assert obj.owner is owner
+    assert world.body(owner.save, "PATCH") == {"name": "b"}
+    obj.update_from_json({"owner": 8})
+    assert obj.owner is not owner
+    assert obj.owner is not None
+    assert obj.owner.pk == 8
+
+
+@row(FULL)
+def a_merge_that_changes_a_related_objects_json_gives_a_new_object(
+    world: World,
+) -> None:
+    # The key alone is not what a merge compares. A payload that embeds the
+    # same key with another member changed, or that gives the bare key, has
+    # other JSON than the field held.
+    for payload in ({"owner": {"ID": 7, "name": "c"}}, {"owner": 7}):
+        obj = post(owner={"ID": 7, "name": "a"})
+        held = obj.owner
+        assert held is not None
+        held.name = "b"
+        obj.update_from_json(payload)
+        assert obj.owner is not held
+        assert obj.owner is not None
+        assert obj.owner.pk == 7
+        sent = world.count
+        obj.owner.save()
+        assert world.count == sent
+
+
 @row(OWNER)
 def an_object_of_another_model_is_refused(world: World) -> None:
     obj = post()

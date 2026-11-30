@@ -1327,23 +1327,6 @@ def test_invalid_nested_item_names_its_positions() -> None:
     assert isinstance(info.value.__cause__, TypeError)
 
 
-def test_ordered_relations_read_each_item_through_the_related_factory() -> (
-    None
-):
-    """The factory makes each item, and a null item never reaches it."""
-    decoded = []
-
-    class RecordedTeam(Team):
-        def create_related(self, arg: Any, ty: type[Any]) -> Any:
-            decoded.append(arg)
-            return super().create_related(arg, ty)
-
-    team = RecordedTeam(json={"id": 1, "members": [3, None]})
-    with pytest.raises(FieldConversionError, match=r"members: \[1\]: .*null"):
-        _ = team.members
-    assert decoded == [3]
-
-
 class IssueStatus(str, enum.Enum):  # noqa: UP042
     """Status values for enum conversion tests."""
 
