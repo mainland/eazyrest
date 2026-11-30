@@ -17,7 +17,9 @@ from eazyrest._models import (
     AnalyzedType,
     CollectionType,
     NewTypeType,
+    OptionalType,
     RelatedType,
+    _check_relation_collection,
 )
 
 
@@ -73,3 +75,16 @@ def test_a_wrapped_item_type_is_read_as_the_model_is(
     """The outcome does not depend on a wrapper around the item type."""
     plain = _outcome(lambda: read(_collection(list, False)))
     assert _outcome(lambda: read(_collection(list, wrapped))) == plain
+
+
+@WRAPPED
+def test_an_optional_item_of_a_collection_of_relations_is_refused(
+    wrapped: bool,
+) -> None:
+    """No item has no key, however the item type is wrapped."""
+    item: AnalyzedType = RelatedType(Member)
+    if wrapped:
+        item = NewTypeType(Ref, item)
+    analyzed = CollectionType(list, OptionalType(item))
+    with pytest.raises(TypeError, match="collection of optional Member"):
+        _check_relation_collection("The field", analyzed)

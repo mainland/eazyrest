@@ -9,7 +9,15 @@ import json
 import pickle
 import re
 from collections import deque
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    MutableSequence,
+    MutableSet,
+    Sequence,
+)
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -69,7 +77,10 @@ class Post(Base):
     tag: Tag
     tags: list[Tag]
     tagt: tuple[Tag, ...]
+    readers: list[User]
     tagq: deque[Tag]
+    tagset: set[Tag]
+    tagfs: frozenset[Tag]
     point: tuple[int, int]
 
 
@@ -133,7 +144,20 @@ def labeled(**over: Any) -> Labeled:
 
 def post(**over: Any) -> Post:
     """Return a post with the given field values."""
-    return Post(json={"postId": 1, "owner": 7, "tag": "old", **over})
+    return Post(
+        json={
+            "postId": 1,
+            "owner": 7,
+            "tag": "old",
+            "tags": ["a"],
+            "tagt": ["a"],
+            "tagq": ["a"],
+            "tagset": ["b", "a"],
+            "tagfs": ["b", "a"],
+            "readers": [7],
+            **over,
+        }
+    )
 
 
 class World:
@@ -304,6 +328,18 @@ def reads_as(annotation: Any, expected: type) -> None:
 
 
 @row(DECL)
+def sequence_forms_read_as_a_list(world: World) -> None:
+    for annotation in (
+        list[Tag],
+        MutableSequence[Tag],
+        Optional[list[Tag]],
+        Optional[MutableSequence[Tag]],
+        list[Tag] | None,
+    ):
+        reads_as(annotation, list)
+
+
+@row(DECL)
 def tuple_forms_read_as_a_tuple(world: World) -> None:
     for annotation in (
         tuple[Tag, ...],
@@ -318,6 +354,28 @@ def tuple_forms_read_as_a_tuple(world: World) -> None:
 def deque_reads_as_a_deque(world: World) -> None:
     reads_as(deque[Tag], collections.deque)
     reads_as(Optional[deque[Tag]], collections.deque)
+
+
+@row(DECL)
+def mutable_set_forms_read_as_a_set(world: World) -> None:
+    for annotation in (
+        set[Tag],
+        MutableSet[Tag],
+        Optional[set[Tag]],
+        Optional[MutableSet[Tag]],
+    ):
+        reads_as(annotation, set)
+
+
+@row(DECL)
+def frozen_set_forms_read_as_a_frozenset(world: World) -> None:
+    for annotation in (
+        frozenset[Tag],
+        AbstractSet[Tag],
+        Optional[frozenset[Tag]],
+        Optional[AbstractSet[Tag]],
+    ):
+        reads_as(annotation, frozenset)
 
 
 def refused_form(annotation: Any, *named: str) -> str:
@@ -563,6 +621,22 @@ FORM: dict[str, type] = {"tags": list, "tagt": tuple, "tagq": deque}
 """The type that each collection field reads as."""
 
 
+def tag(slug: str) -> Tag:
+    return Tag(slug=slug)
+
+
+@row(COLL)
+def an_unordered_relation_accepts_exact_set_carriers(world: World) -> None:
+    for carrier in (set, frozenset):
+        p = post(tagset=carrier(["b", "a"]), tagfs=carrier(["b", "a"]))
+        assert {item.pk for item in p.tagset} == {"a", "b"}
+        assert {item.pk for item in p.tagfs} == {"a", "b"}
+        p.save(full=True)
+        body = world.mocker.last_request.json()
+        assert body["tagset"] == ["a", "b"]
+        assert body["tagfs"] == ["a", "b"]
+
+
 @row(COLL)
 def sequences_are_read_as_the_declared_type(world: World) -> None:
     obj = post(tags=["a", "b"], tagt=["a", "b"], tagq=["a", "b"])
@@ -571,6 +645,53 @@ def sequences_are_read_as_the_declared_type(world: World) -> None:
         items = list(value)
         assert type(value) is FORM[field]
         assert [item.pk for item in items] == ["a", "b"]
+
+
+@row(COLL)
+def an_assigned_collection_is_sent_as_keys(world: World) -> None:
+    for field in SEQUENCES:
+        for value in ([tag("b")], (tag("b"),)):
+            obj = post()
+            setattr(obj, field, value)
+            assert world.body(obj.save, "PATCH") == {field: ["b"]}
+            assert type(getattr(obj, field)) is FORM[field]
+
+
+@row(COLL)
+def an_assigned_object_that_is_no_collection_is_refused(
+    world: World,
+) -> None:
+    for field in SEQUENCES:
+        obj = post()
+        refuses_assignment(
+            world, obj, field, tag("b"), f"Post.{field}", "collections"
+        )
+
+
+@row(COLL)
+def a_set_given_to_a_sequence_of_relations_is_refused(world: World) -> None:
+    tags = {Tag(slug="a"), Tag(slug="b")}
+    readers = {User(id=1), User(id=2)}
+    for field, value in (
+        ("tags", tags),
+        ("tags", frozenset(tags)),
+        ("tagt", tags),
+        ("tagt", frozenset(tags)),
+        ("tagq", tags),
+        ("tagq", frozenset(tags)),
+        ("readers", readers),
+        ("readers", {User(id=1): 1}.keys()),
+    ):
+        obj = post()
+        refuses_assignment(world, obj, field, value, f"Post.{field}", "order")
+        given: dict[str, Any] = {field: value}
+        raises(
+            world,
+            FieldConversionError,
+            lambda: Post.create(**given),
+            f"Post.{field}",
+            "order",
+        )
 
 
 CREATE = "creating"
