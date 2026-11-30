@@ -79,6 +79,16 @@ def test_a_wrapped_item_type_is_read_as_the_model_is(
 
 
 @WRAPPED
+def test_an_iterable_model_is_no_collection_of_relations(
+    wrapped: bool,
+) -> None:
+    """The members of an iterable model are not the items of a collection."""
+    analyzed = _collection(list, wrapped)
+    with pytest.raises(TypeError, match="must be collections"):
+        Member._encode_value(Member(id=1), analyzed)
+
+
+@WRAPPED
 @pytest.mark.parametrize("kind", [Collection, Iterable])
 def test_a_collection_of_relations_that_has_no_order_is_refused(
     kind: type, wrapped: bool

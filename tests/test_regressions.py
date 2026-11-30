@@ -839,6 +839,16 @@ def test_api_descriptor_resolves_without_an_owner_class() -> None:
         descriptor.__get__(None, None)
 
 
+def test_plain_collection_must_be_iterable() -> None:
+    """A non-related collection field rejects a scalar JSON value."""
+    doc = MockedDoc(json={**DOC_JSON, "tags": 5})
+
+    with pytest.raises(
+        FieldConversionError, match=r"^MockedDoc\.tags: Collection values"
+    ):
+        _ = doc.tags
+
+
 Stamps = TypeAliasType("Stamps", list[datetime.date])
 
 

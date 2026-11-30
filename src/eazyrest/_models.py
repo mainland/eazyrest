@@ -2296,6 +2296,14 @@ class _Relation:
     related: RelatedType
     collection: CollectionType | None
 
+    @property
+    def ordered_collection(self) -> bool:
+        """Whether this relation holds a collection with positions."""
+        collection = self.collection
+        return collection is not None and _READ_AS[
+            collection.collection_type
+        ] not in (set, frozenset)
+
 
 def _relation_of(analyzed: AnalyzedType) -> _Relation | None:
     """Return the related model that a field's type names, if it names one.
@@ -2387,9 +2395,43 @@ def _json_equal(left: Any, right: Any) -> bool:
     return True
 
 
-_RAW_COLLECTION_TYPE_IDS = frozenset(
-    map(id, (list, tuple, collections.deque, set, frozenset))
+_ORDERED_COLLECTION_TYPE_IDS = frozenset(
+    map(id, (list, tuple, collections.deque))
 )
+_RAW_COLLECTION_TYPE_IDS = _ORDERED_COLLECTION_TYPE_IDS | {
+    id(set),
+    id(frozenset),
+}
+
+
+def _stored_relation_items(value: Any, *, ordered: bool) -> Iterable[Any]:
+    """Return the items of a replayable stored relation collection.
+
+    Args:
+        value: Raw input for the relation field.
+        ordered: Whether the field requires the stored items to have positions.
+
+    Returns:
+        The original collection, without iterating it.
+
+    Raises:
+        TypeError: If the value is not an exact supported carrier. A subclass
+            can override iteration and yield different items.
+    """
+    allowed = (
+        _ORDERED_COLLECTION_TYPE_IDS if ordered else _RAW_COLLECTION_TYPE_IDS
+    )
+    if id(type(value)) not in allowed:
+        carriers = (
+            "list, tuple, or deque"
+            if ordered
+            else "list, tuple, deque, set, or frozenset"
+        )
+        raise TypeError(
+            f"Related collection values must be an exact {carriers}, "
+            f"got {type(value).__name__}"
+        )
+    return cast("Iterable[Any]", value)
 
 
 def _same_representation(roots: Iterable[tuple[Any, Any]]) -> bool:
@@ -5534,6 +5576,16 @@ class JSONProperty:
         analyzed = _inside_wrappers(self.analyzed_type)
         relation = _relation_of(analyzed)
         if (
+            relation is not None
+            and relation.collection is not None
+            and _is_collection_value(stored)
+        ):
+            # Refuse a stored iterable before anything is compared or sent.
+            with _converting(type(obj), self.field):
+                _stored_relation_items(
+                    stored, ordered=relation.ordered_collection
+                )
+        if (
             isinstance(analyzed, CollectionType)
             and _READ_AS[analyzed.collection_type] in (set, frozenset)
             and isinstance(stored, list)
@@ -6135,14 +6187,14 @@ class JSONObject:
 
             case CollectionType(collection_type, item_type):
                 relation = _relation_of(conversion)
-                if not _is_collection_value(value):
-                    expected = (
-                        "a collection of related objects"
-                        if relation is not None
-                        else "a collection"
+                if relation is not None:
+                    value = _stored_relation_items(
+                        value, ordered=relation.ordered_collection
                     )
+                elif not _is_collection_value(value):
                     raise TypeError(
-                        f"Expected {expected}, got {type(value).__name__}"
+                        "Collection values must be iterable, "
+                        f"got {type(value).__name__}"
                     )
 
                 def read_item(item: Any) -> Any:
@@ -6373,7 +6425,12 @@ class JSONObject:
                 return written
 
             case CollectionType(collection_type, item_type):
-                if not _is_collection_value(value):
+                relation = _relation_of(conversion)
+                if not _is_collection_value(value) or (
+                    isinstance(value, JSONObject) and relation is not None
+                ):
+                    # A model that defines __iter__ is iterable, but its
+                    # members are not the items of a collection of models.
                     raise TypeError(
                         "Collection field values must be collections, "
                         f"got {type(value).__name__}"
@@ -8010,14 +8067,16 @@ class JSONObject:
                         )
                     continue
 
-                if not isinstance(raw_value, (Sequence, AbstractSet)) or (
-                    isinstance(raw_value, (str, bytes, bytearray, memoryview))
-                ):
+                if not _is_collection_value(raw_value):
                     continue
 
                 # Explicit prefetch only bulk-loads foreign-key style entries.
                 # Embedded related JSON objects do not need to be prefetched.
-                for entry in raw_value:
+                with _converting(cls, field):
+                    field_items = _stored_relation_items(
+                        raw_value, ordered=relation.ordered_collection
+                    )
+                for entry in field_items:
                     if entry is not None and not isinstance(entry, dict):
                         raw_keys.setdefault(
                             _json_identity(cls, field, entry), entry

@@ -13,6 +13,7 @@ from collections.abc import (
     Callable,
     Collection,
     Iterable,
+    Iterator,
     MutableSequence,
     MutableSet,
     Sequence,
@@ -66,6 +67,15 @@ class Other(Base):
 class Tag(Base):
     class_url = "/tags/"
     slug: str
+
+
+@json_object
+class Crew(Tag):
+    """A tag that can be iterated, as its own members and not its key."""
+
+    def __iter__(self) -> Iterator[str]:
+        """Return members that are not the tag's key."""
+        return iter(["x", "y"])
 
 
 @json_object(field_map={"id": "postId"})
@@ -540,20 +550,29 @@ def an_object_rebuilt_from_the_json_keeps_the_api_given(
     assert rebuilt.owner.api is api
 
 
+REFUSED_ASSIGNMENTS: list[tuple[str, Callable[[], Any], tuple[str, ...]]] = [
+    ("owner", lambda: Other(id=8), ("Post.owner", "User", "Other")),
+    ("readers", lambda: [Other(id=1)], ("Post.readers",)),
+    ("readers", lambda: User(id=8), ("Post.readers", "collections")),
+    ("tags", lambda: Crew(slug="a"), ("Post.tags", "collections")),
+]
+
+
 @row("assigning-a-relation")
 def a_refused_assignment_to_an_unloaded_object_sends_nothing(
     world: World,
 ) -> None:
     for status in (200, 404):
         world.mocker.get(requests_mock.ANY, status_code=status, json={})
-        obj = PPost(id=1)
-        child = PUser(id=7)
-        with pytest.raises(FieldConversionError, match=r"PPost\.members"):
-            obj.members = child  # type: ignore[assignment]
-        assert obj._json is None
-        with pytest.raises(FieldConversionError, match=r"PPost\.members"):
-            PPost(id=1, members=child)
-        assert world.count == 0
+        for field, make, named in REFUSED_ASSIGNMENTS:
+            obj = Post(id=1)
+            raises(
+                world,
+                FieldConversionError,
+                lambda: setattr(obj, field, make()),
+                *named,
+            )
+            assert obj._json is None
 
 
 OWNER = "a-single-relation"
@@ -574,11 +593,20 @@ SETSEQ = "a-set-given-to-a-plain-sequence-field"
 
 @row(SETSEQ)
 def a_set_given_to_a_plain_sequence_is_refused(world: World) -> None:
+    words = {"a", "b"}
+    numbers = {1, 2}
     obj = Labeled(json={"id": 1, "labels": [], "codes": [], "grid": []})
     for field, value in (
-        ("labels", {"a", "b"}),
-        ("codes", {1: 1, 2: 1}.keys()),
-        ("grid", [frozenset({"a", "b"})]),
+        ("labels", words),
+        ("labels", frozenset(words)),
+        ("labels", {"b": 1, "a": 2}.keys()),
+        ("codes", numbers),
+        ("codes", frozenset(numbers)),
+        ("codes", {2: 1, 1: 2}.keys()),
+        ("queue", words),
+        ("queue", frozenset(words)),
+        ("queue", {"b": 1, "a": 2}.keys()),
+        ("grid", [words]),
     ):
         with pytest.raises(
             FieldConversionError, match=rf"Labeled\.{field}: .*order"
@@ -658,6 +686,27 @@ def tag(slug: str) -> Tag:
 
 
 @row(COLL)
+def a_stored_relation_requires_an_exact_replayable_collection(
+    world: World,
+) -> None:
+    class Rows(list[str]):
+        pass
+
+    for value in (iter(["a"]), Rows(["a"]), {"a"}, frozenset({"a"})):
+        p = post(tags=value)
+        raises(world, FieldConversionError, lambda: p.tags, "Post.tags")
+        raises(
+            world, FieldConversionError, lambda: p.save(full=True), "Post.tags"
+        )
+        raises(
+            world,
+            FieldConversionError,
+            lambda: setattr(p, "tags", ["a"]),
+            "Post.tags",
+        )
+
+
+@row(COLL)
 def an_unordered_relation_accepts_exact_set_carriers(world: World) -> None:
     for carrier in (set, frozenset):
         p = post(tagset=carrier(["b", "a"]), tagfs=carrier(["b", "a"]))
@@ -697,6 +746,26 @@ def an_assigned_object_that_is_no_collection_is_refused(
         obj = post()
         refuses_assignment(
             world, obj, field, tag("b"), f"Post.{field}", "collections"
+        )
+
+
+@row(COLL)
+def an_iterable_model_is_refused_for_a_collection_and_kept_in_a_lookup(
+    world: World,
+) -> None:
+    crew = Crew(slug="a")
+    for field in (*SEQUENCES, "tagset", "tagfs"):
+        given: dict[str, Any] = {field: crew}
+        obj = post()
+        refuses_assignment(
+            world, obj, field, crew, f"Post.{field}", "collections"
+        )
+        raises(
+            world,
+            FieldConversionError,
+            lambda: Post.create(**given),
+            f"Post.{field}",
+            "collections",
         )
 
 
