@@ -787,6 +787,41 @@ class FalseResponseHook:
         _ran(response, **kwargs)
 
 
+class FalseHooksMapping(dict[str, Any]):
+    """A hooks mapping whose truth value is false even with entries."""
+
+    def __bool__(self) -> bool:
+        """Return false independently of the mapping's contents."""
+        return False
+
+
+@pytest.mark.parametrize("send", ENTRY_POINTS.values(), ids=ENTRY_POINTS)
+@pytest.mark.parametrize(
+    "make_hooks",
+    [
+        pytest.param(lambda: _ran, id="callable"),
+        pytest.param(lambda: [_ran], id="list"),
+        pytest.param(lambda: iter([_ran]), id="iterator"),
+    ],
+)
+def test_a_false_valued_hooks_mapping_supplies_its_callbacks(
+    server: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    send: Merge,
+    make_hooks: Callable[[], Any],
+) -> None:
+    """Callback selection uses the supplied mapping's response entry."""
+
+    def session_hook(response: Any, **kwargs: Any) -> None:
+        RAN.append("session")
+
+    monkeypatch.setitem(SERVER.session.hooks, "response", [session_hook])
+    send(server, {}, {"hooks": FalseHooksMapping(response=make_hooks())})
+
+    assert server.called
+    assert ["ran"] * server.call_count == RAN
+
+
 @pytest.mark.parametrize("entry", ["direct", "save", "query", "write block"])
 @pytest.mark.parametrize(
     ("make_hooks", "expected"),

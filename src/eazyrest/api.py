@@ -2014,7 +2014,7 @@ class API:
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,
         # after any hook that might change the response.
-        merged = dict(hooks or {})
+        merged = {} if hooks is None else dict(hooks)
         response = _response_hooks(merged.get("response"))
         if not response:
             response = _response_hooks(self.session.hooks.get("response"))
