@@ -15,9 +15,7 @@ a nested dict or list stay with the caller. The copy preserves shared
 references within the entries. Other Python values use their own
 `copy.deepcopy()` behavior.
 
-Reading the primary key of a related object needs no request. Reading another
-field can fetch its details. Assign keys or related objects to update a
-relation.
+Reading the primary key of a related object needs no request.
 
 You may give constructor fields in any order. eazyrest sets the primary key
 before assigning a field that may need to load the object.
@@ -54,6 +52,10 @@ assigned.
 
 An attribute annotated with `ClassVar` belongs to the model class. The
 decorator leaves it available under its declared name.
+
+With the default conversion methods, assigning a related object to a single
+related field keeps that object and its unsaved changes. If the server returns
+a different key or an embedded record, the field reads the returned value.
 
 ## Resource URLs
 

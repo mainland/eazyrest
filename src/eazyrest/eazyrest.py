@@ -1281,7 +1281,8 @@ class JSONProperty:
                 new_value = obj.to_json(value, self.ty)
 
             stored = obj.json[self.json_field]
-            if _classify_type(self.ty).container in (set, frozenset):
+            field_type = _classify_type(self.ty)
+            if field_type.container in (set, frozenset):
                 if isinstance(stored, list):
                     stored = _distinct_sorted(stored)
                 changed = not _json_equal(stored, new_value)
@@ -1294,6 +1295,28 @@ class JSONProperty:
                 obj._update_json_field(self.json_field, _copy_json(new_value))
                 obj._field_cache.pop(self.field, None)
                 obj._prefetched_related.pop(self.field, None)
+
+            # An encoder override can write a different key, and a decoder
+            # override can construct a different child from the same key.
+            if (
+                field_type.container is None
+                and field_type.model is not None
+                and isinstance(value, field_type.model)
+                and type(obj).to_json is JSONObject.to_json
+                and obj._uses_default_reader()
+                and self.json_field in obj.json
+                and new_value is not None
+                and not isinstance(new_value, dict)
+                and _same_representation(
+                    ((new_value, obj.json[self.json_field]),)
+                )
+            ):
+                # Keep a malformed key subject to the normal read error.
+                try:
+                    _related_key(field_type.model, new_value)
+                except TypeError:
+                    return
+                obj._field_cache[self.field] = value
 
 
 class JSONObject:

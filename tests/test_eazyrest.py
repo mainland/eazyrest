@@ -1270,6 +1270,44 @@ def test_failed_read_leaves_no_cached_value() -> None:
     assert "starts_at" not in event._field_cache
 
 
+def test_eager_assignment_reads_the_returned_embedding(
+    requests_mock: Any,
+) -> None:
+    """The server can return more than the key the assignment sent."""
+    api = API(ROOT)
+    task = Task(json={"id": 1, "userId": 2}, api=api, write_mode="eager")
+    child = User(json={"id": 3, "name": "local"}, api=api)
+    requests_mock.patch(
+        ROOT + "tasks/1/",
+        json={"id": 1, "userId": {"id": 3, "name": "remote"}},
+    )
+    task.owner = child
+    assert task.owner is not child
+    assert task.owner.name == "remote"
+
+
+@pytest.mark.parametrize("mode", ["eager", "lazy"])
+def test_reassigning_related_object_keeps_its_unsaved_changes(
+    requests_mock: Any, mode: WriteMode
+) -> None:
+    """Keep an assigned child across a response confirming its key."""
+    api = API(ROOT)
+    task = Task(json={"id": 1, "userId": 2}, api=api, write_mode=mode)
+    child = User(json={"id": 2, "name": "Ada"}, api=api, write_mode="lazy")
+    child.name = "Hopper"
+    task.owner = child
+    assert task.owner is child
+    assert requests_mock.call_count == 0
+    patch = requests_mock.patch(URL + "2/", json={"id": 2, "name": "Hopper"})
+    task.owner.save()
+    assert patch.last_request.json() == {"name": "Hopper"}
+    grace = User(json={"id": 3, "name": "Grace"}, api=api)
+    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 3})
+    task.owner = grace
+    task.save()
+    assert task.owner is grace
+
+
 def test_prefetch_accepts_a_subclass_from_bulk_get_by_pks(
     requests_mock: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2123,6 +2161,52 @@ def test_embedded_related_object_does_not_share_parent_json() -> None:
     assert task.json["userId"] == {"id": 2, "name": "Ada"}
 
 
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_related_assignment_follows_a_response_that_changes_it(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """A response that names another related object replaces the assigned one.
+
+    Args:
+        write_mode: Write mode of the object that is assigned.
+    """
+    requests_mock.patch(
+        "https://example.com/v1/todos/1/", json={**TODO_JSON, "userId": 3}
+    )
+    todo = Todo(json=dict(TODO_JSON))
+    todo.set_write_mode(write_mode)
+    assigned = User(json={"id": 4, "name": "Ada"})
+
+    todo.user = assigned
+    todo.save()
+
+    assert todo.json["userId"] == 3
+    assert todo.user is not assigned
+    assert todo.user.pk == 3
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_related_assignment_kept_when_the_response_agrees(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """The assigned related object stays the field's value after the write.
+
+    Args:
+        write_mode: Write mode of the object that is assigned.
+    """
+    requests_mock.patch(
+        "https://example.com/v1/todos/1/", json={**TODO_JSON, "userId": 4}
+    )
+    todo = Todo(json=dict(TODO_JSON))
+    todo.set_write_mode(write_mode)
+    assigned = User(json={"id": 4, "name": "Ada"})
+
+    todo.user = assigned
+    todo.save()
+
+    assert todo.user is assigned
+
+
 def test_related_object_inherits_instance_api_override(
     requests_mock: Any,
 ) -> None:
@@ -2253,6 +2337,42 @@ def test_keyword_arguments_set_primary_key_first(
     assert obj.pk == 1
     assert get.call_count == patch.call_count == 1
     assert patch.last_request.json() == {"name": "Grace"}
+
+
+TODO_JSON = {"id": 1, "userId": 2, "title": "old", "completed": False}
+
+
+def test_write_response_updates_fields_it_holds(requests_mock: Any) -> None:
+    """A field that the body changes is read again from the new JSON."""
+    requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={**TODO_JSON, "title": "new", "completed": True},
+    )
+    todo = Todo(json=TODO_JSON)
+    grace = User(json={"id": 3, "name": "Grace"})
+    assert todo.json["completed"] is False
+
+    todo.title = "new"
+    todo.user = grace
+    todo.save()
+
+    assert todo.completed is True
+    assert todo.user is not grace
+    assert todo.user.pk == 2
+
+
+def test_save_keeps_assigned_related_object(requests_mock: Any) -> None:
+    """A related object that the write did not change stays the value."""
+    requests_mock.patch(
+        "https://example.com/v1/todos/1/", json={**TODO_JSON, "userId": 3}
+    )
+    todo = Todo(json=TODO_JSON)
+    grace = User(json={"id": 3, "name": "Grace"})
+
+    todo.user = grace
+    todo.save()
+
+    assert todo.user is grace
 
 
 @pytest.mark.parametrize("body", [None, 3, "x", [3]])
