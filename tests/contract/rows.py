@@ -1,0 +1,137 @@
+"""The executable contract for reading and writing related models."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Optional
+
+import requests_mock
+
+from eazyrest import API, JSONObject, json_object
+
+
+class Base(JSONObject):
+    """Models served by the mocked API."""
+
+
+Base.register_api(API("https://rows.example/"))
+
+
+@json_object
+class User(Base):
+    class_url = "/users/"
+    id: int
+    name: str
+
+
+class Admin(User):
+    """A subclass that keeps User's key."""
+
+
+@json_object(pk="slug")
+class Tag(Base):
+    class_url = "/tags/"
+    slug: str
+
+
+@json_object(field_map={"id": "postId"})
+class Post(Base):
+    """A post with two single relations."""
+
+    class_url = "/posts/"
+    id: int
+    owner: Optional[User]
+    tag: Tag
+
+
+def post(**over: Any) -> Post:
+    """Return a post with the given field values."""
+    return Post(json={"postId": 1, "owner": 7, "tag": "old", **over})
+
+
+class World:
+    """The mocked server and the requests that it saw."""
+
+    def __init__(self, mocker: Any) -> None:
+        self.mocker = mocker
+        mocker.patch(requests_mock.ANY, json={})
+
+    @property
+    def count(self) -> int:
+        return int(self.mocker.call_count)
+
+    def body(self, call: Callable[[], Any], method: str) -> Any:
+        """Run a call that sends one write and return its JSON body."""
+        before = self.count
+        call()
+        sent = self.mocker.request_history[before:]
+        assert [r.method for r in sent] == [method], [r.method for r in sent]
+        return json.loads(sent[0].text) if sent[0].text else None
+
+
+@dataclass(frozen=True)
+class Row:
+    """One cell of the contract."""
+
+    section: str
+    name: str
+    check: Callable[[World], None]
+    pending: str | None = None
+    """Why the row does not hold yet, if it does not."""
+
+    @property
+    def id(self) -> str:
+        return f"{self.section}/{self.name}"
+
+
+ROWS: list[Row] = []
+
+
+def row(
+    section: str, pending: str | None = None
+) -> Callable[[Callable[[World], None]], Callable[[World], None]]:
+    """Register a function as a row of a section."""
+
+    def register(check: Callable[[World], None]) -> Callable[[World], None]:
+        ROWS.append(Row(section, check.__name__, check, pending))
+        return check
+
+    return register
+
+
+OWNER = "a-single-relation"
+
+
+def assigned_owner_update(value: Any, world: World) -> Any:
+    obj = post()
+    obj.owner = value
+    return world.body(obj.save, "PATCH")
+
+
+@row(OWNER)
+def a_key_or_object_of_the_model_is_sent_as_its_key(world: World) -> None:
+    for value in (8, User(id=8), Admin(id=8)):
+        assert assigned_owner_update(value, world) == {"owner": 8}
+
+
+@row(OWNER)
+def none_is_sent_as_null(world: World) -> None:
+    assert assigned_owner_update(None, world) == {"owner": None}
+
+
+@row(OWNER)
+def a_key_in_json_reads_as_an_object(world: World) -> None:
+    obj = post(owner=7)
+    assert isinstance(obj.owner, User)
+    assert obj.owner.pk == 7
+    assert world.count == 0
+
+
+@row(OWNER)
+def an_embedded_object_is_read_without_a_request(world: World) -> None:
+    obj = post(owner={"id": 7, "name": "a"})
+    assert obj.owner is not None
+    assert obj.owner.name == "a"
+    assert world.count == 0

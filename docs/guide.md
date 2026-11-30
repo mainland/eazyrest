@@ -1,5 +1,45 @@
 # Guide
 
+## Loading and caching
+
+You can construct an object from a primary key or from an already-loaded JSON
+payload:
+
+```python
+lazy_user = User(id=1)
+loaded_user = User(json={"id": 1, "name": "Ada"})
+```
+
+A field declared as `Sequence[User]` or `tuple[User, ...]` reads as a tuple of
+users. A list, set, or frozenset of users reads as the declared container.
+Reading a member’s primary key needs no request. Reading another field can
+fetch the member’s details. Assign keys or related objects to update the field.
+
+You may give constructor fields in any order. eazyrest sets the primary key
+before assigning a field that may need to load the object.
+
+Because loading is lazy, reading a field can send a request and can raise the
+same exceptions as one, such as `requests.HTTPError` or
+`requests.ConnectionError`. Related objects load the same way, so reading
+`todo.user.name` can send one request for the todo and another for its user.
+`hasattr()` also loads the object, and it propagates request errors instead of
+returning `False`.
+
+Override `object_json(payload)` to extract a single object from an envelope.
+For example, return `payload["item"]` for a response of the form
+`{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
+
+A related collection in a JSON response must be an array. Reading a string,
+object, or number as the collection raises `TypeError`.
+
+Repeated reads of a converted field return the same Python object. Assigning a
+different value invalidates that field after the write succeeds. A refresh
+clears cached fields, as does a successful PATCH.
+
+For fields that contain ordinary JSON dictionaries or lists, assignment copies
+the value. To write an edit to a nested item, assign the edited container back
+to the field.
+
 ## Resource URLs
 
 `url` returns the model resource path built from `class_url` and the primary
@@ -161,13 +201,6 @@ Request paths are relative to the base URL's path, including paths that start
 with a slash. For example, a client based at `https://example.com/v1/` requests
 `/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
 different host. `api.resolve_url(uri)` returns the resolved URL as text.
-
-You may give constructor fields in any order. eazyrest sets the primary key
-before assigning a field that may need to load the object.
-
-Override `object_json(payload)` to extract a single object from an envelope.
-For example, return `payload["item"]` for a response of the form
-`{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
 
 Supported methods:
 

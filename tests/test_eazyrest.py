@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+from collections.abc import Sequence
 from http.cookiejar import CookieJar
 from typing import Any, Optional, cast
 
@@ -69,6 +70,59 @@ def test_absolute_url_keeps_absolute_class_url() -> None:
     item = Elsewhere(id=2, api=API(ROOT))
     assert item.url == "https://other.example.com/items/2/"
     assert item.absolute_url == item.url
+
+
+@json_object
+class Team(JSONObject):
+    """Model with a lazy collection of related users."""
+
+    class_url = "/teams/"
+
+    id: int
+    members: Sequence[User]
+
+
+@json_object
+class TupleTeam(JSONObject):
+    """Model with a tuple of related users."""
+
+    class_url = "/tuple-teams/"
+
+    id: int
+    members: tuple[User, ...]
+
+
+@json_object
+class SetTeam(JSONObject):
+    """Model with a set of related users."""
+
+    class_url = "/set-teams/"
+
+    id: int
+    members: set[User]
+
+
+@json_object
+class Event(JSONObject):
+    """Model with a datetime field used to verify caching."""
+
+    class_url = "/events/"
+
+    id: int
+    starts_at: datetime.datetime
+
+
+@json_object
+class SequenceTeam(JSONObject):
+    """Model with a sequence of related objects."""
+
+    class_url = "/sequence-teams/"
+
+    id: int
+    members: Sequence[User]
+
+
+SequenceTeam.register_api(Todo.api)
 
 
 @json_object(field_map={"owner": "userId"}, exclude={"other"})
@@ -155,6 +209,32 @@ def test_fields_and_conversions() -> None:
     assert obj.to_json(obj.from_json(2, optional), optional) == 2
 
 
+@json_object(field_map={"id": "ID"})
+class LegacyUser(JSONObject):
+    """Model whose primary key has a different JSON name."""
+
+    class_url = "/legacy-users/"
+
+    id: int
+    name: str
+
+
+LegacyUser.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class LegacyTodo(JSONObject):
+    """Model related to a model with a renamed primary key."""
+
+    class_url = "/legacy-todos/"
+
+    id: int
+    owner: LegacyUser
+
+
+LegacyTodo.register_api(LegacyUser.api)
+
+
 def test_filter_returns_iterable_and_preserves_base_path_prefix(
     requests_mock: Any,
 ) -> None:
@@ -213,6 +293,211 @@ def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
     assert obj.name == "Ada"
     obj.name = "Grace"
     assert obj.name == "Grace"
+
+
+def test_related_collection_is_loaded_lazily(
+    requests_mock: Any,
+) -> None:
+    """Related objects are not fetched until a field of one is read."""
+    requests_mock.get(
+        "https://example.com/v1/teams/1/",
+        json={"id": 1, "members": [2, 3]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/", json={"id": 2, "name": "Ada"}
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/3/",
+        json={"id": 3, "name": "Grace"},
+    )
+
+    team = Team(id=1, api=API("https://example.com/v1/"))
+    members = team.members
+
+    assert requests_mock.call_count == 1
+    assert isinstance(members, tuple)
+
+    loaded = list(members)
+
+    assert [member.pk for member in members] == [2, 3]
+    assert requests_mock.call_count == 1
+    assert [member.name for member in loaded] == ["Ada", "Grace"]
+    assert requests_mock.call_count == 3
+
+
+def test_related_tuple_is_materialized(
+    requests_mock: Any,
+) -> None:
+    """Concrete tuple annotations should materialize related collections."""
+    requests_mock.get(
+        "https://example.com/v1/tuple-teams/1/",
+        json={"id": 1, "members": [2, 3]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/",
+        json={"id": 2, "name": "Ada"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/3/",
+        json={"id": 3, "name": "Grace"},
+    )
+
+    team = TupleTeam(id=1, api=API("https://example.com/v1/"))
+    members = team.members
+
+    assert isinstance(members, tuple)
+    assert [member.name for member in members] == ["Ada", "Grace"]
+    assert requests_mock.call_count == 3
+
+
+def test_related_set_is_materialized(
+    requests_mock: Any,
+) -> None:
+    """Concrete set annotations should materialize related collections."""
+    requests_mock.get(
+        "https://example.com/v1/set-teams/1/",
+        json={"id": 1, "members": [2, 3]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/",
+        json={"id": 2, "name": "Ada"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/3/",
+        json={"id": 3, "name": "Grace"},
+    )
+
+    team = SetTeam(id=1, api=API("https://example.com/v1/"))
+    members = team.members
+
+    assert isinstance(members, set)
+    assert {member.name for member in members} == {"Ada", "Grace"}
+    assert requests_mock.call_count == 3
+
+
+def test_writing_related_members_sends_their_keys(requests_mock: Any) -> None:
+    """A sequence can be assigned a mixture of keys and related objects."""
+    url = ROOT + "teams/1/"
+    patch = requests_mock.patch(url, json={})
+    team = Team(json={"id": 1, "members": []}, api=API(ROOT))
+    members: Any = [User(id=2), 3]
+    team.members = members
+    team.save()
+    assert patch.last_request.json() == {"members": [2, 3]}
+    assert requests_mock.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("payload", "value_type"),
+    [
+        ("23", "str"),
+        ({"id": 2}, "dict"),
+    ],
+)
+def test_invalid_related_collection_payload_raises_type_error(
+    requests_mock: Any,
+    payload: Any,
+    value_type: str,
+) -> None:
+    """Malformed related collections should fail fast.
+
+    Args:
+        payload: JSON value of the related collection, which is not a list.
+        value_type: Name of the type of ``payload`` that the error reports.
+    """
+    requests_mock.get(
+        "https://example.com/v1/teams/1/",
+        json={"id": 1, "members": payload},
+    )
+
+    team = Team(id=1, api=API("https://example.com/v1/"))
+
+    with pytest.raises(
+        TypeError,
+        match=rf"Expected a collection of related objects, got {value_type}",
+    ):
+        _ = team.members
+
+
+def test_repeated_related_field_access_returns_cached_instance(
+    requests_mock: Any,
+) -> None:
+    """Two reads of a relation share its converted instance."""
+    get = requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 2})
+    task = Task(id=1, api=API(ROOT))
+    first = task.owner
+    assert task.owner is first
+    assert first.pk == 2
+    assert get.call_count == 1
+
+
+def test_repeated_datetime_access_returns_cached_instance() -> None:
+    """A timestamp is converted once."""
+    event = Event(json={"id": 1, "starts_at": 1711972800.0})
+    first = event.starts_at
+    assert event.starts_at is first
+    assert first == datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC)
+
+
+def test_sequence_field_reads_as_tuple_of_converted_items(
+    requests_mock: Any,
+) -> None:
+    """A ``Sequence`` field converts its items and reads as a tuple."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/sequence-teams/1/",
+        json={"id": 1, "members": [4]},
+    )
+    team = SequenceTeam(json={"id": 1, "members": [{"id": 2}, 3]})
+
+    assert isinstance(team.members, tuple)
+    assert [member.pk for member in team.members] == [2, 3]
+
+    team.members = [User(id=4)]
+    team.save()
+
+    assert patch.last_request.json() == {"members": [4]}
+
+
+def test_assigning_field_invalidates_cached_related_value(
+    requests_mock: Any,
+) -> None:
+    """Setting a related field should replace the cached converted value."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+
+    todo = Todo(id=1)
+    original = todo.user
+
+    todo.user = User(id=3)
+    updated = todo.user
+
+    assert original.pk == 2
+    assert updated.pk == 3
+    assert updated is not original
+
+
+def test_a_refused_assignment_keeps_the_cached_value(
+    requests_mock: Any,
+) -> None:
+    """A failed PATCH preserves the previous converted relation."""
+    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="eager")
+    original = task.owner
+    requests_mock.patch(ROOT + "tasks/1/", status_code=500)
+    with pytest.raises(requests.HTTPError):
+        task.owner = User(id=3)
+    assert task.owner is original
+    assert task._pending_updates == {}
+
+
+def test_failed_read_leaves_no_cached_value() -> None:
+    """A failed conversion is retried on the next read."""
+    event = Event(json={"id": 1, "starts_at": "invalid"})
+    for _ in range(2):
+        with pytest.raises(TypeError):
+            _ = event.starts_at
+    assert "starts_at" not in event._field_cache
 
 
 def test_reading_lazy_primary_key_sends_no_request(requests_mock: Any) -> None:
@@ -509,6 +794,89 @@ def test_switching_to_eager_flushes_pending_lazy_changes(
 
     assert patch.called
     assert patch.last_request.json() == {"title": "new", "completed": True}
+
+
+@json_object
+class Profile(JSONObject):
+    """A profile containing an ordinary JSON list."""
+
+    class_url = "/profiles/"
+
+    id: int
+    contacts: list[dict[str, int]]
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_assigning_value_changed_in_place_sends_patch(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """Editing a nested item before reassignment sends its new value."""
+    profile = Profile(
+        json={"id": 1, "contacts": [{"n": 1}]},
+        api=API(ROOT),
+        write_mode=write_mode,
+    )
+    patch = requests_mock.patch(
+        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
+    )
+    contacts = profile.contacts
+    contacts[0]["n"] = 2
+    assert profile.json["contacts"] == [{"n": 1}]
+    profile.contacts = contacts
+    profile.save()
+    assert [request.json() for request in patch.request_history] == [
+        {"contacts": [{"n": 2}]}
+    ]
+
+
+def test_mutating_an_assigned_list_preserves_the_queued_patch(
+    requests_mock: Any,
+) -> None:
+    """A queued write owns its nested items."""
+    patch = requests_mock.patch(
+        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
+    )
+    profile = Profile(
+        json={"id": 1, "contacts": []}, api=API(ROOT), write_mode="lazy"
+    )
+    contacts = [{"n": 2}]
+    profile.contacts = contacts
+    contacts[0]["n"] = 3
+    profile.save()
+    assert patch.last_request.json() == {"contacts": [{"n": 2}]}
+    profile.contacts = contacts
+    profile.save()
+    assert patch.last_request.json() == {"contacts": [{"n": 3}]}
+
+
+def test_assignment_and_refresh_replace_cached_relations(
+    requests_mock: Any,
+) -> None:
+    """A new local or remote key replaces the cached related object."""
+    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="lazy")
+    first = task.owner
+    task.owner = User(id=3)
+    assert first.pk == 2
+    assert task.owner.pk == 3
+    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 4})
+    task.save()
+    assert task.owner.pk == 4
+    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 5})
+    task.refresh()
+    assert task.owner.pk == 5
+
+
+def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
+    """A related key works when the primary key has a JSON name mapping."""
+    requests_mock.get(
+        "https://example.com/v1/legacy-users/5/",
+        json={"ID": 5, "name": "Ada"},
+    )
+
+    todo = LegacyTodo(json={"id": 1, "owner": 5})
+
+    assert todo.owner.pk == 5
+    assert todo.owner.name == "Ada"
 
 
 def test_related_object_inherits_instance_api_override(

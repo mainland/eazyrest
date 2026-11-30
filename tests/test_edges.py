@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Union
 
 import pytest
@@ -61,6 +62,46 @@ def _thing() -> Any:
             "window": {"size": 1, "other": {"k": [1]}},
         }
     )
+
+
+def _append_to_b(value: Any) -> None:
+    """Change a nested list in place.
+
+    Args:
+        value: Value whose ``["a"]["b"]`` is a list.
+    """
+    value["a"]["b"].append(2)
+
+
+CHANGES: list[tuple[str, Callable[[Any], None], Any]] = [
+    ("data", _append_to_b, {"a": {"b": [1, 2]}}),
+    ("bare", _append_to_b, {"a": {"b": [1, 2]}}),
+    ("either", lambda value: value[0].append(2), [[1, 2]]),
+    (
+        "window",
+        lambda value: value["other"]["k"].append(2),
+        {"size": 1, "other": {"k": [1, 2]}},
+    ),
+]
+
+
+@pytest.mark.parametrize(("field", "change", "sent"), CHANGES)
+def test_json_does_not_show_an_unsaved_change(
+    field: str, change: Callable[[Any], None], sent: Any
+) -> None:
+    """A change made in place is not in ``json`` before ``save()``.
+
+    Args:
+        field: Field whose value changes.
+        change: Change made in place.
+        sent: Ignored.
+    """
+    thing = _thing()
+    before = _thing().json[field]
+
+    change(getattr(thing, field))
+
+    assert thing.json[field] == before
 
 
 @pytest.mark.parametrize("field", ["data", "bare"])
