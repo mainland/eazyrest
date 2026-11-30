@@ -580,11 +580,29 @@ the hook. `cls.api` continues to return the registered API.
   as the members that its iteration yields, each as a key, so a model that
   iterates as `1, 2, 3` sent `{"members": [1, 2, 3]}` and related the wrong
   objects. Pass `[user]`.
+- Assigning a relation, or a collection of relations, the object or the
+  collection that it holds sends nothing when the server embedded the object,
+  as `post.owner = post.owner` for `"owner": {"id": 7, "name": "a"}`, where
+  `v1.0.0a5` sent `{"owner": 7}`. An assignment compares the keys. Another key
+  is still sent.
 - A `null` item in a collection of relations raises `FieldConversionError`
   naming the field and, for a sequence, the item's position, when the field is
   read, and before any request when a `None` item is assigned, added in place
   and saved, or given to `create()`. `v1.0.0a5` read it as `None`, kept it in a
   set, and sent it as `null`.
+- `save()` and `save(full=True)` raise `FieldConversionError` before any
+  request, naming the field and, for a sequence, the item's position, when a
+  bare key was added in place to a collection of related objects, as in
+  `post.tags.append("b")`. `v1.0.0a5` sent the key and kept the bare value in
+  the list. Add the related object, or assign the keys.
+- `update_from_json()` keeps the related objects of a relation field whose JSON
+  the payload leaves unchanged, as a load does, so that a related object keeps
+  its unsaved changes when a payload repeats the field's JSON, where `v1.0.0a5`
+  read new related objects and dropped the changes. A payload that names
+  another key, or that embeds the same key with another member changed, or
+  gives the bare key where an object was embedded, still gives new objects, and
+  a change made in place to the field's own collection and a pending update of
+  the field are still discarded.
 
 ## New features
 

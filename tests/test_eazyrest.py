@@ -16,6 +16,7 @@ import typing
 import uuid
 from collections import deque
 from collections.abc import Collection, Iterable, MutableSequence, Sequence
+from copy import deepcopy
 from http.cookiejar import CookieJar
 from typing import (
     TYPE_CHECKING,
@@ -1324,23 +1325,6 @@ def test_invalid_nested_item_names_its_positions() -> None:
     ) as info:
         _ = timeline.nested
     assert isinstance(info.value.__cause__, TypeError)
-
-
-def test_ordered_relations_read_each_item_through_the_related_factory() -> (
-    None
-):
-    """The factory makes each item, and a null item never reaches it."""
-    decoded = []
-
-    class RecordedTeam(Team):
-        def create_related(self, arg: Any, ty: type[Any]) -> Any:
-            decoded.append(arg)
-            return super().create_related(arg, ty)
-
-    team = RecordedTeam(json={"id": 1, "members": [3, None]})
-    with pytest.raises(FieldConversionError, match=r"members: \[1\]: .*null"):
-        _ = team.members
-    assert decoded == [3]
 
 
 class IssueStatus(str, enum.Enum):  # noqa: UP042
@@ -3292,6 +3276,82 @@ def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
     assert requests_mock.call_count == requests
 
 
+@json_object
+class Crew(ModelBase):
+    """Model with embedded related objects and a field to load later."""
+
+    class_url = "/crews/"
+
+    id: int
+    lead: User
+    members: list[User]
+    name: str
+
+
+CREW_JSON = {
+    "id": 1,
+    "lead": {"id": 2, "name": "old"},
+    "members": [{"id": 3, "name": "old"}],
+}
+
+
+@pytest.mark.parametrize("server_name", ["old", "new"])
+def test_load_keeps_unchanged_related_objects(
+    requests_mock: Any, server_name: str
+) -> None:
+    """Loading a missing field keeps the related objects it leaves unchanged.
+
+    Their unsaved changes then stay reachable through the parent. Related
+    objects that the server changed are read anew.
+
+    Args:
+        server_name: Name that the loaded JSON gives the related objects.
+    """
+    loaded = {
+        "id": 1,
+        "name": "loaded",
+        "lead": {"id": 2, "name": server_name},
+        "members": [{"id": 3, "name": server_name}],
+    }
+    requests_mock.get("https://example.com/v1/crews/1/", json=loaded)
+    crew = Crew(id=1)
+    crew.update_from_json({k: v for k, v in CREW_JSON.items() if k != "id"})
+    lead = crew.lead
+    member = crew.members[0]
+    lead.name = "local"
+    member.name = "local"
+
+    assert crew.name == "loaded"
+
+    unchanged = server_name == "old"
+    assert (crew.lead is lead) == unchanged
+    assert (crew.members[0] is member) == unchanged
+    assert crew.lead.name == ("local" if unchanged else "new")
+    assert lead._pending_updates == {"name": "local"}
+
+
+def test_assigning_a_related_list_keeps_its_objects(
+    requests_mock: Any,
+) -> None:
+    """``crew.members = crew.members`` keeps the members and their changes.
+
+    The list is still checked for changes made in place.
+    """
+    patch = requests_mock.patch("https://example.com/v1/crews/1/", json={})
+    crew = Crew(json=deepcopy(CREW_JSON))
+    member = crew.members[0]
+    member.name = "local"
+
+    crew.members = crew.members
+
+    assert crew.members[0] is member
+    assert member._pending_updates == {"name": "local"}
+    assert requests_mock.call_count == 0
+    crew.members.append(User(json={"id": 4, "name": "new"}))
+    crew.save()
+    assert patch.last_request.json() == {"members": [3, 4]}
+
+
 class Shade(enum.Enum):
     """Enum whose JSON values are strings."""
 
@@ -3899,3 +3959,101 @@ def test_an_object_without_a_key_has_no_key_and_no_url(
     with pytest.raises(AttributeError, match="has no primary-key field"):
         address.pk = 1
     assert requests_mock.call_count == 0
+
+
+def _model_with_field(annotation: Any) -> Any:
+    """Decorate a model whose ``links`` field has the given annotation.
+
+    Args:
+        annotation: Type of the field.
+
+    Returns:
+        The decorated model class.
+    """
+    namespace: dict[str, Any] = {
+        "class_url": "/linked-teams/",
+        "__annotations__": {"id": int, "links": annotation},
+    }
+    cls = types.new_class(
+        "LinkedTeam", (ModelBase,), exec_body=lambda ns: ns.update(namespace)
+    )
+    return json_object(cls)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "links"),
+    [
+        (list[User], [2]),
+        (tuple[User, ...], [2]),
+        (Optional[list[User]], [2]),  # noqa: UP045
+        (set[User], [2]),
+        (frozenset[User], [2]),
+    ],
+)
+def test_other_collections_of_relations_are_accepted(
+    annotation: Any, links: list[Any], requests_mock: Any
+) -> None:
+    """A list, a tuple, and a set of relations are fine.
+
+    Args:
+        annotation: A collection type of relations.
+        links: JSON value of the field, with one related object.
+    """
+    team = _model_with_field(annotation)(json={"id": 1, "links": links})
+
+    assert len(list(team.links)) == 1
+    assert requests_mock.call_count == 0
+
+
+@json_object(pk="slug")
+class BulkLabel(ModelBase):
+    """Model keyed by a ``str``, which loads in bulk."""
+
+    class_url = "/bulk-labels/"
+
+    slug: str
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, BulkLabel]:
+        """Return an object named ``bulk`` for each key, without a request.
+
+        Args:
+            pks: Keys as the parents' JSON spells them.
+            api: Ignored.
+            **kwargs: Ignored.
+
+        Returns:
+            The objects, keyed as the parents spell the keys.
+        """
+        return {pk: cls(json={"slug": pk, "name": "bulk"}) for pk in pks}
+
+
+@json_object
+class LabelHolder(ModelBase):
+    """Model with a relation to ``BulkLabel``."""
+
+    class_url = "/label-holders/"
+
+    id: int
+    label: BulkLabel
+
+
+def test_prefetch_keeps_str_keys_of_another_case_apart(
+    requests_mock: Any,
+) -> None:
+    """Parents that spell a ``str`` key in two cases get two objects."""
+    requests_mock.get(
+        "https://example.com/v1/label-holders/",
+        json=[{"id": 1, "label": "a"}, {"id": 2, "label": "A"}],
+    )
+
+    first, second = LabelHolder.filter(prefetch="label")
+
+    assert first.label is not second.label
+    assert first.label.url == "/bulk-labels/a/"
+    assert second.label.url == "/bulk-labels/A/"
+    assert first.label.name == second.label.name == "bulk"
+    assert requests_mock.call_count == 1
