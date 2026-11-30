@@ -1113,6 +1113,16 @@ def a_new_object_of_the_same_key_sends_nothing(world: World) -> None:
 
 
 @row(COLL)
+def a_subclass_object_of_the_same_key_sends_nothing(world: World) -> None:
+    obj = post()
+
+    def change(p: Post) -> None:
+        p.readers[0] = Admin(id=7)
+
+    assert patch_after(world, obj, change) is None
+
+
+@row(COLL)
 def a_saved_change_is_not_sent_again(world: World) -> None:
     for field in CHANGED_IN_PLACE:
         obj = post()
@@ -1235,6 +1245,48 @@ def a_repeated_stored_key_is_not_a_change(world: World) -> None:
             setattr(p, field, getattr(p, field))
 
         assert patch_after(world, obj, assign_own_value) is None
+
+
+@row(SET)
+def sets_are_read_as_the_declared_type(world: World) -> None:
+    obj = post()
+    for field in SETS:
+        value = getattr(obj, field)
+        assert set(pks(value)) == {"a", "b"}
+        assert type(value) is FORM[field]
+
+
+@row(SET)
+def another_set_is_sent_sorted(world: World) -> None:
+    for field in SETS:
+        for kind in (set, frozenset):
+            obj = post()
+            other = kind({tag("c"), tag("a")})
+            sent = patch_after(world, obj, lambda p: setattr(p, field, other))
+            assert sent == {field: ["a", "c"]}
+
+
+@row(SET)
+def a_saved_set_change_is_not_sent_again(world: World) -> None:
+    obj = post()
+    obj.tagset.add(tag("c"))
+    obj.save()
+    before = world.count
+    obj.save()
+    assert world.count == before
+
+
+@row(SET)
+def replacing_a_member_by_a_subclass_object_sends_nothing(
+    world: World,
+) -> None:
+    obj = post()
+
+    def change(p: Post) -> None:
+        p.watchers.discard(User(id=7))
+        p.watchers.add(Admin(id=7))
+
+    assert patch_after(world, obj, change) is None
 
 
 @row(OWNER)

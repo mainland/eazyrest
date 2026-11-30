@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import datetime
@@ -1722,6 +1723,16 @@ def _at_position(err: FieldConversionError, index: int) -> Exception:
     error = FieldConversionError(err.model, err.field, indexed)
     error.__cause__ = indexed
     return error
+
+
+_WRITING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "eazyrest_writing", default=False
+)
+"""Whether a value that a caller gave to be written is being encoded.
+
+A query encodes values too, and sends a set in sorted order, which a write of
+a set to a sequence has no order to match.
+"""
 
 
 def _ordered_items(
@@ -4929,6 +4940,36 @@ def _relation_occurrences(
     return occurrences
 
 
+def _first_relation_items(
+    occurrences: Iterable[tuple[int | str, Any]],
+    model: type[JSONObject],
+    prefetched: Mapping[Any, JSONObject],
+) -> dict[tuple[int, int | str], Any] | None:
+    """Index raw set representatives in the order the set reader sees them.
+
+    Args:
+        occurrences: Canonical keys and their original items.
+        model: The declared related model.
+        prefetched: Children available to the reader of a bare key.
+
+    Returns:
+        The first raw item for each distinct read class and key, or ``None`` if
+        a contributing class uses custom equality or hashing.
+    """
+    first: dict[tuple[int, int | str], Any] = {}
+    for key, item in occurrences:
+        child = None if isinstance(item, dict) else prefetched.get(key)
+        cls = model if child is None else type(child)
+        if (
+            cls.__eq__ is not JSONObject.__eq__
+            or cls.__hash__ is not JSONObject.__hash__
+        ):
+            return None
+        # Model equality uses class identity, regardless of the metaclass.
+        first.setdefault((id(cls), key), item)
+    return first
+
+
 def _same_relation_inputs(pairs: Iterable[tuple[Any, Any]]) -> bool:
     """Compare corresponding relation inputs whose keys already match.
 
@@ -5122,12 +5163,19 @@ class JSONProperty:
                 stored, ordered=relation.ordered_collection
             )
 
-    def _same_cached_input(self, old: Any, new: Any) -> bool:
+    def _same_cached_input(
+        self,
+        old: Any,
+        new: Any,
+        *,
+        prefetched: Mapping[Any, JSONObject] | None = None,
+    ) -> bool:
         """Check whether a field's reader would see equivalent raw input.
 
         Args:
             old: The input represented by the existing cache.
             new: The input the field will receive after installation.
+            prefetched: Children available to the reader of a bare key.
 
         Returns:
             Whether the inputs permit retaining the field's cache.
@@ -5165,6 +5213,18 @@ class JSONProperty:
         )
         if before is None or after is None:
             return False
+        if not relation.ordered_collection:
+            available = prefetched or {}
+            old_first = _first_relation_items(before, model, available)
+            new_first = _first_relation_items(after, model, available)
+            if old_first is not None and new_first is not None:
+                return (
+                    old_first.keys() == new_first.keys()
+                    and _same_relation_inputs(
+                        (item, new_first[identity])
+                        for identity, item in old_first.items()
+                    )
+                )
 
         if len(before) != len(after):
             return False
@@ -6259,9 +6319,14 @@ class JSONObject:
             TypeError: As for ``_to_json()``.
             ValueError: As for ``_to_written_json()``, except for the depth.
         """
-        return _checked_json(
-            cls._to_json(value, conversion, captured_items=captured_items)
-        )
+        token = _WRITING.set(True)
+        try:
+            encoded = cls._to_json(
+                value, conversion, captured_items=captured_items
+            )
+        finally:
+            _WRITING.reset(token)
+        return _checked_json(encoded)
 
     @classmethod
     def _encode_value(
@@ -6407,7 +6472,11 @@ class JSONObject:
 
                 if _READ_AS[collection_type] in (set, frozenset):
                     return _distinct_sorted(write_item(arg) for arg in value)
-                if isinstance(value, AbstractSet):
+                if _WRITING.get() and isinstance(value, AbstractSet):
+                    # A set's iteration order depends on how it was built, a
+                    # string's hash on the process, and an object's hash on its
+                    # address, so a sequence written from one would differ from
+                    # one run to the next.
                     raise TypeError(
                         "A set has no order to write as a sequence. Give a "
                         "list or a tuple, or declare the field as a set"
@@ -6994,7 +7063,9 @@ class JSONObject:
                 return False
         except (NameError, AttributeError, TypeError):
             return False
-        if not prop._same_cached_input(old, new):
+        if not prop._same_cached_input(
+            old, new, prefetched=self._prefetched.get(field)
+        ):
             return False
 
         snapshot = self._field_snapshots.get(field, _MISSING)

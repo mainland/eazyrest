@@ -4,13 +4,13 @@ import struct
 import subprocess
 import sys
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
 from typing import Any, Literal
 
 import pytest
 import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, Client, JSONObject, json_object
 
 ROOT = "https://cache.example/"
 URL = ROOT + "parents/1/"
@@ -22,6 +22,7 @@ class Child(JSONObject):
 
     class_url = "children/"
     id: int
+    name: str
 
 
 @json_object
@@ -34,6 +35,18 @@ class Parent(JSONObject):
     raw: Any
     child: Child
     many: list[Child]
+    members: set[Child]
+
+
+def parent_from(
+    *, mode: Literal["lazy", "eager"] = "lazy", **fields: Any
+) -> Parent:
+    """Construct a partial set of fields with the same loaded parent key."""
+    return Parent(
+        json={"id": 1, "name": "old", **fields},
+        api=API(ROOT),
+        write_mode=mode,
+    )
 
 
 def save_cyclic_field() -> None:
@@ -138,6 +151,95 @@ def test_graph_comparison_preserves_raw_representation() -> None:
     assert not _same_representation(((deque([0], 1), deque([0], 2)),))
     assert not _same_representation((({"x": 1, "y": 2}, {"y": 2, "x": 1}),))
     assert not _same_representation((({0}, frozenset({0})),))
+
+
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("carrier", [set, frozenset])
+def test_stored_unordered_carriers_compare_by_key(
+    mode: Literal["lazy", "eager"],
+    carrier: Callable[[list[int]], Any],
+) -> None:
+    """A stored set feeds an unordered field and compares without order."""
+    parent = parent_from(mode=mode, members=carrier([7, 8]))
+    members = {child.pk: child for child in parent.members}
+    with requests_mock.Mocker() as http:
+        parent.members = [8, 7]  # type: ignore[assignment]
+        parent.save()
+        assert http.call_count == 0
+    assert all(members[child.pk] is child for child in parent.members)
+
+
+def test_set_rechecks_reordering_with_custom_prefetched_equality() -> None:
+    """Custom equality can make distinct keys represent one set member."""
+
+    @json_object
+    class BulkChild(Child):
+        """Prefetch objects that compare equal across different keys."""
+
+        @classmethod
+        def bulk_get_by_pks(
+            cls, pks: set[Any], *, api: Client, **kwargs: Any
+        ) -> dict[Any, "BulkChild"]:
+            return {key: EquivalentChild(id=key, api=api) for key in pks}
+
+    @json_object
+    class EquivalentChild(BulkChild):
+        """All instances of this subclass compare equal."""
+
+        def __eq__(self, other: object) -> bool:
+            return type(self) is type(other)
+
+        def __hash__(self) -> int:
+            return hash(type(self))
+
+    @json_object
+    class SetParent(Parent):
+        """Use the bulk hook for the set relation."""
+
+        members: set[BulkChild]  # type: ignore[assignment]
+
+    with requests_mock.Mocker() as http:
+        http.get(f"{ROOT}parents/", json=[{"id": 1, "members": [7, 8]}])
+        parent = next(SetParent.filter(api=API(ROOT), prefetch="members"))
+        before = parent.members
+        assert {(type(member), member.pk) for member in before} == {
+            (EquivalentChild, 7),
+        }
+
+        parent.update_from_json({"members": [8, 7]})
+        assert {(type(member), member.pk) for member in parent.members} == {
+            (BulkChild, 7),
+            (BulkChild, 8),
+        }
+        assert http.call_count == 1
+
+
+def test_assignment_keeps_the_set_items_it_encodes() -> None:
+    """A repeatable set input may yield different objects on each traversal."""
+
+    class Varying(Collection[Child]):
+        """Offer one child on the first pass and another on later passes."""
+
+        def __init__(self) -> None:
+            self.iterations = 0
+
+        def __iter__(self) -> Iterator[Child]:
+            self.iterations += 1
+            return iter([first if self.iterations == 1 else second])
+
+        def __len__(self) -> int:
+            return 1
+
+        def __contains__(self, item: object) -> bool:
+            return item is first or item is second
+
+    parent = parent_from(members=[])
+    first, second = Child(id=7), Child(id=8)
+    supplied = Varying()
+    parent.members = supplied  # type: ignore[assignment]
+    assert supplied.iterations == 1
+    assert parent.json["members"] == [7]
+    assert next(iter(parent.members)) is first
 
 
 def test_eager_comparison_failure_preserves_backing_state() -> None:

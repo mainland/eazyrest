@@ -3976,3 +3976,47 @@ def test_an_object_without_a_key_has_no_key_and_no_url(
     with pytest.raises(AttributeError, match="has no primary-key field"):
         address.pk = 1
     assert requests_mock.call_count == 0
+
+
+def _model_with_field(annotation: Any) -> Any:
+    """Decorate a model whose ``links`` field has the given annotation.
+
+    Args:
+        annotation: Type of the field.
+
+    Returns:
+        The decorated model class.
+    """
+    namespace: dict[str, Any] = {
+        "class_url": "/linked-teams/",
+        "__annotations__": {"id": int, "links": annotation},
+    }
+    cls = types.new_class(
+        "LinkedTeam", (JSONObject,), exec_body=lambda ns: ns.update(namespace)
+    )
+    return json_object(cls)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "links"),
+    [
+        (list[User], [2]),
+        (tuple[User, ...], [2]),
+        (Optional[list[User]], [2]),  # noqa: UP045
+        (set[User], [2]),
+        (frozenset[User], [2]),
+    ],
+)
+def test_other_collections_of_relations_are_accepted(
+    annotation: Any, links: list[Any], requests_mock: Any
+) -> None:
+    """A list, a tuple, and a set of relations are fine.
+
+    Args:
+        annotation: A collection type of relations.
+        links: JSON value of the field, with one related object.
+    """
+    team = _model_with_field(annotation)(json={"id": 1, "links": links})
+
+    assert len(list(team.links)) == 1
+    assert requests_mock.call_count == 0
