@@ -691,99 +691,30 @@ made on the way to 1.0.
   object that the hook built. An object that uses another client is left as it
   is.
 
-#### Other changes
+#### Fields and conversion
 
-Queries and creation accept an explicit `api=`. Returned objects use that
-client for subsequent requests. Collection hooks receive that client as `api=`.
-Forward it when calling the base hook, and use it for additional requests from
-the hook. `cls.api` continues to return the registered API.
-
-- `API()` and `reset_session()` use the base URL scheme that requests reads
-  when mounting a configured adapter. A base URL that requests cannot prepare
-  raises `MissingSchema` or `InvalidURL`.
-- One request can hold up to 16 MiB of decoded response bodies by default.
-  Redirects and authentication challenges share the limit with the final
-  response. Set `API.max_response_bytes` to change or disable it. Bounded body
-  reads preserve Requests' transport exceptions.
-- A request has a five-minute deadline by default. Set `API.total_timeout` to
-  change it or to `None` to disable it.
-- Response limits also cover intermediate retry bodies and retry delays with
-  the adapters that `API` creates. The body of an attempt that a retry discards
-  does not count toward the bodies that the request holds.
-- JSON in a response may nest arrays and objects 128 levels deep by default.
-  Deeper JSON raises `LimitExceeded` for success and error responses alike. Set
-  `API.max_json_depth` to change the limit or to `None` to disable it. Decode
-  JSON in hooks with `api.json(response)` to apply the same limits.
-- Collection queries raise `RedirectError` on a final 3xx status, including
-  when automatic redirects were disabled.
-- A write or a GET with a body follows no redirect. A returned 3xx raises
-  `RedirectError` even with `allow_redirects=True`. Its message names the
-  initiating request. The response holds the Location header.
-- A GET without a body follows redirects only to the origin of the initiating
-  request or an origin in `API.redirect_origins`. A refused redirect raises
-  `RedirectError` with the response. Its message omits the target URL.
-- A response supplied by a hook retains the name of the initiating request for
-  HTTP errors and JSON decoding errors.
-- HTTP and JSON decoding errors show the origin and path of a caller URL, with
-  a marker for a query. A URL supplied by a server shows only its origin.
-- JSON responses use UTF-8 unless they declare UTF-16 or UTF-32, including
-  explicit byte orders. Invalid text raises `ResponseShapeError`, as does a
-  Content-Type longer than 4 KiB. The client reads the first valid charset
-  parameter and ignores other parameters.
-- Use `save(full=True)` to replace a record with PUT, including pending changes
-  and the other writable fields.
-- Declare server-supplied fields with `read_only=` to keep them out of writes.
-- Declare fields accepted only on writes with `json_object(write_only=...)`.
-  They can be created or assigned and stay out of the object's JSON.
-- `create()` maps declared fields to their JSON keys and encodes their Python
-  values. Extra names still send their supplied JSON values.
-- `create(request_options=...)` sets transport options for the POST. Use
-  `fields={"request_options": ...}` to send that wire field.
-- Query methods accept parameters in `params=`, and `create()` accepts fields
-  in `fields=`. A name supplied in a mapping goes to the server even when the
-  method uses that name for an option.
-- `reset_session()` keeps the session's headers, cookies, and query parameters,
-  which 0.9.0 dropped.
-- Requests send `Accept: application/json`, where 0.9.0 sent requests' `*/*`.
-  Set `api.session.headers["Accept"]` for a server that answers JSON only to
-  another type.
-- The second positional argument of `API()` is `proxy`, not `pool_connections`.
-  Pass connection-pool settings, and other `requests.adapters.HTTPAdapter`
-  arguments such as `max_retries=`, as keyword arguments.
-- `verify=` takes a CA bundle path as well as a boolean, and a path or `False`
-  takes precedence over `REQUESTS_CA_BUNDLE`. `verify=False` no longer
-  suppresses urllib3's `InsecureRequestWarning` for the whole process. Filter
-  the warning yourself if you accept unverified connections.
-- Assigning `API.cookies` replaces the session's cookies rather than merging
-  into them. Call `api.cookies.update(jar)` to add cookies.
-- `API.put()` sends a PUT request. Using `API` as a context manager closes the
-  session on exit.
-- Bind an API with `Base.register_api(api)`. A class body that assigns `api`
-  raises `TypeError`. If the attribute is assigned after class creation,
-  constructing an object, reading its URL, or sending a request raises
-  `UsageError`.
-- A relative request URI keeps the base path. Remove a repeated base path from
-  model collection URLs. Byte URIs are decoded as UTF-8.
-- An object URL percent-encodes the primary key. An empty key or a dot segment
-  has no URL, and `refresh()` raises `ValueError` for such an object, where
-  0.9.0 reset it without an error. The same check runs before `refresh()`
-  discards any state. Read `absolute_url` for the fully resolved URL.
-- `get_or_create()` applies `defaults` only when creating an object.
-- Collection queries can read an envelope or a response header through a model
-  hook. Each item is checked when the query reaches it.
-- An invalid field value raises its conversion error before a lazy load.
-- `save()` sends in-place changes to decoded fields. Edit a list or dictionary
-  through its field and call `save()` to write the change.
-- Repeated reads of a related field share a model instance.
-- Editing a list or dictionary read from an ordinary JSON field leaves the
-  stored JSON intact until the edit is queued.
-- Use `prefetch=` to load related objects by key in bulk.
-- A set field writes distinct items in a fixed order. Its items must have a
-  hash, and the decorator checks an item type that it can resolve.
-- Enum fields read members from JSON and write their values, including inside
-  optional fields and collections.
-- A `Literal` field matches enum values and plain members before it tries each
-  enum's fallback rule.
+- Fields convert their values by annotation. `datetime`, `date`, `time`,
+  `timedelta`, `UUID`, `Decimal`, enum, optional, collection, and
+  related-object fields read and write their JSON forms, and so do their items,
+  as in `list[datetime.datetime]`. A set writes its items in a fixed order, so
+  equal sets write equal JSON.
+- A `datetime` field writes ISO 8601 rather than a timestamp, and reads ISO
+  8601 or a Unix timestamp. `parse_datetime()` no longer uses `dateparser` or
+  the local time zone, so it reads only what a field reads, and its
+  `use_dateparser` and `tzinfo` arguments are removed. To write timestamps,
+  replace the `datetime` conversion in a model's `conversions`, as the guide
+  shows. A `datetime` whose UTC offset is not a whole number of minutes raises
+  `FieldConversionError` rather than writing an offset that ISO 8601 lacks.
+- A `timedelta` field writes an ISO 8601 duration. `parse_duration()` rejects
+  years and months, whose length varies, no longer reads the `:SS` and
+  `D:HH:MM:SS` forms, such as `":30"` and `"1:02:03:04"`, although it still
+  reads `"1:30"` and `"1 02:03:04"`, and reads microseconds. A value out of
+  range raises `ValueError` rather than `OverflowError`.
+- A value that a field cannot convert raises `FieldConversionError`, which is
+  both a `TypeError` and a `ValueError`. Its message names the model and field
+  but not the value.
+- Assigning a non-collection to a collection field, or a `datetime` to a `date`
+  field, raises.
 - A field typed as a subclass of a type that converts, such as a subclass of
   `datetime`, converts as that type, and a `NewType` as its supertype, where
   0.9.0 read their JSON values unchanged.
@@ -812,22 +743,51 @@ the hook. `cls.api` continues to return the registered API.
   without a conversion, or a float that is not finite, raises
   `FieldConversionError` naming the field, rather than failing when the request
   is sent.
+- A `Literal` field reads the JSON value of one of its enum members as the
+  member, and writes the member as that value, where 0.9.0 read the JSON value
+  unchanged.
 - `from_json()` and `to_json()` are no longer override points. Declare a
   model's `conversions` instead, mapping each type to a `Conversion` that
   decodes and encodes it, as the guide's Custom field conversion section shows.
-  A class that still overrides either method with 0.9.0's `ty` parameter, as
-  `from_json(self, value, ty)`, raises `TypeError` when it is defined, since
-  the override would never be called.
-- A field type that eazyrest has no way to convert is refused, where 0.9.0 read
-  and wrote its JSON as it was. That covers `bytes` without a conversion,
+  `create_related()` is private. A class that still overrides either method
+  with 0.9.0's `ty` parameter, as `from_json(self, value, ty)`, raises
+  `TypeError` when it is defined, since the override would never be called.
+- A field type that eazyrest has no way to convert is refused, where `v1.0.0a5`
+  read and wrote its JSON as it was. That covers `bytes` without a conversion,
   `Hashable`, `type`, `Callable`, a bare `set`, `frozenset`, `Mapping`, or
   `Sequence`, their aliases in `typing`, and any class that no entry of
   `conversions` converts, a subclass of `str` or `int` among them, at the field
-  and inside a collection, a mapping, or a `TypedDict`. A `NewType` of `str` or
-  `int` serves for a key. Annotate the field `Any` to keep its JSON, give a
-  bare collection its items, as `set[Any]` or `Mapping[str, Any]`, or register
-  a `Conversion` for the class. A subclass's `conversions` decide for the
-  fields that it inherits.
+  and inside a collection, a mapping, a union, or a `TypedDict`, `NamedTuple`,
+  or dataclass. A `NewType` of `str` or `int` serves for a key. Annotate the
+  field `Any` to keep its JSON, give a bare collection its items, as `set[Any]`
+  or `Mapping[str, Any]`, or register a `Conversion` for the class. A
+  subclass's `conversions` decide for the fields that it inherits.
+- A `Literal` or an enum with a value that is not a JSON scalar, such as
+  `Literal[b"x"]` or an enum whose members are tuples, or a float that is not
+  finite, as `Literal[math.inf]`, raises `TypeError` when the class is
+  decorated. `v1.0.0a5` accepted it, though no JSON value read as such a member
+  and its schema held a value that JSON cannot write. An enum with an entry of
+  its own in `conversions` is not checked.
+- An enum with a member whose value is `None`, or a `Literal` that holds such a
+  member, raises `TypeError` naming the field and the member when the class is
+  decorated, since every field reads `null` as `None`, so the member could
+  never be read. `v1.0.0a5` accepted both.
+- A set or frozenset whose items have no hash, as `set[dict[str, int]]`,
+  `frozenset[list[int]]`, or a set of a dataclass that is not frozen, raises
+  `TypeError` naming the field and the item type when the class is decorated.
+  `v1.0.0a5` accepted it, read an empty array as an empty set, and refused any
+  other value when the field was read. Use a list, a tuple, or a frozen
+  dataclass.
+- `JSONObject.from_json()` and `to_json()` are gone, and so are the exports
+  `AnalyzedType`, `BaseType`, `CollectionType`, `OptionalType`, `PydanticType`,
+  and `RelatedType`. Declare conversions instead, as
+  `conversions = {T: Conversion(decode=..., encode=..., schema=...)}` on a
+  model's base class, and encode a request body with
+  `encode_json(value, annotation, model=...)`. A class that still overrides
+  either method with its `conversion` parameter raises `TypeError` when it is
+  defined, since the override would never be called. No public function decodes
+  a value as a field does, so code that called `from_json()` to read an
+  action's response must construct a model or read the JSON itself.
 - eazyrest has no Pydantic integration. The `pydantic` extra and the
   `eazyrest.pydantic` module, with its types `Datetime`, `Date`, `Time`,
   `Duration`, `UUID`, and `Decimal`, are gone, and a field converts by its
@@ -890,15 +850,59 @@ the hook. `cls.api` continues to return the registered API.
   it. A `NamedTuple` with defaults refuses a shorter array. A parameterized
   generic `TypedDict`, and a parameterized type whose items eazyrest does not
   convert, such as `Counter[str]`, raise `TypeError` when the class is defined.
-- A field whose type is a `TypedDict` that is closed or has extra items (PEP
-  728), or a subclass of one, which PEP 728 closes too, raises
-  `FieldConversionError` naming the field when the field is first used, also
-  inside an optional or a collection, where 0.9.0 kept its JSON. Annotate the
-  JSON form, such as `dict[str, Any]`.
+- A field annotated with a tuple class whose fields have no annotations, as
+  `collections.namedtuple()` makes one, raises `TypeError` when the class is
+  defined, unless a conversion converts the tuple class. Declare it with
+  `typing.NamedTuple`.
 - A plain `TypedDict`, dataclass, or `NamedTuple` whose field's annotation
   names a type that is imported only under `TYPE_CHECKING` raises
   `FieldConversionError` when the field is first used, where `v1.0.0a5` passed
   its JSON through. Import the type at run time.
+- A field whose type is a `TypedDict` that is closed or has extra items (PEP
+  728), or a subclass of one, which PEP 728 closes too, raises
+  `FieldConversionError` naming the field when the field is first used, also
+  inside an optional or a collection, where `v1.0.0a5` kept its JSON. Annotate
+  the JSON form, such as `dict[str, Any]`.
+- `tuple[T]` is a tuple of exactly one item, so a longer array raises
+  `FieldConversionError`, where `v1.0.0a5` read an array of any length as a
+  tuple. Annotate a tuple of any length as `tuple[T, ...]`. A bare `tuple`
+  field reads a tuple, where `v1.0.0a5` read a list.
+- `MutableSequence`, `Collection`, `Set`, `MutableSet`, `deque`, and
+  `MutableMapping` fields convert their items, where `v1.0.0a5` returned the
+  JSON values, and the abstract types read as concrete ones: `Collection` as a
+  tuple, `Set` as a `frozenset`, and `MutableSet` as a `set`, where `v1.0.0a5`
+  read a list.
+- A field typed as a subclass of a type that converts, such as a subclass of
+  `datetime`, converts as that type, and a `NewType` as its supertype, also
+  when the supertype is a named alias or an `Annotated`, where `v1.0.0a5` read
+  their JSON values unchanged.
+- A `Literal` field reads the JSON value of one of its enum members as the
+  member, where `v1.0.0a5` read the JSON value. It reads any value that the
+  enum maps to one of the `Literal`'s members, as an enum field does, so a
+  member that the enum's `_missing_()` finds for `"OPEN"` is read as the
+  member. It looks for the JSON value of any enum member first, then for a
+  plain member, and then asks each enum in the order of the resolved `Literal`
+  annotation, so a plain member such as `"archived"` is read as itself, as
+  `v1.0.0a5` did, and not as the member that an enum's `_missing_()` maps it
+  to. Python can reuse one annotation for two optional fields that list the
+  same members in opposite orders, and both fields then use that annotation's
+  order. A field that needs a particular fallback should use one enum with a
+  `_missing_()` that implements it.
+- A `Literal` of the members of an `IntFlag`, or of a `Flag` with
+  `boundary=KEEP` and `Flag`'s own `_missing_()`, reads any integer that is not
+  a member's value, a negative one included, as the integer, as `v1.0.0a5` did.
+  It does not ask the enum about such an integer, since the enum would keep a
+  member for each one that a response sends. A field declared as such a flag
+  keeps one member per distinct value, as it did in `v1.0.0a5`, and the guide
+  says so.
+- `decimal.Decimal` and `datetime.time` fields read as `Decimal` and `time`,
+  where `v1.0.0a5` left the strings. A decimal string with spaces, such as
+  `" 1.0 "`, is refused, and `Decimal("1E+2")` writes `"100"`. `deque[T]` reads
+  a `deque`.
+- `parse_duration()`, and so a `timedelta` field, refuses a string with
+  whitespace before or after it, such as `" 1h "`, with `ValueError`, as a
+  date, a time, and a decimal do. `v1.0.0a5` stripped it. Whitespace between
+  the parts of a duration, as in `"1h 30m"`, is still allowed.
 - A value that cannot be written as JSON, such as a float that is not finite,
   raises `FieldConversionError` when it is assigned, where `v1.0.0a5` accepted
   the assignment. Inside a type that eazyrest does not convert, such as an
@@ -910,10 +914,11 @@ the hook. `cls.api` continues to return the registered API.
   any request, also when `files=` sends it as a form field.
 - A field of a plain type writes the plain value of a subclass of `str`, `int`,
   or `float`, such as a member of an enum that mixes in one of them, in a JSON
-  body, in a form field of a write with `files=`, and from `encode_json()`,
-  also inside `Any`, `list`, and `dict` values, a `TypedDict`, and a dataclass.
-  `v1.0.0a5` sent Python's `str()` of such a value in a form field, as
-  `Level.HIGH` for `3`.
+  body, in a form field of a write with `files=`, in a query by the field's
+  name, and from `encode_json()`, also inside `Any`, `list`, and `dict` values,
+  a `TypedDict`, and a dataclass. `v1.0.0a5` sent Python's `str()` of such a
+  value in a form field and in a query, as `Level.HIGH` for `3`, so a lookup
+  and the creation by `get_or_create()` named different values.
 - An integer of more than 4300 digits, which Python cannot write as text,
   raises `FieldConversionError` when it is assigned or given to `create()` or
   `get_or_create()`, and `ValueError` from `encode_json()` and from a query. An
@@ -938,10 +943,25 @@ the hook. `cls.api` continues to return the registered API.
   `__post_init__`, propagates unchanged, as any other error of a conversion
   that is no `TypeError` or `ValueError` does. Only the walk of a value reports
   one as a value that holds itself or nests too deeply.
-- A field typed by a dataclass with an init-only field, of type
-  `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
-  the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every
-  read, blaming keys that the dataclass does not declare. Make it a field.
+- A set or frozenset field writes its items in a fixed order, sorted as JSON
+  values, rather than in the set's order, and assigning a set equal to the
+  server's sends no update, whatever order the server lists the items in. That
+  holds for an optional set and a `NewType` of a set. Equal numbers inside an
+  array or object item, as `1` and `1.0`, count as equal when the items are
+  ordered and made distinct, and the values are sent as given.
+- `json_schema()` describes fields that it gave as `{}`, such as `Decimal`,
+  `time`, `int | str`, `dict[str, Any]`, and tuples, and names its dialect,
+  JSON Schema 2020-12, in `$schema`, so a schema that a client compared with a
+  saved copy changes.
+- The schema of a `Flag` or `IntFlag` field is `{"type": "integer"}`, because
+  the field reads and writes the combinations of its members, such as `3` for
+  `READ | WRITE`, which a list of the single members would reject.
+- A field whose annotation resolves and whose own type eazyrest does not
+  convert, such as `Counter[str]`, `int | list[int]`, a type alias that refers
+  to itself, raises `TypeError` when the class is decorated, naming the field,
+  where earlier releases raised `FieldConversionError` when the field was first
+  used. A name that is not defined yet, and a member of a `TypedDict`,
+  dataclass, `NamedTuple`, still raise when the field is first used.
 - A field whose own type is a union with a member that converts, such as
   `str | datetime.datetime`, also inside an optional, a collection, a mapping,
   a fixed-length tuple, or a `NewType`, raises `TypeError` when the class is
@@ -953,36 +973,170 @@ the hook. `cls.api` continues to return the registered API.
   used, naming the class and saying to decorate it. A union inside a
   `TypedDict`, dataclass, or `NamedTuple` still raises when the field is first
   used.
-- `tuple[T]` is a tuple of exactly one item, so a longer array raises
-  `FieldConversionError`, where 0.9.0 read an array of any length as a tuple.
-  Annotate a tuple of any length as `tuple[T, ...]`. A bare `tuple` field reads
-  a tuple, where 0.9.0 read a list.
+- A field typed by a dataclass with an init-only field, of type
+  `dataclasses.InitVar`, raises `TypeError` when the class is decorated, naming
+  the init-only field, where `v1.0.0a5` raised `FieldConversionError` on every
+  read, blaming keys that the dataclass does not declare. Make it a field.
+- A `uuid.UUID` field that is no key reads only the four spellings that a key
+  reads: the hyphenated, compact, braced, and URN forms, in ASCII hex. Any
+  other text raises `FieldConversionError`, as a date, a time, a decimal, a
+  duration, and a key refuse it. `v1.0.0a5` read whatever `uuid.UUID()` reads,
+  so 31 hex digits after a space, a `+`, or an underscore read as a UUID with a
+  leading zero. The field writes a `UUID` subclass by its value, in the
+  lowercase hyphenated form that a key sends, where `v1.0.0a5` wrote what its
+  `str()` printed. A subclass that printed other text sent a value that the
+  field could not read, and one that printed the UUID the field held sent
+  nothing.
+- A set whose items have no hash raises `TypeError` when the class is
+  decorated, also for items that are a `NewType` of `list` or `dict`, or a
+  `NamedTuple` or a frozen dataclass with a member that has no hash, as a list
+  or a dict. `v1.0.0a5` decorated such a set and then refused every item that
+  it read. An item without a hash that a set meets at a read, as `set[Any]`
+  does for a list, raises `FieldConversionError` with eazyrest's own message,
+  `Set items must have a hash, got list`, where Python's own text differs from
+  one version to the next.
+- An enum, and a `Literal` of its members, is checked while eazyrest's own
+  conversion of enums converts it. An entry in `conversions` that is keyed by
+  `enum.Enum` replaces that conversion, so its `encode` is no longer called for
+  every member when the class is decorated and again when the field is first
+  used. `v1.0.0a5` refused every enum field of a model whose entry wrote
+  members as objects, and let an entry that refused one member fail at every
+  use of the field.
+- A conversion's schema with `$schema`, or with a `$defs` at its root that is
+  no mapping, raises `TypeError` when the conversion is made, or when
+  `json_schema()` calls the function that returns it, as one with `$id` does.
+  `v1.0.0a5` accepted both, and `json_schema()` then raised the bare error of
+  `dict()`, in words that differ between Python versions, or embedded the
+  `$schema` below the root of the model's schema, which JSON Schema 2020-12
+  forbids.
+- `parse_duration()` reads the letters of a unit only as ASCII letters, with
+  the micro sign and the Greek small mu, in either case. `v1.0.0a5` matched the
+  unit without regard to case, so U+212A, the Kelvin sign, read as `k`, and
+  `"1w"` followed by it was one week. A spelling that read through such a
+  letter is refused, as is the Greek capital mu, which read as the small one.
+- A type alias whose value is `Annotated[list["datetime.datetime"], "a note"]`
+  reads the string in its metadata as written. On Python 3.11 to 3.13, a string
+  there that is not an expression, such as `"a note"`, made the alias raise
+  `SyntaxError` when a field of it was read. On Python 3.14 and later the alias
+  handed its metadata on as a forward reference, not as the string.
 - A `NewType` whose supertype holds a string, as in
-  `NewType("Stamps", list["datetime.datetime"])`, raises `TypeError` when the
-  class is decorated, naming the field and the `NewType` and saying to write
-  the type itself. Python never resolves such a string, so it would stay a
-  string in eazyrest's conversion.
+  `NewType("Stamps", list["datetime.datetime"])`, raises `TypeError` when a
+  field of it is read or written, naming the `NewType` and saying to write the
+  type itself. Python never resolves such a string, so it stayed a string in
+  eazyrest's conversion.
+- A mapping that is no `dict`, such as a `UserDict`, given as the JSON of a
+  field that holds a collection raises `FieldConversionError`, as a string,
+  bytes, or a `dict` does. `v1.0.0a5` read it as a collection of its keys when
+  it came from `json=` or `update_from_json()`, and refused it when it was
+  assigned or sent in a query. A response holds only `dict` objects, so a read
+  of a response is unchanged.
+- A field of a `Literal` of enum members reads a JSON value as the member that
+  an enum field would read it as. `1.0` is the member whose value is `1`, and
+  `1` is the member whose value is `1.0`, where `v1.0.0a5` kept the number as
+  it was. A boolean is still no number, so `true` is not the member whose value
+  is `1`.
+- A value of the form `#/$defs/Name` in the `mapping` of a `discriminator` in a
+  conversion's schema must name a definition in the schema's own `$defs`, as a
+  `$ref` must, or the conversion raises `TypeError` when it is made, or when
+  `json_schema()` calls the function that returns the schema. `v1.0.0a5`
+  accepted a name that the schema lacked, and a model's schema then named a
+  definition of another conversion that had the same name. A value of another
+  form, such as a bare schema name, is left as it is. A tag in a `mapping` that
+  is named like a keyword, such as `"$id"`, is a tag and no longer raises.
+- A `TypedDict` or `NamedTuple` that is declared inside a function and names
+  itself in a string annotation, as in `children: "list[Node]"`, is read, as a
+  dataclass declared there already was. `v1.0.0a5` raised
+  `FieldConversionError` for it, saying that the name is not defined. A field
+  named like a builtin that its annotation names, as in `list: list[int]` of a
+  `NamedTuple`, is read too.
+
+#### Other changes
+
+Queries and creation accept an explicit `api=`. Returned objects use that
+client for subsequent requests. Collection hooks receive that client as `api=`.
+Forward it when calling the base hook, and use it for additional requests from
+the hook. `cls.api` continues to return the registered API.
+
+- `API()` and `reset_session()` use the base URL scheme that requests reads
+  when mounting a configured adapter. A base URL that requests cannot prepare
+  raises `MissingSchema` or `InvalidURL`.
+- One request can hold up to 16 MiB of decoded response bodies by default.
+  Redirects and authentication challenges share the limit with the final
+  response. Set `API.max_response_bytes` to change or disable it. Bounded body
+  reads preserve Requests' transport exceptions.
+- A request has a five-minute deadline by default. Set `API.total_timeout` to
+  change it or to `None` to disable it.
+- Response limits also cover intermediate retry bodies and retry delays with
+  the adapters that `API` creates. The body of an attempt that a retry discards
+  does not count toward the bodies that the request holds.
+- JSON in a response may nest arrays and objects 128 levels deep by default.
+  Deeper JSON raises `LimitExceeded` for success and error responses alike. Set
+  `API.max_json_depth` to change the limit or to `None` to disable it. Decode
+  JSON in hooks with `api.json(response)` to apply the same limits.
+- Collection queries raise `RedirectError` on a final 3xx status, including
+  when automatic redirects were disabled.
+- A write or a GET with a body follows no redirect. A returned 3xx raises
+  `RedirectError` even with `allow_redirects=True`. Its message names the
+  initiating request. The response holds the Location header.
+- A GET without a body follows redirects only to the origin of the initiating
+  request or an origin in `API.redirect_origins`. A refused redirect raises
+  `RedirectError` with the response. Its message omits the target URL.
+- A response supplied by a hook retains the name of the initiating request for
+  HTTP errors and JSON decoding errors.
+- HTTP and JSON decoding errors show the origin and path of a caller URL, with
+  a marker for a query. A URL supplied by a server shows only its origin.
+- JSON responses use UTF-8 unless they declare UTF-16 or UTF-32, including
+  explicit byte orders. Invalid text raises `ResponseShapeError`, as does a
+  Content-Type longer than 4 KiB. The client reads the first valid charset
+  parameter and ignores other parameters.
+- Use `save(full=True)` to replace a record with PUT, including pending changes
+  and the other writable fields.
+- Declare fields accepted only on writes with `json_object(write_only=...)`.
+  They can be created or assigned and stay out of the object's JSON.
+- `create(request_options=...)` sets transport options for the POST. Use
+  `fields={"request_options": ...}` to send that wire field.
+- Query methods accept parameters in `params=`, and `create()` accepts fields
+  in `fields=`. A name supplied in a mapping goes to the server even when the
+  method uses that name for an option.
+- `reset_session()` keeps the session's headers, cookies, and query parameters,
+  which 0.9.0 dropped.
+- Requests send `Accept: application/json`, where 0.9.0 sent requests' `*/*`.
+  Set `api.session.headers["Accept"]` for a server that answers JSON only to
+  another type.
+- The second positional argument of `API()` is `proxy`, not `pool_connections`.
+  Pass connection-pool settings, and other `requests.adapters.HTTPAdapter`
+  arguments such as `max_retries=`, as keyword arguments.
+- `verify=` takes a CA bundle path as well as a boolean, and a path or `False`
+  takes precedence over `REQUESTS_CA_BUNDLE`. `verify=False` no longer
+  suppresses urllib3's `InsecureRequestWarning` for the whole process. Filter
+  the warning yourself if you accept unverified connections.
+- Assigning `API.cookies` replaces the session's cookies rather than merging
+  into them. Call `api.cookies.update(jar)` to add cookies.
+- `API.put()` sends a PUT request. Using `API` as a context manager closes the
+  session on exit.
+- Bind an API with `Base.register_api(api)`. A class body that assigns `api`
+  raises `TypeError`. If the attribute is assigned after class creation,
+  constructing an object, reading its URL, or sending a request raises
+  `UsageError`.
+- A relative request URI keeps the base path. Remove a repeated base path from
+  model collection URLs. Byte URIs are decoded as UTF-8.
+- An object URL percent-encodes the primary key. An empty key or a dot segment
+  has no URL, and `refresh()` raises `ValueError` for such an object, where
+  0.9.0 reset it without an error. The same check runs before `refresh()`
+  discards any state. Read `absolute_url` for the fully resolved URL.
+- `get_or_create()` applies `defaults` only when creating an object.
+- Collection queries can read an envelope or a response header through a model
+  hook. Each item is checked when the query reaches it.
+- `save()` sends in-place changes to decoded fields. Edit a list or dictionary
+  through its field and call `save()` to write the change.
+- Repeated reads of a related field share a model instance.
+- Editing a list or dictionary read from an ordinary JSON field leaves the
+  stored JSON intact until the edit is queued.
+- Use `prefetch=` to load related objects by key in bulk.
 - `conversions` is a `JSONObject` attribute, so a model with a field of that
   name raises `ValueError` when it is decorated, and a class variable, method,
   or property of that name raises `TypeError` when the class is defined. Give
   the field another attribute name, with `field_map=` to keep its JSON key.
-- An integral float reads as the corresponding integer for a flag combination.
-  A literal of flag members observes the flag's boundary and fallback.
-- Duration parsing accepts Django's day-and-clock form and reads Python's
-  negative timedelta strings correctly. It preserves microseconds and refuses
-  calendar durations with years or months.
-- A timedelta field writes an ISO 8601 duration such as `P1DT2H`.
-- Date fields read and write extended ISO 8601 calendar dates.
-- Datetime fields read ISO 8601 strings and Unix timestamps and write ISO text.
-  The date parser uses the offset in the text and reads an offset-free string
-  as naive. Its `use_dateparser` and `tzinfo` arguments are removed. The guide
-  shows how a model can continue writing numeric timestamps.
-- Time fields read and write ISO 8601 times. A UTC offset must be a whole
-  number of minutes.
-- Decimal fields read finite decimal strings and JSON numbers, and write
-  decimal strings in positional notation.
-- UUID fields read hyphenated, compact, braced, and URN strings and write
-  lowercase hyphenated strings.
 - A model takes a deep copy of the entries in its caller's JSON mapping.
 - A model object held by caller JSON raises `TypeError` during construction.
 - Pass decorator options such as `pk=` by keyword. Pass the constructor's
@@ -1084,36 +1238,12 @@ the hook. `cls.api` continues to return the registered API.
 - `register_api()` requires an `API`. An `api=` argument accepts an `API` or
   the scoped client passed to a query hook. A test double that implements only
   the `Client` protocol raises `TypeError`.
-- An annotation that resolves to a value such as a function raises `TypeError`
-  when the model is decorated. The error names the field.
 - Reading an ordinary field whose dotted annotation names a missing attribute
   raises `FieldConversionError` before loading the field. Reading another field
   still works.
 - Import model classes and decorators from `eazyrest`. The former
   `eazyrest.eazyrest` module has moved to `eazyrest._models`.
 - `eazyrest.__version__` gives the installed package version.
-- `json_schema()` describes fields that it gave as `{}`, such as `Decimal`,
-  `time`, `int | str`, `dict[str, Any]`, and tuples, and names its dialect,
-  JSON Schema 2020-12, in `$schema`, so a schema that a client compared with a
-  saved copy changes.
-- The schema of a `Flag` or `IntFlag` field is `{"type": "integer"}`, because
-  the field reads and writes the combinations of its members, such as `3` for
-  `READ | WRITE`, which a list of the single members would reject.
-- A conversion's schema with `$schema`, or with a `$defs` at its root that is
-  no mapping, raises `TypeError` when the conversion is made, or when
-  `json_schema()` calls the function that returns it, as one with `$id` does.
-  `v1.0.0a5` accepted both, and `json_schema()` then raised the bare error of
-  `dict()`, in words that differ between Python versions, or embedded the
-  `$schema` below the root of the model's schema, which JSON Schema 2020-12
-  forbids.
-- A value of the form `#/$defs/Name` in the `mapping` of a `discriminator` in a
-  conversion's schema must name a definition in the schema's own `$defs`, as a
-  `$ref` must, or the conversion raises `TypeError` when it is made, or when
-  `json_schema()` calls the function that returns the schema. `v1.0.0a5`
-  accepted a name that the schema lacked, and a model's schema then named a
-  definition of another conversion that had the same name. A value of another
-  form, such as a bare schema name, is left as it is. A tag in a `mapping` that
-  is named like a keyword, such as `"$id"`, is a tag and no longer raises.
 - A decorated subclass that redeclares the key field that it inherits with
   another annotation, such as `id: NewType("AID", int)` or `id: int | None`
   under `id: int`, raises `TypeError` when it is decorated, naming the
