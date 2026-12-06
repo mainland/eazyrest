@@ -3304,49 +3304,95 @@ def _query_params(
     return {**params, **kwargs}
 
 
-def _checked_request_options(
-    options: Mapping[str, Any] | None, kind: Literal["query", "write"]
-) -> dict[str, Any]:
-    """Check the transport options for a model query or write."""
-    if options is None:
-        return {}
+def _check_options_mapping(options: Mapping[str, Any]) -> None:
+    """Refuse request options that are not a mapping.
+
+    Args:
+        options: Value given as ``request_options``.
+
+    Raises:
+        TypeError: If ``options`` is not a mapping.
+    """
     if not isinstance(options, Mapping):
         raise TypeError(
             f"request_options must be a mapping, got {type(options).__name__}"
         )
+
+
+# Request arguments that eazyrest sets itself for a write.
+_WRITE_BODY_ARGUMENTS = frozenset({"json", "data", "files"})
+
+_BODY_REFUSALS = {
+    "query": "because a query sends no body",
+    "write": "because the write builds the request body itself",
+}
+
+_STREAM_REFUSALS = {
+    "query": (
+        "Queries read their responses, so request_options cannot enable stream"
+    ),
+    "write": (
+        "Model writes cannot stream their responses. Use an API method "
+        "directly to read a streamed response."
+    ),
+}
+
+
+def _checked_request_options(
+    options: Mapping[str, Any] | None, kind: Literal["query", "write"]
+) -> dict[str, Any]:
+    """Return the request options of a query or a write, checked.
+
+    This is the one rule for which request options a caller may set. A caller
+    may set the options that ``requests`` takes, but not a body or streaming,
+    and not the query parameters of a query, which it builds itself. A write
+    takes ``params``. The checks run in one order, so options that break two
+    rules are refused for the first.
+
+    Args:
+        options: Keyword arguments for the requests, such as ``headers``, as
+            ``requests.Session.request()`` takes them.
+        kind: ``"query"`` for the requests of a query, and ``"write"`` for
+            those of a model write.
+
+    Returns:
+        A copy of ``options``, or an empty dict. A query's copy leaves out
+        ``stream=False``, which asks for what a query does anyway.
+
+    Raises:
+        TypeError: If ``options`` is not a mapping, sets a body or, for a
+            query, the query parameters, enables streaming, names an argument
+            that is not a request option, or sets headers or hooks to a value
+            that is not a mapping.
+    """
+    if options is None:
+        return {}
+    _check_options_mapping(options)
     _check_mergeable_options(options)
-    body = sorted({"json", "data", "files"}.intersection(options))
+    body = sorted(_WRITE_BODY_ARGUMENTS.intersection(options))
     if body:
-        reason = (
-            "a query sends no body"
-            if kind == "query"
-            else "the write builds the request body itself"
-        )
         raise TypeError(
-            f"request_options cannot set {', '.join(body)}, because {reason}"
+            f"request_options cannot set {', '.join(body)}, "
+            f"{_BODY_REFUSALS[kind]}"
         )
     if kind == "query" and "params" in options:
         raise TypeError(
-            "request_options cannot set params. "
-            "Pass query parameters in params."
+            "request_options cannot set params. Pass query parameters as "
+            "keyword arguments or in params."
         )
     if options.get("stream"):
-        if kind == "write":
-            raise TypeError("Model writes cannot stream their responses.")
-        raise TypeError(
-            "Queries read their responses, so request_options cannot "
-            "enable stream"
-        )
-    unknown = set(options) - _REQUEST_OPTION_NAMES
+        raise TypeError(_STREAM_REFUSALS[kind])
+    unknown = sorted(set(options) - _REQUEST_OPTION_NAMES)
     if unknown:
-        names = ", ".join(sorted(str(name) for name in unknown))
         raise TypeError(
-            f"request_options cannot set {names}, which are not "
+            f"request_options cannot set {', '.join(unknown)}, which are not "
             "request options"
         )
-    if kind == "write":
-        return dict(options)
-    return {name: value for name, value in options.items() if name != "stream"}
+    if kind == "query":
+        return {
+            name: value for name, value in options.items() if name != "stream"
+        }
+    return dict(options)
 
 
 def _form_value(name: str, value: Any, place: str = "[key]") -> Any:
