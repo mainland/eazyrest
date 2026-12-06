@@ -183,31 +183,15 @@ made on the way to 1.0.
   `create()` does, and a write's updates stay pending. `v1.0.0a5` raised
   `DoesNotExist` or `MultipleObjectsReturned`, which describe a query.
 
-#### Other changes
+#### Queries
 
-Queries and creation accept an explicit `api=`. Returned objects use that
-client for subsequent requests. Collection hooks receive that client as `api=`.
-Forward it when calling the base hook, and use it for additional requests from
-the hook. `cls.api` continues to return the registered API.
-
-- `API()` and `reset_session()` use the base URL scheme that requests reads
-  when mounting a configured adapter. A base URL that requests cannot prepare
-  raises `MissingSchema` or `InvalidURL`.
-- One request can hold up to 16 MiB of decoded response bodies by default.
-  Redirects and authentication challenges share the limit with the final
-  response. Set `API.max_response_bytes` to change or disable it. Bounded body
-  reads preserve Requests' transport exceptions.
-- A request has a five-minute deadline by default. Set `API.total_timeout` to
-  change it or to `None` to disable it.
-- Response limits also cover intermediate retry bodies and retry delays with
-  the adapters that `API` creates. The body of an attempt that a retry discards
-  does not count toward the bodies that the request holds.
-- JSON in a response may nest arrays and objects 128 levels deep by default.
-  Deeper JSON raises `LimitExceeded` for success and error responses alike. Set
-  `API.max_json_depth` to change the limit or to `None` to disable it. Decode
-  JSON in hooks with `api.json(response)` to apply the same limits.
-- Collection queries raise `RedirectError` on a final 3xx status, including
-  when automatic redirects were disabled.
+- `filter()` and `all()` return iterators rather than lists, and the request is
+  sent when they are called. Call `list()` on the result to iterate it more
+  than once. The iterator is a `Results`, whose `count` is the collection's
+  size when the response reports it.
+- A collection request answered with a redirect that is not followed, such as a
+  `304 Not Modified`, raises `RedirectError` rather than reading its body as
+  the collection.
 - `filter(url=...)` is removed, and raises `TypeError`. Override `class_url`,
   or call the API directly.
 - Query parameters named after JSON-backed fields are encoded as `create()`
@@ -223,20 +207,24 @@ the hook. `cls.api` continues to return the registered API.
   as keyword arguments. Pass a query parameter with one of these names in
   `params=`. `create()` reserves `api`, `fields`, `files`, and
   `request_options` and takes field values with those names in `fields=`.
-- A lookup on a field, such as `status__in`, `due__gte`, or `flag__exact`,
-  encodes each value as the field's own parameter does, where `v1.0.0a5` sent
-  its `str()`: an enum member is sent as its value, a `datetime` as ISO 8601
-  text, and `True` as `true`, and a value that the field refuses raises
-  `FieldConversionError`. The suffixes that compare values of the field are
-  `exact`, `in`, `range`, `gt`, `gte`, `lt`, and `lte`. A lookup is also sent
-  under its field's JSON key, so `type___in` on a field `type_` with the key
-  `type` is sent as `type__in`, where it was sent under the Python name. A
-  field whose conversion writes every value as a list or an object, such as a
-  `NamedTuple`, has no query string for its value, so a lookup on it, such as
-  `point__exact=Point(1, 2)`, raises `ValueError` naming the parameter, and
-  text such as `point__exact="1,2"` raises `FieldConversionError`, where
-  `v1.0.0a5` sent the text as given. Filter such a field through a server
-  filter under another name, as in `Todo.filter(point_text="1,2")`.
+- `get_or_create()` returns an existing object as the server sent it. 0.9.0
+  assigned every keyword argument to the object it found, which sent a `PATCH`.
+  To change the object, assign its fields and call `save()`.
+- In `get_or_create()`, a key that contains `__` and is not a field, such as
+  `name__iexact`, is sent only in the lookup, not in the creation payload.
+  Every keyword argument is sent in the lookup's query string, so pass a value
+  that only the creation needs, such as a password, in `defaults`.
+- `DoesNotExist` and `MultipleObjectsReturned` derive from `EazyrestError`
+  rather than directly from `Exception`, and their messages name the model and
+  the lookup parameters, but not their values.
+- A failed request raises `APIError`, or `NotFound` for a 404, instead of a
+  plain `requests.HTTPError`. Both are `requests.HTTPError`, so existing
+  handlers still catch them, but the message differs: it names the method, the
+  URL's origin and path, with `?...` in place of a query, the status, and the
+  members of a JSON body other than `detail`, and the parsed body is in `data`.
+  `NotFound` is also a `DoesNotExist`, so a 404 on a lazy load is caught by
+  `except DoesNotExist`. An override of `API.raise_for_response()` should raise
+  subclasses of `APIError` and `NotFound` to keep both.
 - A parameter that compares one value of a field, the field's name or a lookup
   with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, raises `ValueError`
   naming the parameter before any request when it is given a collection, as in
@@ -279,6 +267,20 @@ the hook. `cls.api` continues to return the registered API.
   naming both. The key's JSON key, `postId` for a field `id`, is otherwise an
   ordinary query name, sent as given, and so is it with a suffix that compares
   no value, as `postId__icontains`.
+- A lookup on a field, such as `status__in`, `due__gte`, or `flag__exact`,
+  encodes each value as the field's own parameter does, where `v1.0.0a5` sent
+  its `str()`: an enum member is sent as its value, a `datetime` as ISO 8601
+  text, and `True` as `true`, and a value that the field refuses raises
+  `FieldConversionError`. The suffixes that compare values of the field are
+  `exact`, `in`, `range`, `gt`, `gte`, `lt`, and `lte`. A lookup is also sent
+  under its field's JSON key, so `type___in` on a field `type_` with the key
+  `type` is sent as `type__in`, where it was sent under the Python name. A
+  field whose conversion writes every value as a list or an object, such as a
+  `NamedTuple`, has no query string for its value, so a lookup on it, such as
+  `point__exact=Point(1, 2)`, raises `ValueError` naming the parameter, and
+  text such as `point__exact="1,2"` raises `FieldConversionError`, where
+  `v1.0.0a5` sent the text as given. Filter such a field through a server
+  filter under another name, as in `Todo.filter(point_text="1,2")`.
 - A lookup whose name ends in `__in` or `__range` sends its values as one
   comma-separated parameter, `?id__in=1,2`, where `v1.0.0a5` sent the parameter
   repeated, `?id__in=1&id__in=2`. django-filter reads the joined form, and read
@@ -287,48 +289,156 @@ the hook. `cls.api` continues to return the registered API.
   `API.list_lookup_style`, `"comma"` by default, and `"repeat"` for a server
   that reads repeated values with `getlist()`, chooses the form, and `Client`
   has it as a property. The value must be an iterable, so `"1,2"` and `7` raise
-  `ValueError`, as does an empty iterable, a `__range` that does not have two
-  items, an item whose text is empty, and an item whose text holds a comma. A
-  set is sent in sorted order. Join no values yourself: the guide advised that
-  for django-filter's lookups, and it is no longer needed.
+  `ValueError`, as does one value that the field's conversion takes whole, and
+  as an empty iterable, a `__range` that does not have two items, an item whose
+  text is empty, and an item whose text holds a comma do. A set is sent in
+  sorted order. Join no values yourself: the guide advised that for
+  django-filter's lookups, and it is no longer needed.
 - A query on a set field sends the field's distinct keys, sorted, so
   `watchers={User(id=7), Admin(id=7)}` sends `watchers=7`, where `v1.0.0a5`
   sent a repeated key as many times as it was given. A set field that the
   server lists with a repeated key, as `["a", "a"]`, is the set `{"a"}`, so
   assigning the field its own value sends nothing.
-- A set given to a query, whether a `set`, a `frozenset`, or any other
-  `collections.abc.Set` such as a dict's key view, is sent sorted, so the same
-  query gives the same URL in every process, where `v1.0.0a5` sent it in its
-  own order.
+- A set given to the parameter of a field that is a sequence, as
+  `filter(tags={Tag(slug="b"), Tag(slug="a")})` for a `list[Tag]`, is sent
+  sorted, where `v1.0.0a5` sent it in hash order, so the URL differed between
+  processes. So is any other `collections.abc.Set` in a query, as a dict's key
+  view, which is sorted now where `v1.0.0a5` sent it in its own order.
+- `get_or_create()` raises `ValueError` naming the parameter, before any
+  request, for a JSON key or write key that holds `__`, as `doc__id` for a key
+  `id` or `the__title` for a field `title`, where `v1.0.0a5` looked up the name
+  and then posted a body without the field. Look the key up as `id` or `pk`,
+  and any other field by its name. A key whose field name holds `__` is looked
+  up and created by that name.
 - A query argument is read the same way whether or not its name is a field's.
   An iterable other than a string, bytes, or a mapping repeats the parameter,
   and its items are encoded by the field's conversion. A generator, `deque`,
   `range`, set, or dictionary view for the name of a collection field now
   repeats the parameter where it raised `FieldConversionError`, and a
   collection of models for a collection of related objects sends each primary
-  key. A query argument must be finite, because the whole of it is read before
-  the request is sent.
-- A raw GET with `allow_redirects=False` returns a redirect unless requests
-  fails to prepare its next request with a value error. Then it raises
-  `RedirectError` with the response.
+  key. An instance of a class that the field's conversion registers is one
+  value, not its items, even if the class is iterable, and is refused if the
+  conversion writes it as a list, where before it repeated the parameter with
+  each item. A query argument must be finite, because the whole of it is read
+  before the request is sent.
+
+#### Hooks and pagination
+
+- The hooks `collection_items()`, `collection_items_from_response()`,
+  `collection_page()`, and `bulk_get_by_pks()` must accept `api=` and
+  `**kwargs`, and `object_json()`, `merge_response()`, and
+  `API.raise_for_response()` must accept `**kwargs`. A class that overrides one
+  of them without, also an undecorated base class, raises `TypeError`, naming
+  the hook, when it is defined. `api` is required in `bulk_get_by_pks()` too,
+  so code that calls it itself must pass it. It returns a `Mapping` of the
+  model's objects.
+- Annotate a hook's response as `eazyrest.Response` and its client as
+  `eazyrest.Client`. An override annotated `requests.Response` or `API` fails
+  type checking.
+- `filter()` reads a Django REST Framework page, a `results` list with a `next`
+  link, by default, where `v1.0.0a5` raised `ResponseShapeError`. An override
+  of `collection_items()` that only read such pages can go.
+- A class that overrides only `collection_page()` now reads `filter()` and
+  `all()` through it, as it reads `get_page()`. The default
+  `collection_items_from_response()` reads the response with
+  `collection_page()` and the pages that it links to, where `v1.0.0a5` read
+  only Django REST Framework's page shape and a list, and a class for another
+  page shape had to override `collection_items_from_response()` too. A class
+  that overrides `collection_items()` or `collection_items_from_response()` is
+  read through it as before. A page that a hook builds with `Page(...)` and no
+  source ends `filter()` after its items.
+- A request for a next page does not go through `API.get()`, and neither does
+  one from `get_page(url=...)`, `next_page()`, or `previous_page()`, so an
+  override of `get()` sees none of them. `v1.0.0a5` sent a next-page request
+  through `get()`, so a subclass could count it, rewrite its URL, or add a
+  credential there. Pagination now sends the request itself, with the session's
+  headers, authentication, and hooks, the `request_options=` of a scoped query,
+  and the API's limits, and checks the page's origin and each redirect as
+  before. Move what such an override did to the session's configuration, its
+  authentication handler, or a session hook. A subclass that sent a next-page
+  request through the session directly now has the redirects of that request
+  checked, and its session response hooks run.
+- The default `collection_items_from_response()` returns a `Results` iterator,
+  which reads once, for a list payload. Code that calls the hook itself and
+  reads the result twice must make a list of it.
+- The client that a query with `request_options=` passes to its hooks as `api`
+  is a view of the API, not a copy of it. `v1.0.0a5` passed `copy.copy()` of
+  the `API`, which shared its mutable attributes and copied its scalar ones, so
+  a subclass that counted requests or refreshed a token in its own `get()` lost
+  the requests of a scoped query. The view sends every request through the
+  API's own `get()`, `post()`, `put()`, `patch()`, or `delete()` with the
+  query's options, so the subclass sees them, though not a request for a page,
+  which pagination sends directly. It is not an `API`, so
+  `isinstance(api, API)` is false and a hook that checks it, or that casts
+  `api` and assigns an attribute, changes: reading an attribute outside
+  `Client`, such as `api.session` or a helper of your subclass, reads the
+  API's, and assigning one raises `AttributeError`. A helper of your subclass
+  that sends requests through its own `self` does not send the query's options.
+  An object that a bulk hook builds with this `api` keeps the query's `api=`
+  and none of its options, and registering the view with `register_api()`
+  raises `TypeError`. A query without `request_options=` still passes its API
+  itself.
+- The view of the client that a query with `request_options=` passes to its
+  hooks adds its options and nothing else. `v1.0.0a5` raised `RedirectError`
+  from it for a 3xx that the request did not follow, so a hook that sent
+  `allow_redirects=False` and read the response itself failed there, and not in
+  a query without options. It gets the 3xx back now, as from the API. A query
+  and a next-page request still raise `RedirectError` for an unfollowed 3xx.
+- An item that `collection_items()`, `collection_items_from_response()`, or
+  `collection_page()` gives, with a name that is no string, raises
+  `ResponseShapeError` when the item is read, where `v1.0.0a5` built the object
+  and kept the name in its JSON.
+- A `bytearray` or `memoryview` from a collection hook raises `TypeError`
+  naming the hook, and one assigned to a collection field raises
+  `FieldConversionError`, as `bytes` does. In `v1.0.0a5` a `bytearray` assigned
+  to a field was written as a list of integers, and one from a collection hook
+  raised `ResponseShapeError` on its first item, which is an integer.
+- A `count` below zero in a page is read as no count, as a `count` of another
+  type is, so `Page.count` and the `count` of a query's results are `None`.
+  `v1.0.0a5` passed the negative number on.
+- `get_page(url=...)` raises `PaginationError` for every `url=` that it cannot
+  parse, before anything is sent, and its message quotes none of the URL.
+  `v1.0.0a5` raised `ValueError` for a bracketed host that is no address, as in
+  `http://[bad/`, and for a bracket after a backslash, as in `//\[`, and
+  requests' `InvalidURL` for a port out of range. `follow_next_links(url=...)`
+  raises `PaginationError` for a URL that it cannot resolve, where it raised
+  `ValueError`.
+
+#### Other changes
+
+Queries and creation accept an explicit `api=`. Returned objects use that
+client for subsequent requests. Collection hooks receive that client as `api=`.
+Forward it when calling the base hook, and use it for additional requests from
+the hook. `cls.api` continues to return the registered API.
+
+- `API()` and `reset_session()` use the base URL scheme that requests reads
+  when mounting a configured adapter. A base URL that requests cannot prepare
+  raises `MissingSchema` or `InvalidURL`.
+- One request can hold up to 16 MiB of decoded response bodies by default.
+  Redirects and authentication challenges share the limit with the final
+  response. Set `API.max_response_bytes` to change or disable it. Bounded body
+  reads preserve Requests' transport exceptions.
+- A request has a five-minute deadline by default. Set `API.total_timeout` to
+  change it or to `None` to disable it.
+- Response limits also cover intermediate retry bodies and retry delays with
+  the adapters that `API` creates. The body of an attempt that a retry discards
+  does not count toward the bodies that the request holds.
+- JSON in a response may nest arrays and objects 128 levels deep by default.
+  Deeper JSON raises `LimitExceeded` for success and error responses alike. Set
+  `API.max_json_depth` to change the limit or to `None` to disable it. Decode
+  JSON in hooks with `api.json(response)` to apply the same limits.
+- Collection queries raise `RedirectError` on a final 3xx status, including
+  when automatic redirects were disabled.
 - A write or a GET with a body follows no redirect. A returned 3xx raises
   `RedirectError` even with `allow_redirects=True`. Its message names the
   initiating request. The response holds the Location header.
 - A GET without a body follows redirects only to the origin of the initiating
   request or an origin in `API.redirect_origins`. A refused redirect raises
   `RedirectError` with the response. Its message omits the target URL.
-- Catch `APIError` for a failed request and read its JSON body from `data`. A
-  404 raises `NotFound`, which also derives from `DoesNotExist`. Override
-  `API.raise_for_response()` to translate failures. Model responses that hold
-  malformed JSON raise `ResponseShapeError`. A detail load or write also raises
-  it for an empty list or a list of several objects. Inspect the refused
-  response through the exception's `response` attribute.
 - A response supplied by a hook retains the name of the initiating request for
   HTTP errors and JSON decoding errors.
 - HTTP and JSON decoding errors show the origin and path of a caller URL, with
   a marker for a query. A URL supplied by a server shows only its origin.
-- A request URI that cannot be prepared raises a requests URL exception before
-  the request is sent. Its message omits the URI.
 - JSON responses use UTF-8 unless they declare UTF-16 or UTF-32, including
   explicit byte orders. Invalid text raises `ResponseShapeError`, as does a
   Content-Type longer than 4 KiB. The client reads the first valid charset
@@ -340,8 +450,6 @@ the hook. `cls.api` continues to return the registered API.
   They can be created or assigned and stay out of the object's JSON.
 - `create()` maps declared fields to their JSON keys and encodes their Python
   values. Extra names still send their supplied JSON values.
-- Model queries accept transport options in `request_options=`. To send a wire
-  parameter with that name, pass it in `params=`.
 - `create(request_options=...)` sets transport options for the POST. Use
   `fields={"request_options": ...}` to send that wire field.
 - Passing `timeout=None` to an API request uses the client's timeout. Set both
@@ -365,7 +473,6 @@ the hook. `cls.api` continues to return the registered API.
   into them. Call `api.cookies.update(jar)` to add cookies.
 - `API.put()` sends a PUT request. Using `API` as a context manager closes the
   session on exit.
-- `DoesNotExist` and `MultipleObjectsReturned` derive from `EazyrestError`.
 - Bind an API with `Base.register_api(api)`. A class body that assigns `api`
   raises `TypeError`. If the attribute is assigned after class creation,
   constructing an object, reading its URL, or sending a request raises
@@ -376,13 +483,7 @@ the hook. `cls.api` continues to return the registered API.
   has no URL, and `refresh()` raises `ValueError` for such an object, where
   0.9.0 reset it without an error. The same check runs before `refresh()`
   discards any state. Read `absolute_url` for the fully resolved URL.
-- `all()` and `filter()` return iterables of model instances.
 - `get_or_create()` applies `defaults` only when creating an object.
-- In `get_or_create()`, a key that contains `__` and is not a field, such as
-  `name__iexact`, is sent only in the lookup, not in the creation payload.
-  Every keyword argument is sent in the lookup's query string, so pass a value
-  that only the creation needs, such as a password, in `defaults`. A
-  single-pass iterable, such as a generator, is read once for both requests.
 - Collection queries can read an envelope or a response header through a model
   hook. Each item is checked when the query reaches it.
 - An invalid field value raises its conversion error before a lazy load.
@@ -618,10 +719,6 @@ the hook. `cls.api` continues to return the registered API.
   inherit from separate decorated models raise `TypeError`.
 - A class attribute that hides an inherited field raises `TypeError` at
   decoration, or on first use of an undecorated subclass.
-- Model response hooks and bulk lookup hooks accept `**kwargs`. Defining a
-  subclass that overrides a hook without accepting extra keywords raises
-  `TypeError`. The same holds for `API.raise_for_response()`, also when the
-  override comes from a mixin.
 - Annotate a hook's response as `eazyrest.Response` and its client as
   `eazyrest.Client`. The protocols `Response` and `Request` type the responses
   that `raise_for_response()`, `API.json()`, `merge_response()`, and
@@ -633,37 +730,6 @@ the hook. `cls.api` continues to return the registered API.
 - `filter()` and `all()` return a `Results` iterator. Its `count` is the size
   of the whole collection when the iterable that the collection hooks return
   has an integer `count` attribute that is not negative, and `None` otherwise.
-- `filter()` follows the next links of a Django REST Framework page, a
-  `results` list with a `next` link, by default, where `v1.0.0a5` raised
-  `ResponseShapeError`. It requests the next page only when iteration reaches
-  it. A relative next link is resolved against the page that holds it, as a
-  browser resolves a link. A next link must have the origin of the API's base
-  URL, as must every redirect of a page request, so that the session's headers
-  and credentials do not reach another server. Pass `allow_other_origins=True`
-  to `follow_next_links()` for an API that serves pages from another host. A
-  redirect must then still lead to the origin of the page request or to one of
-  the API's `redirect_origins`, as for every request. A link to a page that was
-  already read raises `PaginationError`. An override of `collection_items()`
-  that only read such pages can go.
-- A class that overrides only `collection_page()` now reads `filter()` and
-  `all()` through it, as it reads `get_page()`. The default
-  `collection_items_from_response()` reads the response with
-  `collection_page()` and the pages that it links to, where `v1.0.0a5` read
-  only Django REST Framework's page shape and a list, and a class for another
-  page shape had to override `collection_items_from_response()` too. A class
-  that overrides `collection_items()` or `collection_items_from_response()` is
-  read through it as before. A page that a hook builds with `Page(...)` and no
-  source ends `filter()` after its items.
-- A request for a next page does not go through `API.get()`, so an override of
-  `get()` sees none of them. `v1.0.0a5` sent a next-page request through
-  `get()`, so a subclass could count it, rewrite its URL, or add a credential
-  there. Pagination now sends the request itself, with the session's headers,
-  authentication, and hooks, the `request_options=` of a scoped query, and the
-  API's limits, and checks the page's origin and each redirect. Move what such
-  an override did to the session's configuration, its authentication handler,
-  or a session hook. A subclass that sent a next-page request through the
-  session directly now has the redirects of that request checked, and its
-  session response hooks run.
 - A next-page request to the API's origin that is answered with a redirect to
   another origin, when the query's client does not follow redirects, raised
   `PaginationError`, which advised `allow_other_origins=True`, though that
@@ -683,16 +749,6 @@ the hook. `cls.api` continues to return the registered API.
   `Page.next_url` and `Page.previous_url` hold the whole link. A link that is
   not an HTTP or HTTPS URL is not quoted, since its text can read as a user and
   password.
-- `get_page(url=...)` raises `PaginationError` for every `url=` that it cannot
-  parse, before anything is sent, and its message quotes none of the URL.
-  `v1.0.0a5` raised `ValueError` for a bracketed host that is no address, as in
-  `http://[bad/`, and for a bracket after a backslash, as in `//\[`, and
-  requests' `InvalidURL` for a port out of range. `follow_next_links(url=...)`
-  raises `PaginationError` for a URL that it cannot resolve, where it raised
-  `ValueError`.
-- A `count` below zero in a page is read as no count, as a `count` of another
-  type is, so `Page.count` and the `count` of a query's results are `None`.
-  `v1.0.0a5` passed the negative number on.
 - A redirect or a page link to port 0 of the request's host is refused as a
   redirect or a link to another origin, where `v1.0.0a5` took it for the
   scheme's default port, and the request then failed with a `ConnectionError`
@@ -1001,12 +1057,6 @@ the hook. `cls.api` continues to return the registered API.
   where `v1.0.0a5` listed no required property, and the write schema requires
   nothing. A validator that checks a payload with the schema then refuses an
   object that lacks its key, as reading it does.
-- `get_or_create()` raises `ValueError` naming the parameter, before any
-  request, for a JSON key or write key that holds `__`, as `doc__id` for a key
-  `id` or `the__title` for a field `title`, where `v1.0.0a5` looked up the name
-  and then posted a body without the field. Look the key up as `id` or `pk`,
-  and any other field by its name. A key whose field name holds `__` is looked
-  up and created by that name.
 - A key is built from the value that the program or the server gives, before
   any conversion of the field, so no conversion can change which resource it
   names. `pk` and the key field read the key as it is built: an `int` or a
