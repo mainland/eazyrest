@@ -18,6 +18,8 @@ from types import MappingProxyType
 from typing import Any, Literal, Self, TypeAlias
 
 import requests
+import requests.adapters
+import requests.cookies
 from requests.structures import CaseInsensitiveDict
 from urllib3.exceptions import (
     DecodeError,
@@ -65,6 +67,9 @@ from .write_mode import WriteMode, validate_write_mode
 
 __all__ = ["API"]
 
+# The configuration that reset_session() copies to a new session. These are the
+# attributes of requests.Session.__attrs__ other than adapters, which hold the
+# connection pools.
 _SESSION_SETTINGS = (
     "headers",
     "cookies",
@@ -79,6 +84,7 @@ _SESSION_SETTINGS = (
     "max_redirects",
 )
 
+# Instrumentation can replace Session.request with a forwarding wrapper.
 _REQUEST_OPTION_NAMES = frozenset(
     {
         "allow_redirects",
@@ -263,8 +269,8 @@ def _drop_response_hooks(resp: Any, request: Any = None) -> None:
     """Remove the response hooks from the requests of a response.
 
     A sent request's response hooks have run. They can hold objects that
-    cannot be pickled, such as a local function or the
-    thread-local state of ``requests.auth.HTTPDigestAuth``,
+    cannot be pickled, such as eazyrest's redirect guards, which are local
+    functions, and the thread-local state of ``requests.auth.HTTPDigestAuth``,
     so a response that keeps them, or an error that holds such a response or
     request, could not reach another process.
 
@@ -350,7 +356,8 @@ def _reusable_response_hooks(
     return reusable
 
 
-# Headers merge by name and hooks by event. Both require a mapping.
+# Request options that are merged by name or by event, so that a value of
+# another type cannot be merged over the options of an open block.
 _MERGED_OPTION_NAMES = ("headers", "hooks")
 
 
@@ -363,7 +370,8 @@ def _check_mergeable_options(options: Mapping[str, Any]) -> None:
     event, are left to it.
 
     Args:
-        options: Options for a request or a scoped client.
+        options: Request options given as ``request_options``, to a
+            ``write_options()`` block, or to a view, or laid over them.
 
     Raises:
         TypeError: If ``headers`` or ``hooks`` is set to something other than a
@@ -448,24 +456,26 @@ def _merge_request_options(
 ) -> dict[str, Any]:
     """Return request options with ``override`` applied over ``base``.
 
-    ASCII text and byte header names match without regard to case. Hooks are
-    combined per event, with ``base``'s first. Both are merged whenever
-    ``override`` holds a mapping, an empty one included. A value of ``None``
-    means the option is absent, whichever option it is, so ``override``'s
-    ``None`` keeps ``base``'s value, as requests does with the options of a
-    session. For any other option, ``override``'s value wins. An option whose
-    merged value is ``None`` is left out, whether or not ``base`` holds a value
-    for it. Requests would treat ``allow_redirects=None`` as false and
-    ``timeout=None`` as unlimited. Unknown options pass through to requests. A
-    header whose value is ``None`` is kept, so requests still removes that
-    header from the session's.
+    Headers are merged, matching text and byte names without regard to case.
+    Hooks are combined per event, with ``base``'s first. Both are merged
+    whenever ``override`` holds a mapping, an empty one included. A value of
+    ``None`` means the option is absent, whichever option it is, so
+    ``override``'s ``None`` keeps ``base``'s value, as requests does with the
+    options of a session. For any other option, ``override``'s value wins. An
+    option whose merged value is ``None`` is left out, whether or not ``base``
+    holds a value for it. An unknown keyword is kept for requests to accept or
+    reject, even when its value is ``None``. Thus ``None`` for a request option
+    never reaches requests, which would read ``allow_redirects=None`` as false
+    and ``timeout=None`` as no limit. A header whose value is ``None`` is kept,
+    so requests still removes that header from the session's.
 
     Args:
         base: Options that apply unless ``override`` sets them.
         override: Options that take precedence.
 
     Returns:
-        A new dictionary of the options to pass to the request.
+        The merged options, as a new dict that holds no request option whose
+        value is ``None``.
 
     Raises:
         TypeError: If either holds ``headers`` or ``hooks`` that is neither a
@@ -563,7 +573,7 @@ def _redirected_write(
     Args:
         resp: The 3xx response. It is closed, and its requests lose their
             response hooks, so that the error pickles.
-        name: The request's method and URL, as shown to the caller.
+        name: The request's method and URL, as for ``_Budget.request``.
         what: The kind of request, which the message says does not follow a
             redirect.
 
@@ -583,6 +593,9 @@ def _redirected_write(
     )
 
 
+# Bytes to read from a response body at a time. read1() returns as soon as
+# any bytes arrive, so a slow body cannot hold a read open past the deadline
+# for longer than one socket timeout.
 _READ_SIZE = 64 * 1024
 
 
@@ -599,7 +612,7 @@ def _unquotable_redirect(
         resp: Response that holds the ``Location``.
         problem: What is wrong with the location, completing "to a location
             that".
-        name: The request's method and URL, as shown to the caller.
+        name: The request's method and URL, as for ``_Budget.request``.
 
     Returns:
         The error to raise. ``resp`` is closed first.
@@ -625,7 +638,7 @@ def _unpreparable_redirect(
 
     Args:
         resp: Final response, a redirect that requests does not follow.
-        name: The request's method and URL, as shown to the caller.
+        name: The request's method and URL, as for ``_Budget.request``.
 
     Returns:
         The error to raise instead of the one that requests raised while it
@@ -1035,10 +1048,14 @@ class _HTTPAdapter(requests.adapters.HTTPAdapter):
     ) -> requests.Response:
         """Send a request, and bound the response before any hook sees it.
 
-        Requests runs response hooks on the returned response. Reading each
-        body under the deadline here covers the 401 challenge that a digest
-        authentication handler reads. Leave a successful streamed response
-        unread for its caller.
+        Requests runs its response hooks on the response that this returns, and
+        an authentication handler such as ``HTTPDigestAuth`` reads the body of
+        a 401 challenge there. Reading it here first, within the active budget,
+        keeps the size and time limits true for every handler. A body that the
+        caller asked to stream stays unread when the status reports neither a
+        failure nor a redirect. Requests reads the body of a redirect itself,
+        without a limit, even when it does not follow the redirect, so that it
+        can prepare ``Response.next``.
 
         Args:
             request: Prepared request to send.
@@ -1053,7 +1070,8 @@ class _HTTPAdapter(requests.adapters.HTTPAdapter):
             The response.
 
         Raises:
-            LimitExceeded: If reading the body exceeds the size or time limit.
+            LimitExceeded: If the response body is larger than the limit, or
+                the request has run out of time.
         """
         budget = _request_budget.get()
         resp = super().send(request, stream, timeout, verify, cert, proxies)
