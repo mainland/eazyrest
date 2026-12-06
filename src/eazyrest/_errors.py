@@ -29,10 +29,13 @@ class EazyrestError(Exception):
 
     Every subclass pickles, with its attributes, so that an error raised in
     another process, as by a ``concurrent.futures.ProcessPoolExecutor``,
-    reaches the caller with its type. The exception is an error that holds the
-    request of a raw ``API`` request whose body is a stream, such as an open
-    file, because the request keeps the stream and a stream does not pickle.
-    Model writes encode their bodies to bytes, so their errors pickle.
+    reaches the caller with its type. There are two exceptions. An error that
+    holds the request of a raw ``API`` request whose body is a stream, such as
+    an open file, does not pickle, because the request keeps the stream and a
+    stream does not pickle. Model writes encode their bodies to bytes, so their
+    errors pickle. A ``FieldConversionError`` whose model pickle cannot find by
+    its module and name, as a model that a function defines, does not pickle
+    either.
     """
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -85,11 +88,11 @@ class APIError(EazyrestError, requests.HTTPError):
     place of requests' ``HTTPError``, which it also is. The ``response``
     attribute holds the response.
 
-    The message names the method, URL, and status, and the members of a JSON
-    object body other than ``detail``, such as the fields that a Django REST
-    Framework validation error names. It does not quote the body, whose
-    messages can quote the values that were sent. The parsed body is in
-    ``data``.
+    The message names the method, the URL's origin and path with ``?...`` in
+    place of a query, and the status. For a JSON object body, it lists the
+    first ten member names in sorted order, excluding ``detail``, and reports
+    the number of any remaining names. Each name is cut to 40 characters. The
+    complete parsed body is in ``data``.
     """
 
     response: requests.Response
@@ -162,14 +165,18 @@ class ResponseShapeError(EazyrestError, TypeError, ValueError):
             response: The response whose JSON is refused, if one is in scope.
         """
         super().__init__(*args)
+        # The protocol types any HTTP library's response, and requests' type is
+        # the one that API returns, as APIError.response has it.
         self.response = cast("requests.Response | None", response)
 
 
 class UsageError(EazyrestError, RuntimeError):
     """Raised when eazyrest is used in a way it does not support.
 
-    For example, a model has no registered API, or a lazy related collection
-    is iterated a second time.
+    For example, a model has no registered API, declares no ``class_url``, or
+    has no primary-key field and is asked to write or load, a page that cannot
+    read other pages is asked for one, or a ``write_options()`` block ends
+    while a later block of the object is still open.
     """
 
 
@@ -397,7 +404,12 @@ def _finite_float(value: str) -> float:
 
 
 class LimitExceeded(EazyrestError):
-    """Raised when an API request exceeds its size or time limit."""
+    """Raised when an operation exceeds one of the API's resource limits.
+
+    The limits bound what a server can make the client spend: the size of a
+    response, the time a request takes, the nesting depth of its JSON, and the
+    pages and items of a collection. Each is an attribute of ``API``.
+    """
 
     limit: str
     """Name of the ``API`` attribute that sets the exceeded limit."""
@@ -446,6 +458,7 @@ def _is_unfollowed_redirect(status_code: int) -> bool:
 _request_budget: contextvars.ContextVar[_Budget | None] = (
     contextvars.ContextVar("_request_budget", default=None)
 )
+"""Budget active while Requests and its adapter handle one API request."""
 
 
 @dataclass(frozen=True)
