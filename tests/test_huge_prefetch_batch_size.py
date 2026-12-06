@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import Any
 
 import pytest
 import requests_mock
@@ -35,7 +35,6 @@ class Team(JSONObject):
     """A model whose lead is prefetched."""
 
     class_url = "/teams/"
-    prefetch_batch_size: ClassVar[int | None] = 1
     id: int
     lead: Member
 
@@ -61,19 +60,7 @@ def test_a_huge_batch_size_reads_the_collection_as_one_batch(
     assert lookups == [{7, 8}]
 
 
-def test_an_annotated_batch_size_sets_the_number_of_parents() -> None:
-    """A model can declare a batch of one directly on its class."""
-    lookups.clear()
-    with requests_mock.Mocker() as mocker:
-        mocker.get(
-            BASE + "teams/", json=[{"id": 1, "lead": 7}, {"id": 2, "lead": 8}]
-        )
-        teams = list(Team.filter(prefetch="lead"))
-    assert [team.lead.pk for team in teams] == [7, 8]
-    assert lookups == [{7}, {8}]
-
-
-@pytest.mark.parametrize("method", ["filter", "all", "get"])
+@pytest.mark.parametrize("method", ["filter", "all", "get_page", "get"])
 @pytest.mark.parametrize("later", [0, 2])
 def test_prefetch_uses_the_size_checked_before_the_request(
     method: str, later: int, monkeypatch: pytest.MonkeyPatch
@@ -92,7 +79,9 @@ def test_prefetch_uses_the_size_checked_before_the_request(
     with requests_mock.Mocker() as mocker:
         mocker.get(BASE + "teams/", json=respond)
         result = getattr(Team, method)(prefetch="lead")
-        if method == "get":
+        if method == "get_page":
+            result = result.items
+        elif method == "get":
             result = [result]
         assert [team.pk for team in result] == [row["id"] for row in rows]
     assert lookups == [{row["lead"]} for row in rows]

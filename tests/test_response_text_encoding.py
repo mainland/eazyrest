@@ -67,6 +67,8 @@ def test_a_body_that_is_not_valid_utf_8_is_no_json(
     with requests_mock.Mocker() as mocker:
         serve(mocker, body, content_type)
         with pytest.raises(ResponseShapeError, match="does not hold JSON"):
+            api.json(api.get("/cities/1/"))
+        with pytest.raises(ResponseShapeError, match="does not hold JSON"):
             City(id=1).name  # noqa: B018
         with pytest.raises(ResponseShapeError, match="does not hold JSON"):
             list(City.filter())
@@ -106,4 +108,5 @@ def test_a_body_in_its_declared_charset_reads(
     """A body that decodes in UTF-8, or in UTF-16 that it names, reads."""
     with requests_mock.Mocker() as mocker:
         serve(mocker, body, content_type)
+        assert api.json(api.get("/cities/1/"))["name"] == "Zürich"
         assert City(id=1).name == "Zürich"

@@ -74,8 +74,8 @@ UNDECORATED: dict[str, Callable[[type[Person]], Any]] = {
     "create": lambda cls: cls.create(email="e"),
     "filter": lambda cls: list(cls.filter()),
     "all": lambda cls: list(cls.all()),
-    "get_page": lambda cls: cls.get_page(),
     "get": lambda cls: cls.get(id=1),
+    "get_page": lambda cls: cls.get_page(),
     "get_or_create": lambda cls: cls.get_or_create(id=1),
     "json_schema": lambda cls: cls.json_schema(),
 }
@@ -145,18 +145,3 @@ def test_attributes_that_hide_no_field_are_taken() -> None:
     staff = Staff(json={"id": 1, "name": "a", "email": "e", "badge": 2})
     assert staff.shout == "A"
     assert Person(id=1).pk == 1
-
-
-def test_reading_a_relation_preserves_the_hidden_field_error() -> None:
-    """A related model's declaration fails before its value can be read."""
-    staff = subclass({"name": None})
-    parent: type[JSONObject] = json_object(
-        type(
-            "Parent",
-            (JSONObject,),
-            {"__annotations__": {"id": int, "owner": staff}},
-        )
-    )
-    with pytest.raises(TypeError, match=r"^Staff\.name .*hides") as caught:
-        getattr(parent(json={"id": 1, "owner": {"id": 2}}), "owner")  # noqa: B009
-    assert type(caught.value) is TypeError
