@@ -1341,7 +1341,7 @@ made on the way to 1.0.
 - The module `eazyrest.eazyrest` is now the private `eazyrest._models`. Import
   every name from `eazyrest`, as its `__all__` lists them.
 
-## New features
+### New features
 
 - A model without a primary-key field can be read on its own, for example from
   each item of an endpoint with `Entry(json=item)`. Its objects are read-only
@@ -1355,7 +1355,22 @@ made on the way to 1.0.
   `TypeError`, when the class is defined or, for a class defined later, when
   the field is first used. Declare nested JSON without a key as a `TypedDict`
   or a dataclass.
-- A `repr()` that shows the class and primary key without loading the object.
+- Lazy loading of objects and related objects, and explicit bulk prefetch
+  through `prefetch=` and `bulk_get_by_pks()`.
+- `filter()` and `all()` read every page of a collection in Django REST
+  Framework's page shapes by default, through the default
+  `collection_items_from_response()`. A class that overrides
+  `collection_items()` keeps its own paging.
+- Pagination helpers `follow_next_links()`, for Django REST Framework's page
+  shapes, and `follow_link_headers()`, for RFC 8288 `Link` headers, with the
+  `collection_items_from_response()` hook. The collection hooks receive the
+  query's client as `api`, so a hook reads later pages with the API that the
+  query used. Every hook also takes `**kwargs`, for context that a later 1.x
+  release may pass, and an override must accept it, which is checked when the
+  class is defined. Page navigation with `get_page()`, which returns a `Page`
+  whose `next_page()` and `previous_page()` request the pages around it, read
+  by the `collection_page()` hook with `next_links_page()` or
+  `link_headers_page()`.
 - Named type aliases, including `typing_extensions.TypeAliasType` and the
   `type` statement.
 - `json_schema()`, the JSON schema of what a model reads or writes.
@@ -1363,18 +1378,153 @@ made on the way to 1.0.
   reads and writes its JSON form, and gives its JSON schema, merged over its
   bases' and the default table, so a shared base model can convert a type of
   its own, such as `IPv4Address`, or replace a default, such as writing
-  datetimes as timestamps. `DEFAULT_CONVERSIONS` holds the default table. A
-  class checks its table when it is defined, and refuses a key that is a model
-  or a type that eazyrest converts itself, such as `int`, whose entry would
-  also convert `bool`.
+  datetimes as timestamps. An entry can also replace the conversion of a
+  dataclass, a `NamedTuple`, or a `TypedDict`. `DEFAULT_CONVERSIONS` holds the
+  default table. A class checks its table when it is defined, and refuses a key
+  that is a model or a type that eazyrest converts itself, such as `int`, whose
+  entry would also convert `bool`.
 - `encode_json(value, annotation, *, model=None)`, which encodes a request body
   or a query parameter as a field annotated `annotation` writes it, by the
   default conversion table or by `model`'s, for `API.post(json=...)` and the
-  other request methods, which send `json=` as it is given.
-- A `TypedDict` or `NamedTuple` that is declared inside a function and names
-  itself in a string annotation, as in `children: "list[Node]"`, is read, as a
-  dataclass declared there already was. `v1.0.0a5` raised
-  `FieldConversionError` for it, saying that the name is not defined. A field
-  named like a builtin that its annotation names, as in `list: list[int]` of a
-  `NamedTuple`, is read too.
+  other request methods, which send `json=` as it is given. It refuses the
+  annotations that a field refuses, such as `Collection[User]`,
+  `Iterable[User]`, `list[User | None]`, and `list[list[User]]`, also optional
+  or in a `NewType`, with `TypeError`.
+- Eager and lazy write modes, `save()`, `refresh()`, `update_from_json()`,
+  detection of in-place changes to field values, and `merge_response()`.
+- For Django REST Framework APIs: `write_map=` for a relation read nested and
+  written by key, `write_only=` for a field such as a password, `read_only=`
+  for returned values that writes omit, file uploads with `files=` on
+  `create()` and `save()`, full updates with `save(full=True)`, request options
+  such as headers with `request_options=` on `save()`, `create()`, `delete()`,
+  and the query methods, which send them with every request of the query, and
+  `write_options()` for the writes of an object, eager ones included, the
+  collection's size as `count`, and `APIError` with the parsed error body.
+  Relation queries send primary keys.
+- `API.put()`, use of `API` as a context manager, `raise_for_response()`,
+  `resolve_url()`, `trailing_slash`, `redirect_origins`, `reset_session()` that
+  keeps the session's configuration, `register_api()`, and `api=` on queries
+  and `create()`.
+- `absolute_url`, and a `repr()` that shows the class and primary key without
+  loading the object.
+- The exceptions `EazyrestError`, `APIError`, `NotFound`,
+  `FieldConversionError`, `PrefetchNotSupported`, `RedirectError`,
+  `PaginationError`, `ResponseShapeError`, `UsageError`, and `LimitExceeded`.
+  Each one that replaces another exception type also derives from that type.
+- `eazyrest.__version__`.
+- The protocols `Response`, `Request`, and `Client`, which type the responses
+  that `raise_for_response()`, `merge_response()`, the collection hooks, and
+  the pagination helpers receive, and the client that the hooks receive as
+  `api`, by what eazyrest guarantees of any HTTP library, so that a later
+  release can add another library without changing these signatures. `API`
+  still returns a `requests.Response`, and the hooks receive an `API`, or a
+  view of one for a query with `request_options=`. Annotate a hook override's
+  parameters as `eazyrest.Response` and `eazyrest.Client`, because an override
+  annotated `requests.Response` or `API` fails type checking, and cast them to
+  use anything else, such as `resp.links` or `api.session`. `bulk_get_by_pks()`
+  returns a `Mapping` of objects of the model, so an override may return a
+  `dict` of its own class. The query methods, `create()`, and the model
+  constructor take a `Client` as `api=`. The names that `request_options=`
+  accepts and the exceptions for a failed connection are those of the client's
+  HTTP library, requests for `API`.
+- `API.json(response)` decodes JSON in application hooks with the same depth,
+  numeric, and response-shape policy as model reads.
+- `ResponseShapeError.response` holds the response that the error refuses, as
+  `APIError.response` and `RedirectError.response` do. It may be `None`, as for
+  an error raised from decoded JSON in a hook such as `object_json()`, so test
+  it before use.
 - Documentation, with a user guide and a guide to Django REST Framework APIs.
+
+### Security
+
+- A redirect is checked against the URL exactly as requests will send it, so a
+  `Location` such as `https://api.example.com\@evil.example/` cannot hide
+  another host from the origin check.
+- A URL whose scheme is not `http` or `https` has no origin, and no origin
+  matches anything, not even another URL with none. With an adapter mounted for
+  the scheme on `api.session`, a base URL without a host, as in `mock:/`,
+  followed every next-page link and redirect of its scheme, whatever host it
+  named. A caller's request URL without a host did the same for a redirect.
+  Both now refuse them. A base URL of another scheme that names a host, as in
+  `mock://api.test/`, refused every next-page link and redirect, its own host's
+  included, and still does. `allow_other_origins=True` still lets a next-page
+  link of another scheme go, but a redirect of that request is refused.
+- `API()` reads the scheme of the base URL as requests does, so a base URL that
+  begins with white space that requests strips keeps its adapter arguments,
+  such as `max_retries=`. A base URL that requests cannot prepare raises
+  `requests.exceptions.MissingSchema` or `InvalidURL` when the `API` is made or
+  its session is reset.
+- A conversion error leaves out input values and mapping keys that the input
+  chose.
+- An error that quotes a URL, `APIError`, `NotFound`, `RedirectError`,
+  `PaginationError`, `ResponseShapeError`, and `LimitExceeded`, leaves out the
+  user and password of the URL in its message, `args`, and `repr()`, as
+  `http://host/` for `http://user:pass@host/`. The query of a URL that the
+  caller gave shows as `?...`, and a next-page link shows its origin alone. The
+  error's `request` and `response` keep the real URL.
+- No error quotes a part of a URL that a response supplied, such as the
+  signature of a download URL. An `APIError` for a failed download, a
+  `LimitExceeded`, a `ResponseShapeError`, and a `RedirectError` name the
+  request by the URL that eazyrest was asked to send, also when a followed
+  redirect or a response hook led to another URL. The error's `response` holds
+  the URL that was reached. An exception that requests itself raises, such as
+  `requests.ConnectionError`, quotes the URL of that host as requests does,
+  with its path and query.
+- A `RedirectError` that refuses a redirect to another origin names the
+  request, says that the redirect leads to another origin, and quotes no part
+  of the target, not its origin, user, password, path, query, or fragment. The
+  error's `response` holds the header.
+- A `PaginationError` that refuses a redirect from a next-page request to
+  another origin names the request by the page's position and the link's
+  origin, and quotes no part of the target. A target that requests cannot
+  prepare raises the API's `RedirectError`, which quotes none of it, and not a
+  `PaginationError` that quoted it.
+- A `PaginationError` for a next-page link or a `Link` header link that
+  requests cannot prepare or send quotes none of the link, and has no
+  `__cause__` or `__context__`, since the error that rejected the link, such as
+  one for a port that is not a number, can quote it. This holds also with
+  `allow_other_origins=True`. A link to another origin, or to a page already
+  read, is named by the page's position and the link's origin alone.
+  `Page.next_url` and `Page.previous_url` hold the whole link. A link that is
+  not an HTTP or HTTPS URL is not quoted, since its text can read as a user and
+  password.
+- Response limits also cover intermediate retry bodies and retry delays with
+  the adapters that `API` creates. Model writes reject response streaming and
+  unfollowed final 3xx statuses. A full save loads partial state first, and
+  multipart writes reject empty lists rather than silently omitting them.
+- A query and a write check `request_options` by the same rules in the same
+  order, so options that break two rules at once are refused for the same one.
+  A write that sets both `json` and `stream` now raises `TypeError` for the
+  body, as a query does, where it named `stream`.
+- Invalid JSON numbers raise `ResponseShapeError`, malformed error bodies give
+  `APIError.data=None`, and JSON depth violations raise `LimitExceeded` for
+  success and error responses alike. Bounded body reads preserve Requests'
+  transport exceptions.
+- The adapters that `API` creates read a response's body within the response
+  limits before any response hook runs, so an authentication handler cannot
+  read the body of a challenge past `max_response_bytes` or `total_timeout`.
+- A next-page link is followed or refused by the `allow_other_origins` of the
+  page that holds it, in `filter()`, `all()`, and `next_page()` alike, as the
+  guide says. A `collection_page()` hook that allows other origins for some
+  pages only, such as those that its own host served, no longer lets `filter()`
+  follow a link from a page that refuses it, and `filter()` now follows a link
+  from a page that allows it when only a later page does.
+- A link is recorded as read by the URL that the response came from, and not by
+  the `url` of the `Page` that a hook returned, so `next_page()` finds a loop
+  after the same requests as `filter()` does.
+- `max_items` bounds the items that `filter()` and `all()` yield whichever hook
+  gave them, so a class that overrides `collection_items()` or
+  `collection_items_from_response()` raises `LimitExceeded` for more items, as
+  a class with the default hooks does. A result with a size, such as a list,
+  raises before `filter()` yields any item. `max_pages` counts only the pages
+  that eazyrest requests, so a `collection_items()` that requests its own pages
+  is not bounded by it.
+- A collection size that a hook reports is kept only if it is an integer that
+  is no boolean and is not below zero. `filter().count` and `get_page().count`
+  are `None` for a hook's -1, `'5'`, `True`, or `5.0`. A `Page` or `Results`
+  that you build keeps the count that you give it.
+- `APIError` messages do not quote the error body, which can quote submitted
+  values, and show at most 40 characters of the response's reason phrase, which
+  the server chooses, as they show of each name of the body's members.
+- Releases are built and published from a tag by a workflow that uses trusted
+  publishing, with the workflow's actions pinned by commit.
