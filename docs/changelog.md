@@ -17,6 +17,172 @@ that was later rewritten. They are not ancestors of 1.0.0.
 Some entries refer to the `v1.0.0a5` development snapshot to explain changes
 made on the way to 1.0.
 
+#### Installation
+
+- eazyrest no longer depends on `certifi`, `dateparser`, `pytimeparse2`,
+  `typing_extensions`, or `tzlocal`. It depends on `requests` without its
+  `socks` extra. Install `eazyrest[socks]` to send requests through a SOCKS
+  proxy. Without it, the first request through one raises
+  `requests.exceptions.InvalidSchema`.
+- Every dependency now has a minimum version: requests 2.33.0, urllib3 2.8.0,
+  isodate 0.7.2, and python-dateutil 2.9.0.post0.
+- eazyrest requires Python 3.11 or later and supports Python 3.11 through 3.15.
+
+#### Writes
+
+- Assigning a field no longer sends a `PATCH` at once. By default, an object is
+  in lazy write mode, and assignments wait for `save()`, which sends them in
+  one `PATCH`. Call `save()` after changing an object, or construct the API
+  with `API(url, default_write_mode="eager")`, or call
+  `obj.set_write_mode("eager")`, to send each assignment as it is made.
+- Assigning the key of an object that has its key raises `AttributeError` when
+  the value names another key, where 0.9.0 sent a `PATCH` of the new key to the
+  object's URL and, for an object that had not loaded, pointed the object at
+  the new key. That covers the key field and `pk`. Assigning the key that the
+  object has does nothing and sends nothing. An object of a keyed model must
+  have its key at construction. To rename a resource on a server that allows
+  it, send the write with the raw API, as `api.patch(obj.url, json={"id": 2})`,
+  and build the object again from the response. A known key is also kept when
+  the server names another one. A load, a write's response, and
+  `update_from_json()` raise `ResponseShapeError`, a `ValueError`, and change
+  nothing, where 0.9.0 replaced the object's JSON and so its key. A write's
+  response that is refused leaves the pending updates. A key whose type is
+  `int` or `str` refuses a value of another JSON type where it is given, as
+  `User(id="1")` does for an `int` key, with `FieldConversionError`. So does a
+  related object that a read builds from the server's JSON, and the error names
+  the relation field.
+- A write response is merged into the object through the new `merge_response()`
+  hook, rather than replacing its JSON. A response without a body, such as
+  `204 No Content`, keeps the values that were sent. `create()` keeps only the
+  JSON-backed fields it sent, so a write-only key such as a password is not
+  kept.
+- A write follows no redirect. A 3xx response to a write, such as a 301 in
+  answer to a `PATCH` to a URL without its trailing slash, raises
+  `RedirectError`, and a lazy update stays pending. The message does not quote
+  the `Location`, which is on the error's `response`. Send the write to the URL
+  that the server expects, for example by setting `API.trailing_slash`.
+- `create()` sends each field under its JSON key, as `field_map` names it, as a
+  write does, where 0.9.0 sent the Python name.
+- `create()` and `get_or_create()` on a model without a primary-key field raise
+  `UsageError` before sending anything. 0.9.0 created such an object, and its
+  `get_or_create()` returned one that matched if there was one. Look an object
+  up with `get()` or `filter()`, which still work on such a model, and to add
+  one, post to the endpoint with the API and build the object from the
+  response's JSON with `json=`.
+- `json` returns a new mapping on each call, with the object's pending updates
+  laid over the server's JSON and no write-only field, where 0.9.0 returned the
+  object's own mapping. Changing the mapping no longer changes the object. Code
+  that changed it to change the object must assign fields. Its values are still
+  the object's own, so a value in it must not be changed in place.
+- `delete()` takes request options in `request_options=`, as `save()` and
+  `create()` do, rather than as positional and keyword arguments for
+  `API.delete()`. Replace `obj.delete(headers=h)` with
+  `obj.delete(request_options={"headers": h})`.
+- During `create()`, the object that `merge_response()` is called on is not the
+  object that `create()` returns, and it has no key. Its `pk`, `url`, and
+  `hash()` raise `UsageError`, and so does `==` with another object of its
+  model. `v1.0.0a5` called the hook on the returned object, so a hook that kept
+  something on `self`, such as an `ETag`, or read `self.pk`, no longer works
+  for `create()`. Keep what is needed in the JSON that the hook returns, and
+  read the key from the response.
+- A model object inside the mapping that `json=` or `update_from_json()` is
+  given raises `TypeError` with a message that says the object is no JSON
+  value, where `v1.0.0a5` accepted it and kept a copy of the object in the
+  JSON. The check covers container members, ordinary instance state, timezones,
+  and bound receivers held by property accessors and weak references'
+  callbacks. It runs before and after copying. Callable closures and weak
+  targets are outside the check. Opaque native state follows Python's copy
+  protocol.
+- Constructor keywords are applied as assignments are, but none passes through
+  a model's `__setattr__()`, which is no hook, the key included. `v1.0.0a5`
+  passed each keyword through it. A class that defines `__setattr__()` sees an
+  assignment and does not see a keyword.
+- `create()` and `get_or_create()` refuse a response that cannot be the created
+  object with a `ResponseShapeError` that holds the response, because the
+  resource may exist. A body that is not one JSON object, an empty list or a
+  list of several objects among them, raises it, where `v1.0.0a5` raised
+  `DoesNotExist` or `MultipleObjectsReturned` for a list. So does a response
+  that names another key than the request sent, where `v1.0.0a5` returned the
+  object of the key that the response named, and a `save()` already raised for
+  it. A response that names no key takes the key that the request sent.
+- `create()` and `get_or_create()` resolve a name to its field before they
+  apply its policy and conversion. `pk` and the key's JSON and write keys name
+  the key, so `create(pk=7)` posts the key under its write key, where
+  `v1.0.0a5` posted a member named `pk`. A read-only key is refused under any
+  of its names, where `v1.0.0a5` posted it under its JSON key, and a key of
+  another type, such as `"7"` for an `int` key, is refused before the `POST`
+  under its write key too. The key is sent as it is built, so a `UUID` key
+  given in compact uppercase is posted in its lowercase hyphenated form, as a
+  full save puts it, where `v1.0.0a5` posted the spelling that it was given. A
+  name that is the key's JSON or write key and also another field's raises
+  `TypeError`. `get_or_create(pk=post)` for a `Post` object raises
+  `FieldConversionError` naming the key field before the lookup, as
+  `get_or_create(id=post)` does. The lookup of `get_or_create()` builds a key
+  given under its JSON or write key as its creation does, so the query and the
+  `POST` hold one spelling of a `UUID`, where the query sent the spelling that
+  it was given. An upload in `files=` under any name of the key, or under a
+  form key that a field of the request already writes, raises `TypeError`
+  before the request, where `v1.0.0a5` sent it.
+- In eager mode, assigning a field a value equal to one of its updates that has
+  not been sent sends the `PATCH`, where `v1.0.0a5` sent nothing and left the
+  update pending. An update is unsent when it was made in lazy mode, or when a
+  change made in place was found as the object loaded missing fields.
+- `create()` raises `TypeError` before any request for a value under a name
+  that is no field when the value is a tuple or a mapping with a key that is
+  not a string, which `get_or_create()` already refused, where `v1.0.0a5` sent
+  the tuple as a list and the key as its text.
+- A `write_options()` block that ends while a block of the same object that
+  began later is still open raises `UsageError`, where `v1.0.0a5` left the
+  first block's options on the object for every later write.
+- A load, a write, or a creation that the server answers with a JSON scalar or
+  `null`, for a class that does not override `object_json()`, raises
+  `ResponseShapeError` that blames the response. It named a method that the
+  program never wrote.
+- The constructor checks every name and converts every value of its keywords
+  before its first request, so a keyword that is refused after another, as a
+  name that is no field, a read-only field, a second key, or a value that
+  cannot convert, leaves no `GET` or `PATCH` behind. `v1.0.0a5` assigned the
+  keywords in order, so the caller had no object after requests that had
+  changed the server.
+- An assignment to a public name that is no field raises `AttributeError` whose
+  message says that the name is no field, where it said that the object has no
+  such attribute, which is false of a property with a setter.
+- `files=` of `create()` and `save()`, and `json=` of an object's constructor
+  and of `update_from_json()`, raise `TypeError` naming the argument, before
+  anything else, for a value that is no mapping of string names, as the other
+  mapping arguments do. `v1.0.0a5` raised an `AttributeError` for `files=` that
+  was a list of pairs, a string, or an integer, and from the library that sends
+  it for a name that is no string, and the `ValueError` of `dict()` for a
+  `json=` that was a list. A list of pairs is no longer taken as `json=`.
+- `get_or_create()` refuses an argument that `create()` could not send before
+  it sends the lookup. A model under a name that is no field, as in
+  `get_or_create(x=User(id=1))`, raises `TypeError`, and a single item for a
+  collection field raises `FieldConversionError`. The lookup's own checks come
+  first, so a lookup parameter that requests would not send intact still raises
+  `ValueError`. `v1.0.0a5` sent the lookup and raised only when nothing
+  matched, so a call that a match satisfied is now refused. Pass such a value
+  to `filter()` or `get()`.
+- `create()` checks the key that it is given as the constructor does, before
+  the `POST`. A key of another JSON type, such as `"1"` for an `int` key, or
+  one that does not convert, such as `"not-a-uuid"` for a `UUID` key, raises
+  `FieldConversionError` and sends nothing. It used to send the key and keep it
+  as given.
+- `create()` and the creation of `get_or_create()` refuse `None` for the key,
+  under any of its names and in `fields=` or `defaults`, with
+  `FieldConversionError` naming the key field and saying to leave the key out,
+  before any request. `v1.0.0a5` posted `null`, and the creation then raised
+  `ResponseShapeError` whatever the server answered, after the resource might
+  exist.
+- `save()` and `save(full=True)` raise `FieldConversionError` before any
+  request, naming the field and, for a sequence, the item's position, when a
+  bare key was added in place to a collection of related objects, as in
+  `post.tags.append("b")`. `v1.0.0a5` sent the key and kept the bare value in
+  the list. Add the related object, or assign the keys.
+- A write or a load of one object that the server answers with an empty list or
+  a list of several objects raises `ResponseShapeError` with the response, as
+  `create()` does, and a write's updates stay pending. `v1.0.0a5` raised
+  `DoesNotExist` or `MultipleObjectsReturned`, which describe a query.
+
 #### Other changes
 
 Queries and creation accept an explicit `api=`. Returned objects use that
@@ -40,8 +206,6 @@ the hook. `cls.api` continues to return the registered API.
   Deeper JSON raises `LimitExceeded` for success and error responses alike. Set
   `API.max_json_depth` to change the limit or to `None` to disable it. Decode
   JSON in hooks with `api.json(response)` to apply the same limits.
-- A response whose JSON contains a nonfinite number raises
-  `ResponseShapeError`. An error response with such a body has no JSON data.
 - Collection queries raise `RedirectError` on a final 3xx status, including
   when automatic redirects were disabled.
 - `filter(url=...)` is removed, and raises `TypeError`. Override `class_url`,
@@ -153,9 +317,6 @@ the hook. `cls.api` continues to return the registered API.
 - A GET without a body follows redirects only to the origin of the initiating
   request or an origin in `API.redirect_origins`. A refused redirect raises
   `RedirectError` with the response. Its message omits the target URL.
-- Set `API.redirect_origins` to a tuple, list, or frozenset of absolute HTTP or
-  HTTPS URLs. Each request checks the collection before sending. An invalid
-  entry raises `ValueError` and its text is omitted from the message.
 - Catch `APIError` for a failed request and read its JSON body from `data`. A
   404 raises `NotFound`, which also derives from `DoesNotExist`. Override
   `API.raise_for_response()` to translate failures. Model responses that hold
@@ -166,45 +327,19 @@ the hook. `cls.api` continues to return the registered API.
   HTTP errors and JSON decoding errors.
 - HTTP and JSON decoding errors show the origin and path of a caller URL, with
   a marker for a query. A URL supplied by a server shows only its origin.
-- A request to a URL without a matching session adapter raises
-  `requests.exceptions.InvalidSchema` before sending. Its message omits the
-  URL.
 - A request URI that cannot be prepared raises a requests URL exception before
   the request is sent. Its message omits the URI.
 - JSON responses use UTF-8 unless they declare UTF-16 or UTF-32, including
   explicit byte orders. Invalid text raises `ResponseShapeError`, as does a
   Content-Type longer than 4 KiB. The client reads the first valid charset
   parameter and ignores other parameters.
-- Pass `files=` to `save()` for a multipart PATCH or PUT. A pending file upload
-  sends a request even when no field has changed.
-- Pass `files=` to `create()` for a multipart POST. To send an ordinary field
-  named `files`, pass it in `fields=`. An upload that names the primary key or
-  repeats a form field raises `TypeError` before the POST.
-- The `files=` argument to `create()` and `save()` and the `json=` argument to
-  the constructor and `update_from_json()` require mappings with string keys.
-  The constructor now rejects a list of pairs.
-- Creation accepts the primary key as `pk` or under its read or write name.
 - Use `save(full=True)` to replace a record with PUT, including pending changes
   and the other writable fields.
 - Declare server-supplied fields with `read_only=` to keep them out of writes.
-- Use `write_map=` to send a field under a different key in creation or an
-  update. The object keeps the field under its read key.
 - Declare fields accepted only on writes with `json_object(write_only=...)`.
   They can be created or assigned and stay out of the object's JSON.
 - `create()` maps declared fields to their JSON keys and encodes their Python
   values. Extra names still send their supplied JSON values.
-- `with obj.write_options(headers=h):` applies the headers to eager
-  assignments, saves, and deletes of that object until the block ends.
-- `save()` and `delete()` accept transport options in `request_options=`.
-  Replace `obj.delete(headers=h)` with
-  `obj.delete(request_options={"headers": h})`.
-- During `create()`, the object that `merge_response()` is called on is not the
-  object that `create()` returns, and it has no key. Its `pk`, `url`, and
-  `hash()` raise `UsageError`, and so does `==` with another object of its
-  model. `v1.0.0a5` called the hook on the returned object, so a hook that kept
-  something on `self`, such as an `ETag`, or read `self.pk`, no longer works
-  for `create()`. Keep what is needed in the JSON that the hook returns, and
-  read the key from the response.
 - Model queries accept transport options in `request_options=`. To send a wire
   parameter with that name, pass it in `params=`.
 - `create(request_options=...)` sets transport options for the POST. Use
@@ -248,44 +383,9 @@ the hook. `cls.api` continues to return the registered API.
   Every keyword argument is sent in the lookup's query string, so pass a value
   that only the creation needs, such as a password, in `defaults`. A
   single-pass iterable, such as a generator, is read once for both requests.
-- `create()` raises `TypeError` before any request for a value under a name
-  that is no field when the value is a tuple or a mapping with a key that is
-  not a string, which `get_or_create()` already refused, where `v1.0.0a5` sent
-  the tuple as a list and the key as its text.
-- `get_or_create()` refuses an argument that `create()` could not send before
-  it sends the lookup. A model under a name that is no field, as in
-  `get_or_create(x=User(id=1))`, raises `TypeError`, and a single item for a
-  collection field raises `FieldConversionError`. The lookup's own checks come
-  first, so a lookup parameter that requests would not send intact still raises
-  `ValueError`. `v1.0.0a5` sent the lookup and raised only when nothing
-  matched, so a call that a match satisfied is now refused. Pass such a value
-  to `filter()` or `get()`.
-- `object_json()` extracts a single object from detail and write responses. The
-  default accepts a JSON object or a list containing one object.
 - Collection queries can read an envelope or a response header through a model
   hook. Each item is checked when the query reaches it.
-- The constructor checks keyword names and encodes the values before applying
-  them. Constructor keyword assignments bypass model overrides of
-  `__setattr__()`.
-- The constructor checks every name and converts every value of its keywords
-  before its first request, so a keyword that is refused after another, as a
-  name that is no field, a read-only field, a second key, or a value that
-  cannot convert, leaves no `GET` or `PATCH` behind. `v1.0.0a5` assigned the
-  keywords in order, so the caller had no object after requests that had
-  changed the server.
 - An invalid field value raises its conversion error before a lazy load.
-- Assignments now queue changes until `save()` by default. Select eager mode
-  for immediate writes. An eager assignment also sends a matching pending
-  value.
-- `create()` and `get_or_create()` on a model without a primary-key field raise
-  `UsageError` before sending anything. 0.9.0 created such an object, and its
-  `get_or_create()` returned one that matched if there was one. Look an object
-  up with `get()` or `filter()`, which still work on such a model, and to add
-  one, post to the endpoint with the API and build the object from the
-  response's JSON with `json=`.
-- `json` returns a new mapping on each call with pending assignments over the
-  server's JSON. In 0.9.0 it returned the object's own mapping. Assign fields
-  to change the object. Nested values still belong to the object.
 - `save()` sends in-place changes to decoded fields. Edit a list or dictionary
   through its field and call `save()` to write the change.
 - Repeated reads of a related field share a model instance.
@@ -640,12 +740,6 @@ the hook. `cls.api` continues to return the registered API.
   `collection_items_from_response()` raises `LimitExceeded` for more items, as
   a class with the default hooks does. A result with a size, such as a list,
   raises before `filter()` yields any item.
-- A hook that returns the wrong kind of result raises an error that names the
-  hook and what it must return. A collection hook must return a collection of
-  items, not a mapping, a string, or bytes, and `bulk_get_by_pks()` a mapping,
-  or the query raises `TypeError`. A result of `merge_response()` or
-  `object_json()` that is no JSON object, or has a name that is no string,
-  raises `ResponseShapeError` holding the response.
 - A keyed model that declares no `class_url` raises `UsageError` naming the
   class and `class_url`, before any request, from `url`, a read that loads the
   object, `refresh()`, `delete()`, `create()`, and the query methods, where
@@ -767,22 +861,6 @@ the hook. `cls.api` continues to return the registered API.
   read, and before any request when a `None` item is assigned, added in place
   and saved, or given to `create()`. `v1.0.0a5` read it as `None`, kept it in a
   set, and sent it as `null`.
-- `create()` checks the key that it is given as the constructor does, before
-  the `POST`. A key of another JSON type, such as `"1"` for an `int` key, or
-  one that does not convert, such as `"not-a-uuid"` for a `UUID` key, raises
-  `FieldConversionError` and sends nothing. It used to send the key and keep it
-  as given.
-- `create()` and the creation of `get_or_create()` refuse `None` for the key,
-  under any of its names and in `fields=` or `defaults`, with
-  `FieldConversionError` naming the key field and saying to leave the key out,
-  before any request. `v1.0.0a5` posted `null`, and the creation then raised
-  `ResponseShapeError` whatever the server answered, after the resource might
-  exist.
-- `save()` and `save(full=True)` raise `FieldConversionError` before any
-  request, naming the field and, for a sequence, the item's position, when a
-  bare key was added in place to a collection of related objects, as in
-  `post.tags.append("b")`. `v1.0.0a5` sent the key and kept the bare value in
-  the list. Add the related object, or assign the keys.
 - `update_from_json()` keeps the related objects of a relation field whose JSON
   the payload leaves unchanged, as a load does, so that a related object keeps
   its unsaved changes when a payload repeats the field's JSON, where `v1.0.0a5`
@@ -878,22 +956,6 @@ the hook. `cls.api` continues to return the registered API.
   refused the same way. `v1.0.0a5` decorated it, and a relation to the base
   refused its objects only when they were written. Redeclare the field with the
   base's type, or leave it out.
-- Assigning the key of an object that has its key raises `AttributeError` when
-  the value names another key, where 0.9.0 sent a `PATCH` of the new key to the
-  object's URL and, for an object that had not loaded, pointed the object at
-  the new key. That covers the key field and `pk`. Assigning the key that the
-  object has does nothing and sends nothing. An object of a keyed model must
-  have its key at construction. To rename a resource on a server that allows
-  it, send the write with the raw API, as `api.patch(obj.url, json={"id": 2})`,
-  and build the object again from the response. A known key is also kept when
-  the server names another one. A load, a write's response, and
-  `update_from_json()` raise `ResponseShapeError`, a `ValueError`, and change
-  nothing, where 0.9.0 replaced the object's JSON and so its key. A write's
-  response that is refused leaves the pending updates. A key whose type is
-  `int` or `str` refuses a value of another JSON type where it is given, as
-  `User(id="1")` does for an `int` key, with `FieldConversionError`. So does a
-  related object that a read builds from the server's JSON, and the error names
-  the relation field.
 - Every object of a model that declares a key field has its key from
   construction. `User()`, `User(id=None)`, and `User(name="a")` raise
   `TypeError` naming `User.id` and pointing to `create()`, and `json=` without
@@ -939,30 +1001,6 @@ the hook. `cls.api` continues to return the registered API.
   where `v1.0.0a5` listed no required property, and the write schema requires
   nothing. A validator that checks a payload with the schema then refuses an
   object that lacks its key, as reading it does.
-- `create()` and `get_or_create()` refuse a response that cannot be the created
-  object with a `ResponseShapeError` that holds the response, because the
-  resource may exist. A body that is not one JSON object, an empty list or a
-  list of several objects among them, raises it, where `v1.0.0a5` raised
-  `DoesNotExist` or `MultipleObjectsReturned` for a list. So does a response
-  that names another key than the request sent, where `v1.0.0a5` returned the
-  object of the key that the response named, and a `save()` already raised for
-  it. A response that names no key takes the key that the request sent.
-- `create()` and `get_or_create()` resolve a name to its field before they
-  apply its policy and conversion. `pk` and the key's JSON and write keys name
-  the key, so `create(pk=7)` posts the key under its write key, where
-  `v1.0.0a5` posted a member named `pk`. A read-only key is refused under any
-  of its names, where `v1.0.0a5` posted it under its JSON key, and a key of
-  another type, such as `"7"` for an `int` key, is refused before the `POST`
-  under its write key too. The key is sent as it is built, so a `UUID` key
-  given in compact uppercase is posted in its lowercase hyphenated form, as a
-  full save puts it, where `v1.0.0a5` posted the spelling that it was given. A
-  name that is the key's JSON or write key and also another field's raises
-  `TypeError`. `get_or_create(pk=post)` for a `Post` object raises
-  `FieldConversionError` naming the key field before the lookup, as
-  `get_or_create(id=post)` does. The lookup of `get_or_create()` builds a key
-  given under its JSON or write key as its creation does, so the query and the
-  `POST` hold one spelling of a `UUID`, where the query sent the spelling that
-  it was given.
 - `get_or_create()` raises `ValueError` naming the parameter, before any
   request, for a JSON key or write key that holds `__`, as `doc__id` for a key
   `id` or `the__title` for a field `title`, where `v1.0.0a5` looked up the name
