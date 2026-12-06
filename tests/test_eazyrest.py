@@ -352,6 +352,16 @@ class Event(ModelBase):
 
 
 @json_object
+class SequenceTeam(ModelBase):
+    """Model with a sequence of related objects."""
+
+    class_url = "/sequence-teams/"
+
+    id: int
+    members: Sequence[User]
+
+
+@json_object
 class Booking(ModelBase):
     """Model with date and UUID fields."""
 
@@ -492,6 +502,16 @@ class IssueSnapshot(ModelBase):
     """Model with a tuple of enums."""
 
     class_url = "/issue-snapshots/"
+
+    id: int
+    statuses: tuple[IssueStatus, ...]
+
+
+@json_object
+class IssueHistory(ModelBase):
+    """Model with a variable-length tuple of enums."""
+
+    class_url = "/issue-histories/"
 
     id: int
     statuses: tuple[IssueStatus, ...]
@@ -676,6 +696,66 @@ def test_get_or_create_returns_existing_object_without_patch(
     assert not created
     assert obj.id == 1
     assert requests_mock.call_count == 1
+
+
+def test_create_encodes_json_backed_fields(requests_mock: Any) -> None:
+    """``create()`` should map and encode declared JSON-backed fields."""
+    post = requests_mock.post(
+        "https://example.com/v1/todos/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+
+    todo = Todo.create(
+        user=User(id=2),
+        title="a",
+        completed=False,
+        metadata={"source": "test"},
+    )
+
+    assert todo.id == 1
+    assert post.last_request.json() == {
+        "userId": 2,
+        "title": "a",
+        "completed": False,
+        "metadata": {"source": "test"},
+    }
+
+
+def test_create_encodes_datetime_fields(requests_mock: Any) -> None:
+    """``create()`` should use typed JSON encoding for scalar fields."""
+    starts_at = datetime.datetime(
+        2024,
+        4,
+        1,
+        12,
+        0,
+        tzinfo=datetime.UTC,
+    )
+    post = requests_mock.post(
+        "https://example.com/v1/events/",
+        json={"id": 1, "starts_at": "2024-04-01T12:00:00Z"},
+    )
+
+    event = Event.create(starts_at=starts_at)
+
+    assert event.id == 1
+    assert event.starts_at == starts_at
+    assert post.last_request.json() == {
+        "starts_at": "2024-04-01T12:00:00+00:00"
+    }
+
+
+def test_create_encodes_enum_fields(requests_mock: Any) -> None:
+    """``create()`` should encode enum fields using their JSON values."""
+    post = requests_mock.post(
+        "https://example.com/v1/issues/",
+        json={"id": 1, "status": "open"},
+    )
+
+    issue = Issue.create(status=IssueStatus.OPEN)
+
+    assert issue.status is IssueStatus.OPEN
+    assert post.last_request.json() == {"status": "open"}
 
 
 def test_create_uses_object_json_hook_for_response(
@@ -865,6 +945,18 @@ def test_repeated_datetime_access_returns_cached_instance(
     assert first == datetime.datetime(2024, 4, 1, 12, 0, tzinfo=datetime.UTC)
 
 
+def test_datetime_list_field_decodes_nested_items() -> None:
+    """Collection items should use nested datetime conversion."""
+    timeline = Timeline(
+        json={"id": 1, "starts_at": [1711972800.0, 1711976400.0]}
+    )
+
+    assert timeline.starts_at == [
+        datetime.datetime(2024, 4, 1, 12, 0, tzinfo=datetime.UTC),
+        datetime.datetime(2024, 4, 1, 13, 0, tzinfo=datetime.UTC),
+    ]
+
+
 def test_annotated_field_types_convert_like_their_types(
     requests_mock: Any,
 ) -> None:
@@ -936,6 +1028,44 @@ def test_datetime_field_decodes_iso_8601_and_timestamps(
 
     assert event.starts_at == expected
     assert event.starts_at.tzinfo == expected.tzinfo
+
+
+def test_naive_datetime_encodes_without_offset(requests_mock: Any) -> None:
+    """A naive datetime is written without inventing a UTC offset."""
+    post = requests_mock.post(
+        "https://example.com/v1/events/",
+        json={"id": 1, "starts_at": "2024-04-01T12:00:00"},
+    )
+
+    Event.create(
+        starts_at=datetime.datetime(2024, 4, 1, 12)  # noqa: DTZ001
+    )
+
+    assert post.last_request.json() == {"starts_at": "2024-04-01T12:00:00"}
+
+
+def test_datetime_with_sub_minute_offset_is_rejected(
+    requests_mock: Any,
+) -> None:
+    """A UTC offset with seconds raises rather than sending unreadable JSON.
+
+    Python writes such an offset, as ``+00:19:32``, but ISO 8601 has none, so
+    neither the field nor a server would read the value back.
+    """
+    offset = datetime.timezone(datetime.timedelta(minutes=19, seconds=32))
+    value = datetime.datetime(1900, 1, 1, tzinfo=offset)
+    event = Event(json={"id": 1, "starts_at": "2024-04-01T12:00:00Z"})
+
+    with pytest.raises(FieldConversionError, match="whole minutes"):
+        event.starts_at = value
+    with pytest.raises(FieldConversionError, match="whole minutes"):
+        Event.create(starts_at=value)
+
+    assert event.starts_at == datetime.datetime(
+        2024, 4, 1, 12, tzinfo=datetime.UTC
+    )
+    assert event._pending_updates == {}
+    assert requests_mock.call_count == 0
 
 
 @pytest.mark.parametrize("value", [True, {"seconds": 1}])
@@ -1224,6 +1354,22 @@ def test_json_schema_describes_decimal_and_time_fields() -> None:
     )
 
 
+def test_sequence_field_reads_as_tuple_of_converted_items(
+    requests_mock: Any,
+) -> None:
+    """A ``Sequence`` field converts its items and reads as a tuple."""
+    patch = requests_mock.patch("https://example.com/v1/sequence-teams/1/")
+    team = SequenceTeam(json={"id": 1, "members": [{"id": 2}, 3]})
+
+    assert isinstance(team.members, tuple)
+    assert [member.pk for member in team.members] == [2, 3]
+
+    team.members = [User(id=4)]
+    team.save()
+
+    assert patch.last_request.json() == {"members": [4]}
+
+
 BOOKING_TOKEN = uuid.UUID("6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40")
 
 
@@ -1428,6 +1574,33 @@ def test_uuid_relations_reuse_prefetched_objects(requests_mock: Any) -> None:
     assert requests_mock.call_count == calls_after_prefetch
 
 
+def test_date_and_uuid_fields_decode() -> None:
+    """Date and UUID strings decode to ``date`` and ``UUID`` values."""
+    booking = Booking(
+        json={"id": 1, "day": "2026-01-02", "token": str(BOOKING_TOKEN)}
+    )
+
+    assert booking.day == datetime.date(2026, 1, 2)
+    assert booking.token == BOOKING_TOKEN
+
+
+def test_date_and_uuid_fields_encode(requests_mock: Any) -> None:
+    """Assigned ``date`` and ``UUID`` values are sent as strings."""
+    patch = requests_mock.patch("https://example.com/v1/bookings/1/")
+    booking = Booking(
+        json={"id": 1, "day": "2026-01-02", "token": str(uuid.UUID(int=0))}
+    )
+
+    booking.day = datetime.date(2026, 1, 3)
+    booking.token = BOOKING_TOKEN
+    booking.save()
+
+    assert patch.last_request.json() == {
+        "day": "2026-01-03",
+        "token": "6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40",
+    }
+
+
 def test_enum_fallback_keeps_the_server_value(requests_mock: Any) -> None:
     """A value mapped by ``_missing_()`` is not written back."""
     patch = requests_mock.patch(
@@ -1462,6 +1635,58 @@ def test_conversion_errors_name_the_field(requests_mock: Any) -> None:
     assert isinstance(error, EazyrestError)
     assert isinstance(error.__cause__, ValueError)
     assert requests_mock.call_count == 0
+
+
+def test_date_field_rejects_datetime() -> None:
+    """A ``datetime`` is not written to a ``date`` field."""
+    booking = Booking(
+        json={"id": 1, "day": "2026-01-02", "token": str(uuid.UUID(int=0))}
+    )
+
+    with pytest.raises(TypeError, match="must be dates, got datetime"):
+        booking.day = datetime.datetime(
+            2026, 1, 3, 10, 30, tzinfo=datetime.UTC
+        )
+
+    assert booking.day == datetime.date(2026, 1, 2)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("day", "2026-01-02T00:00:00", ValueError),
+        ("day", "2026-01", ValueError),
+        ("day", 20260102, TypeError),
+        ("token", "not-a-uuid", ValueError),
+        ("token", 5, TypeError),
+    ],
+)
+def test_date_and_uuid_fields_reject_other_values(
+    field: str, value: Any, error: type[Exception]
+) -> None:
+    """A date field holds a complete date, and a UUID field a UUID string.
+
+    Args:
+        field: Name of the field to read, ``"day"`` or ``"token"``.
+        value: Invalid JSON value of the field.
+        error: Exception type that reading the field should raise.
+    """
+    booking = Booking(
+        json={"id": 1, "day": "2026-01-02", "token": str(BOOKING_TOKEN)}
+        | {field: value}
+    )
+
+    with pytest.raises(error):
+        getattr(booking, field)
+
+
+def test_iterable_datetime_field_is_materialized_when_not_related() -> None:
+    """Non-related iterable collections should not stay lazy."""
+    timeline = Timeline(
+        json={"id": 1, "starts_at": [1711972800.0, 1711976400.0]}
+    )
+
+    assert isinstance(timeline.starts_at, list)
 
 
 def test_enum_field_decodes_from_json() -> None:
@@ -1509,6 +1734,61 @@ def test_assigning_enum_field_encodes_value(requests_mock: Any) -> None:
 
     assert patch.called
     assert patch.last_request.json() == {"status": "closed"}
+
+
+def test_create_encodes_nested_datetime_and_enum_collections(
+    requests_mock: Any,
+) -> None:
+    """``create()`` should recursively encode nested collection items."""
+    starts_at = [
+        datetime.datetime(
+            2024,
+            4,
+            1,
+            12,
+            0,
+            tzinfo=datetime.UTC,
+        ),
+        datetime.datetime(
+            2024,
+            4,
+            1,
+            13,
+            0,
+            tzinfo=datetime.UTC,
+        ),
+    ]
+    timeline_post = requests_mock.post(
+        "https://example.com/v1/timelines/",
+        json={
+            "id": 1,
+            "starts_at": ["2024-04-01T12:00:00Z", "2024-04-01T13:00:00Z"],
+        },
+    )
+    snapshot_post = requests_mock.post(
+        "https://example.com/v1/issue-snapshots/",
+        json={"id": 1, "statuses": ["open", "closed"]},
+    )
+
+    timeline = Timeline.create(starts_at=starts_at)
+    snapshot = IssueSnapshot.create(
+        statuses=(IssueStatus.OPEN, IssueStatus.CLOSED)
+    )
+
+    assert timeline.starts_at == starts_at
+    assert timeline_post.last_request.json() == {
+        "starts_at": ["2024-04-01T12:00:00+00:00", "2024-04-01T13:00:00+00:00"]
+    }
+    # eazyrest reads tuple[IssueStatus] as a tuple of any length, but mypy
+    # reads it as a tuple of one item.
+    statuses: tuple[IssueStatus, ...] = snapshot.statuses
+    assert statuses == (
+        IssueStatus.OPEN,
+        IssueStatus.CLOSED,
+    )
+    assert snapshot_post.last_request.json() == {
+        "statuses": ["open", "closed"]
+    }
 
 
 @pytest.mark.parametrize("failure", ["conversion", "write"])
@@ -2534,6 +2814,47 @@ def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
     with pytest.raises(TypeError, match="unsupported operand"):
         _ = broken.value
     assert broken.id == 1
+
+
+def test_class_var_annotations_are_not_fields() -> None:
+    """``ClassVar`` annotations declare class attributes, not fields."""
+
+    @json_object
+    class Widget(ModelBase):
+        """Model with annotated class attributes."""
+
+        class_url: ClassVar[str] = "/widgets/"
+        prefetch_batch_size: typing.ClassVar[int] = 5
+        kind: ClassVar[str] = "widget"
+
+        id: int
+
+    widget = Widget(json={"id": 1})
+
+    assert Widget._json_fields == {"id"}
+    assert widget.url == "/widgets/1/"
+    assert Widget.prefetch_batch_size == 5
+    assert widget.kind == "widget"
+
+
+def test_pk_and_exclude_options() -> None:
+    """``pk=`` names the key field and ``exclude=`` skips annotations."""
+
+    @json_object(pk="uuid", exclude={"display"})
+    class Thing(ModelBase):
+        """Model with a non-default primary key and an excluded field."""
+
+        class_url = "/things/"
+
+        uuid: str
+        display: str
+
+    thing = Thing(uuid="abc")
+
+    assert thing.pk == "abc"
+    assert thing.url == "/things/abc/"
+    with pytest.raises(AttributeError):
+        thing.display = "label"
 
 
 @pytest.mark.parametrize(
@@ -4007,6 +4328,13 @@ def test_prefetch_passes_the_query_api_to_bulk_lookup(
     # The hook created the user with the client it received, but prefetched
     # objects keep the query's own api=, here none.
     assert plain.user._api_override is None
+
+
+def test_tuple_ellipsis_annotation_converts_items() -> None:
+    """``tuple[T, ...]`` fields convert each item."""
+    history = IssueHistory(json={"id": 1, "statuses": ["open", "closed"]})
+
+    assert history.statuses == (IssueStatus.OPEN, IssueStatus.CLOSED)
 
 
 def test_url_percent_encodes_primary_key() -> None:
