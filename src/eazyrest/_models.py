@@ -4390,7 +4390,7 @@ def _refuse_bare_items(value: Any, conversion: AnalyzedType) -> None:
         for item in value:
             check(item)
     else:
-        _ordered_items(value, check)
+        _each_item(check, value)
 
 
 _WRITING: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -4401,29 +4401,6 @@ _WRITING: contextvars.ContextVar[bool] = contextvars.ContextVar(
 A query encodes values too, and sends a set in sorted order, which a write of
 a set to a sequence has no order to match.
 """
-
-
-def _ordered_items(
-    values: Iterable[Any], convert: Callable[[Any], Any]
-) -> list[Any]:
-    """Convert items in order, retaining a failed item's position and cause."""
-    result = []
-    for index, value in enumerate(values):
-        try:
-            item = convert(value)
-        except FieldConversionError as err:
-            error = _at_position(err, index)
-            raise error from error.__cause__
-        except TypeError as err:
-            if getattr(err, _RAISED_AS_IS, False):
-                raise
-            raise TypeError(f"[{index}]: {err}") from err
-        except ValueError as err:
-            if getattr(err, _RAISED_AS_IS, False):
-                raise
-            raise ValueError(f"[{index}]: {err}") from err
-        result.append(item)
-    return result
 
 
 def _without_metadata(ty: Any) -> Any:
@@ -6036,6 +6013,58 @@ def _at_position(err: FieldConversionError, index: int) -> Exception:
     return error
 
 
+def _each_item(
+    convert: Callable[[Any], Any],
+    items: Iterable[Any],
+    *,
+    positioned: bool = True,
+) -> list[Any]:
+    """Convert each item of a collection, naming its position in an error.
+
+    One ``try`` covers the loop, so a long collection pays for naming the
+    position only when an item fails.
+
+    Args:
+        convert: Function that converts one item.
+        items: The items.
+        positioned: Whether the items have positions. A set's iteration order
+            varies from one run to the next, so an error for one of its items
+            names none.
+
+    Returns:
+        The converted items, in order.
+
+    Raises:
+        TypeError: If converting an item raises a ``TypeError``. A refusal of a
+            model's declaration is raised as it is, without the position, and
+            so is a ``FieldConversionError``, which names its field.
+        ValueError: If converting an item raises a ``ValueError`` that is
+            not a ``TypeError``.
+    """
+    converted: list[Any] = []
+    index = 0
+    try:
+        # The except clauses read index.
+        for index, item in enumerate(items):  # noqa: B007
+            converted.append(convert(item))
+    except FieldConversionError as err:
+        if not positioned:
+            raise
+        # It names its field, and a second conversion would name it again, so
+        # the position goes into its message.
+        positioned_error = _at_position(err, index)
+        raise positioned_error from positioned_error.__cause__
+    except TypeError as err:
+        if not positioned or _passes_through(err):
+            raise
+        raise TypeError(f"[{index}]: {err}") from err
+    except ValueError as err:
+        if not positioned or _passes_through(err):
+            raise
+        raise ValueError(f"[{index}]: {err}") from err
+    return converted
+
+
 def _json_order(value: Any) -> tuple[int, Any]:
     """Return a key that orders JSON values, for writing a set's items.
 
@@ -7597,6 +7626,26 @@ class JSONObject:
                 write_mode=self.write_mode,
             )
 
+    @classmethod
+    def _write_at(
+        cls,
+        where: str,
+        value: Any,
+        conversion: AnalyzedType,
+    ) -> Any:
+        """Write one item of a structure, naming it in a conversion error.
+
+        Args:
+            where: The item's position or declared key, such as ``[0]``.
+            value: The item's value.
+            conversion: The item's analyzed type.
+
+        Returns:
+            The item's JSON value.
+        """
+        with _at_key(where):
+            return cls._encode_value(value, conversion)
+
     def _from_json(self, value: Any, conversion: AnalyzedType) -> Any:
         """Convert a raw JSON value to a typed Python value.
 
@@ -7710,7 +7759,7 @@ class JSONObject:
                     return self._from_json(item, item_type)
 
                 kind = _READ_AS[collection_type]
-                items = _ordered_items(value, read_item)
+                items = _each_item(read_item, value)
                 if kind in (set, frozenset):
                     return _read_collection(kind, items)
                 return kind(items)
@@ -7873,6 +7922,7 @@ class JSONObject:
         """
         if value is None:
             return None
+
         found = _class_entry(conversion, _table_of(cls))
         if found is not None:
             if _encodes(value, found):
@@ -7880,47 +7930,100 @@ class JSONObject:
             # The entry replaces the structure, so another value is written
             # as it is, as for an entry of a leaf type.
             return _checked_json(value)
+
         match conversion:
-            case OptionalType(inner_type) | NewTypeType(_, inner_type):
+            case OptionalType(inner_type):
                 return cls._encode_value(
                     value, inner_type, captured_items=captured_items
                 )
-
-            case UnionType():
-                return _checked_json(value)
-
+            case NewTypeType(_, inner_type):
+                return cls._encode_value(
+                    value, inner_type, captured_items=captured_items
+                )
             case RelatedType(model_type):
                 if isinstance(value, JSONObject):
                     _check_related_class(value, model_type)
                     _check_related_key(value, model_type)
                     return _related_wire_key(value, model_type)
-                return _bare_wire_key(value, model_type)
 
+                return _bare_wire_key(value, model_type)
+            case BaseType(base_type):
+                found = _conversion_of(base_type, _table_of(cls))
+                # A subclass of the key reads as the key's type, such as a
+                # plain datetime for a subclass of datetime, which must write
+                # back.
+                if found is not None and _encodes(value, found):
+                    return _checked_json(_encode_by(found, value))
+
+                if _literal_of(base_type) is not None and isinstance(
+                    value, enum.Enum
+                ):
+                    value = _literal_json(value, _table_of(cls))
+
+                # A value that is not JSON must fail here, naming the field,
+                # rather than in json.dumps() when it is sent.
+                return _checked_json(value)
+            case CollectionType(collection_type, item_type):
+                relation = _relation_of(conversion)
+                if not _is_collection_value(value) or (
+                    isinstance(value, JSONObject) and relation is not None
+                ):
+                    # A model that defines __iter__ is iterable, but its
+                    # members are not the items of a collection of models.
+                    raise TypeError(
+                        "Collection field values must be collections, "
+                        f"got {type(value).__name__}"
+                    )
+
+                relates = relation is not None
+                is_set = _READ_AS[collection_type] in (set, frozenset)
+                if (
+                    not is_set
+                    and _WRITING.get()
+                    and isinstance(value, AbstractSet)
+                ):
+                    # A set's iteration order depends on how it was built, a
+                    # string's hash on the process, and an object's hash on its
+                    # address, so a sequence written from one would differ from
+                    # one run to the next.
+                    raise TypeError(
+                        "A set has no order to write as a sequence. Give a "
+                        "list or a tuple, or declare the field as a set"
+                    )
+
+                def write_item(item: Any) -> Any:
+                    if relates and item is None:
+                        raise ValueError(_NULL_ITEM)
+                    if captured_items is not None:
+                        captured_items.append(item)
+                    return cls._encode_value(item, item_type)
+
+                items = _each_item(write_item, value, positioned=not is_set)
+                if is_set:
+                    # A set's iteration order depends on how it was built, and
+                    # a string's hash on the process, so a set writes its items
+                    # sorted by their JSON, each value once. Equal sets then
+                    # write equal JSON, and replacing one with another is not a
+                    # change.
+                    items = _distinct_sorted(items)
+                return items
             case FixedTupleType(item_types):
                 items = _fixed_items(value, len(item_types), "write")
-                written_items = []
-                for index, (item, item_type) in enumerate(
-                    zip(items, item_types, strict=True)
-                ):
-                    with _at_key(f"[{index}]"):
-                        written_items.append(
-                            cls._encode_value(item, item_type)
-                        )
-                return written_items
-
+                return [
+                    cls._write_at(f"[{index}]", item, item_type)
+                    for index, (item, item_type) in enumerate(
+                        zip(items, item_types, strict=True)
+                    )
+                ]
             case NamedTupleType():
                 positions = conversion.fields
                 items = _fixed_items(value, len(positions), "write")
-                written_fields = []
-                for item, (name, item_type) in zip(
-                    items, positions, strict=True
-                ):
-                    with _at_key(f"[{name!r}]"):
-                        written_fields.append(
-                            cls._encode_value(item, item_type)
-                        )
-                return written_fields
-
+                return [
+                    cls._write_at(f"[{name!r}]", item, item_type)
+                    for item, (name, item_type) in zip(
+                        items, positions, strict=True
+                    )
+                ]
             case DataclassType(dataclass_type):
                 name = dataclass_type.__name__
                 if not isinstance(value, dataclass_type):
@@ -7938,14 +8041,16 @@ class JSONObject:
                         f"{type(value).__name__} has fields that {name} does "
                         f"not declare, which a {name} field cannot write"
                     )
-                written_data = {}
-                for field_name, item_type, _ in conversion.fields:
-                    with _at_key(f"[{field_name!r}]"):
-                        written_data[field_name] = cls._encode_value(
-                            getattr(value, field_name), item_type
-                        )
-                return written_data
-
+                return {
+                    name: cls._write_at(
+                        f"[{name!r}]",
+                        getattr(value, name),
+                        item_type,
+                    )
+                    for name, item_type, _ in conversion.fields
+                }
+            case UnionType():
+                return _checked_json(value)
             case TypedDictType():
                 keys = conversion.keys
                 _check_mapping(value, conversion)
@@ -7960,7 +8065,6 @@ class JSONObject:
                         with _at_key("[key]"):
                             written[key] = _checked_json(item)
                 return written
-
             case MappingType(value_type):
                 _check_mapping(value, conversion)
                 written = {}
@@ -7968,53 +8072,10 @@ class JSONObject:
                     with _at_key("[key]"):
                         written[key] = cls._encode_value(item, value_type)
                 return written
-
-            case CollectionType(collection_type, item_type):
-                relation = _relation_of(conversion)
-                if not _is_collection_value(value) or (
-                    isinstance(value, JSONObject) and relation is not None
-                ):
-                    # A model that defines __iter__ is iterable, but its
-                    # members are not the items of a collection of models.
-                    raise TypeError(
-                        "Collection field values must be collections, "
-                        f"got {type(value).__name__}"
-                    )
-
-                def write_item(item: Any) -> Any:
-                    if relation is not None and item is None:
-                        raise ValueError(_NULL_ITEM)
-                    if captured_items is not None:
-                        captured_items.append(item)
-                    return cls._encode_value(item, item_type)
-
-                if _READ_AS[collection_type] in (set, frozenset):
-                    return _distinct_sorted(write_item(arg) for arg in value)
-                if _WRITING.get() and isinstance(value, AbstractSet):
-                    # A set's iteration order depends on how it was built, a
-                    # string's hash on the process, and an object's hash on its
-                    # address, so a sequence written from one would differ from
-                    # one run to the next.
-                    raise TypeError(
-                        "A set has no order to write as a sequence. Give a "
-                        "list or a tuple, or declare the field as a set"
-                    )
-                return _ordered_items(value, write_item)
-
-            case BaseType(base_type):
-                found = _conversion_of(base_type, _table_of(cls))
-                # A subclass of the key reads as the key's type, such as a
-                # plain datetime for a subclass of datetime, which must write
-                # back.
-                if found is not None and _is_instance(value, found.key):
-                    return _checked_json(_encode_by(found, value))
-                if _literal_of(base_type) is not None and isinstance(
-                    value, enum.Enum
-                ):
-                    value = _literal_json(value, _table_of(cls))
-                # A value that is not JSON must fail here, naming the field,
-                # rather than in json.dumps() when it is sent.
-                return _checked_json(value)
+            case _:
+                raise TypeError(
+                    f"Unsupported analyzed type {type(conversion).__name__}"
+                )
 
     def delete(
         self, *, request_options: Mapping[str, Any] | None = None
@@ -9602,13 +9663,19 @@ class JSONObject:
         return one
 
     @classmethod
-    def _query_operands(cls, name: str, value: Any, style: str) -> list[Any]:
+    def _query_operands(
+        cls, name: str, value: Any, style: str = "comma"
+    ) -> list[Any]:
         """Return the operands that a query sends for a parameter.
 
-        An iterable that is not a string, bytes, or a mapping is read once and
-        gives an operand for each of its items. A parameter named after a field
-        encodes its operands as the field does. Any other parameter is not
-        converted, except that a model is its primary key.
+        A value that the parameter's conversion takes as a whole is one
+        operand, even if the conversion writes it as a list. Otherwise an
+        iterable that is not a string, bytes, or a mapping is read once and
+        gives an operand for each of its items. A parameter that compares the
+        values of a field encodes its operands as the field's own parameter
+        does. One that compares a key builds each operand with the key
+        constructor. Any other parameter is not converted, except that a model
+        is its primary key.
 
         Args:
             name: Name of the parameter.
@@ -9623,7 +9690,7 @@ class JSONObject:
 
         Raises:
             ValueError: If the value is a collection and the parameter compares
-                one value of a field, as the bare name, ``exact``, ``gt``,
+                one value of a field, as ``exact``, the bare name, ``gt``,
                 ``gte``, ``lt``, and ``lte`` do, unless the field's conversion
                 takes it whole or it is a collection field's own parameter.
                 Also if the parameter is a field's JSON key or write key, alone
@@ -9651,10 +9718,10 @@ class JSONObject:
             if parameter.field is None
             else _converting(cls, parameter.field)
         )
-
         whole = cls._takes_whole_value(name, value)
+        several = parameter.several
         if (
-            not parameter.several
+            not several
             and parameter.field is not None
             and parameter.collection is None
             and _is_collection_value(value)
@@ -9684,7 +9751,6 @@ class JSONObject:
                 else name
             )
             raise _one_value_refusal(cls, name, several_name)
-        several = parameter.several
         unconverted = cls._sends_no_conversion(parameter)
 
         def refuse_unconverted(position: int | None) -> NoReturn:
@@ -9783,7 +9849,7 @@ class JSONObject:
             else:
                 if not isinstance(value, AbstractSet):
                     position = 0
-                operands, repeated = _ordered_items(value, convert), True
+                operands, repeated = _each_item(convert, value), True
                 if parameter.collection is not None and _READ_AS[
                     parameter.collection.collection_type
                 ] in (set, frozenset):
