@@ -531,6 +531,9 @@ PrefetchMap = dict[str, Mapping[Any, "JSONObject"]]
 The key is the canonical key itself, the ``int`` or the text that is sent.
 """
 
+PrefetchFields: TypeAlias = str | Sequence[str] | None
+"""Related field names requested for explicit prefetch."""
+
 _api_registry: dict[type[JSONObject], API] = {}
 
 
@@ -663,7 +666,7 @@ class _ModelPageSource(_PageSource[Any]):
         self,
         model: type[JSONObject],
         query: _Query,
-        prefetch: Sequence[tuple[JSONProperty, type[JSONObject], bool]],
+        prefetch: Sequence[str],
     ) -> None:
         """Read the pages of ``model``'s collection for one query.
 
@@ -700,13 +703,17 @@ class _ModelPageSource(_PageSource[Any]):
             model, "collection_page", model.collection_page(resp, api=self.api)
         )
         _ItemBound(self.api).admit(raw.items)
-        objects: Iterable[JSONObject] = model._collection_objects(
-            raw.items, self._query.api
-        )
         if self._prefetch:
-            objects = model._prefetch_objects(
-                objects, self._prefetch, self._query
+            objects: list[JSONObject] = list(
+                model._prefetched_filter(
+                    raw.items, self._prefetch, self._query
+                )
             )
+        else:
+            objects = [
+                model._from_item(item, index, self._query.api)
+                for index, item in enumerate(raw.items)
+            ]
         page: Page[Any] = Page(
             objects,
             url=raw.url,
@@ -2328,6 +2335,37 @@ def _check_related_key(value: JSONObject, model_type: type[Any]) -> None:
         )
 
 
+def _check_prefetched_class(
+    obj: Any,
+    model_type: type[Any],
+    hook: str,
+    owner: type[Any],
+    field: str,
+) -> None:
+    """Refuse a prefetched object that is not of the relation's model.
+
+    A parent would otherwise read an object of another model and resource as
+    the related object.
+
+    Args:
+        obj: Object that the bulk hook returned.
+        model_type: Model that the relation's field names.
+        hook: Name of the bulk hook, for the message.
+        owner: Class of the parent objects, for the message.
+        field: Name of the relation's field, for the message.
+
+    Raises:
+        TypeError: If ``obj`` is not an instance of ``model_type``, which a
+            subclass of it is.
+    """
+    if not isinstance(obj, model_type):
+        raise TypeError(
+            f"{model_type.__name__}.{hook}() returned an object of "
+            f"{type(obj).__name__} for {owner.__name__}.{field}, which is "
+            f"not a {model_type.__name__}"
+        )
+
+
 def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
     """Refuse a model inside a ``TypedDict`` or a mapping.
 
@@ -2660,6 +2698,65 @@ def _related_wire_key(value: JSONObject, model_type: type[Any]) -> Any:
             as a ``UUID`` key cannot from a ``str`` key that is not a UUID.
     """
     return _build_key(model_type, value._key)
+
+
+def _json_identity(owner: type[Any], field: str, value: Any) -> str:
+    """Return a text that tells a JSON value from every other.
+
+    ``true`` and ``1`` differ, as do ``1`` and ``1.0``, which a set of the
+    values would not tell apart.
+
+    Args:
+        owner: Class of the parent objects, for the message.
+        field: Name of the relation's field, for the message.
+        value: A value that the server sent for the relation.
+
+    Returns:
+        The value's JSON text.
+
+    Raises:
+        FieldConversionError: If the value cannot be a key at all, because it
+            is not hashable, as a list is, or is not JSON. It names the field.
+    """
+    try:
+        hash(value)
+        return json.dumps(value)
+    except (TypeError, ValueError) as err:
+        with _converting(owner, field):
+            raise ValueError("The key is not a hashable JSON value") from err
+
+
+def _prefetch_keys(
+    owner: type[Any],
+    field: str,
+    model_type: type[Any],
+    values: Iterable[Any],
+) -> set[Any]:
+    """Build the keys that prefetch hands to ``bulk_get_by_pks()``.
+
+    The related model builds each key, as it does when a parent reads the
+    field, so the hook and the bulk request get no key that reading would
+    refuse.
+
+    Args:
+        owner: Class of the parent objects.
+        field: Name of the relation's field.
+        model_type: Model that the field names.
+        values: The distinct values that the parents hold, as the server sent
+            them.
+
+    Returns:
+        The keys' wire values.
+
+    Raises:
+        FieldConversionError: If a value is not a key that ``model_type``
+            reads. It names the relation's field.
+    """
+    keys: set[Any] = set()
+    for value in values:
+        with _converting(owner, field):
+            keys.add(_build_key(model_type, value))
+    return keys
 
 
 def _bare_wire_key(value: Any, model_type: type[Any]) -> Any:
@@ -3802,9 +3899,7 @@ def _prefetch_type_error(prefetch: object) -> TypeError:
     )
 
 
-def _normalize_prefetch(
-    prefetch: str | Sequence[str] | None,
-) -> tuple[str, ...]:
+def _normalize_prefetch(prefetch: PrefetchFields) -> tuple[str, ...]:
     """Return prefetch field names as a tuple.
 
     Args:
@@ -3828,9 +3923,7 @@ def _normalize_prefetch(
     # The caller's value may be of any type, whatever the annotation says.
     given: object = prefetch
     # Bytes-like values are sequences of integers, whatever their length.
-    if isinstance(given, (bytes, bytearray, memoryview, Mapping)) or not (
-        isinstance(given, Sequence)
-    ):
+    if not _is_collection_value(given) or not isinstance(given, Sequence):
         raise _prefetch_type_error(prefetch)
 
     # Read the sequence once, so that the names checked are the names used,
@@ -11060,16 +11153,6 @@ class JSONObject:
         return _follow_pages(api, read_page(resp), read_page)
 
     @classmethod
-    def _collection_objects(
-        cls, items: Iterable[Any], api: Client | None
-    ) -> Iterable[Self]:
-        """Construct each result after validating it as a JSON object."""
-        return (
-            cls._from_item(item, index, api)
-            for index, item in enumerate(items)
-        )
-
-    @classmethod
     def collection_items(
         cls, payload: Any, *, api: Client, **kwargs: Any
     ) -> Iterable[Any]:
@@ -11350,15 +11433,13 @@ class JSONObject:
     @classmethod
     def _open_query(
         cls,
-        prefetch: str | Sequence[str] | None,
+        prefetch: PrefetchFields,
         api: Client | None,
         request_options: Mapping[str, Any] | None,
         params: Mapping[str, Any] | None,
         kwargs: Mapping[str, Any],
         url: str | None = None,
-    ) -> tuple[
-        _Query, list[tuple[JSONProperty, type[JSONObject], bool]], Response
-    ]:
+    ) -> tuple[_Query, Sequence[str], Response]:
         """Check a query for a collection and send its first request.
 
         Args:
@@ -11384,94 +11465,107 @@ class JSONObject:
         """
         _require_decorated(cls)
         _resolve_items_key(cls)
-        parameters = _query_params(params, kwargs)
-        if url is not None and parameters:
+        options = _checked_request_options(request_options, "query")
+        query = _query_params(params, kwargs)
+        if url is not None and query:
             raise TypeError(
                 "get_page() takes url= or query parameters, not both, because "
                 "a page's URL holds its query"
             )
-        options = _checked_request_options(request_options, "query")
-        fields = [
-            cls._prefetch_field(name, api)
-            for name in _normalize_prefetch(prefetch)
-        ]
-        batch_size = cls._checked_prefetch_batch_size() if fields else None
-        query = _Query.choose(cls, api)
-        if fields:
-            query = dataclasses.replace(query, prefetch_batch_size=batch_size)
+        prefetch_fields = _normalize_prefetch(prefetch)
+        # Check the fields before the request, so a misspelled field or a model
+        # without bulk lookup fails even when the query matches nothing.
+        for field in prefetch_fields:
+            cls._prefetch_info(field, api)
+        batch_size = (
+            cls._checked_prefetch_batch_size() if prefetch_fields else None
+        )
+
+        context = _Query.choose(cls, api)
+        if prefetch_fields:
+            context = dataclasses.replace(
+                context, prefetch_batch_size=batch_size
+            )
+        client = context.client
         # The collection's URL is read whether or not a page's own URL is
         # given, so that a class that cannot name its collection sends nothing.
         collection = _class_url_of(cls)
         if url is None:
-            request_params = cls._encode_query(parameters, query.client)
+            request_params = cls._encode_query(query, client)
         else:
-            url = _resolve_page_url(query.client, url)
-        query = query.with_options(options)
+            url = _resolve_page_url(client, url)
+        # A refused lookup leaves a single-pass hook unread so a corrected
+        # query can use the same options.
+        context = context.with_options(options)
+        client = context.client
         if url is None:
             resp = _check_final_response(
-                query.client.get(collection, params=request_params),
+                client.get(collection, params=request_params),
                 "the query has no collection to read",
             )
         else:
-            resp = _request_page(query.client, url, allow_other_origins=False)
-        return query, fields, resp
+            resp = _request_page(client, url, allow_other_origins=False)
+        return context, prefetch_fields, resp
 
     @classmethod
-    def _prefetch_field(
-        cls, name: str, api: Client | None
-    ) -> tuple[JSONProperty, type[JSONObject], bool]:
-        """Find the related model and whether the field holds a collection.
+    def _prefetch_info(
+        cls,
+        field: str,
+        api: Client | None,
+    ) -> tuple[JSONProperty, _Relation]:
+        """Return descriptor and type info for a prefetchable relation.
 
         Args:
-            name: Name of the field to prefetch.
+            field: Model attribute name to inspect for prefetch support.
             api: The ``api=`` of the query that prefetches, which the bulk
                 request goes through, or ``None`` if the query has none.
 
         Returns:
-            The field's descriptor, its related model, and whether it holds a
-            collection.
+            The JSON field descriptor and relation metadata.
 
         Raises:
-            ValueError: If ``name`` is not a JSON-backed related-object field.
+            ValueError: If ``field`` is not a JSON-backed related-object field.
             PrefetchNotSupported: If the related model does not override
                 ``bulk_get_by_pks()``.
-            Exception: Whatever resolving a name in the related model's key
-                type raises, as for a class that is not defined yet.
-            UsageError: If the related model is registered on another API than
-                this model, or the query has no ``api=`` and no API is
-                registered for the related model.
+            UsageError: If a class in the MRO of the related model had ``api``
+                assigned, because the bulk request would be sent through it, or
+                if the related model is registered on another API than this
+                model, or the query has no ``api=`` and no API is registered
+                for the related model.
         """
-        prop = _field_named(cls, name)
-        if prop is None:
+        descriptor = _field_named(cls, field)
+        if descriptor is None:
             # The field name is the invalid value, so this is a ValueError even
             # though the check is on the descriptor's type.
             raise ValueError(
-                f"{cls.__name__}.{name} is not a JSON-backed field"
+                f"{cls.__name__}.{field} is not a JSON-backed field"
             )
-        relation = _relation_of(prop.analyzed_type)
+
+        relation = _relation_of(descriptor.analyzed_type)
         if relation is None:
+            # As above, the field name is the invalid value.
             raise ValueError(
-                f"{cls.__name__}.{name} is not a related-object field"
+                f"{cls.__name__}.{field} is not a related-object field"
             )
-        model = relation.related.model_type
-        collection = relation.collection is not None
-        owner = next(
-            base for base in model.__mro__ if "bulk_get_by_pks" in vars(base)
-        )
-        if owner is JSONObject:
+        model_type = relation.related.model_type
+        if not model_type._overrides_hook("bulk_get_by_pks"):
             raise PrefetchNotSupported(
-                f"{cls.__name__}.{name} cannot be prefetched because "
-                f"{model.__name__} does not implement bulk_get_by_pks()"
+                f"{cls.__name__}.{field} cannot be prefetched, because "
+                f"{model_type.__name__} does not implement bulk_get_by_pks()"
             )
+        # The bulk request goes through the related model's class API, which an
+        # assignment to its ``api`` would replace.
+        _check_api_attribute(model_type, UsageError)
         # A key that the related model cannot resolve yet is the field's error,
         # and comes before the API's and before any request.
-        _resolve_key(model)
+        _resolve_key(model_type)
         # The bulk request goes through the query's API, so the related model
         # is registered on it or on none. Without an ``api=``, the query's API
         # is the one that the related model is registered on, which must exist
         # before the request for the parents is sent.
-        _check_related_apis(cls, model, required=api is None)
-        return prop, model, collection
+        _check_related_apis(cls, model_type, required=api is None)
+
+        return descriptor, relation
 
     @classmethod
     def _overrides_hook(cls, name: str) -> bool:
@@ -11486,6 +11580,113 @@ class JSONObject:
         """
         owner = next(base for base in cls.__mro__ if name in vars(base))
         return owner is not JSONObject
+
+    @classmethod
+    def _apply_prefetch(
+        cls: type[Self],
+        items: Iterable[Any],
+        fields: Sequence[str],
+        query: _Query,
+    ) -> PrefetchMap:
+        """Bulk-load related objects for a batch of parent JSON items.
+
+        Args:
+            items: Parent JSON objects to scan for related-object primary keys.
+            fields: Model attribute names to prefetch.
+            query: The query that prefetches.
+
+        Returns:
+            Mapping of each prefetched field name to related objects, keyed by
+            their canonical keys, as ``==`` compares keys. Fields with no
+            primary keys to fetch are omitted.
+
+        Raises:
+            ValueError: If any field is not a JSON-backed related-object field.
+            Exception: If the key type of a related model cannot be resolved
+                yet, whatever resolving it raises, as ``url`` of the related
+                model's objects raises it. The request is not sent.
+        """
+        prefetched_related: PrefetchMap = {}
+
+        for field in fields:
+            descriptor, relation = cls._prefetch_info(field, query.api)
+
+            # Each distinct value once, by its JSON type and value, so that
+            # true and 1 stay apart.
+            raw_keys: dict[str, Any] = {}
+
+            for item in items:
+                if descriptor.json_field not in item:
+                    continue
+
+                raw_value = item[descriptor.json_field]
+
+                if raw_value is None:
+                    continue
+
+                if relation.collection is None:
+                    if not isinstance(raw_value, dict):
+                        raw_keys.setdefault(
+                            _json_identity(cls, field, raw_value), raw_value
+                        )
+                    continue
+
+                if not _is_collection_value(raw_value):
+                    continue
+
+                # Explicit prefetch only bulk-loads foreign-key style entries.
+                # Embedded related JSON objects do not need to be prefetched.
+                with _converting(cls, field):
+                    field_items = _stored_relation_items(
+                        raw_value, ordered=relation.ordered_collection
+                    )
+                for entry in field_items:
+                    if entry is not None and not isinstance(entry, dict):
+                        raw_keys.setdefault(
+                            _json_identity(cls, field, entry), entry
+                        )
+
+            if len(raw_keys) == 0:
+                continue
+
+            # The related model loads through the query's API.
+            model_type = relation.related.model_type
+            # The objects that the bulk request returns match their parents by
+            # key. A key that cannot be read yet matches none, so raise before
+            # the request rather than keep an empty prefetch.
+            _resolve_key(model_type)
+            related_objects = _hook_result(
+                model_type,
+                "bulk_get_by_pks",
+                model_type.bulk_get_by_pks(
+                    _prefetch_keys(cls, field, model_type, raw_keys.values()),
+                    api=query.client,
+                ),
+            )
+            # A hook keys its result as it likes, by the key as the parents
+            # spell it or as it decodes, so each object gives its own key.
+            for obj in related_objects.values():
+                _check_prefetched_class(
+                    obj, model_type, "bulk_get_by_pks", cls, field
+                )
+                if not _has_key_of(type(obj), model_type):
+                    raise TypeError(
+                        f"{model_type.__name__}.bulk_get_by_pks() returned an "
+                        f"object of {type(obj).__name__} for "
+                        f"{cls.__name__}.{field}, which is not keyed as "
+                        f"{model_type.__name__} is"
+                    )
+            # A hook builds its objects with the client that it was given,
+            # which carries the query's request options, and a relation that it
+            # reads gives the same client to the related object. Each object
+            # that uses that client keeps the query's API instead. The checks
+            # above come first, so a refused result changes no object.
+            _adopt_hook_results(query, related_objects.values())
+            prefetched_related[field] = {
+                obj._key: obj for obj in related_objects.values()
+            }
+
+        return prefetched_related
 
     @classmethod
     def _checked_prefetch_batch_size(cls) -> int | None:
@@ -11517,85 +11718,73 @@ class JSONObject:
         return min(size, sys.maxsize)
 
     @classmethod
-    def _prefetch_objects(
-        cls,
-        objects: Iterable[Self],
-        fields: Sequence[tuple[JSONProperty, type[JSONObject], bool]],
+    def _prefetched_filter(
+        cls: type[Self],
+        items: Iterable[Any],
+        fields: Sequence[str],
         query: _Query,
-    ) -> Iterable[Self]:
-        """Read distinct related keys once per field in each batch.
+    ) -> Iterator[Self]:
+        """Yield prefetched objects lazily in batches.
 
-        The query keeps the size it checked before its request, so a change to
-        the model's setting does not alter a query in flight.
+        Args:
+            items: Parent JSON objects returned by a collection query.
+            fields: Model attribute names to prefetch for each batch.
+            query: The query that prefetches.
+
+        Yields:
+            Model instances populated from ``items`` with prefetched related
+            objects attached for the requested fields.
+
+        Raises:
+            ValueError: If any field is not a JSON-backed related-object field.
         """
-        iterator = iter(objects)
-        while batch := list(
-            itertools.islice(iterator, query.prefetch_batch_size)
-        ):
-            for prop, model, many in fields:
-                keys: set[Any] = set()
-                relation = _relation_of(prop.analyzed_type)
-                ordered = relation is not None and relation.ordered_collection
-                for parent in batch:
-                    raw = parent.json.get(prop.json_field)
-                    if many:
-                        if not _is_collection_value(raw):
-                            continue
-                        with _converting(cls, prop.field):
-                            raw = _stored_relation_items(raw, ordered=ordered)
-                    for value in raw if many else (raw,):
-                        if value is not None and not isinstance(
-                            value, Mapping
-                        ):
-                            with _converting(cls, prop.field):
-                                keys.add(_build_key(model, value))
-                if not keys:
-                    continue
-                children = _hook_result(
-                    model,
-                    "bulk_get_by_pks",
-                    model.bulk_get_by_pks(keys, api=query.client),
-                )
-                by_key: dict[Any, JSONObject] = {}
-                for child in children.values():
-                    if not isinstance(child, model):
-                        raise TypeError(
-                            f"{model.__name__}.bulk_get_by_pks() returned an "
-                            f"object of {type(child).__name__} for "
-                            f"{cls.__name__}.{prop.field}"
-                        )
-                    if not _has_key_of(type(child), model):
-                        raise TypeError(
-                            f"{model.__name__}.bulk_get_by_pks() returned an "
-                            f"object of {type(child).__name__} for "
-                            f"{cls.__name__}.{prop.field}, which is not keyed "
-                            f"as {model.__name__} is"
-                        )
-                    by_key[child._key] = child
-                # A hook builds its objects with the client that it was given,
-                # which carries the query's request options, and a relation
-                # that it reads gives the same client to the related object.
-                # Each object that uses that client keeps the query's API
-                # instead. The checks above come first, so a refused result
-                # changes no object.
-                _adopt_hook_results(query, by_key.values())
-                for child in by_key.values():
-                    child.set_write_mode(batch[0].write_mode)
-                for parent in batch:
-                    parent._prefetched_related[prop.field] = by_key
-            yield from batch
+        iterator = iter(items)
+        start = 0
+        while True:
+            raw_items = list(
+                itertools.islice(iterator, query.prefetch_batch_size)
+            )
+            if len(raw_items) == 0:
+                return
+
+            # Build the parents first, so that an item that cannot be one is
+            # refused before any hook sends a request for the batch.
+            parents = [
+                cls._from_item(item, index, query.api)
+                for index, item in enumerate(raw_items, start)
+            ]
+            prefetched_related = cls._apply_prefetch(
+                [_OwnedJSON(item) for item in raw_items], fields, query
+            )
+            start += len(raw_items)
+
+            # Related objects inherit their parent's write mode and API. A
+            # prefetched object is shared by every parent in the batch, so set
+            # its mode once, from the mode the parents are created with, rather
+            # than when a parent reads it. Reading a relation through one
+            # parent must not change how it saves through another.
+            for related_objects in prefetched_related.values():
+                for related in related_objects.values():
+                    related.set_write_mode(parents[0].write_mode)
+
+            for obj in parents:
+                obj._set_prefetched_related(prefetched_related)
+                yield obj
 
     @classmethod
     def filter(
         cls: type[Self],
         *,
-        prefetch: str | Sequence[str] | None = None,
+        prefetch: PrefetchFields = None,
         api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Results[Self]:
         """Query objects matching request parameters.
+
+        The request is sent when ``filter()`` is called. Objects are created as
+        the returned iterator advances.
 
         Query parameters are encoded the same way as a ``create()`` payload.
         Parameters named after JSON-backed fields are renamed by ``field_map``
@@ -11612,6 +11801,12 @@ class JSONObject:
         iterable other than a string, bytes, or a mapping, such as a generator
         or a ``deque``, is a collection.
 
+        A parameter that compares one value of a field, which is the field's
+        name or a lookup with the suffix ``exact``, ``gt``, ``gte``, ``lt``, or
+        ``lte``, takes no collection, because a server applies only one of a
+        repeated parameter. Use ``id__in`` for several values of ``id``. A
+        collection field's name and a value that the field's conversion takes
+        whole are exempt.
 
         The keyword arguments ``api``, ``prefetch``, ``defaults``,
         ``request_options``, ``params``, and ``url`` of the query methods are
@@ -11619,85 +11814,164 @@ class JSONObject:
         methods reserve it, so ``filter(url=...)`` raises ``TypeError``. Pass a
         parameter with one of these names in ``params``.
 
+        ``request_options`` are sent with every request of the query: the
+        collection request, the requests for later pages that the collection
+        hooks send with their ``api``, and the bulk lookups of ``prefetch``,
+        which go through the query's API. Returned objects do not keep them.
+
         Args:
-            prefetch: Related fields to bulk-load.
-            api: Optional client for the query and its returned objects.
-            request_options: Transport options for each request of this query.
-            params: Query parameters supplied as a mapping of wire names.
+            prefetch: Optional related field name or field names to bulk-load
+                explicitly. Prefetched related objects may be shared by
+                identity across parent objects within the same batch.
+            api: Optional API to send the request with, instead of the API
+                registered for the class. Returned objects keep it as their
+                API, so their later requests use it too.
+            request_options: Optional keyword arguments for the query's
+                requests, such as ``headers`` or ``timeout``, as ``requests``
+                takes them. They cannot set a body or ``params``, or enable
+                response streaming.
+            params: Optional query parameters as a mapping, encoded as the
+                keyword arguments are. A name in it may be anything, including
+                ``api``, ``prefetch``, ``defaults``, ``request_options``, or
+                ``params``, which the query methods take for themselves.
             **kwargs: Query string parameters.
 
         Returns:
             Iterator over objects built from the response payload. Its
             ``count`` is the size of the whole collection, if the iterable that
             ``collection_items_from_response()`` returns has a ``count``
-            attribute that is an integer, and ``None`` otherwise.
+            attribute, as the default's does for a page that reports one, and
+            ``None`` otherwise.
 
         Raises:
+            ValueError: If a ``prefetch`` field is not a JSON-backed
+                related-object field or is named twice, if a parameter has a
+                value that requests would not send intact, or if
+                ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
+            FieldConversionError: If a parameter's value is of the wrong type
+                for its field, as a text for an ``int`` key, or a related key
+                that ``prefetch`` reads from an item is.
+            ResponseShapeError: If an item of the response is not a JSON
+                object, or holds no key, or a key that is not of the key's
+                type. The message names the item's position, and the error is
+                raised when iteration reaches the item.
+            TypeError: If the model's key type is refused once it resolves. The
+                error is raised before the request only if a parameter names
+                the key, and otherwise as the first item is built, so an empty
+                collection raises nothing. Also raised if a parameter is given
+                both as a keyword argument and in ``params``,
+                ``request_options`` is not valid for a query, including
+                ``headers`` or ``hooks`` that cannot be merged, ``prefetch`` is
+                neither a ``str`` nor a sequence of ``str``, or
+                ``prefetch_batch_size`` is neither an ``int`` nor ``None`` and
+                ``prefetch`` is given.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
+            PrefetchNotSupported: If the related model of a ``prefetch`` field
+                does not implement ``bulk_get_by_pks()``.
+            RedirectError: If the response is a redirect that was not
+                followed, such as a 304.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
             LimitExceeded: If a request or the traversal exceeds a limit of the
                 API.
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """
-        query, fields, resp = cls._open_query(
+        context, prefetch_fields, resp = cls._open_query(
             prefetch, api, request_options, params, kwargs
         )
+        client = context.client
         items = _hook_result(
             cls,
             "collection_items_from_response",
-            cls.collection_items_from_response(resp, api=query.client),
+            cls.collection_items_from_response(resp, api=client),
         )
+
         count = _count_of(items)
         # Whichever hook gave the items, they count against max_items before
         # prefetch reads ahead of them.
-        items = _ItemBound(query.client).admit(items)
-        objects = cls._collection_objects(items, query.api)
+        items = _ItemBound(client).admit(items)
+        # Treat an empty prefetch list the same as no prefetch at all.
+        if len(prefetch_fields) == 0:
+            return Results(
+                (
+                    cls._from_item(item, index, context.api)
+                    for index, item in enumerate(items)
+                ),
+                count,
+            )
+
         return Results(
-            cls._prefetch_objects(objects, fields, query)
-            if fields
-            else objects,
-            count,
+            cls._prefetched_filter(items, prefetch_fields, context), count
         )
 
     @classmethod
     def all(
         cls: type[Self],
         *,
-        prefetch: str | Sequence[str] | None = None,
+        prefetch: PrefetchFields = None,
         api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
     ) -> Results[Self]:
         """Return all objects for this resource type.
 
         Args:
-            prefetch: Related fields to bulk-load.
-            api: Optional client for the query and its returned objects.
-            request_options: Transport options for each request of this query.
+            prefetch: Optional related field name or field names to bulk-load
+                explicitly. Prefetched related objects may be shared by
+                identity across parent objects within the same batch.
+            api: Optional API to send the request with, instead of the API
+                registered for the class. Returned objects keep it as their
+                API, so their later requests use it too.
+            request_options: Optional keyword arguments for the query's
+                requests, as for ``filter()``.
 
         Returns:
             Iterator over all objects, with ``count`` as for ``filter()``.
 
         Raises:
+            ValueError: If a ``prefetch`` field is not a JSON-backed
+                related-object field or is named twice, or ``prefetch`` is
+                given and ``prefetch_batch_size`` is below 1.
+            FieldConversionError: If a related key that ``prefetch`` reads from
+                an item is of the wrong type for its field.
+            ResponseShapeError: If an item of the response is not a JSON
+                object, or holds no key, or a key that is not of the key's
+                type. The message names the item's position, and the error is
+                raised when iteration reaches the item.
+            TypeError: If ``request_options`` or ``prefetch`` is not valid for
+                a query, as for ``filter()``, or the model's key type is
+                refused.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
+            PrefetchNotSupported: If the related model of a ``prefetch`` field
+                does not implement ``bulk_get_by_pks()``.
+            RedirectError: If the response is a redirect that was not
+                followed, such as a 304.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
             LimitExceeded: If a request or the traversal exceeds a limit of the
                 API.
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """
         _require_decorated(cls)
-        options: dict[str, Any] = {}
-        if prefetch is not None:
-            options["prefetch"] = prefetch
-        if api is not None:
-            options["api"] = api
-        if request_options is not None:
-            options["request_options"] = request_options
-        return cls.filter(**options)
+        return cls.filter(
+            prefetch=prefetch, api=api, request_options=request_options
+        )
 
     @classmethod
     def get_page(
         cls: type[Self],
         *,
         url: str | None = None,
-        prefetch: str | Sequence[str] | None = None,
+        prefetch: PrefetchFields = None,
         api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
@@ -11732,23 +12006,29 @@ class JSONObject:
 
         Raises:
             ValueError: If a ``prefetch`` field is not a JSON-backed
-                related-object field or is named twice, or if
+                related-object field or is named twice, if a parameter has a
+                value that requests would not send intact, or if
                 ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
-            ResponseShapeError: If an item of the page is not a JSON object.
-                The message names the item's position.
+            FieldConversionError: If a parameter's value is of the wrong type
+                for its field, as a text for an ``int`` key, or a related key
+                that ``prefetch`` reads from an item is.
+            ResponseShapeError: If an item of the page is not a JSON object, or
+                holds no key, or a key that is not of the key's type. The
+                message names the item's position.
             TypeError: If ``url`` is given with query parameters, a parameter
                 is given both as a keyword argument and in ``params``,
                 ``request_options`` is not valid for a query, including
                 ``headers`` or ``hooks`` that cannot be merged, ``prefetch`` is
                 neither a ``str`` nor a sequence of ``str``, or
-                ``collection_page()`` does not return a ``Page``. Also if
+                ``collection_page()`` does not return a ``Page``. Also if the
+                model's key type is refused, as for ``filter()``, or
                 ``prefetch_batch_size`` is neither an ``int`` nor ``None`` and
                 ``prefetch`` is given.
-            UsageError: If the model declares no ``class_url``, so it has no
-                collection to read, or no API is registered for it and no
-                ``api=`` is given, or a ``prefetch`` field's related model has
-                none or is registered on another API, or a class had ``api``
-                assigned. No request is sent.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
             PrefetchNotSupported: If the related model of a ``prefetch`` field
                 does not implement its bulk lookup.
             PaginationError: If ``url`` has another origin, or is a URL that
@@ -11761,17 +12041,17 @@ class JSONObject:
                 ``NotFound`` for a 404.
             LimitExceeded: If a request exceeds a limit of the API.
         """
-        query, fields, resp = cls._open_query(
+        context, prefetch_fields, resp = cls._open_query(
             prefetch, api, request_options, params, kwargs, url
         )
-        source = _ModelPageSource(cls, query, fields)
+        source = _ModelPageSource(cls, context, prefetch_fields)
         return cast("Page[Self]", source.page(resp))
 
     @classmethod
     def get(
         cls: type[Self],
         *,
-        prefetch: str | Sequence[str] | None = None,
+        prefetch: PrefetchFields = None,
         api: Client | None = None,
         request_options: Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
@@ -11781,11 +12061,23 @@ class JSONObject:
 
         Query parameters are encoded as in ``filter()``.
 
+        The server must apply every query parameter. If it ignores one, as
+        django-filter does for a parameter that names no filter, this method
+        can return an object that does not match it. The returned object is not
+        checked against the parameters, because the server decides how they
+        match, for example case-insensitively.
+
         Args:
-            prefetch: Related fields to bulk-load.
-            api: Optional client for the query and its returned objects.
-            request_options: Transport options for each request of this query.
-            params: Query parameters supplied as a mapping of wire names.
+            prefetch: Optional related field name or field names to bulk-load
+                explicitly. Prefetched related objects may be shared by
+                identity across parent objects within the same batch.
+            api: Optional API to send the request with, instead of the API
+                registered for the class. The returned object keeps it as their
+                API, so their later requests use it too.
+            request_options: Optional keyword arguments for the query's
+                requests, as for ``filter()``.
+            params: Optional query parameters as a mapping, as for
+                ``filter()``.
             **kwargs: Query string parameters.
 
         Returns:
@@ -11794,34 +12086,50 @@ class JSONObject:
         Raises:
             DoesNotExist: If no objects matched.
             MultipleObjectsReturned: If more than one object matched.
+            ValueError: If a ``prefetch`` field is not a JSON-backed
+                related-object field or is named twice, if a parameter has a
+                value that requests would not send intact, or if
+                ``prefetch_batch_size`` is below 1 and ``prefetch`` is given.
+            FieldConversionError: If a parameter's value is of the wrong type
+                for its field, as a text for an ``int`` key, or a related key
+                that ``prefetch`` reads from an item is.
+            ResponseShapeError: If an item of the response is not a JSON
+                object, or holds no key, or a key that is not of the key's
+                type. The message names the item's position.
+            TypeError: If a parameter is given both as a keyword argument and
+                in ``params``, or ``request_options`` is not valid for a query,
+                including ``headers`` or ``hooks`` that cannot be merged, or
+                ``prefetch`` is neither a ``str`` nor a sequence of ``str``.
+                Also if the model's key type is refused, as for ``filter()``,
+                or ``prefetch_batch_size`` is neither an ``int`` nor ``None``
+                and ``prefetch`` is given.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, so it has no collection to read, or no API is
+                registered for it and no ``api=`` is given, or a ``prefetch``
+                field's related model has none or is registered on another API,
+                or a class had ``api`` assigned. No request is sent.
+            PrefetchNotSupported: If the related model of a ``prefetch`` field
+                does not implement ``bulk_get_by_pks()``.
+            RedirectError: If the response is a redirect that was not
+                followed, such as a 304.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
+            LimitExceeded: If a request or the traversal exceeds a limit of the
+                API.
             PaginationError: If a next-page link leads to another origin, or to
                 a page that was already read.
         """
         _require_decorated(cls)
-        query_names = kwargs
-        kwargs = dict(kwargs)
-        if params is not None:
-            kwargs["params"] = params
-        if prefetch is not None:
-            kwargs["prefetch"] = prefetch
-        if api is not None:
-            kwargs["api"] = api
-        if request_options is not None:
-            kwargs["request_options"] = request_options
-        results = iter(cls.filter(**kwargs))
-        first = next(results, None)
+        query = _query_params(params, kwargs)
+        results = cls.filter(
+            prefetch=prefetch,
+            api=api,
+            request_options=request_options,
+            params=query,
+        )
+        first = _sole_lookup_match(iter(results), cls, query)
         if first is None:
-            description = _describe_lookup(
-                cls, {**(params or {}), **query_names}
-            )
-            raise DoesNotExist(f"No {description} exists")
-        if next(results, None) is not None:
-            description = _describe_lookup(
-                cls, {**(params or {}), **query_names}
-            )
-            raise MultipleObjectsReturned(
-                f"More than one {description} exists"
-            )
+            raise DoesNotExist(f"No {_describe_lookup(cls, query)} exists")
         return first
 
     @classmethod

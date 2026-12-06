@@ -1859,6 +1859,37 @@ def test_eager_assignment_reads_the_returned_embedding(
     assert task.owner.name == "remote"
 
 
+def test_prefetch_refuses_an_object_of_another_model_from_bulk_get_by_pks(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hook that returns an object of another model raises ``TypeError``.
+
+    The message names the hook, the model, the field, and the class returned,
+    and no parent reads the object.
+    """
+
+    def bulk_get_by_pks(
+        cls: type[User], /, pks: set[Any], *, api: Client, **kwargs: Any
+    ) -> dict[int, Any]:
+        return {pk: Team(json={"id": pk}, api=api) for pk in pks}
+
+    monkeypatch.setitem(_api_registry, User, test_api)
+    monkeypatch.setattr(User, "bulk_get_by_pks", classmethod(bulk_get_by_pks))
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "a", "completed": False}],
+    )
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"User\.bulk_get_by_pks\(\) returned an object of Team for "
+            r"Todo\.user, which is not a User"
+        ),
+    ):
+        list(Todo.filter(prefetch="user"))
+
+
 @pytest.mark.parametrize("annotation", ["name", "alias"])
 def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
     requests_mock: Any, monkeypatch: pytest.MonkeyPatch, annotation: str
@@ -6306,6 +6337,77 @@ def test_an_api_assigned_none_is_refused(requests_mock: Any) -> None:
                 call()
     finally:
         del Base.api
+
+    assert requests_mock.call_count == 0
+
+
+class WriterBase(JSONObject):
+    """Base of a related model, whose ``api`` the tests assign."""
+
+
+class ArticleBase(JSONObject):
+    """Base of a model that relates to a ``Writer``."""
+
+
+WriterBase.register_api(API("https://alice.example.com"))
+ArticleBase.register_api(API("https://alice.example.com"))
+
+
+@json_object
+class Writer(WriterBase):
+    """Related model that implements bulk lookup."""
+
+    class_url = "/writers/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: Any, *, api: Any, **kwargs: Any
+    ) -> dict[Any, Any]:
+        """Send a bulk request through ``api``."""
+        api.get("/writers/bulk/")
+        return {}
+
+
+@json_object
+class Article(ArticleBase):
+    """Model with a relation to a ``Writer``."""
+
+    class_url = "/articles/"
+
+    id: int
+    author: Writer
+
+
+@pytest.mark.parametrize("query", ["filter", "get_page"])
+def test_a_prefetch_of_a_model_with_an_assigned_api_is_refused(
+    requests_mock: Any, query: str
+) -> None:
+    """A prefetch raises before any request when the related ``api`` is set.
+
+    The bulk request would go through the assigned API.
+
+    Args:
+        query: The query that prefetches.
+    """
+    requests_mock.register_uri(
+        "GET", re.compile(".*"), json=[{"id": 1, "author": 1}]
+    )
+    WriterBase.api = API("https://mallory.example.com")
+
+    def send() -> None:
+        if query == "filter":
+            list(Article.filter(prefetch="author"))
+        else:
+            Article.get_page(prefetch="author")
+
+    try:
+        with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+            send()
+    finally:
+        del WriterBase.api
 
     assert requests_mock.call_count == 0
 
