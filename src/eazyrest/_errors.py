@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import requests
 
 from ._protocols import Response
-from ._urls import Source, _asked_text, _Origin
+from ._urls import Source, _asked_text, _Origin, _request_name
 
 if TYPE_CHECKING:
     from .api import _Budget
@@ -223,8 +223,8 @@ def _json_depth(value: object, limit: int | None = None) -> int:
     return depth
 
 
-def _response_json(resp: Response, max_depth: int | None = None) -> Any:
-    """Read a response as JSON, retaining a refused response for the caller.
+def _response_json(resp: Response, max_depth: int | None = None) -> object:
+    """Return the JSON that a response's body holds.
 
     Args:
         resp: Response whose body is decoded.
@@ -235,7 +235,10 @@ def _response_json(resp: Response, max_depth: int | None = None) -> Any:
         The decoded JSON value.
 
     Raises:
-        ResponseShapeError: If the body does not hold JSON.
+        ResponseShapeError: If the body is not JSON, or is not text in UTF-8,
+            or in the UTF-16 or UTF-32 charset that the response declares, or
+            its ``Content-Type`` is longer than 4 KiB. The message does not
+            quote the body.
         LimitExceeded: If the JSON nests more deeply than ``max_depth``, or
             too deeply for Python's decoder.
     """
@@ -249,20 +252,21 @@ def _response_json(resp: Response, max_depth: int | None = None) -> Any:
             parse_constant=_invalid_json_constant,
             parse_float=_finite_float,
         )
-    except ValueError:
-        pass
+    except ValueError as err:
+        raise ResponseShapeError(
+            f"{where} does not hold JSON", response=resp
+        ) from err
     except RecursionError as err:
         raise LimitExceeded(
             "max_json_depth", f"{where} holds JSON nested too deeply to decode"
         ) from err
-    else:
-        if max_depth is not None and _json_depth(value, max_depth) > max_depth:
-            raise LimitExceeded(
-                "max_json_depth",
-                f"{where} holds JSON nested more than {max_depth} levels deep",
-            )
-        return value
-    raise ResponseShapeError(f"{where} does not hold JSON", response=resp)
+
+    if max_depth is not None and _json_depth(value, max_depth) > max_depth:
+        raise LimitExceeded(
+            "max_json_depth",
+            f"{where} holds JSON nested more than {max_depth} levels deep",
+        )
+    return value
 
 
 # The longest Content-Type header that a response may send and still be read
@@ -486,16 +490,30 @@ def _asked_url(resp: Response) -> str | None:
 
 
 def _response_name(resp: Response) -> str:
-    """Name a response by its method and the URL its source permits."""
-    name: object = getattr(resp, "_asked_name", None)
-    if isinstance(name, str):
+    """Return the request that a message names for a response.
+
+    The name is the method and what a message shows of the URL that eazyrest
+    was asked to send, never the URL that a redirect or a response hook chose,
+    since a server decides those, and a signed download URL carries its
+    credential in the query.
+
+    Args:
+        resp: Response whose request the message names.
+
+    Returns:
+        The method and URL. A response that did not come from an ``API``
+        request, and that no request is in flight to name, is named by its own
+        URL, as a server's.
+    """
+    name = cast("str | None", getattr(resp, "_asked_name", None))
+    if name is not None:
         return name
     budget = _request_budget.get()
     if budget is not None and budget.request is not None:
         return budget.request
-    method: object = getattr(resp.request, "method", None)
-    verb = method if isinstance(method, str) else "HTTP request"
-    return f"{verb} {_asked_text(resp.url, None, Source.SERVER)}"
+    return _request_name(
+        resp.request.method, _asked_text(resp.url, None, Source.SERVER)
+    )
 
 
 def _printable(text: object) -> str:
