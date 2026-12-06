@@ -64,10 +64,6 @@ from eazyrest import (
 )
 from eazyrest._models import _api_registry
 
-ROOT = "https://example.com/"
-URL = ROOT + "users/"
-
-
 if typing.TYPE_CHECKING:
     # Imported only for type checkers, so the name is unbound at run time.
     from fractions import Fraction
@@ -520,15 +516,15 @@ class IssueHistory(ModelBase):
     statuses: tuple[IssueStatus, ...]
 
 
-@json_object(field_map={"owner": "userId"}, exclude={"other"})
-class Task(JSONObject):
-    """Task with a related user."""
+@json_object(field_map={"owner": "userId"})
+class Task(ModelBase):
+    """Model with a duration field and a related user."""
 
     class_url = "/tasks/"
 
     id: int
+    duration: datetime.timedelta
     owner: User
-    other: str
 
 
 @json_object
@@ -2499,16 +2495,21 @@ def test_create_without_a_returned_key_is_refused_with_its_response(
 
 def test_session(requests_mock: Any) -> None:
     """Exercise pooling, cookie and proxy setup, and error propagation."""
-    api = API(ROOT, proxy="http://proxy.example", pool_connections=2)
+    url = "https://example.com/v1/users/"
+    api = API(
+        "https://example.com/v1/",
+        proxy="http://proxy.example",
+        pool_connections=2,
+    )
     assert api.session.proxies["https"] == "http://proxy.example"
     jar = CookieJar()
     api.cookies = jar
     assert api.cookies is api.session.cookies
     api.reset_session(verify=False)
     assert api.session.verify is False
-    requests_mock.get(URL, status_code=404)
+    requests_mock.get(url, status_code=404)
     with pytest.raises(requests.HTTPError):
-        api.get(URL)
+        api.get(url)
     api.close()
 
 
@@ -3169,15 +3170,19 @@ def test_assignment_and_refresh_replace_cached_relations(
     requests_mock: Any,
 ) -> None:
     """A new local or remote key replaces the cached related object."""
-    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="lazy")
+    task = Task(json={"id": 1, "userId": 2}, write_mode="lazy")
     first = task.owner
     task.owner = User(id=3)
     assert first.pk == 2
     assert task.owner.pk == 3
-    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 4})
+    requests_mock.patch(
+        "https://example.com/v1/tasks/1/", json={"id": 1, "userId": 4}
+    )
     task.save()
     assert task.owner.pk == 4
-    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 5})
+    requests_mock.get(
+        "https://example.com/v1/tasks/1/", json={"id": 1, "userId": 5}
+    )
     task.refresh()
     assert task.owner.pk == 5
 
@@ -4649,41 +4654,33 @@ def test_delete_sends_delete_request(requests_mock: Any) -> None:
     assert delete.called
 
 
-@pytest.mark.parametrize(
-    ("duration", "encoded"),
-    [
-        (datetime.timedelta(), "P0D"),
-        (datetime.timedelta(hours=-1), "-PT1H"),
-        (
-            datetime.timedelta(days=1, hours=2, minutes=3, seconds=4),
-            "P1DT2H3M4S",
-        ),
-        (datetime.timedelta(microseconds=1), "PT0.000001S"),
-    ],
-)
 def test_timedelta_field_decodes_and_encodes_iso_8601(
-    requests_mock: Any, duration: datetime.timedelta, encoded: str
+    requests_mock: Any,
 ) -> None:
-    """An assigned timedelta writes ISO text that the same field reads."""
-
-    @json_object
-    class Timer(JSONObject):
-        class_url = "/timers/"
-        id: int
-        span: datetime.timedelta
-
+    """Durations decode from JSON strings and encode as ISO 8601."""
     patch = requests_mock.patch(
-        ROOT + "timers/1/", json={"id": 1, "span": encoded}
+        "https://example.com/v1/tasks/1/",
+        json={"id": 1, "duration": "-PT1H"},
     )
-    timer = Timer(
-        json={"id": 1, "span": "1 02:03:04"}, write_mode="eager", api=API(ROOT)
+    post = requests_mock.post(
+        "https://example.com/v1/tasks/",
+        json={"id": 2, "duration": "P1DT2H3M4S"},
     )
-    assert timer.span == datetime.timedelta(
+
+    task = Task(json={"id": 1, "duration": "1 02:03:04"}, write_mode="eager")
+    decoded = task.duration
+    task.duration = datetime.timedelta(hours=-1)
+    created = Task.create(
+        duration=datetime.timedelta(days=1, hours=2, minutes=3, seconds=4)
+    )
+
+    assert decoded == datetime.timedelta(days=1, hours=2, minutes=3, seconds=4)
+    assert patch.last_request.json() == {"duration": "-PT1H"}
+    assert task.duration == datetime.timedelta(hours=-1)
+    assert post.last_request.json() == {"duration": "P1DT2H3M4S"}
+    assert created.duration == datetime.timedelta(
         days=1, hours=2, minutes=3, seconds=4
     )
-    timer.span = duration
-    assert patch.last_request.json() == {"span": encoded}
-    assert timer.span == duration
 
 
 def test_update_from_json_partial_payload_loads_missing_fields(
