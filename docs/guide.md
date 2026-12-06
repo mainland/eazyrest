@@ -1,5 +1,717 @@
 # User guide
 
+## Declaring model fields
+
+Decorate a subclass of `JSONObject` and declare its fields with annotations. A
+class-body default such as `name: str = "guest"` raises `TypeError`. A
+`ClassVar` or an attribute named in `exclude=` may have a value in the class
+body.
+
+Use `field_map={"resource_url": "url"}` to read the JSON key `url` through the
+field `resource_url`. The name `url` on the model already computes the object
+URL. The decorator refuses a field that replaces a model attribute. Two fields
+that read the same JSON key would cache separate values, so the decorator
+refuses those too.
+
+A minor release of eazyrest may add attributes to `JSONObject`, such as methods
+and hooks. A model with a field of the same name then raises `ValueError` when
+it is decorated, and `field_map=` keeps the field under another attribute name,
+as above.
+
+Pass decorator options by keyword. An explicit `pk=` identifies a declared
+field or the inherited primary key. Each name in `field_map=` identifies a
+field declared on the class, and each name in `exclude=` identifies a direct
+annotation.
+
+A primary key is a `str`, an `int`, or a `UUID`, as
+[What a key may be](#what-a-key-may-be) says.
+
+A decorated subclass keeps the fields and primary key of its base. Set `pk=` on
+the subclass to choose another key. The former key then behaves as an ordinary
+field on instances of the subclass. A model can inherit from a chain of
+decorated classes and from undecorated mixins. A class that inherits from two
+independent decorated models raises `TypeError` at its definition.
+
+A subclass may redeclare the key field that it inherits only with the base's
+type, because its objects are the base's resources too: a relation to the base
+writes them by the base's key. Another annotation, such as a `NewType` or an
+optional of the base's type, raises `TypeError` when the subclass is decorated,
+naming the subclass, the field, and the base's annotation as the base wrote it.
+That holds when a base between them chose another key field and the subclass
+chooses the field again.
+
+A subclass of a decorated model that sets its own `conversions` must be
+decorated too. The fields that it inherits were checked against its base's
+conversions, and what a field's type may be depends on the conversions of the
+model that owns it, so decorating the subclass checks them against its own. An
+undecorated subclass that sets `conversions`, or inherits from one that does,
+raises `TypeError` the first time it is used, naming the class and saying to
+decorate it. Making an instance, a query, `create()`, and `json_schema()` all
+use it. The error cannot come when the class is defined, because the decorator
+runs after the class exists. A base class that sets `conversions` and has no
+decorated ancestor, as a model's own base class usually does, is not refused.
+
+An inherited field must still be visible on the subclass. A property, method,
+plain value, or `None` under its name raises `TypeError` naming the class and
+field. A mixin earlier in the method resolution order can hide the field too.
+Decorating the subclass checks it immediately. For an undecorated subclass,
+construction or a query checks it before any request. To redeclare the field,
+annotate it on the subclass.
+
+Override a collection, detail, merge, or bulk lookup hook with a method that
+accepts `**kwargs` so future keyword arguments can reach it. Forward them when
+calling the corresponding base hook. The class checks an override when it is
+defined, including one inherited from a mixin. The error names the owner and
+the hook. The collection and bulk lookup hooks also receive the query client as
+`api=`.
+
+The hooks are typed by two protocols rather than by requests' classes, so that
+a later 1.x release can send requests with another HTTP library without
+changing them. `api` is a `Client`, which has the request methods, `base_url`,
+`resolve_url()`, `json()`, the limits, and `list_lookup_style`, and a response
+is a `Response`. At run time `api` is an `API`, or a view of one if the query
+has `request_options=`, and a response is a `requests.Response`. Annotate an
+override's parameters with the protocols, because an override that annotates
+them `API` or `requests.Response` fails type checking. Cast them to use
+anything else. The view reads `api.session` from the API. The query methods,
+`create()`, and the model constructor take a `Client` as `api=`, so a hook can
+pass its `api` on.
+
+A model field may name the model itself, including a model declared inside a
+function. In a string annotation, other names resolve in the model's module and
+then among its class attributes. This lets a field name a nested enum. Fields
+named `datetime` or `uuid` can still use the modules of those names in their
+annotations. Resolving one field does not require resolving its neighbors. An
+`Annotated` field keeps its metadata and converts according to its underlying
+type.
+
+Model decoration checks the field annotations that can already be resolved. A
+function, a type variable, or a value such as `3` as the annotation of a field
+raises `TypeError` naming the model and field. If an annotation names a class
+that has yet to be defined, the field retries when it is first used.
+
+Python must be able to supply the class's annotations before eazyrest can check
+any field, so an annotation that Python cannot evaluate stops the whole class,
+not one field. Without postponed annotations, a partially quoted union such as
+`"datetime.date" | None` raises `TypeError` in the class body on Python 3.11
+through 3.13, or when the decorator asks for the annotations on Python 3.14 and
+later. Quote the whole expression, `"datetime.date | None"`, or use
+`datetime.date | None` when the type is already defined.
+
+A read checks the field's annotation before loading a missing field. If a name
+is undefined, the read raises `NameError`. If a module lacks an attribute named
+by an ordinary field, the read raises `FieldConversionError` with the
+`AttributeError` as its cause. Other fields remain usable. Once the name or
+attribute exists, the same object can retry. The descriptor caches a successful
+resolution on first use.
+
+An assignment checks its field's type before loading or changing the object. If
+the type cannot be resolved, earlier pending writes remain available to
+`save()`. Saving a change to another field does not require resolving an
+untouched field in the stored JSON or in the response.
+
+A `TypedDict` field reads a JSON object whose declared keys convert by their
+annotations, as fields do, and writes each declared key in its JSON form. A key
+that the `TypedDict` does not declare is kept as JSON, so that writing the
+value back does not delete it on the server. A key may be missing, as a field
+may, and reading it from the dictionary then raises `KeyError`, so `Required`,
+`NotRequired`, and `ReadOnly` do not change conversion. A `TypedDict` may refer
+to itself. `dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read
+a JSON object whose values all convert as `T`, as a `dict`:
+
+```python
+import datetime
+
+from typing import TypedDict
+
+from eazyrest import JSONObject, json_object
+
+
+class Window(TypedDict):
+    start: datetime.datetime
+    length: datetime.timedelta
+    note: str
+
+
+@json_object
+class Reservation(JSONObject):
+    class_url = "/reservations/"
+
+    id: int
+    window: Window
+    holidays: dict[str, datetime.date]
+```
+
+Here `reservation.window["start"]` is a `datetime.datetime`, and after
+`reservation.window["length"] = datetime.timedelta(hours=2)`, `save()` sends
+`"PT2H"`. eazyrest converts these types but does not validate them: as for a
+field, a key declared `int` that holds a string reads the string. An error
+names a declared key, as in `Reservation.window: ['start']: ...`, and a
+collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
+which the server chose, as `[key]`. A value under an undeclared key is written
+as it is, so assigning one that is not JSON, such as a `datetime`, raises
+`FieldConversionError`. Validate a `TypedDict` in the application, or register
+a conversion for it, as [Custom field conversion](#custom-field-conversion)
+describes. eazyrest reads and writes keys by their own names, so a key whose
+`Annotated` metadata is for Pydantic, such as `Field(alias=...)`, raises
+`TypeError` when the class is decorated.
+
+A union reads and writes its JSON value as it is when every member does, as
+`int | str`'s members do. A union with a member that converts, such as
+`str | datetime.datetime`, or with a `Literal` that holds an enum member, which
+reads as the member, raises `TypeError` when the class is decorated, because a
+JSON value does not say which member it is. That holds for a union in the
+field's own type, also inside an optional, a collection, a mapping, a
+fixed-length tuple, or a `NewType`, and the model's conversions decide which
+members convert. A subclass whose conversions change an inherited field's union
+into one that converts is refused when the subclass is decorated. In a
+`TypedDict`, `NamedTuple`, or dataclass, it raises `FieldConversionError` when
+the field is first used. Annotate such a field as `Any` to keep its JSON, and
+convert it in the application.
+
+Some annotations raise because eazyrest cannot read them as their types. A
+mapping whose keys are not strings is one, because JSON object keys are
+strings. So is a model inside a `TypedDict`, a mapping, a fixed-length tuple, a
+`NamedTuple`, or a dataclass, because eazyrest does not convert related objects
+there yet, so annotate such a key or field with the model's primary key type,
+such as `int`. So are a `TypedDict` that is closed or has extra items (PEP 728)
+or a subclass of one, and a generic `TypedDict`, `NamedTuple`, or dataclass
+with type arguments. Annotate its JSON form, such as `dict[str, Any]`. So is a
+tuple class whose fields have no annotations, as `collections.namedtuple()`
+makes one, unless a conversion converts it. Declare it with `typing.NamedTuple`
+instead. The field's own type raises `TypeError` when the class is decorated,
+except a `TypedDict` that is closed or has extra items. Such a field raises
+`FieldConversionError` when it is first used, also inside an optional or a
+collection, since a conversion of the `TypedDict` may replace the check. A
+member of a `TypedDict`, `NamedTuple`, or dataclass that is a class that
+nothing converts raises `TypeError` when the class is decorated, and any other
+member that eazyrest cannot read raises `FieldConversionError` when the field
+is first used.
+
+A dataclass with an init-only field, of type `dataclasses.InitVar`, is refused
+the same way when a field's type names it, because the dataclass does not keep
+the value that the key would give. Make it a field.
+
+A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
+of exactly that length, each position by its own annotation, and a `NamedTuple`
+reads one by its fields, in order. Both write lists. A standard library
+dataclass reads a JSON object by the fields that its `__init__` takes, each by
+its annotation, and writes them all. A dataclass cannot keep keys that it does
+not declare, and writing it back would delete them on the server, so a value
+with such a key raises `FieldConversionError`, as does a value without a
+required field. For the same reason, assigning an instance of a subclass that
+adds fields raises `FieldConversionError`, because writing it would drop them.
+
+An assignment converts the value for its field but does not otherwise check its
+type. A value that cannot be written as JSON, such as an object of a type that
+eazyrest does not convert, a float that is not finite, an integer of more than
+4300 digits, which is the interpreter's limit for writing an integer as text,
+or a value that holds itself or nests more than 127 levels deep, raises
+`FieldConversionError` at the assignment, which leaves the field unchanged and
+queues nothing. A body that holds the value nests one level more, and 128
+levels is the default `max_json_depth`, so what is written can be read back
+from a server that echoes it. Only a write counts the depth. Reading a field
+and comparing JSON take any depth that `max_json_depth` let through, or that
+`json=` and `update_from_json()` were given, and `save()` sends a field that
+was read and not changed in place as it was. If the stack gives out first,
+reading a field whose type is a `TypedDict`, a `NamedTuple`, or a dataclass
+that contains itself raises `FieldConversionError` naming the field. Any other
+field raises the stack's own `RecursionError`. A write that the server refuses
+is different. In lazy mode its updates stay pending, so a later `save()` sends
+them again. In eager mode the refused assignment is not pending, and the field
+keeps its old value.
+
+A field of a plain type writes a subclass's plain value. A member of an enum
+that mixes in `str`, `int`, or `float`, and any other subclass of those types
+except `bool`, is written as the `str`, `int`, or `float` that it holds,
+whatever its `__str__()` gives. That is so wherever a value is encoded: in a
+JSON body, in a form field of a write with `files=`, in a value inside `Any`,
+`list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
+from `encode_json()`. The caller's value is not changed.
+
+## Equality by key
+
+Objects compare by key. Two objects are equal if they are of exactly the same
+model, so a subclass does not equal its base, and they have the same canonical
+key. The API and the fields are not compared. Comparing never sends a request,
+and comparing with a value that is not a model object is `False`.
+
+Every object of a model that declares a key field has its key from construction
+to the end of its life. The key is given to the constructor, as `User(id=1)` or
+`User(pk=1)`, or read from the object's JSON, as
+`User(json={"id": 1, "name": "Ada"})` does. A constructor without a key raises,
+before any request:
+
+- `User()`, `User(id=None)`, and `User(name="Ada")` raise `TypeError`, naming
+  `User.id` and pointing to `create()`, which makes a new resource and returns
+  its object.
+- `User(json={})`, `User(json={"id": None})`, and a key that is not of the
+  key's type, such as `User(json={"id": "7"})`, raise `FieldConversionError`
+  naming `User.id`.
+- A query or a page whose item lacks the key, holds `null`, or holds a key that
+  is not of the key's type raises `ResponseShapeError`, naming the key field
+  and the item's position, as `Item [1]`.
+- `create()` and `get_or_create()` raise `ResponseShapeError` after the `POST`
+  when the object's JSON, after `merge_response()`, names no key that the model
+  reads. The server may have made the resource, so the message says so, and the
+  error's `response` holds the response, whose body or `Location` header may
+  name it.
+
+Server state may name only that key, and `refresh()` leaves it. The program
+cannot change it either, as Django's key field cannot be renamed through the
+object:
+
+- Assigning the key field or `pk` a value that names another key raises
+  `AttributeError`, as assigning a read-only field does, and sends nothing.
+  Assigning the key that the object has does nothing and sends nothing. To name
+  another object, build it, as `User(id=2)`.
+- A key is a `str`, an `int`, or a `UUID`, none of which can be changed in
+  place.
+
+A program that must rename a resource, on a server that allows it, sends the
+write with the raw API and builds the object again from the response:
+
+```python
+response = user.api.patch(user.url, json={"id": 2})
+user = User(json=user.api.json(response))
+```
+
+The canonical key is built from the key that the program or the server gives,
+as it is, before any conversion of the field: the text of a `str` key, the
+integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
+subclass of `str`, `int`, or `UUID` gives the plain value. The canonical key is
+what `create()`, a relation, a query, and a full save send for the key, so it
+is the key as the server names the resource, and these laws follow:
+
+- Equal objects have the same `url`, unless their class overrides `url`. Two
+  spellings of one `UUID`, such as its uppercase and its lowercase text, are
+  one key.
+- Keys that are written differently are different keys, so `str` keys `"A"` and
+  `"a"` differ. A key whose type is `int` or `str` has one JSON type, and a
+  value of another type raises `FieldConversionError` where it is given, as
+  `"not-a-uuid"` does for a `UUID` key. So `User(id="1")`, `User(id=1.0)`, and
+  `User(id=True)` raise for an `int` key, because a `bool` is not an `int`,
+  since the two encode differently. A related object that a read builds from
+  the server's JSON is checked the same way, and the error names the relation
+  field, as in `Post.owner`. A related object that the program gives to a
+  relation is checked the same way, whether it is assigned, saved, given to
+  `create()`, or used in a query or a lookup such as `owner__in`, and so is one
+  that `save(full=True)` reads from the object's own JSON. The relation's model
+  builds its key, so an object whose key that model would not read raises
+  `FieldConversionError` naming the relation field before any request. A key
+  that the program gives to a relation as it is, as in `post.owner = 7` or
+  `filter(owner=7)`, is built the same way, so `"7"`, `True`, or `1.5` given
+  for an `int` key raises `FieldConversionError` naming the relation field
+  before any request, and so does a mapping, which a relation never takes for
+  the related object. That holds for a bare value of a lookup on a relation,
+  such as `filter(owner__in=[7])`. A query that compares the key of the model
+  itself, whether by `id` or `pk`, alone or with a value suffix, as in
+  `User.filter(id=7)`, `User.filter(pk__in=[7, 8])`, or
+  `User.get_or_create(id=7)`, builds each value the same way, so `"7"` for an
+  `int` key raises `FieldConversionError` naming the field before any request.
+  The key is named by `pk`, which is sent as `pk`, or by its field's Python
+  name, which is sent under the field's JSON key. The JSON key, such as
+  `postId` for a field `id`, is an ordinary name, sent as given, but it and its
+  value suffixes (`exact`, `in`, `range`, `gt`, `gte`, `lt`, `lte`) compare the
+  key. Two parameters that compare the key the same way, as in
+  `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`, `filter(pk=7, postId=8)`,
+  or `filter(pk__gt=7, postId__gt=8)`, raise `ValueError` naming both, and so
+  do two parameters that are sent under one name, as in
+  `filter(id=7, postId=8)`. An object of the model itself, as in
+  `User.filter(pk=user)`, is sent as its key, and an object of another model
+  raises `FieldConversionError`. A path through a relation, such as
+  `owner__name` or `owner__id`, compares something that the class does not
+  know, so its value is sent as given, with no check, except that a related
+  object in it is sent as its key, and its first segment is sent under the
+  relation's JSON key. Give the key in its field's type, as the server returns
+  it.
+
+An object of a model without a key field equals only itself.
+
+An object hashes by its model and canonical key, so objects that are equal are
+one member of a set or one key of a dict. An object of a model without a key
+field hashes by identity.
+
+### When the hash changes
+
+An object's hash never changes, so a set or dict that holds it keeps finding
+it. The hash is that of the model and its canonical key, and nothing changes
+the canonical key:
+
+- The program cannot change it, as [Equality by key](#equality-by-key) says.
+- Server state that names another canonical key is refused on every path. A
+  load, a write's response, and `update_from_json()` raise
+  `ResponseShapeError`, which is a `ValueError`, before they change anything. A
+  write's response that is refused leaves the pending updates, as any
+  `ResponseShapeError` from a write does, although the server may have applied
+  them. That includes a payload or response that holds `null` or a key that the
+  field cannot convert.
+- A spelling of the same key, such as the uppercase text of a `UUID` key, is
+  the same key and is taken.
+
+### What a key may be
+
+A key's type is the type of the identifier that the service sends for it: a
+`str`, an `int`, or a `UUID`, alone or inside `T | None`, `Annotated`, or a
+`NewType`, such as `UserId = NewType("UserId", int)`. Each names a resource one
+way:
+
+- A `str` key is the text as given, with its case and its leading zeros, so
+  `"A"` and `"a"` are two keys.
+- An `int` key is an integer that is not a `bool`. A key given as `"7"`, `7.0`,
+  or `True` raises `FieldConversionError`.
+- A `UUID` key is the 128-bit value, given as a `uuid.UUID` or as a string in
+  one of four forms, in ASCII hex of either case: the hyphenated form, the
+  compact form without hyphens, the hyphenated form in braces, and the
+  hyphenated form after `urn:uuid:`. It is written in its lowercase hyphenated
+  form. Any other string raises `FieldConversionError`, though `uuid.UUID`
+  reads it, as a `0x` prefix, a sign, an underscore, hyphens in other places,
+  surrounding whitespace, and digits that are not ASCII are, so that two texts
+  never name one key by accident. Declare a `str` key for a service that tells
+  two spellings of one UUID apart.
+
+Any other key raises `TypeError` when the class is decorated, naming the field
+and the types that a key may be. That includes an enum, a `Literal`, a
+`Decimal`, a `datetime`, a `date`, a `time`, and a `timedelta`, a `bool` or a
+`float`, a subclass of `str` or `int`, a collection, a mapping, a fixed-length
+tuple, a `TypedDict`, a `NamedTuple`, a dataclass, a union of more than one
+type besides `None`, `Any`, and a class that Pydantic configures. It also
+includes any type that a conversion in the model's `conversions` converts, even
+a `NewType` of `str`, `int`, or `UUID`, and a `UUID` when the model replaces
+eazyrest's conversion of it. A conversion may map two of the service's
+identifiers to one value, as an enum's `_missing_()` does for a value that it
+does not list, or a `datetime` does for two timestamps that differ past the
+microsecond. The two resources would then be one object, with one URL, and a
+write to one would change the other. eazyrest's own conversion of `UUID` maps
+each spelling of one UUID to one value, and a key of that type is built without
+it.
+
+A model whose service identifies resources by a richer value declares the type
+that the service sends, and exposes the richer value as a property:
+
+```python
+import enum
+
+from eazyrest import JSONObject, json_object
+
+
+class Code(enum.Enum):
+    NORTH = "north"
+    SOUTH = "south"
+
+
+@json_object
+class Region(JSONObject):
+    class_url = "/regions/"
+
+    id: str
+    label: str
+
+    @property
+    def code(self) -> Code:
+        return Code(self.id)
+```
+
+A key cannot be a relation either. `pk="user"` with `user: User` raises
+`TypeError` when the class is decorated, naming the field and the related
+model's key type. Declare the key as that type, under another attribute name if
+the relation's name is wanted for the related object, and expose the related
+object as a property:
+
+```python
+@json_object(pk="user_id", field_map={"user_id": "user"})
+class Profile(JSONObject):
+    class_url = "/profiles/"
+
+    user_id: int
+    bio: str
+
+    @property
+    def user(self) -> User:
+        return User(id=self.user_id)
+```
+
+A name in the key's annotation may not be defined yet when the class is
+decorated. The class is then checked when its key is first used, which is when
+an object of it is built, since every object has its key from construction. A
+name is not defined yet when a class is not, when a name is bound to another
+class later, as when a module finishes a circular import, or when a module does
+not have the attribute yet. Until it is defined, building an object of the
+model, from its key or from JSON, raises the error that resolving the name
+raised: a `NameError` for a class that is not defined, an `AttributeError` for
+an attribute of a module, and a `TypeError` that says so for a string in a type
+alias's value that cannot be resolved. A query raises it as it builds the
+objects, and a prefetch of a relation to such a model raises it before its bulk
+request. `create()` and `get_or_create()` raise it before the first request,
+the lookup of `get_or_create()` included, since they read the response for a
+key. Nothing of that is kept on the class, so once the name is defined, objects
+build with their keys, and a key that is refused then raises its `TypeError`
+when an object is built.
+
+Only the model's own key resolves when an object is built. A relation to a
+model that is not defined yet, or to a model whose key names a class that is
+not, does not stop its owner from being built. Reading the relation raises the
+error of the undefined name instead, and once the name is defined the relation
+reads.
+
+### Differences from Django
+
+Django models also compare and hash by primary key. A Django model keyed by a
+one-to-one relation has the column value as its `pk`, such as `user_id`, and an
+eazyrest model declares that value as its key, as `Profile` above does. Django
+does not refuse a change of the key. Its documentation says that the primary
+key field is read-only, and that if you change the value of the primary key on
+an existing object and then save it, a new object is created alongside the old
+one. `save()` updates the row that has the new key, so a key that another row
+has overwrites that row. Django REST framework makes an automatic or
+non-editable key read-only and ignores it in a request. eazyrest refuses the
+assignment of another key instead, so no write can create or overwrite the
+resource at another key by accident.
+
+## Custom field conversion
+
+A model converts field values by a table of conversions, keyed by type. The
+default table converts `datetime`, `date`, `time`, `timedelta`, `UUID`,
+`Decimal`, and enums. A field may also be a related model, a `TypedDict`, a
+`NamedTuple`, a dataclass, a collection or mapping of these, a `Literal`, `Any`
+or `object` for any JSON, or a JSON type: `str`, `int`, `float`, `bool`, and a
+bare `dict` or `list`. Any other class, such as `bytes`, `pathlib.Path`,
+`Hashable`, `type`, `Callable`, a bare `set`, `frozenset`, `Mapping`, or
+`Sequence`, their aliases in `typing`, or a class of your own, has no JSON form
+that eazyrest knows, and a field that names it raises `TypeError` when the
+class is decorated, or, for a type that is not defined yet,
+`FieldConversionError` when the field is first used. Annotate such a field
+`Any` to keep its JSON as it is, or give a bare collection its items, as
+`set[Any]`, `frozenset[Any]`, `Mapping[str, Any]`, or `Sequence[Any]`. To
+convert another type, or to convert one of these differently, declare
+`conversions` on a shared base model, mapping the type to a `Conversion`:
+
+```python
+import ipaddress
+
+from eazyrest import Conversion, JSONObject, json_object
+
+
+class APIObject(JSONObject):
+    conversions = {
+        ipaddress.IPv4Address: Conversion(
+            decode=lambda value, cls: cls(value),
+            encode=lambda value, cls: str(value),
+        ),
+    }
+
+
+@json_object
+class Host(APIObject):
+    class_url = "/hosts/"
+
+    id: int
+    address: ipaddress.IPv4Address
+    allowed: list[ipaddress.IPv4Address]
+```
+
+`decode` reads a JSON value as the declared type, and `encode` writes a value
+of the declared type as JSON. `schema`, which is optional, is the JSON schema
+of the JSON form, for [`json_schema()`](#json-schemas), or a function of the
+declared type and the mode, `"read"` or `"write"`, that returns it. Without
+one, the type's schema allows any value. `json_schema()` moves the schema's
+`$defs` into the model's, so its references may name only its own definitions,
+as `#/$defs/Name` or a pointer into one. A value in a `discriminator`'s
+`mapping` of that form must name one too, and any other value there is left as
+it is. A schema that refers to itself as `#`, or has `$id`, `$schema`, an
+anchor, `$defs` below its root, or `$defs` at its root that is no mapping,
+raises `TypeError`. Put the recursive part in `$defs` and refer to it there.
+Both receive the declared type, so one conversion can serve a family of types,
+as the default one for enums does. The conversion applies wherever its type
+appears, so `Host.allowed` converts each item. `null` reads as `None` and
+`None` writes as `null` without a conversion, and `encode` is called only for
+instances of the type that the entry is keyed by: any other value, such as a
+string assigned to `Host.address`, is written as it is. `decode` and `encode`
+report a value that they cannot convert by raising `TypeError` or `ValueError`,
+which reaches the caller as a `FieldConversionError` that names the field, with
+the error as its cause. Their messages should not quote the value, which may be
+a secret. Any other exception is a bug in the conversion and propagates
+unchanged, and so does an error of eazyrest, such as a `ResponseShapeError` or
+a `PaginationError` that the code raises, though each is a `ValueError`.
+
+A class's `conversions` are merged over those of its bases, and theirs over the
+default table, so a subclass can add conversions or replace its bases'. A field
+type converts by the entry for exactly that type, else by the entry of the
+nearest class in its MRO, so a subclass of `datetime.datetime` converts as a
+`datetime`, and reads a plain `datetime`, which writes back, unless it has an
+entry of its own. A `NewType` converts by its own entry, or else as its
+supertype, which may be a named alias or an `Annotated`. A key cannot be a
+model, whose fields are relations, a type that eazyrest converts itself:
+`object`, `bool`, `int`, `float`, `str`, `None`'s type, or a collection type
+such as `list` or `dict`, or a type whose instances `isinstance()` cannot
+recognize, such as `Any` or a `Protocol` that is not runtime-checkable. An
+entry for `int` would also convert `bool` and `IntEnum` fields, so to convert
+some integers differently, key the entry by a `NewType`, such as
+`Cents = NewType("Cents", int)`. Declare `conversions` in the class body,
+because a class merges and checks its table when it is defined, and raises
+`TypeError` for a bad entry. `DEFAULT_CONVERSIONS` holds the default table, so
+an entry can reuse a default's `decode`, `encode`, or `schema`.
+
+An entry can also convert a class whose structure eazyrest would otherwise
+convert: a dataclass, a `NamedTuple`, or a `TypedDict`. The entry replaces the
+structure, so a `Money` dataclass can read and write `"12 USD"`, and eazyrest
+does not analyze the class's fields, so the entry can convert one that eazyrest
+refuses, such as a dataclass that holds a model. A `NewType` of such a class
+converts by its own entry, else by the class's. An entry for a `TypedDict`
+converts exactly that `TypedDict`, because a `TypedDict` that extends it does
+not have it in its MRO, and its `encode` is called for any mapping, because a
+`TypedDict` has no instances.
+
+eazyrest does not apply Pydantic. A field whose type is a Pydantic model, a
+class derived from `BaseModel` or `RootModel`, raises `TypeError` when the
+class is decorated, and so does one whose class has a Pydantic config, as
+`pydantic.with_config()` gives a `TypedDict` or a dataclass. The message names
+the class. The refusal also applies to such a class inside the field's type, as
+the item of a list or a key of a `TypedDict`. A member that cannot be analyzed
+until the field is first used raises `FieldConversionError` then. Without the
+refusal, the field would read its JSON without the validation that its
+declaration implies. An entry for the class, as above, makes the field convert
+by the entry, which can call Pydantic itself:
+
+```python
+from pydantic import BaseModel
+
+from eazyrest import Conversion, JSONObject, json_object
+
+
+class Point(BaseModel):
+    x: float
+    y: float
+
+
+class ModelObject(JSONObject):
+    conversions = {
+        Point: Conversion(
+            decode=lambda value, cls: cls.model_validate(value),
+            encode=lambda value, cls: value.model_dump(mode="json"),
+        ),
+    }
+
+
+@json_object
+class Marker(ModelObject):
+    class_url = "/markers/"
+
+    id: int
+    anchor: Point
+```
+
+`Annotated` metadata for Pydantic is refused the same way, at the root of a
+field and at every member that eazyrest walks, such as a `TypedDict` key or a
+dataclass field. That is metadata that has Pydantic's schema hook, or whose
+type comes from the `pydantic` package, such as `pydantic.Field()`, with or
+without an alias, `pydantic.AfterValidator()`, and the encoders inside
+`pydantic.Base64Bytes`. The error is a `TypeError` that names the member, and a
+member that cannot be analyzed until the field is first used raises
+`FieldConversionError` then. A conversion for the underlying type does not
+exempt the metadata. Remove it. A class that has Pydantic's schema hook, a type
+written for Pydantic, is refused like a Pydantic model unless an entry converts
+it. The constraints of `annotated_types` are not refused, because other
+libraries use them too, but eazyrest does not apply them. To read and write
+bytes that the server sends as base64, as `pydantic.Base64Bytes` does, register
+a conversion for `bytes`:
+
+```python
+import base64
+
+from eazyrest import Conversion
+
+base64_bytes = Conversion(
+    decode=lambda value, cls: base64.b64decode(value),
+    encode=lambda value, cls: base64.b64encode(value).decode("ascii"),
+    schema={"type": "string", "format": "base64"},
+)
+```
+
+Declare `conversions = {bytes: base64_bytes}` on the model whose field is
+annotated `bytes`.
+
+## JSON schemas
+
+`json_schema()` returns a JSON schema of the objects that a class reads, or
+with `mode="write"`, of what its writes send, so a client can check its models
+against a server's OpenAPI schema:
+
+```python
+schema = Todo.json_schema()
+assert schema["properties"]["userId"] == {
+    "anyOf": [
+        {"type": "integer"},
+        {
+            "type": "object",
+            "required": ["id"],
+            "properties": {"id": {"type": "integer"}},
+        },
+    ]
+}
+```
+
+The read schema's properties are the JSON keys after `field_map`, without
+write-only fields. The write schema's are the keys after `write_map`, without
+read-only fields and with write-only ones. A type with a conversion has the
+conversion's schema, so a built-in one gives its JSON form, such as a string
+with `format` `date-time` for `datetime.datetime` and an enum the values of its
+members, except a `Flag` or `IntFlag`, which is an integer because the field
+reads and writes the combinations of its members, and a `Literal` gives its
+members' JSON values. A read schema also allows a number for
+`datetime.datetime` and `datetime.timedelta`, which read a Unix timestamp and a
+number of seconds, and for `decimal.Decimal`. `T | None` also allows `null`,
+and a collection is an array, whose items are unique for a set. A primary key
+has the type that its builder sends, in reads and writes alike: an integer, a
+string, or a string with `format` `uuid`, never `null`, even when its
+annotation is optional. A relation is the related model's primary key, and a
+read also accepts the related object embedded as JSON, which must hold the
+related model's key. The definitions of a conversion's schema move into the
+schema's `$defs`, renamed with the references to them when two share a name. A
+plain `TypedDict` is an object with a property for each declared key that
+allows other properties, and one inside itself is any object. A `NamedTuple` or
+dataclass inside itself is likewise any array or object. `dict[str, T]` is an
+object whose properties all have `T`'s schema. A type whose JSON form
+`eazyrest` does not check, such as `Any`, allows any value.
+
+A read schema requires the primary key's JSON name, because every object that
+is read holds its key, and the key of a related object that a read embeds. A
+write schema requires nothing, because the server may assign the key. No other
+field is required, and every field reads `null` as `None`, but the schema
+allows `null` only where the annotation does, so that it describes the declared
+types, as a server's schema does. It allows properties that the class does not
+declare, which a server may send. JSON Schema's `integer` takes `7.0`, which
+the key's builder refuses with `FieldConversionError`, so validating a payload
+with the schema is not the same as reading it.
+
+The schema is in the JSON Schema 2020-12 dialect, which its `$schema` names.
+OpenAPI 3.1 uses the same dialect, but OpenAPI 3.0, which Django REST
+Framework's schema generator writes, uses an older one, which has no
+`prefixItems`, the keyword of a fixed-length tuple's items, and no `$defs`.
+Compare such a schema property by property, rather than validating with it.
+
+### Finding fields that the server never sends
+
+A declared field that the server does not send raises `AttributeError` only
+when it is read, so a misspelled or removed field can go unnoticed. To find
+such fields, read many objects and report the read keys that none of them
+holds. A key missing from only some objects is a field that the server leaves
+out of some, not drift, so it is not reported:
+
+```python
+def fields_never_sent(model, objects):
+    """Return the read keys of model that no object's JSON holds."""
+    keys = set(model.json_schema()["properties"])
+    for obj in objects:
+        keys -= obj.json.keys()
+    return keys
+```
+
+For example, `fields_never_sent(Machine, Machine.filter())` in a deployment
+test compares every machine that the list endpoint returns. A list endpoint
+whose serializer leaves out fields that the detail endpoint sends reports those
+fields too, so compare objects loaded from the detail endpoint for such an API.
+
 ## API client
 
 The `API` class wraps a `requests.Session`, resolves request URLs relative to
@@ -1052,718 +1764,6 @@ one direction raises `LimitExceeded`, while going forward and back again is
 allowed. A page with more items than `max_items` raises `LimitExceeded`. A page
 that a hook builds itself with `Page(...)` holds its items, but cannot read
 other pages.
-
-## Declaring model fields
-
-Decorate a subclass of `JSONObject` and declare its fields with annotations. A
-class-body default such as `name: str = "guest"` raises `TypeError`. A
-`ClassVar` or an attribute named in `exclude=` may have a value in the class
-body.
-
-Use `field_map={"resource_url": "url"}` to read the JSON key `url` through the
-field `resource_url`. The name `url` on the model already computes the object
-URL. The decorator refuses a field that replaces a model attribute. Two fields
-that read the same JSON key would cache separate values, so the decorator
-refuses those too.
-
-A minor release of eazyrest may add attributes to `JSONObject`, such as methods
-and hooks. A model with a field of the same name then raises `ValueError` when
-it is decorated, and `field_map=` keeps the field under another attribute name,
-as above.
-
-Pass decorator options by keyword. An explicit `pk=` identifies a declared
-field or the inherited primary key. Each name in `field_map=` identifies a
-field declared on the class, and each name in `exclude=` identifies a direct
-annotation.
-
-A primary key is a `str`, an `int`, or a `UUID`, as
-[What a key may be](#what-a-key-may-be) says.
-
-A decorated subclass keeps the fields and primary key of its base. Set `pk=` on
-the subclass to choose another key. The former key then behaves as an ordinary
-field on instances of the subclass. A model can inherit from a chain of
-decorated classes and from undecorated mixins. A class that inherits from two
-independent decorated models raises `TypeError` at its definition.
-
-A subclass may redeclare the key field that it inherits only with the base's
-type, because its objects are the base's resources too: a relation to the base
-writes them by the base's key. Another annotation, such as a `NewType` or an
-optional of the base's type, raises `TypeError` when the subclass is decorated,
-naming the subclass, the field, and the base's annotation as the base wrote it.
-That holds when a base between them chose another key field and the subclass
-chooses the field again.
-
-A subclass of a decorated model that sets its own `conversions` must be
-decorated too. The fields that it inherits were checked against its base's
-conversions, and what a field's type may be depends on the conversions of the
-model that owns it, so decorating the subclass checks them against its own. An
-undecorated subclass that sets `conversions`, or inherits from one that does,
-raises `TypeError` the first time it is used, naming the class and saying to
-decorate it. Making an instance, a query, `create()`, and `json_schema()` all
-use it. The error cannot come when the class is defined, because the decorator
-runs after the class exists. A base class that sets `conversions` and has no
-decorated ancestor, as a model's own base class usually does, is not refused.
-
-An inherited field must still be visible on the subclass. A property, method,
-plain value, or `None` under its name raises `TypeError` naming the class and
-field. A mixin earlier in the method resolution order can hide the field too.
-Decorating the subclass checks it immediately. For an undecorated subclass,
-construction or a query checks it before any request. To redeclare the field,
-annotate it on the subclass.
-
-Override a collection, detail, merge, or bulk lookup hook with a method that
-accepts `**kwargs` so future keyword arguments can reach it. Forward them when
-calling the corresponding base hook. The class checks an override when it is
-defined, including one inherited from a mixin. The error names the owner and
-the hook. The collection and bulk lookup hooks also receive the query client as
-`api=`.
-
-The hooks are typed by two protocols rather than by requests' classes, so that
-a later 1.x release can send requests with another HTTP library without
-changing them. `api` is a `Client`, which has the request methods, `base_url`,
-`resolve_url()`, `json()`, the limits, and `list_lookup_style`, and a response
-is a `Response`. At run time `api` is an `API`, or a view of one if the query
-has `request_options=`, and a response is a `requests.Response`. Annotate an
-override's parameters with the protocols, because an override that annotates
-them `API` or `requests.Response` fails type checking. Cast them to use
-anything else. The view reads `api.session` from the API. The query methods,
-`create()`, and the model constructor take a `Client` as `api=`, so a hook can
-pass its `api` on.
-
-A model field may name the model itself, including a model declared inside a
-function. In a string annotation, other names resolve in the model's module and
-then among its class attributes. This lets a field name a nested enum. Fields
-named `datetime` or `uuid` can still use the modules of those names in their
-annotations. Resolving one field does not require resolving its neighbors. An
-`Annotated` field keeps its metadata and converts according to its underlying
-type.
-
-Model decoration checks the field annotations that can already be resolved. A
-function, a type variable, or a value such as `3` as the annotation of a field
-raises `TypeError` naming the model and field. If an annotation names a class
-that has yet to be defined, the field retries when it is first used.
-
-Python must be able to supply the class's annotations before eazyrest can check
-any field, so an annotation that Python cannot evaluate stops the whole class,
-not one field. Without postponed annotations, a partially quoted union such as
-`"datetime.date" | None` raises `TypeError` in the class body on Python 3.11
-through 3.13, or when the decorator asks for the annotations on Python 3.14 and
-later. Quote the whole expression, `"datetime.date | None"`, or use
-`datetime.date | None` when the type is already defined.
-
-A read checks the field's annotation before loading a missing field. If a name
-is undefined, the read raises `NameError`. If a module lacks an attribute named
-by an ordinary field, the read raises `FieldConversionError` with the
-`AttributeError` as its cause. Other fields remain usable. Once the name or
-attribute exists, the same object can retry. The descriptor caches a successful
-resolution on first use.
-
-An assignment checks its field's type before loading or changing the object. If
-the type cannot be resolved, earlier pending writes remain available to
-`save()`. Saving a change to another field does not require resolving an
-untouched field in the stored JSON or in the response.
-
-A `TypedDict` field reads a JSON object whose declared keys convert by their
-annotations, as fields do, and writes each declared key in its JSON form. A key
-that the `TypedDict` does not declare is kept as JSON, so that writing the
-value back does not delete it on the server. A key may be missing, as a field
-may, and reading it from the dictionary then raises `KeyError`, so `Required`,
-`NotRequired`, and `ReadOnly` do not change conversion. A `TypedDict` may refer
-to itself. `dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read
-a JSON object whose values all convert as `T`, as a `dict`:
-
-```python
-import datetime
-
-from typing import TypedDict
-
-from eazyrest import JSONObject, json_object
-
-
-class Window(TypedDict):
-    start: datetime.datetime
-    length: datetime.timedelta
-    note: str
-
-
-@json_object
-class Reservation(JSONObject):
-    class_url = "/reservations/"
-
-    id: int
-    window: Window
-    holidays: dict[str, datetime.date]
-```
-
-Here `reservation.window["start"]` is a `datetime.datetime`, and after
-`reservation.window["length"] = datetime.timedelta(hours=2)`, `save()` sends
-`"PT2H"`. eazyrest converts these types but does not validate them: as for a
-field, a key declared `int` that holds a string reads the string. An error
-names a declared key, as in `Reservation.window: ['start']: ...`, and a
-collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
-which the server chose, as `[key]`. A value under an undeclared key is written
-as it is, so assigning one that is not JSON, such as a `datetime`, raises
-`FieldConversionError`. Validate a `TypedDict` in the application, or register
-a conversion for it, as [Custom field conversion](#custom-field-conversion)
-describes. eazyrest reads and writes keys by their own names, so a key whose
-`Annotated` metadata is for Pydantic, such as `Field(alias=...)`, raises
-`TypeError` when the class is decorated.
-
-A union reads and writes its JSON value as it is when every member does, as
-`int | str`'s members do. A union with a member that converts, such as
-`str | datetime.datetime`, or with a `Literal` that holds an enum member, which
-reads as the member, raises `TypeError` when the class is decorated, because a
-JSON value does not say which member it is. That holds for a union in the
-field's own type, also inside an optional, a collection, a mapping, a
-fixed-length tuple, or a `NewType`, and the model's conversions decide which
-members convert. A subclass whose conversions change an inherited field's union
-into one that converts is refused when the subclass is decorated. In a
-`TypedDict`, `NamedTuple`, or dataclass, it raises `FieldConversionError` when
-the field is first used. Annotate such a field as `Any` to keep its JSON, and
-convert it in the application.
-
-Some annotations raise because eazyrest cannot read them as their types. A
-mapping whose keys are not strings is one, because JSON object keys are
-strings. So is a model inside a `TypedDict`, a mapping, a fixed-length tuple, a
-`NamedTuple`, or a dataclass, because eazyrest does not convert related objects
-there yet, so annotate such a key or field with the model's primary key type,
-such as `int`. So are a `TypedDict` that is closed or has extra items (PEP 728)
-or a subclass of one, and a generic `TypedDict`, `NamedTuple`, or dataclass
-with type arguments. Annotate its JSON form, such as `dict[str, Any]`. So is a
-tuple class whose fields have no annotations, as `collections.namedtuple()`
-makes one, unless a conversion converts it. Declare it with `typing.NamedTuple`
-instead. The field's own type raises `TypeError` when the class is decorated,
-except a `TypedDict` that is closed or has extra items. Such a field raises
-`FieldConversionError` when it is first used, also inside an optional or a
-collection, since a conversion of the `TypedDict` may replace the check. A
-member of a `TypedDict`, `NamedTuple`, or dataclass that is a class that
-nothing converts raises `TypeError` when the class is decorated, and any other
-member that eazyrest cannot read raises `FieldConversionError` when the field
-is first used.
-
-A dataclass with an init-only field, of type `dataclasses.InitVar`, is refused
-the same way when a field's type names it, because the dataclass does not keep
-the value that the key would give. Make it a field.
-
-A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
-of exactly that length, each position by its own annotation, and a `NamedTuple`
-reads one by its fields, in order. Both write lists. A standard library
-dataclass reads a JSON object by the fields that its `__init__` takes, each by
-its annotation, and writes them all. A dataclass cannot keep keys that it does
-not declare, and writing it back would delete them on the server, so a value
-with such a key raises `FieldConversionError`, as does a value without a
-required field. For the same reason, assigning an instance of a subclass that
-adds fields raises `FieldConversionError`, because writing it would drop them.
-
-An assignment converts the value for its field but does not otherwise check its
-type. A value that cannot be written as JSON, such as an object of a type that
-eazyrest does not convert, a float that is not finite, an integer of more than
-4300 digits, which is the interpreter's limit for writing an integer as text,
-or a value that holds itself or nests more than 127 levels deep, raises
-`FieldConversionError` at the assignment, which leaves the field unchanged and
-queues nothing. A body that holds the value nests one level more, and 128
-levels is the default `max_json_depth`, so what is written can be read back
-from a server that echoes it. Only a write counts the depth. Reading a field
-and comparing JSON take any depth that `max_json_depth` let through, or that
-`json=` and `update_from_json()` were given, and `save()` sends a field that
-was read and not changed in place as it was. If the stack gives out first,
-reading a field whose type is a `TypedDict`, a `NamedTuple`, or a dataclass
-that contains itself raises `FieldConversionError` naming the field. Any other
-field raises the stack's own `RecursionError`. A write that the server refuses
-is different. In lazy mode its updates stay pending, so a later `save()` sends
-them again. In eager mode the refused assignment is not pending, and the field
-keeps its old value.
-
-A field of a plain type writes a subclass's plain value. A member of an enum
-that mixes in `str`, `int`, or `float`, and any other subclass of those types
-except `bool`, is written as the `str`, `int`, or `float` that it holds,
-whatever its `__str__()` gives. That is so wherever a value is encoded: in a
-JSON body, in a form field of a write with `files=`, in a value inside `Any`,
-`list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
-from `encode_json()`. The caller's value is not changed.
-
-## Equality by key
-
-Objects compare by key. Two objects are equal if they are of exactly the same
-model, so a subclass does not equal its base, and they have the same canonical
-key. The API and the fields are not compared. Comparing never sends a request,
-and comparing with a value that is not a model object is `False`.
-
-Every object of a model that declares a key field has its key from construction
-to the end of its life. The key is given to the constructor, as `User(id=1)` or
-`User(pk=1)`, or read from the object's JSON, as
-`User(json={"id": 1, "name": "Ada"})` does. A constructor without a key raises,
-before any request:
-
-- `User()`, `User(id=None)`, and `User(name="Ada")` raise `TypeError`, naming
-  `User.id` and pointing to `create()`, which makes a new resource and returns
-  its object.
-- `User(json={})`, `User(json={"id": None})`, and a key that is not of the
-  key's type, such as `User(json={"id": "7"})`, raise `FieldConversionError`
-  naming `User.id`.
-- A query or a page whose item lacks the key, holds `null`, or holds a key that
-  is not of the key's type raises `ResponseShapeError`, naming the key field
-  and the item's position, as `Item [1]`.
-- `create()` and `get_or_create()` raise `ResponseShapeError` after the `POST`
-  when the object's JSON, after `merge_response()`, names no key that the model
-  reads. The server may have made the resource, so the message says so, and the
-  error's `response` holds the response, whose body or `Location` header may
-  name it.
-
-Server state may name only that key, and `refresh()` leaves it. The program
-cannot change it either, as Django's key field cannot be renamed through the
-object:
-
-- Assigning the key field or `pk` a value that names another key raises
-  `AttributeError`, as assigning a read-only field does, and sends nothing.
-  Assigning the key that the object has does nothing and sends nothing. To name
-  another object, build it, as `User(id=2)`.
-- A key is a `str`, an `int`, or a `UUID`, none of which can be changed in
-  place.
-
-A program that must rename a resource, on a server that allows it, sends the
-write with the raw API and builds the object again from the response:
-
-```python
-response = user.api.patch(user.url, json={"id": 2})
-user = User(json=user.api.json(response))
-```
-
-The canonical key is built from the key that the program or the server gives,
-as it is, before any conversion of the field: the text of a `str` key, the
-integer of an `int` key, and the lowercase hyphenated text of a `UUID` key. A
-subclass of `str`, `int`, or `UUID` gives the plain value. The canonical key is
-what `create()`, a relation, a query, and a full save send for the key, so it
-is the key as the server names the resource, and these laws follow:
-
-- Equal objects have the same `url`, unless their class overrides `url`. Two
-  spellings of one `UUID`, such as its uppercase and its lowercase text, are
-  one key.
-- Keys that are written differently are different keys, so `str` keys `"A"` and
-  `"a"` differ. A key whose type is `int` or `str` has one JSON type, and a
-  value of another type raises `FieldConversionError` where it is given, as
-  `"not-a-uuid"` does for a `UUID` key. So `User(id="1")`, `User(id=1.0)`, and
-  `User(id=True)` raise for an `int` key, because a `bool` is not an `int`,
-  since the two encode differently. A related object that a read builds from
-  the server's JSON is checked the same way, and the error names the relation
-  field, as in `Post.owner`. A related object that the program gives to a
-  relation is checked the same way, whether it is assigned, saved, given to
-  `create()`, or used in a query or a lookup such as `owner__in`, and so is one
-  that `save(full=True)` reads from the object's own JSON. The relation's model
-  builds its key, so an object whose key that model would not read raises
-  `FieldConversionError` naming the relation field before any request. A key
-  that the program gives to a relation as it is, as in `post.owner = 7` or
-  `filter(owner=7)`, is built the same way, so `"7"`, `True`, or `1.5` given
-  for an `int` key raises `FieldConversionError` naming the relation field
-  before any request, and so does a mapping, which a relation never takes for
-  the related object. That holds for a bare value of a lookup on a relation,
-  such as `filter(owner__in=[7])`. A query that compares the key of the model
-  itself, whether by `id` or `pk`, alone or with a value suffix, as in
-  `User.filter(id=7)`, `User.filter(pk__in=[7, 8])`, or
-  `User.get_or_create(id=7)`, builds each value the same way, so `"7"` for an
-  `int` key raises `FieldConversionError` naming the field before any request.
-  The key is named by `pk`, which is sent as `pk`, or by its field's Python
-  name, which is sent under the field's JSON key. The JSON key, such as
-  `postId` for a field `id`, is an ordinary name, sent as given, but it and its
-  value suffixes (`exact`, `in`, `range`, `gt`, `gte`, `lt`, `lte`) compare the
-  key. Two parameters that compare the key the same way, as in
-  `filter(pk=7, id=8)`, `filter(pk__exact=7, id=8)`, `filter(pk=7, postId=8)`,
-  or `filter(pk__gt=7, postId__gt=8)`, raise `ValueError` naming both, and so
-  do two parameters that are sent under one name, as in
-  `filter(id=7, postId=8)`. An object of the model itself, as in
-  `User.filter(pk=user)`, is sent as its key, and an object of another model
-  raises `FieldConversionError`. A path through a relation, such as
-  `owner__name` or `owner__id`, compares something that the class does not
-  know, so its value is sent as given, with no check, except that a related
-  object in it is sent as its key, and its first segment is sent under the
-  relation's JSON key. Give the key in its field's type, as the server returns
-  it.
-
-An object of a model without a key field equals only itself.
-
-An object hashes by its model and canonical key, so objects that are equal are
-one member of a set or one key of a dict. An object of a model without a key
-field hashes by identity.
-
-### When the hash changes
-
-An object's hash never changes, so a set or dict that holds it keeps finding
-it. The hash is that of the model and its canonical key, and nothing changes
-the canonical key:
-
-- The program cannot change it, as [Equality by key](#equality-by-key) says.
-- Server state that names another canonical key is refused on every path. A
-  load, a write's response, and `update_from_json()` raise
-  `ResponseShapeError`, which is a `ValueError`, before they change anything. A
-  write's response that is refused leaves the pending updates, as any
-  `ResponseShapeError` from a write does, although the server may have applied
-  them. That includes a payload or response that holds `null` or a key that the
-  field cannot convert.
-- A spelling of the same key, such as the uppercase text of a `UUID` key, is
-  the same key and is taken.
-
-### What a key may be
-
-A key's type is the type of the identifier that the service sends for it: a
-`str`, an `int`, or a `UUID`, alone or inside `T | None`, `Annotated`, or a
-`NewType`, such as `UserId = NewType("UserId", int)`. Each names a resource one
-way:
-
-- A `str` key is the text as given, with its case and its leading zeros, so
-  `"A"` and `"a"` are two keys.
-- An `int` key is an integer that is not a `bool`. A key given as `"7"`, `7.0`,
-  or `True` raises `FieldConversionError`.
-- A `UUID` key is the 128-bit value, given as a `uuid.UUID` or as a string in
-  one of four forms, in ASCII hex of either case: the hyphenated form, the
-  compact form without hyphens, the hyphenated form in braces, and the
-  hyphenated form after `urn:uuid:`. It is written in its lowercase hyphenated
-  form. Any other string raises `FieldConversionError`, though `uuid.UUID`
-  reads it, as a `0x` prefix, a sign, an underscore, hyphens in other places,
-  surrounding whitespace, and digits that are not ASCII are, so that two texts
-  never name one key by accident. Declare a `str` key for a service that tells
-  two spellings of one UUID apart.
-
-Any other key raises `TypeError` when the class is decorated, naming the field
-and the types that a key may be. That includes an enum, a `Literal`, a
-`Decimal`, a `datetime`, a `date`, a `time`, and a `timedelta`, a `bool` or a
-`float`, a subclass of `str` or `int`, a collection, a mapping, a fixed-length
-tuple, a `TypedDict`, a `NamedTuple`, a dataclass, a union of more than one
-type besides `None`, `Any`, and a class that Pydantic configures. It also
-includes any type that a conversion in the model's `conversions` converts, even
-a `NewType` of `str`, `int`, or `UUID`, and a `UUID` when the model replaces
-eazyrest's conversion of it. A conversion may map two of the service's
-identifiers to one value, as an enum's `_missing_()` does for a value that it
-does not list, or a `datetime` does for two timestamps that differ past the
-microsecond. The two resources would then be one object, with one URL, and a
-write to one would change the other. eazyrest's own conversion of `UUID` maps
-each spelling of one UUID to one value, and a key of that type is built without
-it.
-
-A model whose service identifies resources by a richer value declares the type
-that the service sends, and exposes the richer value as a property:
-
-```python
-import enum
-
-from eazyrest import JSONObject, json_object
-
-
-class Code(enum.Enum):
-    NORTH = "north"
-    SOUTH = "south"
-
-
-@json_object
-class Region(JSONObject):
-    class_url = "/regions/"
-
-    id: str
-    label: str
-
-    @property
-    def code(self) -> Code:
-        return Code(self.id)
-```
-
-A key cannot be a relation either. `pk="user"` with `user: User` raises
-`TypeError` when the class is decorated, naming the field and the related
-model's key type. Declare the key as that type, under another attribute name if
-the relation's name is wanted for the related object, and expose the related
-object as a property:
-
-```python
-@json_object(pk="user_id", field_map={"user_id": "user"})
-class Profile(JSONObject):
-    class_url = "/profiles/"
-
-    user_id: int
-    bio: str
-
-    @property
-    def user(self) -> User:
-        return User(id=self.user_id)
-```
-
-A name in the key's annotation may not be defined yet when the class is
-decorated. The class is then checked when its key is first used, which is when
-an object of it is built, since every object has its key from construction. A
-name is not defined yet when a class is not, when a name is bound to another
-class later, as when a module finishes a circular import, or when a module does
-not have the attribute yet. Until it is defined, building an object of the
-model, from its key or from JSON, raises the error that resolving the name
-raised: a `NameError` for a class that is not defined, an `AttributeError` for
-an attribute of a module, and a `TypeError` that says so for a string in a type
-alias's value that cannot be resolved. A query raises it as it builds the
-objects, and a prefetch of a relation to such a model raises it before its bulk
-request. `create()` and `get_or_create()` raise it before the first request,
-the lookup of `get_or_create()` included, since they read the response for a
-key. Nothing of that is kept on the class, so once the name is defined, objects
-build with their keys, and a key that is refused then raises its `TypeError`
-when an object is built.
-
-Only the model's own key resolves when an object is built. A relation to a
-model that is not defined yet, or to a model whose key names a class that is
-not, does not stop its owner from being built. Reading the relation raises the
-error of the undefined name instead, and once the name is defined the relation
-reads.
-
-### Differences from Django
-
-Django models also compare and hash by primary key. A Django model keyed by a
-one-to-one relation has the column value as its `pk`, such as `user_id`, and an
-eazyrest model declares that value as its key, as `Profile` above does. Django
-does not refuse a change of the key. Its documentation says that the primary
-key field is read-only, and that if you change the value of the primary key on
-an existing object and then save it, a new object is created alongside the old
-one. `save()` updates the row that has the new key, so a key that another row
-has overwrites that row. Django REST framework makes an automatic or
-non-editable key read-only and ignores it in a request. eazyrest refuses the
-assignment of another key instead, so no write can create or overwrite the
-resource at another key by accident.
-
-## Custom field conversion
-
-A model converts field values by a table of conversions, keyed by type. The
-default table converts `datetime`, `date`, `time`, `timedelta`, `UUID`,
-`Decimal`, and enums. A field may also be a related model, a `TypedDict`, a
-`NamedTuple`, a dataclass, a collection or mapping of these, a `Literal`, `Any`
-or `object` for any JSON, or a JSON type: `str`, `int`, `float`, `bool`, and a
-bare `dict` or `list`. Any other class, such as `bytes`, `pathlib.Path`,
-`Hashable`, `type`, `Callable`, a bare `set`, `frozenset`, `Mapping`, or
-`Sequence`, their aliases in `typing`, or a class of your own, has no JSON form
-that eazyrest knows, and a field that names it raises `TypeError` when the
-class is decorated, or, for a type that is not defined yet,
-`FieldConversionError` when the field is first used. Annotate such a field
-`Any` to keep its JSON as it is, or give a bare collection its items, as
-`set[Any]`, `frozenset[Any]`, `Mapping[str, Any]`, or `Sequence[Any]`. To
-convert another type, or to convert one of these differently, declare
-`conversions` on a shared base model, mapping the type to a `Conversion`:
-
-```python
-import ipaddress
-
-from eazyrest import Conversion, JSONObject, json_object
-
-
-class APIObject(JSONObject):
-    conversions = {
-        ipaddress.IPv4Address: Conversion(
-            decode=lambda value, cls: cls(value),
-            encode=lambda value, cls: str(value),
-        ),
-    }
-
-
-@json_object
-class Host(APIObject):
-    class_url = "/hosts/"
-
-    id: int
-    address: ipaddress.IPv4Address
-    allowed: list[ipaddress.IPv4Address]
-```
-
-`decode` reads a JSON value as the declared type, and `encode` writes a value
-of the declared type as JSON. `schema`, which is optional, is the JSON schema
-of the JSON form, for [`json_schema()`](#json-schemas), or a function of the
-declared type and the mode, `"read"` or `"write"`, that returns it. Without
-one, the type's schema allows any value. `json_schema()` moves the schema's
-`$defs` into the model's, so its references may name only its own definitions,
-as `#/$defs/Name` or a pointer into one. A value in a `discriminator`'s
-`mapping` of that form must name one too, and any other value there is left as
-it is. A schema that refers to itself as `#`, or has `$id`, `$schema`, an
-anchor, `$defs` below its root, or `$defs` at its root that is no mapping,
-raises `TypeError`. Put the recursive part in `$defs` and refer to it there.
-Both receive the declared type, so one conversion can serve a family of types,
-as the default one for enums does. The conversion applies wherever its type
-appears, so `Host.allowed` converts each item. `null` reads as `None` and
-`None` writes as `null` without a conversion, and `encode` is called only for
-instances of the type that the entry is keyed by: any other value, such as a
-string assigned to `Host.address`, is written as it is. `decode` and `encode`
-report a value that they cannot convert by raising `TypeError` or `ValueError`,
-which reaches the caller as a `FieldConversionError` that names the field, with
-the error as its cause. Their messages should not quote the value, which may be
-a secret. Any other exception is a bug in the conversion and propagates
-unchanged, and so does an error of eazyrest, such as a `ResponseShapeError` or
-a `PaginationError` that the code raises, though each is a `ValueError`.
-
-A class's `conversions` are merged over those of its bases, and theirs over the
-default table, so a subclass can add conversions or replace its bases'. A field
-type converts by the entry for exactly that type, else by the entry of the
-nearest class in its MRO, so a subclass of `datetime.datetime` converts as a
-`datetime`, and reads a plain `datetime`, which writes back, unless it has an
-entry of its own. A `NewType` converts by its own entry, or else as its
-supertype, which may be a named alias or an `Annotated`. A key cannot be a
-model, whose fields are relations, a type that eazyrest converts itself:
-`object`, `bool`, `int`, `float`, `str`, `None`'s type, or a collection type
-such as `list` or `dict`, or a type whose instances `isinstance()` cannot
-recognize, such as `Any` or a `Protocol` that is not runtime-checkable. An
-entry for `int` would also convert `bool` and `IntEnum` fields, so to convert
-some integers differently, key the entry by a `NewType`, such as
-`Cents = NewType("Cents", int)`. Declare `conversions` in the class body,
-because a class merges and checks its table when it is defined, and raises
-`TypeError` for a bad entry. `DEFAULT_CONVERSIONS` holds the default table, so
-an entry can reuse a default's `decode`, `encode`, or `schema`.
-
-An entry can also convert a class whose structure eazyrest would otherwise
-convert: a dataclass, a `NamedTuple`, or a `TypedDict`. The entry replaces the
-structure, so a `Money` dataclass can read and write `"12 USD"`, and eazyrest
-does not analyze the class's fields, so the entry can convert one that eazyrest
-refuses, such as a dataclass that holds a model. A `NewType` of such a class
-converts by its own entry, else by the class's. An entry for a `TypedDict`
-converts exactly that `TypedDict`, because a `TypedDict` that extends it does
-not have it in its MRO, and its `encode` is called for any mapping, because a
-`TypedDict` has no instances.
-
-eazyrest does not apply Pydantic. A field whose type is a Pydantic model, a
-class derived from `BaseModel` or `RootModel`, raises `TypeError` when the
-class is decorated, and so does one whose class has a Pydantic config, as
-`pydantic.with_config()` gives a `TypedDict` or a dataclass. The message names
-the class. The refusal also applies to such a class inside the field's type, as
-the item of a list or a key of a `TypedDict`. A member that cannot be analyzed
-until the field is first used raises `FieldConversionError` then. Without the
-refusal, the field would read its JSON without the validation that its
-declaration implies. An entry for the class, as above, makes the field convert
-by the entry, which can call Pydantic itself:
-
-```python
-from pydantic import BaseModel
-
-from eazyrest import Conversion, JSONObject, json_object
-
-
-class Point(BaseModel):
-    x: float
-    y: float
-
-
-class ModelObject(JSONObject):
-    conversions = {
-        Point: Conversion(
-            decode=lambda value, cls: cls.model_validate(value),
-            encode=lambda value, cls: value.model_dump(mode="json"),
-        ),
-    }
-
-
-@json_object
-class Marker(ModelObject):
-    class_url = "/markers/"
-
-    id: int
-    anchor: Point
-```
-
-`Annotated` metadata for Pydantic is refused the same way, at the root of a
-field and at every member that eazyrest walks, such as a `TypedDict` key or a
-dataclass field. That is metadata that has Pydantic's schema hook, or whose
-type comes from the `pydantic` package, such as `pydantic.Field()`, with or
-without an alias, `pydantic.AfterValidator()`, and the encoders inside
-`pydantic.Base64Bytes`. The error is a `TypeError` that names the member, and a
-member that cannot be analyzed until the field is first used raises
-`FieldConversionError` then. A conversion for the underlying type does not
-exempt the metadata. Remove it. A class that has Pydantic's schema hook, a type
-written for Pydantic, is refused like a Pydantic model unless an entry converts
-it. The constraints of `annotated_types` are not refused, because other
-libraries use them too, but eazyrest does not apply them. To read and write
-bytes that the server sends as base64, as `pydantic.Base64Bytes` does, register
-a conversion for `bytes`:
-
-```python
-import base64
-
-from eazyrest import Conversion
-
-base64_bytes = Conversion(
-    decode=lambda value, cls: base64.b64decode(value),
-    encode=lambda value, cls: base64.b64encode(value).decode("ascii"),
-    schema={"type": "string", "format": "base64"},
-)
-```
-
-Declare `conversions = {bytes: base64_bytes}` on the model whose field is
-annotated `bytes`.
-
-## JSON schemas
-
-`json_schema()` returns a JSON schema of the objects that a class reads, or
-with `mode="write"`, of what its writes send, so a client can check its models
-against a server's OpenAPI schema:
-
-```python
-schema = Todo.json_schema()
-assert schema["properties"]["userId"] == {
-    "anyOf": [
-        {"type": "integer"},
-        {
-            "type": "object",
-            "required": ["id"],
-            "properties": {"id": {"type": "integer"}},
-        },
-    ]
-}
-```
-
-The read schema's properties are the JSON keys after `field_map`, without
-write-only fields. The write schema's are the keys after `write_map`, without
-read-only fields and with write-only ones. A type with a conversion has the
-conversion's schema, so a built-in one gives its JSON form, such as a string
-with `format` `date-time` for `datetime.datetime` and an enum the values of its
-members, except a `Flag` or `IntFlag`, which is an integer because the field
-reads and writes the combinations of its members, and a `Literal` gives its
-members' JSON values. A read schema also allows a number for
-`datetime.datetime` and `datetime.timedelta`, which read a Unix timestamp and a
-number of seconds, and for `decimal.Decimal`. `T | None` also allows `null`,
-and a collection is an array, whose items are unique for a set. A primary key
-has the type that its builder sends, in reads and writes alike: an integer, a
-string, or a string with `format` `uuid`, never `null`, even when its
-annotation is optional. A relation is the related model's primary key, and a
-read also accepts the related object embedded as JSON, which must hold the
-related model's key. The definitions of a conversion's schema move into the
-schema's `$defs`, renamed with the references to them when two share a name. A
-plain `TypedDict` is an object with a property for each declared key that
-allows other properties, and one inside itself is any object. A `NamedTuple` or
-dataclass inside itself is likewise any array or object. `dict[str, T]` is an
-object whose properties all have `T`'s schema. A type whose JSON form
-`eazyrest` does not check, such as `Any`, allows any value.
-
-A read schema requires the primary key's JSON name, because every object that
-is read holds its key, and the key of a related object that a read embeds. A
-write schema requires nothing, because the server may assign the key. No other
-field is required, and every field reads `null` as `None`, but the schema
-allows `null` only where the annotation does, so that it describes the declared
-types, as a server's schema does. It allows properties that the class does not
-declare, which a server may send. JSON Schema's `integer` takes `7.0`, which
-the key's builder refuses with `FieldConversionError`, so validating a payload
-with the schema is not the same as reading it.
-
-The schema is in the JSON Schema 2020-12 dialect, which its `$schema` names.
-OpenAPI 3.1 uses the same dialect, but OpenAPI 3.0, which Django REST
-Framework's schema generator writes, uses an older one, which has no
-`prefixItems`, the keyword of a fixed-length tuple's items, and no `$defs`.
-Compare such a schema property by property, rather than validating with it.
-
-### Finding fields that the server never sends
-
-A declared field that the server does not send raises `AttributeError` only
-when it is read, so a misspelled or removed field can go unnoticed. To find
-such fields, read many objects and report the read keys that none of them
-holds. A key missing from only some objects is a field that the server leaves
-out of some, not drift, so it is not reported:
-
-```python
-def fields_never_sent(model, objects):
-    """Return the read keys of model that no object's JSON holds."""
-    keys = set(model.json_schema()["properties"])
-    for obj in objects:
-        keys -= obj.json.keys()
-    return keys
-```
-
-For example, `fields_never_sent(Machine, Machine.filter())` in a deployment
-test compares every machine that the list endpoint returns. A list endpoint
-whose serializer leaves out fields that the detail endpoint sends reports those
-fields too, so compare objects loaded from the detail endpoint for such an API.
 
 ## Response size
 
