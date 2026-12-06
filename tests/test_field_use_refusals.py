@@ -641,6 +641,20 @@ def test_a_prefetch_of_another_field_loads_objects_that_hold_the_field(
     scenario.check_intact(obj)
 
 
+def test_a_prefetch_of_the_field_raises_before_any_request_for_it(
+    scenario: Scenario,
+) -> None:
+    """The field is used to find the relation, so its error is raised."""
+    session = scenario.session
+    session.get(BASE + "things/", json=[scenario.json()])
+
+    with scenario.refused() as caught:
+        list(scenario.model.filter(prefetch="bad"))
+
+    scenario.check_error(caught.value)
+    assert _methods(session) in ([], ["GET"])
+
+
 def test_create_of_the_others_builds_an_object_that_holds_the_field(
     scenario: Scenario,
 ) -> None:
