@@ -7121,66 +7121,6 @@ class JSONProperty:
             return
         self._apply_assignment(obj, *checked)
 
-    def _encode_value(
-        self,
-        obj: JSONObject,
-        value: Any,
-        *,
-        check_stored: bool = False,
-        captured_items: list[Any] | None = None,
-    ) -> Any:
-        """Check the write policy and encode a value for the field.
-
-        Args:
-            obj: The object whose field it is.
-            value: The value that a caller gives to be written.
-            check_stored: Whether to check an already loaded relation carrier
-                before the constructor applies any assignments.
-            captured_items: Where to keep the items of the outer collection as
-                they are encoded, if requested.
-
-        Returns:
-            The encoding of ``value``, as plain JSON.
-
-        Raises:
-            UsageError: If the model has no primary-key field, so that its
-                objects are read-only values.
-            FieldConversionError: If ``check_stored`` finds an unsupported
-                stored relation carrier, or the value is no key that the model
-                builds, as ``None`` is not.
-        """
-        _refuse_keyless_assignment(type(obj))
-        if self.read_only:
-            raise AttributeError(
-                f"{type(obj).__name__}.{self.field} is read-only"
-            )
-        self._check_relation_apis(type(obj))
-        with _converting(type(obj), self.field):
-            if self._is_key_of(obj):
-                if value is None:
-                    raise ValueError(
-                        "A new object's key cannot be None. Leave "
-                        "the key out to let the server assign it"
-                    )
-                # The key is sent as it is built, under its write key, and kept
-                # under its JSON key for the response merge.
-                return _build_key(type(obj), value)
-            conversion = self.analyzed_type
-            new_value = obj._to_written_json(
-                value, conversion, captured_items=captured_items
-            )
-        relation = _relation_of(conversion)
-        if (
-            check_stored
-            and new_value is not None
-            and relation is not None
-            and relation.collection is not None
-        ):
-            self._stored_assignment_items(
-                obj, obj._working_value(self.json_field), relation
-            )
-        return new_value
-
     def _apply_assignment(
         self, obj: JSONObject, new_value: Any, kept: Any
     ) -> None:
@@ -7371,22 +7311,39 @@ class JSONProperty:
         if self._is_key_of(obj):
             self._set_key(obj, value)
             return None
-        relation = _relation_of(self.analyzed_type)
-        captured: list[Any] | None = None
+        if self.read_only:
+            raise AttributeError(
+                f"{type(obj).__name__}.{self.field} is read-only"
+            )
+        self._check_relation_apis(type(obj))
+        with _converting(type(obj), self.field):
+            relation = _relation_of(self.analyzed_type)
+            captured: list[Any] | None = None
+            if (
+                relation is not None
+                and relation.collection is not None
+                and isinstance(value, Collection)
+            ):
+                captured = []
+            new_value = obj._to_written_json(
+                value, self.analyzed_type, captured_items=captured
+            )
+            # Build the collection that the field keeps before anything is sent
+            # or queued, so that a value it cannot hold, such as an object that
+            # has no hash for a set, writes nothing.
+            kept = self._assigned_related(
+                value if captured is None else captured
+            )
         if (
-            relation is not None
+            check_stored
+            and new_value is not None
+            and relation is not None
             and relation.collection is not None
-            and isinstance(value, Collection)
         ):
-            captured = []
-        encoded = self._encode_value(
-            obj, value, check_stored=check_stored, captured_items=captured
-        )
-        # Build the collection that the field keeps before anything is sent or
-        # queued, so that a value it cannot hold, such as an object that has no
-        # hash for a set, writes nothing.
-        kept = self._assigned_related(value if captured is None else captured)
-        return encoded, kept
+            self._stored_assignment_items(
+                obj, obj._working_value(self.json_field), relation
+            )
+        return new_value, kept
 
     def _set_key(self, obj: JSONObject, value: Any) -> None:
         """Check that an assignment to an object's key keeps its key.
@@ -9776,6 +9733,69 @@ class JSONObject:
         return value
 
     @classmethod
+    def _encode_fields(
+        cls,
+        fields: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Encode field values as JSON object members.
+
+        Args:
+            fields: Values keyed by Python attribute name for JSON-backed
+                fields, or by JSON key for other values.
+
+        Returns:
+            JSON values keyed by JSON key. JSON-backed fields are renamed by
+            ``field_map`` and converted by ``_to_json()``. The key, by its
+            field's name, by ``pk``, or by its JSON or write key, is built as
+            every key is. Other values are unchanged.
+
+        Raises:
+            AttributeError: If a value names a read-only field, the key among
+                them, by any of its names.
+            TypeError: If two values name one field, or a name is the key's
+                JSON or write key and also another field's.
+            FieldConversionError: If a value cannot be converted, as a key that
+                is not of the key's type cannot, or the key is ``None``.
+        """
+        payload: dict[str, Any] = {}
+        names: dict[str, str] = {}
+        key_property = _pk_property_of(cls)
+
+        for given, value in fields.items():
+            field = cls._created_field(given, key_property)
+            descriptor = _field_named(cls, field)
+            key = field if descriptor is None else descriptor.json_field
+            if key in payload:
+                raise TypeError(
+                    f"Multiple fields use the JSON key {key}: {names[key]} "
+                    f"and {given}"
+                )
+            names[key] = given
+            if descriptor is not None:
+                if descriptor.read_only:
+                    raise AttributeError(
+                        f"{cls.__name__}.{field} is read-only"
+                    )
+                with _converting(cls, field):
+                    if descriptor is key_property:
+                        if value is None:
+                            raise ValueError(
+                                "A new object's key cannot be None. Leave "
+                                "the key out to let the server assign it"
+                            )
+                        # The key is sent as it is built, under its write key,
+                        # and kept under its JSON key for the response merge.
+                        payload[key] = _build_key(cls, value)
+                    else:
+                        descriptor._check_relation_apis(cls)
+                        conversion = descriptor.analyzed_type
+                        payload[key] = cls._to_written_json(value, conversion)
+            else:
+                payload[key] = value
+
+        return payload
+
+    @classmethod
     def _creation_names_field(
         cls, name: str, key_property: JSONProperty | None
     ) -> bool:
@@ -10643,7 +10663,7 @@ class JSONObject:
     def _encode_query(
         cls, params: Mapping[str, Any], client: Client
     ) -> dict[str, Any]:
-        """Encode query parameters as ``create()`` encodes fields.
+        """Encode query parameters as ``_encode_fields()`` encodes fields.
 
         Each parameter becomes a list of operands, which requests sends as the
         parameter repeated. A parameter named after a field is encoded by the
@@ -10656,7 +10676,7 @@ class JSONObject:
         one comma-separated value or as the parameter repeated.
 
         Args:
-            params: Query parameter values keyed by field name or by wire name.
+            params: Query parameter values keyed as for ``_encode_fields()``.
             client: The client that sends the query, whose
                 ``list_lookup_style`` decides how a lookup of several values is
                 sent.
@@ -10700,47 +10720,6 @@ class JSONObject:
             payload[parameter.wire] = cls._query_operands(name, value, style)
 
         return payload
-
-    @classmethod
-    def _creation_payload(
-        cls, values: Mapping[str, Any], query: _Query
-    ) -> tuple[Self, dict[str, Any]]:
-        """Encode the values of a creation under their JSON keys.
-
-        Args:
-            values: Field names and values, with any additional JSON members.
-            query: The client choice that the creation uses.
-
-        Returns:
-            An object that reads the response of the creation, and the payload.
-
-        Raises:
-            TypeError: If two members are written under one JSON key.
-            FieldConversionError: If a field's conversion refuses a value, as a
-                key that is not of the key's type does.
-        """
-        # Conversion and response merging use the model's instance hooks before
-        # the server supplies an identity for the returned object.
-        reader = cls._before_creation(query.api)
-        payload: dict[str, Any] = {}
-        names: dict[str, str] = {}
-        key_property = _pk_property_of(cls)
-        for given, value in values.items():
-            name = cls._created_field(given, key_property)
-            if name in cls._json_fields:
-                descriptor: JSONProperty = getattr(cls, name)
-                key = descriptor.json_field
-                value = descriptor._encode_value(reader, value)
-            else:
-                key = name
-            if key in payload:
-                raise TypeError(
-                    f"Multiple fields use the JSON key {key}: {names[key]} "
-                    f"and {given}"
-                )
-            names[key] = given
-            payload[key] = value
-        return reader, payload
 
     @classmethod
     def create(
@@ -10826,10 +10805,11 @@ class JSONObject:
         _resolve_key(cls)
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
-        values = _query_params(
-            fields, kwargs, "Field", "fields", reserved=frozenset()
+        payload = cls._encode_fields(
+            _query_params(
+                fields, kwargs, "Field", "fields", reserved=frozenset()
+            ),
         )
-        reader, payload = cls._creation_payload(values, query)
         if not files:
             # The body is JSON, as _write_body() decides. An extra has no
             # annotation, so eazyrest cannot say how a tuple, or a mapping with
@@ -10854,13 +10834,14 @@ class JSONObject:
         # The server may have made the resource, which only the response names,
         # so every refusal of the response holds it.
         try:
-            result = reader._merged_response(resp, {}, sent)
-            cls._refuse_other_created_key(payload, result, resp)
-            obj = (
-                cls(json=result)
-                if query.api is None
-                else cls(json=result, api=query.api)
+            merged = _hook_result(
+                cls,
+                "merge_response",
+                cls._before_creation(query.api).merge_response(resp, {}, sent),
+                resp=resp,
             )
+            cls._refuse_other_created_key(payload, merged, resp)
+            obj = cls(json=merged, api=query.api)
         except ResponseShapeError as err:
             if err.response is None:
                 err.response = resp
@@ -10874,7 +10855,9 @@ class JSONObject:
                 f"created: {err}",
                 response=resp,
             ) from err
-        obj._json_is_partial = not json_keys.issubset(result)
+        # A new object has no earlier state, so a field that neither the
+        # payload nor the response holds is unknown rather than absent.
+        obj._json_is_partial = not json_keys.issubset(obj._json)
         return obj
 
     @classmethod
@@ -12281,24 +12264,27 @@ class JSONObject:
                 for name, value in values.items()
             }
 
-        query = read_once(query)
-        if defaults is not None:
-            defaults = read_once(defaults, creates=True)
-        creation = {
-            name: value for name, value in query.items() if sets_field(name)
+        kwargs = read_once(query)
+
+        create_kwargs = {
+            name: value for name, value in kwargs.items() if sets_field(name)
         }
         if defaults is not None:
-            creation.update(defaults)
-        # Refuse a value that the creation could not send before the lookup,
-        # so that the outcome does not depend on what the server holds.
+            create_kwargs.update(read_once(defaults, creates=True))
+
+        # Refuse an argument that the lookup or the creation could not send
+        # before sending anything. The lookup's own checks come first, then the
+        # payload's, so the outcome does not depend on what the server holds.
+        # filter() sends its request when it is called, so its checks are made
+        # here, ahead of the payload's.
         chosen = _Query.choose(cls, api)
-        cls._encode_query(query, chosen.client)
-        _checked_payload(cls, cls._creation_payload(creation, chosen)[1])
+        cls._encode_query(kwargs, chosen.client)
+        _checked_payload(cls, cls._encode_fields(create_kwargs))
         # The creation sends the key as it is built, so the lookup does too,
         # under the JSON or write name that the caller gave. filter() sends
         # such a name as given, because it is an ordinary query parameter.
         lookup = {}
-        for name, value in query.items():
+        for name, value in kwargs.items():
             named = names[name]
             if (
                 key_property is not None
@@ -12314,15 +12300,16 @@ class JSONObject:
             request_options = _reusable_response_hooks(
                 request_options, defer=True
             )
-        results = iter(
-            cls.filter(api=api, request_options=request_options, params=lookup)
+        results = cls.filter(
+            api=api, request_options=request_options, params=lookup
         )
-        first = _sole_lookup_match(results, cls, query)
+        first = _sole_lookup_match(results, cls, kwargs)
         if first is not None:
             return first, False
 
-        if request_options is not None:
-            return cls.create(
-                api=api, fields=creation, request_options=request_options
-            ), True
-        return cls.create(api=api, fields=creation), True
+        return (
+            cls.create(
+                api=api, fields=create_kwargs, request_options=request_options
+            ),
+            True,
+        )
