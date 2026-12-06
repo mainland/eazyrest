@@ -1050,200 +1050,36 @@ made on the way to 1.0.
   named like a builtin that its annotation names, as in `list: list[int]` of a
   `NamedTuple`, is read too.
 
-#### Other changes
+#### Declarations
 
-Queries and creation accept an explicit `api=`. Returned objects use that
-client for subsequent requests. Collection hooks receive that client as `api=`.
-Forward it when calling the base hook, and use it for additional requests from
-the hook. `cls.api` continues to return the registered API.
-
-- `API()` and `reset_session()` use the base URL scheme that requests reads
-  when mounting a configured adapter. A base URL that requests cannot prepare
-  raises `MissingSchema` or `InvalidURL`.
-- One request can hold up to 16 MiB of decoded response bodies by default.
-  Redirects and authentication challenges share the limit with the final
-  response. Set `API.max_response_bytes` to change or disable it. Bounded body
-  reads preserve Requests' transport exceptions.
-- A request has a five-minute deadline by default. Set `API.total_timeout` to
-  change it or to `None` to disable it.
-- Response limits also cover intermediate retry bodies and retry delays with
-  the adapters that `API` creates. The body of an attempt that a retry discards
-  does not count toward the bodies that the request holds.
-- JSON in a response may nest arrays and objects 128 levels deep by default.
-  Deeper JSON raises `LimitExceeded` for success and error responses alike. Set
-  `API.max_json_depth` to change the limit or to `None` to disable it. Decode
-  JSON in hooks with `api.json(response)` to apply the same limits.
-- Collection queries raise `RedirectError` on a final 3xx status, including
-  when automatic redirects were disabled.
-- A write or a GET with a body follows no redirect. A returned 3xx raises
-  `RedirectError` even with `allow_redirects=True`. Its message names the
-  initiating request. The response holds the Location header.
-- A GET without a body follows redirects only to the origin of the initiating
-  request or an origin in `API.redirect_origins`. A refused redirect raises
-  `RedirectError` with the response. Its message omits the target URL.
-- A response supplied by a hook retains the name of the initiating request for
-  HTTP errors and JSON decoding errors.
-- HTTP and JSON decoding errors show the origin and path of a caller URL, with
-  a marker for a query. A URL supplied by a server shows only its origin.
-- JSON responses use UTF-8 unless they declare UTF-16 or UTF-32, including
-  explicit byte orders. Invalid text raises `ResponseShapeError`, as does a
-  Content-Type longer than 4 KiB. The client reads the first valid charset
-  parameter and ignores other parameters.
-- Use `save(full=True)` to replace a record with PUT, including pending changes
-  and the other writable fields.
-- Declare fields accepted only on writes with `json_object(write_only=...)`.
-  They can be created or assigned and stay out of the object's JSON.
-- `create(request_options=...)` sets transport options for the POST. Use
-  `fields={"request_options": ...}` to send that wire field.
-- Query methods accept parameters in `params=`, and `create()` accepts fields
-  in `fields=`. A name supplied in a mapping goes to the server even when the
-  method uses that name for an option.
-- `reset_session()` keeps the session's headers, cookies, and query parameters,
-  which 0.9.0 dropped.
-- Requests send `Accept: application/json`, where 0.9.0 sent requests' `*/*`.
-  Set `api.session.headers["Accept"]` for a server that answers JSON only to
-  another type.
-- The second positional argument of `API()` is `proxy`, not `pool_connections`.
-  Pass connection-pool settings, and other `requests.adapters.HTTPAdapter`
-  arguments such as `max_retries=`, as keyword arguments.
-- `verify=` takes a CA bundle path as well as a boolean, and a path or `False`
-  takes precedence over `REQUESTS_CA_BUNDLE`. `verify=False` no longer
-  suppresses urllib3's `InsecureRequestWarning` for the whole process. Filter
-  the warning yourself if you accept unverified connections.
-- Assigning `API.cookies` replaces the session's cookies rather than merging
-  into them. Call `api.cookies.update(jar)` to add cookies.
-- `API.put()` sends a PUT request. Using `API` as a context manager closes the
-  session on exit.
-- Bind an API with `Base.register_api(api)`. A class body that assigns `api`
-  raises `TypeError`. If the attribute is assigned after class creation,
-  constructing an object, reading its URL, or sending a request raises
-  `UsageError`.
-- A relative request URI keeps the base path. Remove a repeated base path from
-  model collection URLs. Byte URIs are decoded as UTF-8.
-- An object URL percent-encodes the primary key. An empty key or a dot segment
-  has no URL, and `refresh()` raises `ValueError` for such an object, where
-  0.9.0 reset it without an error. The same check runs before `refresh()`
-  discards any state. Read `absolute_url` for the fully resolved URL.
-- `get_or_create()` applies `defaults` only when creating an object.
-- Collection queries can read an envelope or a response header through a model
-  hook. Each item is checked when the query reaches it.
-- `save()` sends in-place changes to decoded fields. Edit a list or dictionary
-  through its field and call `save()` to write the change.
-- Repeated reads of a related field share a model instance.
-- Editing a list or dictionary read from an ordinary JSON field leaves the
-  stored JSON intact until the edit is queued.
-- Use `prefetch=` to load related objects by key in bulk.
+- An attribute annotated `ClassVar`, such as `limit: ClassVar[int] = 10`, is a
+  class attribute, not a field. 0.9.0 made it a field, read from the object's
+  JSON.
+- `json_object()` takes its options as keyword arguments only. It raises
+  `ValueError` for a field that would replace a `JSONObject` attribute, for a
+  `pk=`, `field_map=`, or `exclude=` name that is not a field, and for two
+  fields with the same JSON key. A class with decorated ancestors that are not
+  subclasses of one another raises `TypeError`.
+- The `JSONObject` constructor takes `json` and `api` as keyword arguments
+  only. Replace `Item(payload)` with `Item(json=payload)`.
+- A decorated subclass keeps the primary key that it inherits.
+- Bind an API with `Base.register_api(api)`. Assigning it, as in
+  `Base.api = api`, which 0.9.0's README showed, would make `api=` ignored, so
+  a class body that assigns `api` raises `TypeError`, and constructing an
+  object of a class whose base had it assigned, or querying or creating one,
+  raises `UsageError` before sending anything.
+- Redeclaring a field also preserves its read and write keys and, when those
+  options are omitted, its write-only and read-only policies. Explicit mappings
+  or policy sets override those defaults.
+- A field that is not the key, whose dotted annotation names an attribute that
+  its module does not have yet, raises `FieldConversionError` when the field is
+  used, not `AttributeError`. Every use of a field whose type cannot be read
+  yet raises the same error, and the object's other fields still read and
+  write.
 - `conversions` is a `JSONObject` attribute, so a model with a field of that
   name raises `ValueError` when it is decorated, and a class variable, method,
   or property of that name raises `TypeError` when the class is defined. Give
   the field another attribute name, with `field_map=` to keep its JSON key.
-- A model takes a deep copy of the entries in its caller's JSON mapping.
-- A model object held by caller JSON raises `TypeError` during construction.
-- Pass decorator options such as `pk=` by keyword. Pass the constructor's
-  `json=`, `api=`, and `write_mode=` by keyword as well.
-- A field that would replace a model attribute, an option that names no
-  applicable field, or two fields with one JSON key raise `ValueError`. A field
-  default in the class body raises `TypeError`.
-- A decorated subclass keeps its inherited fields and primary key. Classes that
-  inherit from separate decorated models raise `TypeError`.
-- A class attribute that hides an inherited field raises `TypeError` at
-  decoration, or on first use of an undecorated subclass.
-- Annotate a hook's response as `eazyrest.Response` and its client as
-  `eazyrest.Client`. The protocols `Response` and `Request` type the responses
-  that `raise_for_response()`, `API.json()`, `merge_response()`, and
-  `collection_items_from_response()` receive by what eazyrest guarantees of any
-  HTTP library's response. `Client` types the `api` that the collection and
-  bulk lookup hooks receive. `API` still returns a `requests.Response`. An
-  override annotated `requests.Response` or `API` fails type checking. Cast the
-  response to use requests' other members, such as `ok` or `links`.
-- `filter()` and `all()` return a `Results` iterator. Its `count` is the size
-  of the whole collection when the iterable that the collection hooks return
-  has an integer `count` attribute that is not negative, and `None` otherwise.
-- A next-page request to the API's origin that is answered with a redirect to
-  another origin, when the query's client does not follow redirects, raised
-  `PaginationError`, which advised `allow_other_origins=True`, though that
-  option would follow nothing. It raises `RedirectError` now. A next-page URL
-  that itself names another origin still raises `PaginationError`.
-- A `PaginationError` that refuses a redirect from a next-page request to
-  another origin names the request by the page's position and the link's
-  origin, and quotes no part of the target. A target that requests cannot
-  prepare raises the API's `RedirectError`, which quotes none of it, and not a
-  `PaginationError` that quoted it.
-- A `PaginationError` for a next-page link or a `Link` header link that
-  requests cannot prepare or send quotes none of the link, and has no
-  `__cause__` or `__context__`, since the error that rejected the link, such as
-  one for a port that is not a number, can quote it. This holds also with
-  `allow_other_origins=True`. A link to another origin, or to a page already
-  read, is named by the page's position and the link's origin alone.
-  `Page.next_url` and `Page.previous_url` hold the whole link. A link that is
-  not an HTTP or HTTPS URL is not quoted, since its text can read as a user and
-  password.
-- A redirect or a page link to port 0 of the request's host is refused as a
-  redirect or a link to another origin, where `v1.0.0a5` took it for the
-  scheme's default port, and the request then failed with a `ConnectionError`
-  for port 0.
-- A `url=` or a request's URI that is neither `str` nor `bytes` raises
-  `TypeError` naming the argument, before any request, from `get_page(url=)`,
-  `follow_next_links(url=)`, `resolve_url()`, and every request method of `API`
-  and of a view. It raised an `AttributeError` that named nothing. A relative
-  `bytes` URI is decoded as UTF-8 and resolved against the base URL, as an
-  absolute one is decoded and sent, where it raised `TypeError`.
-  `resolve_url()` returns `str` for either.
-- A next-page link is followed or refused by the `allow_other_origins` of the
-  page that holds it, in `filter()`, `all()`, and `next_page()` alike, as the
-  guide says. A `collection_page()` hook that allows other origins for some
-  pages only, such as those that its own host served, no longer lets `filter()`
-  follow a link from a page that refuses it, and `filter()` now follows a link
-  from a page that allows it when only a later page does.
-- A link is recorded as read by the URL that the response came from, and not by
-  the `url` of the `Page` that a hook returned, so `next_page()` finds a loop
-  after the same requests as `filter()` does.
-- A redirect is checked against the URL exactly as requests will send it, so a
-  `Location` such as `https://api.example.com\@evil.example/` cannot hide
-  another host from the origin check.
-- A URL whose scheme is not `http` or `https` has no origin, and no origin
-  matches anything, not even another URL with none. With an adapter mounted for
-  the scheme on `api.session`, a base URL without a host, as in `mock:/`,
-  followed every next-page link and redirect of its scheme, whatever host it
-  named. A caller's request URL without a host did the same for a redirect.
-  Both now refuse them. A base URL of another scheme that names a host, as in
-  `mock://api.test/`, refused every next-page link and redirect, its own host's
-  included, and still does. `allow_other_origins=True` still lets a next-page
-  link of another scheme go, but a redirect of that request is refused.
-- A collection size that a hook reports is kept only if it is an integer that
-  is no boolean and is not below zero. `filter().count` and `get_page().count`
-  are `None` for a hook's -1, `'5'`, `True`, or `5.0`. A `Page` or `Results`
-  that you build keeps the count that you give it.
-- A traversal reads at most `API.max_pages` pages, 1,000 by default, counting
-  the first, and raises `LimitExceeded` rather than stop early, so a server
-  that links new pages without end cannot keep a client reading. Set
-  `API.max_pages` to change the limit or to `None` to remove it. `max_pages`
-  counts only the pages that eazyrest requests, so a `collection_items()` that
-  requests its own pages is not bounded by it.
-- `max_items` bounds the items that `filter()` and `all()` yield whichever hook
-  gave them, so a class that overrides `collection_items()` or
-  `collection_items_from_response()` raises `LimitExceeded` for more items, as
-  a class with the default hooks does. A result with a size, such as a list,
-  raises before `filter()` yields any item.
-- A keyed model that declares no `class_url` raises `UsageError` naming the
-  class and `class_url`, before any request, from `url`, a read that loads the
-  object, `refresh()`, `delete()`, `create()`, and the query methods, where
-  `v1.0.0a5` raised an `AttributeError`, which `hasattr()` and `getattr()` with
-  a default swallow. `get_page(url=...)` raises it too, where it sent its
-  request.
-- A class whose `url` returns anything but a `str` raises `TypeError` naming
-  the class and `url`, from a field read that loads, `delete()`, `save()`, an
-  eager assignment, and `absolute_url`, rather than an `AttributeError` that
-  `hasattr()` and `getattr()` with a default would swallow.
-- `register_api()` requires an `API`. An `api=` argument accepts an `API` or
-  the scoped client passed to a query hook. A test double that implements only
-  the `Client` protocol raises `TypeError`.
-- Reading an ordinary field whose dotted annotation names a missing attribute
-  raises `FieldConversionError` before loading the field. Reading another field
-  still works.
-- Import model classes and decorators from `eazyrest`. The former
-  `eazyrest.eazyrest` module has moved to `eazyrest._models`.
-- `eazyrest.__version__` gives the installed package version.
 - A decorated subclass that redeclares the key field that it inherits with
   another annotation, such as `id: NewType("AID", int)` or `id: int | None`
   under `id: int`, raises `TypeError` when it is decorated, naming the
@@ -1252,6 +1088,258 @@ the hook. `cls.api` continues to return the registered API.
   refused the same way. `v1.0.0a5` decorated it, and a relation to the base
   refused its objects only when they were written. Redeclare the field with the
   base's type, or leave it out.
+- A field annotated with something that is not a type, such as a function, a
+  module, a value, a bare `LiteralString`, `Never`, `Self`, `Final`, or a
+  `TypeVar`, raises `TypeError` when the class is decorated, naming the field,
+  where `v1.0.0a5` passed its JSON through unconverted. `Literal[...]` is
+  unchanged. On Python 3.14 and later, a method that has the name of a field's
+  type, as `date` does beside `created: date`, hides the type, so such a class
+  is refused too. Annotate the type by a name that the class does not shadow.
+- A field whose annotation is `None` as a whole, as `date: date = None` gives,
+  raises `TypeError` when the class is decorated, naming the shadowing of the
+  type by the field, where `v1.0.0a5` read its JSON unconverted.
+- A default in the class body of a decorated model, as in
+  `name: str = "anonymous"`, raises `TypeError` naming the class and the field
+  when the class is decorated. `v1.0.0a5` decorated it and dropped the default,
+  so reading the field when the JSON lacked it raised `AttributeError`. 1.0 has
+  no defaults. A field that the server may leave out is declared optional.
+- `@json_object` on a class that is no `JSONObject` subclass raises `TypeError`
+  naming the class and `JSONObject`. `v1.0.0a5` decorated it, and the class
+  then raised a `TypeError` about its arguments and an `AttributeError` for
+  each field.
+- A class attribute of a subclass that has the name of an inherited field, such
+  as a property, a method, a plain value, or `None`, raises `TypeError` naming
+  the class and the field when the subclass is decorated, and for a subclass
+  that is not decorated, when it is first used, before any request. `v1.0.0a5`
+  raised a bare `AttributeError` when it decorated the class, and from a read,
+  a query, or a write of the undecorated one, after its `GET`.
+
+#### URLs and HTTP
+
+- A request's URI is appended to the path of the base URL, where 0.9.0 joined
+  it with `urljoin()`, so that `API("https://h.example.com/api/v1/")` requests
+  `/users/` as `https://h.example.com/api/v1/users/`, where 0.9.0 requested
+  `https://h.example.com/users/`. A `class_url` that repeats the base URL's
+  path must drop it.
+- A detail response that is a list of several items raises
+  `ResponseShapeError`, where 0.9.0 read the first item.
+- `reset_session()` keeps the session's headers, cookies, and query parameters,
+  which 0.9.0 dropped.
+- Requests send `Accept: application/json`, where 0.9.0 sent requests' `*/*`.
+  Set `api.session.headers["Accept"]` for a server that answers JSON only to
+  another type.
+- `url` percent-encodes the primary key as one path segment, and an object
+  whose key is empty, `.`, or `..` has no URL. `refresh()` raises `ValueError`
+  for such an object, where 0.9.0 reset it without an error. The same check
+  runs before `refresh()` discards any state.
+- The second positional argument of `API()` is `proxy`, not `pool_connections`.
+  Pass connection-pool settings, and other `requests.adapters.HTTPAdapter`
+  arguments such as `max_retries=`, as keyword arguments.
+- `verify=` takes a CA bundle path as well as a boolean, and a path or `False`
+  takes precedence over `REQUESTS_CA_BUNDLE`. `verify=False` no longer
+  suppresses urllib3's `InsecureRequestWarning` for the whole process. Filter
+  the warning yourself if you accept unverified connections.
+- A request to a URL that requests cannot prepare, a base URL that it cannot
+  prepare, and a request URI whose host Unicode normalization changes raise
+  `requests.exceptions.MissingSchema`, `InvalidURL`, or `InvalidSchema` before
+  anything is sent. 0.9.0 let requests raise them while it sent, with a message
+  that quoted the URL's user and password. The message now quotes none of the
+  URL, and the error has no `__cause__` or `__context__`.
+- A redirect of a `GET` is followed only to the origin of the request it
+  answers, or to an origin in `API.redirect_origins`, so that session headers
+  such as API keys are not sent elsewhere. A `Location` that cannot be parsed,
+  such as `http://[bad/` or one with a byte that is not UTF-8, raises
+  `RedirectError`, where 0.9.0 let requests' `ValueError` or
+  `UnicodeDecodeError` escape. So does a `Location` with a port that is out of
+  range, when the redirect is followed or requests must read the port of one
+  that is not, where 0.9.0 raised `ValueError` or
+  `requests.exceptions.InvalidURL`. `RedirectError` is not a `ValueError`, so
+  code that caught them must catch it.
+- Assigning `API.cookies` replaces the session's cookies rather than merging
+  into them. Call `api.cookies.update(jar)` to add cookies.
+- Each API limits the size, time, and JSON depth of a response, and the pages
+  and items of a traversal, and raises `LimitExceeded` at a limit. See the
+  guide's Limits section to change or remove them.
+- The redirect checks apply to requests that go through the API's request
+  methods, and a request that a subclass sends another way skips them.
+- `cls.api` is the class's registered API everywhere. While `filter()` called a
+  collection hook, `v1.0.0a5` made `cls.api` the API that the query passed as
+  `api=`, and the guide promised it. The promise ended when the hook returned,
+  so the generator of a lazy hook already saw the registered API. A hook that
+  reads `cls.api` to send a request must use its `api` argument.
+- `register_api()` requires an `API`. An `api=` argument accepts an `API` or
+  the scoped client passed to a query hook. A test double that implements only
+  the `Client` protocol raises `TypeError`.
+- `max_response_bytes` limits the bodies of one request together, where
+  `v1.0.0a5` limited each body alone, so a request that follows redirects could
+  hold the limit once for each of them in `resp.history`. A request whose
+  redirect bodies, challenge bodies, and final body total more than the limit
+  raises `LimitExceeded`. A 304 response, or one to a `HEAD` request, which has
+  no body, does not raise for the `Content-Length` that it declares. Nor does a
+  compressed body whose `Content-Length` passes the limit while its
+  decompressed bytes do not, and a `Content-Length` of `0002` counts 2 bytes.
+- A `urllib3.Timeout` passed as `timeout=` is accepted while `total_timeout` is
+  set, with its connect and read values cut to the time that remains. It raised
+  `TypeError`.
+- The messages of `APIError`, `NotFound`, `RedirectError`, `PaginationError`,
+  `ResponseShapeError`, and `LimitExceeded` show a URL by where it came from,
+  and never its user, password, or fragment, so code that compared a message
+  with a base URL such as `http://user:pass@host/` must compare it without
+  them. A URL that the caller gave shows its origin and path, with `?...` in
+  place of its query, which can hold a secret, so a request for `items?key=k`
+  is named `GET https://api.example.com/items?...`. A URL that a response
+  supplied, such as a next-page link, a `Location`, or the URL that a followed
+  redirect reached, shows its origin alone where a message must name it, and a
+  request for a next-page link is named by its position, as
+  `GET page 3 of https://api.example.com`. After a followed redirect a message
+  names the URL that was asked for, and not the one that the redirect reached,
+  and a refused redirect no longer names the origin that it was refused for, so
+  code that looked in a message for either must read the error's `response`,
+  whose `url` and `Location` header hold them, or `Page.next_url`. The `repr()`
+  of a `Page` shows the URL that it was asked for by the same rules. An
+  exception that requests itself raises while it sends, such as
+  `requests.ConnectionError`, quotes the URL of that host with its path and
+  query.
+- A 401 challenge whose body is larger than `max_response_bytes`, or that
+  arrives past `total_timeout`, raises `LimitExceeded` when the session uses an
+  authentication handler that reads the body, such as
+  `requests.auth.HTTPDigestAuth`. Such a challenge was read without a limit.
+  Its body also counts against the limit that the final body shares, so a
+  challenge and a final body that are each within `max_response_bytes` raise
+  `LimitExceeded` when they total more.
+- A write or any request with a body follows no redirect. A request with any
+  method but `GET`, from a model or from `API.post()`, `put()`, `patch()`, or
+  `delete()`, and a `GET` with `data`, `json`, or `files`, is sent with
+  `allow_redirects=False`, even if you pass `allow_redirects=True`, and a 3xx
+  response to it raises `RedirectError`. `v1.0.0a5` followed a 307 or 308 of
+  such a request to the request's origin, or to an origin in
+  `API.redirect_origins`, and resent it with its body, and a raw write sent
+  with `allow_redirects=False` returned the 3xx response. It refused a 301,
+  302, or 303 of a `GET` with a body, as this release does. The message does
+  not quote the `Location`, which is on the error's `response`. Send the
+  request to the URL that the server expects, for example by setting
+  `API.trailing_slash`.
+- A raw `GET` sent with `allow_redirects=False` returns a 3xx response, where
+  it raised `RedirectError` for a `Location` on another origin, though nothing
+  was followed. A query and a next-page request raise `RedirectError` for an
+  unfollowed 3xx. A next-page request to the API's origin that is answered with
+  a redirect to another origin, when the query's client does not follow
+  redirects, raised `PaginationError`, which advised
+  `allow_other_origins=True`, though that option would follow nothing. It
+  raises `RedirectError` now. A next-page URL that itself names another origin
+  still raises `PaginationError`. A `Location` that cannot be parsed raises
+  `RedirectError`, where `v1.0.0a5` let requests' `UnicodeDecodeError` or
+  `ValueError` escape, so code that caught them must catch `RedirectError`. So
+  does any other `Location` for which requests raises `ValueError` or
+  `UnicodeError` while it prepares the next request, such as a port that is out
+  of range when the request carries an `Authorization` header and the redirect
+  keeps the host. A `Location` that requests prepares without error is
+  returned. The body of an unfollowed redirect still counts against
+  `max_response_bytes` and `total_timeout`, also when the request passes
+  `stream=True`.
+- A response body that stalls until `total_timeout` raises `LimitExceeded`,
+  where it raised `requests.ConnectionError` when `timeout` was `None` or above
+  `total_timeout`. A read that times out below the deadline, because of a
+  `timeout` that you set, still raises requests' own exception.
+- `save()`, `delete()`, and `create()` raise `TypeError` for `request_options`
+  that is not a mapping, as the query methods do, where `v1.0.0a5` raised
+  `AttributeError`.
+- A `headers` or `hooks` option that is not a mapping, a header whose name is
+  neither `str` nor `bytes`, and a hook event whose entry is neither a callable
+  nor an iterable raise `TypeError` naming the option, from `write_options()`
+  and from `request_options=`, before anything is registered or sent. A
+  `write_options()` block that raises when it opens leaves the object's options
+  and open blocks as they were.
+- A keyed model that declares no `class_url` raises `UsageError` naming the
+  class and `class_url`, before any request, from `url`, a read that loads the
+  object, `refresh()`, `delete()`, `create()`, and the query methods, where
+  `v1.0.0a5` raised an `AttributeError`, which `hasattr()` and `getattr()` with
+  a default swallow. `get_page(url=...)` raises it too, where it sent its
+  request.
+- A class whose `url` returns anything but a `str` raises `TypeError` naming
+  the class and `url`, from a field read that loads, `refresh()`, `delete()`,
+  `save()`, an eager assignment, and `absolute_url`. `v1.0.0a5` failed with an
+  `AttributeError` from the library's own code, so `hasattr()` was `False` and
+  `getattr()` with a default gave the default for a field.
+- A response body is decoded as UTF-8, or as UTF-16 or UTF-32 when the response
+  declares one of `UTF-16`, `UTF-16BE`, `UTF-16LE`, `UTF-32`, `UTF-32BE`, or
+  `UTF-32LE`, in any case, and one that does not decode raises
+  `ResponseShapeError`, as a body that is not JSON does. A body that declares
+  any other charset, or none, is decoded as UTF-8, as RFC 8259 says JSON is
+  exchanged, and the name is never looked up as a codec. `v1.0.0a5` decoded a
+  body in any charset that it declared, so a body declared `ISO-8859-1` that
+  held an accented letter as one byte read as that letter and now raises
+  `ResponseShapeError`. A declared name such as `punycode` took time quadratic
+  in the size of the body to decode, and each name that a response declared was
+  kept in the codec cache for the life of the process. `v1.0.0a5` also replaced
+  each bad byte with U+FFFD and read the result, so that `save(full=True)`
+  wrote the replacement character back, and it guessed the charset of a body
+  that declared none. A body in UTF-16 that declares no charset no longer
+  reads.
+- The charset of a response is read from its `Content-Type` by a parser of the
+  library's own, which reads `charset=token` and `charset="quoted string"`,
+  skips every parameter that it cannot read, and takes time linear in the
+  header's length. A `Content-Type` longer than 4 KiB makes the body one that
+  holds no JSON, so a body that `v1.0.0a5` read with a 5 KiB header now raises
+  `ResponseShapeError`.
+- A redirect or a page link to port 0 of the request's host is refused as a
+  redirect or a link to another origin, where `v1.0.0a5` took it for the
+  scheme's default port, and the request then failed with a `ConnectionError`
+  for port 0.
+- `API.redirect_origins` must be a tuple, a list, or a frozenset of strings.
+  Any other value raises `TypeError` naming the attribute and the type that it
+  found, before the request, from `get()`, `post()`, `patch()`, `put()`, and
+  `delete()` and from a request for a page, one that must stay on the API's
+  origin included. That covers a string, bytes, a `bytearray`, a set, a
+  generator, a mapping, and a list that holds anything but strings. `v1.0.0a5`
+  read a string as a collection of its characters and a `bytearray` as a
+  collection of integers, so that every request raised the `Invalid URL` error
+  of requests, and it took a set or a generator without a word. An entry that
+  is no absolute `http` or `https` URL with a host, the scheme compared without
+  case, as `"files.example.com"`, `"//files.example.com"`, `"https://"`,
+  `"mailto:a@example.com"`, or `"ftp://files.example.com"`, raises `ValueError`
+  naming `API.redirect_origins` and the entry's position, or "an entry of" it
+  for a frozenset, before the request. The message says which check failed,
+  that the entry has no scheme, that its scheme is not `http` or `https`, that
+  it has no host, or that requests cannot parse it, and does not quote the
+  entry, so a credential in a pasted URL stays out of logs. Requests' own
+  `MissingSchema` or `InvalidURL` did not name the attribute, and a string with
+  another scheme, or with a scheme and no host, was taken and could never match
+  a redirect. The new error is a plain `ValueError`, so code that caught
+  `requests.RequestException` for it no longer does.
+- An empty `headers` or `hooks` mapping in request options is merged over the
+  ones under it, as a non-empty one is. A write with
+  `request_options={"headers": {}}` inside a `write_options()` block that sets
+  `If-Match` still sends it, and a hook that a block sets still runs. `None`
+  for any request option, `auth`, `cookies`, `allow_redirects`, and `timeout`
+  included, means that the option is absent, whether or not anything under it
+  sets the option. The options under it apply, as they do in requests: those of
+  a view or a `write_options()` block, then the API's own `timeout`, `verify`,
+  and `proxies`, then the defaults of requests. This holds for a query, a
+  write, a view, and a request of `API` itself. So `allow_redirects=None`
+  follows a redirect as omitting it does, and `timeout=None` gets the API's
+  `timeout`. A header whose value is `None` inside a `headers` mapping still
+  removes that header. A `headers` or `hooks` that is no mapping, such as
+  `hooks=[]` or a list of header pairs, raises `TypeError` naming the option
+  from every request that lays options over others and from a client's own
+  request. `v1.0.0a5` sent `hooks=[]` with its request, and through a view with
+  hooks it dropped the view's hooks. It merged a list of header pairs through a
+  view, and `API.get()` raised a bare `AttributeError` for one.
+- A `url=` or a request's URI that is neither `str` nor `bytes` raises
+  `TypeError` naming the argument, before any request, from `get_page(url=)`,
+  `follow_next_links(url=)`, `resolve_url()`, and every request method of `API`
+  and of a view. It raised an `AttributeError` that named nothing. A relative
+  `bytes` URI is decoded as UTF-8 and resolved against the base URL, as an
+  absolute one is decoded and sent, where it raised `TypeError`.
+  `resolve_url()` returns `str` for either.
+- `url` and `absolute_url` raise `UsageError`, as a request does, when a class
+  of the model had `api` assigned, where `absolute_url` returned a URL of the
+  assigned value.
+
+#### Modules
+
+- The module `eazyrest.eazyrest` is now the private `eazyrest._models`. Import
+  every name from `eazyrest`, as its `__all__` lists them.
 
 ## New features
 
