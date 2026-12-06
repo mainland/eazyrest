@@ -1,44 +1,116 @@
-# User guide
+# Guide
 
-## Declaring model fields
+## Defining models
 
-Decorate a subclass of `JSONObject` and declare its fields with annotations. A
-class-body default such as `name: str = "guest"` raises `TypeError`. A
-`ClassVar` or an attribute named in `exclude=` may have a value in the class
-body.
+Model classes inherit from `JSONObject` and are decorated with `@json_object`
+so annotated fields are mapped to JSON-backed descriptors.
 
-Use `field_map={"resource_url": "url"}` to read the JSON key `url` through the
-field `resource_url`. The name `url` on the model already computes the object
-URL. The decorator refuses a field that replaces a model attribute. Two fields
-that read the same JSON key would cache separate values, so the decorator
-refuses those too.
+```python
+from eazyrest import JSONObject, json_object
+
+
+@json_object
+class User(JSONObject):
+    class_url = "/users/"
+
+    id: int
+    name: str
+```
+
+The decorator also accepts options for common API naming differences:
+
+```python
+@json_object(
+    pk="uuid",
+    field_map={"created_at": "createdAt"},
+    exclude={"display_label"},
+)
+class User(JSONObject):
+    class_url = "/users/"
+
+    uuid: str
+    created_at: str
+    display_label: str
+```
+
+Use `pk=` when the primary-key attribute is not named `id`. A decorated
+subclass keeps the primary key it inherits, unless it passes `pk=`. It may
+redeclare that field only with the base's type, because its objects are the
+base's resources too: a relation to the base writes them by the base's key.
+Another annotation, such as a `NewType` or an optional of the base's type,
+raises `TypeError` when the subclass is decorated, naming the subclass, the
+field, and the base's annotation as the base wrote it. That holds when a base
+between them chose another key field and the subclass chooses the field again.
+Use `field_map=` when the Python attribute name should differ from the JSON
+key. Use `exclude=` for annotated attributes that should not become JSON-backed
+fields. An attribute annotated with `ClassVar`, such as
+`class_url: ClassVar[str]`, is a class attribute and never becomes a field.
+`@json_object` raises `ValueError` if `pk=` names no field of the class, if a
+`field_map=` key names no field declared on the class, or if `exclude=` names
+an attribute that the class does not annotate, so a misspelled option does not
+go unnoticed. It also raises `ValueError` if two fields, including inherited
+ones, map to the same JSON key, because each field caches its own value and
+assigning one would leave the other stale.
+
+A primary key is a `str`, an `int`, or a `UUID`, as
+[What a key may be](#what-a-key-may-be) says.
+
+A field must not replace a `JSONObject` attribute such as `url`, `json`, `pk`,
+or `save`, and `@json_object` raises `ValueError` for such a field. Use
+`field_map=` to give the JSON key another attribute name:
+
+```python
+@json_object(field_map={"resource_url": "url"})
+class User(JSONObject):
+    class_url = "/users/"
+
+    id: int
+    resource_url: str
+```
 
 A minor release of eazyrest may add attributes to `JSONObject`, such as methods
 and hooks. A model with a field of the same name then raises `ValueError` when
 it is decorated, and `field_map=` keeps the field under another attribute name,
 as above.
 
-Pass decorator options by keyword. An explicit `pk=` identifies a declared
-field or the inherited primary key. Each name in `field_map=` identifies a
-field declared on the class, and each name in `exclude=` identifies a direct
-annotation.
+Use `write_map=` for a field that the API returns under one key and accepts
+under another, such as a related object returned nested under `user` and
+written as its primary key under `user_id`. Reads, queries, and the object's
+JSON use the field's key, and writes send it under the mapped key. The
+[Django REST Framework guide](drf.md#map-serializer-names-and-relation-shapes)
+shows an example.
 
-A primary key is a `str`, an `int`, or a `UUID`, as
-[What a key may be](#what-a-key-may-be) says.
+Use `write_only=` for a field that the API accepts in writes but never returns,
+such as a password. It can be passed to `create()` or assigned, and the next
+write sends it, but the object never keeps it in its JSON, assigning it does
+not load the object, and reading it raises `AttributeError`:
 
-A decorated subclass keeps the fields and primary key of its base. Set `pk=` on
-the subclass to choose another key. The former key then behaves as an ordinary
-field on instances of the subclass. A model can inherit from a chain of
-decorated classes and from undecorated mixins. A class that inherits from two
-independent decorated models raises `TypeError` at its definition.
+```python
+@json_object(write_only={"password"})
+class Account(JSONObject):
+    class_url = "/accounts/"
 
-A subclass may redeclare the key field that it inherits only with the base's
-type, because its objects are the base's resources too: a relation to the base
-writes them by the base's key. Another annotation, such as a `NewType` or an
-optional of the base's type, raises `TypeError` when the subclass is decorated,
-naming the subclass, the field, and the base's annotation as the base wrote it.
-That holds when a base between them chose another key field and the subclass
-chooses the field again.
+    id: int
+    name: str
+    password: str
+
+
+account = Account(id=1)
+account.password = "correct horse battery staple"
+account.save()  # PATCH {"password": "..."}, without loading the account
+```
+
+A decorated subclass of a decorated model keeps the fields of its base class
+and adds its own. Redeclaring a field preserves its `field_map` and `write_map`
+keys unless an explicit mapping replaces them. It also inherits `write_only`
+and `read_only` policies when those options are omitted. An explicit set
+applies to the fields redeclared on that class, so an empty set clears their
+inherited policy. A model inherits fields through a single chain of decorated
+classes. A class whose decorated ancestors are not subclasses of one another,
+such as `class Both(Named, Dated)` for two decorated models, raises `TypeError`
+when it is defined. Put shared fields on one decorated base class instead.
+Undecorated base classes, which declare no fields, can be mixed in freely, for
+example to share hooks such as `collection_items()`.
 
 A subclass of a decorated model that sets its own `conversions` must be
 decorated too. The fields that it inherits were checked against its base's
@@ -51,183 +123,21 @@ use it. The error cannot come when the class is defined, because the decorator
 runs after the class exists. A base class that sets `conversions` and has no
 decorated ancestor, as a model's own base class usually does, is not refused.
 
-An inherited field must still be visible on the subclass. A property, method,
-plain value, or `None` under its name raises `TypeError` naming the class and
-field. A mixin earlier in the method resolution order can hide the field too.
-Decorating the subclass checks it immediately. For an undecorated subclass,
-construction or a query checks it before any request. To redeclare the field,
-annotate it on the subclass.
+A class attribute of a subclass that has the name of an inherited field, such
+as a property, a method, a plain value, or `None`, hides the field's
+descriptor, which the library reads. A decorated subclass raises `TypeError`
+naming the class and the field when it is defined. An undecorated one raises it
+the first time it is used, in the same places, before any request. Declare the
+field again in the subclass with an annotation to replace it, or rename the
+attribute.
 
-Override a collection, detail, merge, or bulk lookup hook with a method that
-accepts `**kwargs` so future keyword arguments can reach it. Forward them when
-calling the corresponding base hook. The class checks an override when it is
-defined, including one inherited from a mixin. The error names the owner and
-the hook. The collection and bulk lookup hooks also receive the query client as
-`api=`.
-
-The hooks are typed by two protocols rather than by requests' classes, so that
-a later 1.x release can send requests with another HTTP library without
-changing them. `api` is a `Client`, which has the request methods, `base_url`,
-`resolve_url()`, `json()`, the limits, and `list_lookup_style`, and a response
-is a `Response`. At run time `api` is an `API`, or a view of one if the query
-has `request_options=`, and a response is a `requests.Response`. Annotate an
-override's parameters with the protocols, because an override that annotates
-them `API` or `requests.Response` fails type checking. Cast them to use
-anything else. The view reads `api.session` from the API. The query methods,
-`create()`, and the model constructor take a `Client` as `api=`, so a hook can
-pass its `api` on.
-
-A model field may name the model itself, including a model declared inside a
-function. In a string annotation, other names resolve in the model's module and
-then among its class attributes. This lets a field name a nested enum. Fields
-named `datetime` or `uuid` can still use the modules of those names in their
-annotations. Resolving one field does not require resolving its neighbors. An
-`Annotated` field keeps its metadata and converts according to its underlying
-type.
-
-Model decoration checks the field annotations that can already be resolved. A
-function, a type variable, or a value such as `3` as the annotation of a field
-raises `TypeError` naming the model and field. If an annotation names a class
-that has yet to be defined, the field retries when it is first used.
-
-Python must be able to supply the class's annotations before eazyrest can check
-any field, so an annotation that Python cannot evaluate stops the whole class,
-not one field. Without postponed annotations, a partially quoted union such as
-`"datetime.date" | None` raises `TypeError` in the class body on Python 3.11
-through 3.13, or when the decorator asks for the annotations on Python 3.14 and
-later. Quote the whole expression, `"datetime.date | None"`, or use
-`datetime.date | None` when the type is already defined.
-
-A read checks the field's annotation before loading a missing field. If a name
-is undefined, the read raises `NameError`. If a module lacks an attribute named
-by an ordinary field, the read raises `FieldConversionError` with the
-`AttributeError` as its cause. Other fields remain usable. Once the name or
-attribute exists, the same object can retry. The descriptor caches a successful
-resolution on first use.
-
-An assignment checks its field's type before loading or changing the object. If
-the type cannot be resolved, earlier pending writes remain available to
-`save()`. Saving a change to another field does not require resolving an
-untouched field in the stored JSON or in the response.
-
-A `TypedDict` field reads a JSON object whose declared keys convert by their
-annotations, as fields do, and writes each declared key in its JSON form. A key
-that the `TypedDict` does not declare is kept as JSON, so that writing the
-value back does not delete it on the server. A key may be missing, as a field
-may, and reading it from the dictionary then raises `KeyError`, so `Required`,
-`NotRequired`, and `ReadOnly` do not change conversion. A `TypedDict` may refer
-to itself. `dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read
-a JSON object whose values all convert as `T`, as a `dict`:
-
-```python
-import datetime
-
-from typing import TypedDict
-
-from eazyrest import JSONObject, json_object
-
-
-class Window(TypedDict):
-    start: datetime.datetime
-    length: datetime.timedelta
-    note: str
-
-
-@json_object
-class Reservation(JSONObject):
-    class_url = "/reservations/"
-
-    id: int
-    window: Window
-    holidays: dict[str, datetime.date]
-```
-
-Here `reservation.window["start"]` is a `datetime.datetime`, and after
-`reservation.window["length"] = datetime.timedelta(hours=2)`, `save()` sends
-`"PT2H"`. eazyrest converts these types but does not validate them: as for a
-field, a key declared `int` that holds a string reads the string. An error
-names a declared key, as in `Reservation.window: ['start']: ...`, and a
-collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
-which the server chose, as `[key]`. A value under an undeclared key is written
-as it is, so assigning one that is not JSON, such as a `datetime`, raises
-`FieldConversionError`. Validate a `TypedDict` in the application, or register
-a conversion for it, as [Custom field conversion](#custom-field-conversion)
-describes. eazyrest reads and writes keys by their own names, so a key whose
-`Annotated` metadata is for Pydantic, such as `Field(alias=...)`, raises
-`TypeError` when the class is decorated.
-
-A union reads and writes its JSON value as it is when every member does, as
-`int | str`'s members do. A union with a member that converts, such as
-`str | datetime.datetime`, or with a `Literal` that holds an enum member, which
-reads as the member, raises `TypeError` when the class is decorated, because a
-JSON value does not say which member it is. That holds for a union in the
-field's own type, also inside an optional, a collection, a mapping, a
-fixed-length tuple, or a `NewType`, and the model's conversions decide which
-members convert. A subclass whose conversions change an inherited field's union
-into one that converts is refused when the subclass is decorated. In a
-`TypedDict`, `NamedTuple`, or dataclass, it raises `FieldConversionError` when
-the field is first used. Annotate such a field as `Any` to keep its JSON, and
-convert it in the application.
-
-Some annotations raise because eazyrest cannot read them as their types. A
-mapping whose keys are not strings is one, because JSON object keys are
-strings. So is a model inside a `TypedDict`, a mapping, a fixed-length tuple, a
-`NamedTuple`, or a dataclass, because eazyrest does not convert related objects
-there yet, so annotate such a key or field with the model's primary key type,
-such as `int`. So are a `TypedDict` that is closed or has extra items (PEP 728)
-or a subclass of one, and a generic `TypedDict`, `NamedTuple`, or dataclass
-with type arguments. Annotate its JSON form, such as `dict[str, Any]`. So is a
-tuple class whose fields have no annotations, as `collections.namedtuple()`
-makes one, unless a conversion converts it. Declare it with `typing.NamedTuple`
-instead. The field's own type raises `TypeError` when the class is decorated,
-except a `TypedDict` that is closed or has extra items. Such a field raises
-`FieldConversionError` when it is first used, also inside an optional or a
-collection, since a conversion of the `TypedDict` may replace the check. A
-member of a `TypedDict`, `NamedTuple`, or dataclass that is a class that
-nothing converts raises `TypeError` when the class is decorated, and any other
-member that eazyrest cannot read raises `FieldConversionError` when the field
-is first used.
-
-A dataclass with an init-only field, of type `dataclasses.InitVar`, is refused
-the same way when a field's type names it, because the dataclass does not keep
-the value that the key would give. Make it a field.
-
-A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
-of exactly that length, each position by its own annotation, and a `NamedTuple`
-reads one by its fields, in order. Both write lists. A standard library
-dataclass reads a JSON object by the fields that its `__init__` takes, each by
-its annotation, and writes them all. A dataclass cannot keep keys that it does
-not declare, and writing it back would delete them on the server, so a value
-with such a key raises `FieldConversionError`, as does a value without a
-required field. For the same reason, assigning an instance of a subclass that
-adds fields raises `FieldConversionError`, because writing it would drop them.
-
-An assignment converts the value for its field but does not otherwise check its
-type. A value that cannot be written as JSON, such as an object of a type that
-eazyrest does not convert, a float that is not finite, an integer of more than
-4300 digits, which is the interpreter's limit for writing an integer as text,
-or a value that holds itself or nests more than 127 levels deep, raises
-`FieldConversionError` at the assignment, which leaves the field unchanged and
-queues nothing. A body that holds the value nests one level more, and 128
-levels is the default `max_json_depth`, so what is written can be read back
-from a server that echoes it. Only a write counts the depth. Reading a field
-and comparing JSON take any depth that `max_json_depth` let through, or that
-`json=` and `update_from_json()` were given, and `save()` sends a field that
-was read and not changed in place as it was. If the stack gives out first,
-reading a field whose type is a `TypedDict`, a `NamedTuple`, or a dataclass
-that contains itself raises `FieldConversionError` naming the field. Any other
-field raises the stack's own `RecursionError`. A write that the server refuses
-is different. In lazy mode its updates stay pending, so a later `save()` sends
-them again. In eager mode the refused assignment is not pending, and the field
-keeps its old value.
-
-A field of a plain type writes a subclass's plain value. A member of an enum
-that mixes in `str`, `int`, or `float`, and any other subclass of those types
-except `bool`, is written as the `str`, `int`, or `float` that it holds,
-whatever its `__str__()` gives. That is so wherever a value is encoded: in a
-JSON body, in a form field of a write with `files=`, in a value inside `Any`,
-`list`, `dict`, a `TypedDict`, or a dataclass, including a mapping key, and
-from `encode_json()`. The caller's value is not changed.
+Use `read_only=` for returned values that ordinary writes must omit, such as
+computed values and file URLs. These fields remain readable and usable in
+queries, but assigning them or passing their ordinary values to `create()`
+raises `AttributeError`. A change made in place to a read-only value, such as
+appending to a list, is not tracked or sent. A read-only primary key can still
+identify a lazy object, as in `User(id=1)`. Explicit `files=` uploads are
+separate from the returned value and may name a read-only file field.
 
 ## Equality by key
 
@@ -454,6 +364,39 @@ not, does not stop its owner from being built. Reading the relation raises the
 error of the undefined name instead, and once the name is defined the relation
 reads.
 
+Python must be able to supply the class's annotations before eazyrest can check
+any field, so an annotation that Python cannot evaluate stops the whole class,
+not one field. Without postponed annotations, a partially quoted union such as
+`"datetime.date" | None` raises `TypeError` in the class body on Python 3.11
+through 3.13, or when the decorator asks for the annotations on Python 3.14 and
+later. Quote the whole expression, `"datetime.date | None"`, or use
+`datetime.date | None` when the type is already defined.
+
+A field that is not the key raises a `NameError` when its annotation, or a type
+alias in it, names the class that is not defined yet. It raises a
+`FieldConversionError` when the name is in a `TypedDict`, `NamedTuple`, or
+dataclass that the field names, or in a string in a type alias's value. It
+raises a `FieldConversionError` too when a dotted annotation names an attribute
+that its module does not have yet. Whatever else keeps eazyrest from reading
+the field's type when the field is used, such as a closed `TypedDict`, raises a
+`FieldConversionError` naming the model and the field, with the error as its
+`__cause__`, so that every use of the field raises it alike: a read, an
+assignment, a lookup, a prefetch, both schemas, and a write that sends the
+field. The object's other fields still read and write, and the field reads once
+the name is defined.
+
+A field whose annotation resolves, and whose own type eazyrest does not
+convert, raises `TypeError` when the class is decorated. The message is
+`Model.field:` and the reason, which is also the error's `__cause__`. Such
+types are `Counter[str]`, `int | list[int]`, a mapping whose keys are not
+strings, a model inside a mapping or a fixed-length tuple, a type alias that
+refers to itself. A member of a `TypedDict`, dataclass, or `NamedTuple` whose
+type is a class that nothing converts, such as a plain class or `bytes`, is
+refused then too, with a `TypeError`. Any other member that eazyrest cannot
+read, such as `dict[int, str]`, a union of a scalar and a list, or a name that
+is not defined yet, is checked when the field is first used, and raises
+`FieldConversionError` then.
+
 ### Differences from Django
 
 Django models also compare and hash by primary key. A Django model keyed by a
@@ -467,6 +410,504 @@ has overwrites that row. Django REST framework makes an automatic or
 non-editable key read-only and ignores it in a request. eazyrest refuses the
 assignment of another key instead, so no write can create or overwrite the
 resource at another key by accident.
+
+## Field conversion
+
+Field annotations drive JSON conversion when values are read from or written to
+model instances. Scalar fields preserve normal JSON values, while a few common
+Python types are converted automatically:
+
+- `datetime.datetime` values decode from ISO 8601 strings, such as
+  `2024-04-01T12:00:00Z`, or from Unix timestamps, and encode to ISO 8601
+  strings. A string without a UTC offset decodes to a naive `datetime`, and a
+  naive `datetime` encodes without an offset. ISO 8601 offsets are whole
+  minutes, so a `datetime` whose offset has seconds, as the historical local
+  mean time of some time zones gives, raises `FieldConversionError` when it is
+  assigned or written. See `parse_datetime()`.
+- `datetime.date` values decode from extended ISO 8601 dates in `YYYY-MM-DD`
+  form, such as `2024-04-01`, and encode back to that form on every supported
+  Python. Basic and week dates are rejected. A date with a time is rejected,
+  and so is a `datetime.datetime` assigned to the field, although it is also a
+  `datetime.date`.
+- `uuid.UUID` values decode from UUID strings in the hyphenated, compact,
+  braced, or URN form, in ASCII hex of either case, as a key reads them, and
+  encode their 128-bit value to the lowercase hyphenated form, whatever a
+  subclass's `str()` prints. Any other string, such as one that has a `0x`
+  prefix, a sign, an underscore, or surrounding whitespace, raises
+  `FieldConversionError`, though `uuid.UUID` reads it. A primary key of type
+  `UUID` is built without this conversion, as
+  [What a key may be](#what-a-key-may-be) says, and is written in the same
+  form.
+- `datetime.timedelta` values decode from duration strings and encode to ISO
+  8601 durations such as `P1DT2H`. Decoding accepts ISO 8601, Django's
+  `DurationField` format, the format of `str(timedelta)`, unit forms such as
+  `1h 30m`, `2 weeks`, or Go's `1h30m0s`, and numbers of seconds. Decimal
+  seconds strings and unit terms round their total to the nearest microsecond,
+  with ties rounded to even. Durations with years or months are rejected in
+  every format, even when the component is zero, because those units have no
+  fixed length. See `parse_duration()`.
+- `datetime.time` values decode from ISO 8601 times such as `09:30`,
+  `09:30:00`, or `09:30:00.5+02:00`, and encode to ISO 8601 times such as
+  `09:30:00`. As for `datetime.datetime`, a time without an offset decodes to a
+  naive `time`, and an offset that is not a whole number of minutes raises
+  `FieldConversionError`.
+- `decimal.Decimal` values decode from decimal strings such as `"1.10"` or from
+  JSON numbers, and encode to strings in positional notation that keep their
+  digits, such as `"1.10"`, as Django REST Framework writes a `DecimalField`. A
+  number decodes from its shortest decimal form, so `0.1` reads as
+  `Decimal("0.1")`, but a JSON number that has more digits than a float holds
+  has already lost them, so prefer an API that writes decimals as strings.
+  `NaN`, infinities, and strings with spaces or underscores are rejected, as is
+  a decimal whose exponent is beyond 4300 in either direction, such as
+  `"1E+20000000"`, whose positional form would be megabytes long, or
+  `"0E-20000"`, which writes each zero after the point.
+- `enum.Enum` values decode from their JSON values and encode back to their
+  enum values. An enum or a `Literal` whose values are not JSON scalars, a
+  string, an integer of no more than 4300 digits, a finite float, or a `bool`,
+  such as bytes, a tuple, or `math.inf`, raises `TypeError` when the class is
+  decorated, since JSON could neither give nor take such a value. So does an
+  enum with a member whose value is `None`, and so does a `Literal` that holds
+  such a member, which every field reads as no value, so the member would never
+  be read. A `Literal` may hold `None` itself. An enum is checked while
+  eazyrest's own conversion of enums converts it. An enum with an entry of its
+  own in `conversions`, whether the entry is keyed by `enum.Enum` or by the
+  enum, is not checked, and a `Literal` of its members is not either, even for
+  a member that the entry writes as `None`.
+- `JSONObject` subclasses decode from embedded objects or primary keys.
+
+Every field reads JSON `null` as `None` and writes `None` as `null`, whatever
+its type, so `T | None` does not change conversion. A server that sends `null`
+for a field typed `list[int]` therefore reads as `None`, and assigning `None`
+to that field writes `null`.
+
+A named type alias, such as `type Dates = list[datetime.datetime]` or a
+`typing_extensions.TypeAliasType`, converts as the type it stands for, also
+with type arguments, as in `ListOf[datetime.datetime]`. A string inside an
+alias, as in `list["datetime.datetime"]`, names a type in the module that
+defines the alias. An alias that names a type that cannot be found raises
+`FieldConversionError`. An alias that refers to itself raises `TypeError` when
+a field's own type holds it, at decoration, and `FieldConversionError` when a
+member of a `TypedDict`, dataclass, or `NamedTuple` does, at first use.
+
+A value that a field cannot convert, when it is read, assigned, or passed to
+`create()` or a query, raises `FieldConversionError`. Its message names the
+model and field, as in
+`Booking.day: Date has a year, month, or day out of range`, but not the value,
+the same on every Python version, and the conversion's own error is its
+`__cause__`. It is both a `TypeError` and a `ValueError`, so code that catches
+either one keeps working.
+
+The messages of eazyrest's errors name models, fields, and query parameters,
+but they do not quote values, which can be secrets that the server sent or that
+the code assigned. The exceptions are URLs. An HTTP error (`APIError` and
+`NotFound`), `RedirectError`, `PaginationError`, `ResponseShapeError`, and
+`LimitExceeded` for a size, time, or depth limit name the request involved by
+its method and a URL. `LimitExceeded` for the page and item limits names no
+request. What a message, an exception's `args`, and a `repr()` show of a URL
+depends on where the URL came from, and is never its user, password, or
+fragment. The error's `request` and `response` keep the real URL.
+
+- A URL that you gave, such as the one that you pass to `get()` or an object's
+  URL resolved against `base_url`, shows its origin and path, and `?...` in
+  place of its query, which can hold a secret. A 500 for `api.get("items?k=v")`
+  reads
+  `500 Server Error: Internal Server Error for GET https://api.example.com/items?...`.
+  Send a secret in a header or the body, not in the query.
+- A configured URL, `base_url`, shows its origin and path, as in
+  `'https://api.example.com/v1/'`.
+- A URL that a response supplied, such as a `Location`, the URL that a followed
+  redirect reached, a URL that a response hook chose, or a next-page link,
+  shows its origin alone, and only where a message must name it. A message
+  about a redirect says what happened, as that a request "was redirected to
+  another origin", and the URL stays on the error's `response`. A request for a
+  next-page link is named by its position, as in
+  `GET page 3 of https://api.example.com`, and a refusal names it as
+  `The request for page 3 of 'https://api.example.com'`. The whole link is on
+  `Page.next_url` and the error's `request`.
+- A URL that requests cannot prepare, or that is not an HTTP or HTTPS URL,
+  shows as `<unreadable URL>`, whatever its text. A request that you send to
+  one that requests cannot prepare, or to a URL that the session has no adapter
+  for, raises the class that requests raises,
+  `requests.exceptions.MissingSchema`, `InvalidURL`, or `InvalidSchema`, before
+  anything is sent, with a message that quotes none of the URL and no
+  `__cause__` or `__context__`. Code that catches them, or `ValueError`, keeps
+  working. `get_page(url=...)` reads its URL first, so a `url=` that it cannot
+  parse, such as one whose port is out of range or whose bracketed host is
+  invalid, raises `PaginationError` instead, which is a `ValueError`, also
+  before anything is sent. A URL of another scheme, such as `mock:/a`, is sent
+  if you mounted an adapter for its scheme on `api.session`. It has no origin,
+  so under a base URL of that scheme, and for a redirect of a request to such a
+  URL, a next-page link or a redirect is refused, one to the URL's own host
+  included. `allow_other_origins=True` lets a next-page link go, and the
+  redirects of that request are still refused.
+
+The `repr()` of a `Page` shows the URL that it was asked for by the same rules,
+and not the one that a redirect chose. An exception that requests raises while
+it sends, such as `requests.ConnectionError`, passes unchanged, and quotes the
+URL as requests does, with its path and query, also for the host that a
+redirect reached. A conversion error says which field and which key or position
+of it is invalid, and why, without the input. A mapping key that the input
+chose appears as `[key]`. The error that eazyrest replaced remains the
+`__cause__`, and it can quote the value, so a logged traceback can still expose
+it. A message that your own conversion code or validator writes appears as
+written.
+
+A JSON value that an enum lacks, such as a status that the server added after
+the client was written, raises `FieldConversionError`. Python calls an enum's
+`_missing_()` classmethod for a value it lacks, so an enum can map such values
+to a member of its own instead:
+
+```python
+import enum
+
+
+class TicketStatus(str, enum.Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, value):
+        return cls.UNKNOWN
+```
+
+Reading the field does not change the object's JSON, so saving other fields
+leaves the server's value alone. Assigning `TicketStatus.UNKNOWN` to the field
+sends `"unknown"`. A field declared as a `Literal` of the enum's members, such
+as `Literal[TicketStatus.OPEN, TicketStatus.CLOSED]`, reads a value as the enum
+field does, so it returns the member that `_missing_()` maps a value to when
+that member is one of the `Literal`'s, and the value as it is when it is not.
+
+A `Literal` that holds enum members and plain values reads a value in three
+steps, and the first that finds a member decides. It looks for the JSON value
+of any enum member, then for any plain member, and then asks each enum, in the
+order of the resolved `Literal`, to read the value. In
+`Literal[TicketStatus.OPEN, TicketStatus.UNKNOWN, "archived"]`, the value
+`"archived"` is read as the plain member, not as `UNKNOWN`, which `_missing_()`
+would map it to. When two enums both map an unknown value, the first enum in
+the resolved `Literal` reads it.
+
+Python can reuse one annotation for two optional fields that list the same
+members in opposite orders, so both fields then use the order of that one
+annotation, and which it is can depend on which field was declared first. A
+field that needs a particular fallback should not rely on the order of enums.
+Declare one enum whose `_missing_()` implements the fallback, as `TicketStatus`
+does, and list only that enum:
+
+```python
+from typing import Literal
+
+
+@json_object
+class Ticket(JSONObject):
+    class_url = "/tickets/"
+    id: int
+    status: Literal[TicketStatus.OPEN, TicketStatus.UNKNOWN] | None
+```
+
+A field declared as an `IntFlag`, or as a `Flag` with `boundary=KEEP`, reads
+any integer as a combination of members, and Python keeps a member in the enum
+for every distinct value that it reads, so a server that sends many distinct
+integers makes the enum grow without bound. A flag with `boundary=STRICT` or
+`boundary=CONFORM` does not: `STRICT` refuses an integer that is no
+combination, and `CONFORM` reads it as the combination that its known bits
+make, of which there are finitely many. A `Literal` of such a flag's members,
+with `Flag`'s own `_missing_()`, never asks the enum. It matches only the
+members' own values and reads any other integer, a negative one included, as it
+is, so a response cannot grow the enum. A flag with a `_missing_()` of its own
+is asked, since the enum's rule decides what that method maps.
+
+Related-object writes send the key that the related model builds, as every key
+is built. An object whose class is neither the field's model nor a subclass of
+it raises `FieldConversionError`, naming the field, the expected model, and the
+given class, when it is assigned, given to `create()` or a query, or is an item
+of a collection of relations. Prefetch lookups and `update_from_json()` compare
+canonical keys, so equivalent UUID spellings identify the same object.
+
+Collection annotations are converted recursively, so item annotations are
+honored inside `list`, `tuple`, `set`, `frozenset`, and `deque` fields, and
+inside the abstract `Iterable`, `Collection`, `Sequence`, `MutableSequence`,
+`Set`, and `MutableSet` from `collections.abc`. An abstract type reads as a
+concrete one: `Iterable`, `Collection`, and `Sequence` as a tuple,
+`MutableSequence` as a list, `Set` as a `frozenset`, and `MutableSet` as a
+`set`. A set writes its items in one order, whatever order it iterates them in:
+numbers by value, strings by code point, and arrays and objects by their JSON
+text with sorted keys, which spells equal numbers inside them alike. That
+spelling only orders the items, and the values are written as given. Equal sets
+therefore write equal JSON, and replacing a set with an equal one is not a
+change that `save()` sends, even when the server lists the items in another
+order. That holds for a field annotated as a set or frozenset, an optional one,
+or a `NewType` of either. A set nested in a list, tuple, or mapping field is
+compared in the server's order. A set has no order to give a sequence, so a
+`set`, a `frozenset`, or a view of a dict's keys assigned to a field annotated
+as a list, a tuple, a deque, a `Sequence`, a `MutableSequence`, a `Collection`,
+or an `Iterable`, or to an inner list of one, raises `FieldConversionError`
+before any request, though a type checker accepts a set for a `Collection` or
+an `Iterable`. The same holds for a set given to `create()` or
+`get_or_create()`, as a lookup or in `defaults=`, and for one put into a nested
+sequence in place and then saved. Give `sorted()` or `list()` of the set, or
+annotate the field as a set. A query still sends a set for such a field sorted.
+A set whose items have no hash, as `set[dict[str, int]]`,
+`frozenset[list[int]]`, or a set of a dataclass that is not frozen, raises
+`TypeError` when the class is decorated, naming the field and the item type,
+since a set could hold none of its items. Any other parameterized type, such as
+`Counter[str]`, raises `TypeError` when the class is decorated, because its
+items would otherwise pass through unconverted. Annotate a tuple of any length
+as `tuple[T, ...]`. As Python's types say, `tuple[T]` is a tuple of exactly one
+item, and a bare `tuple` is a tuple of any length whose items read as they are.
+A bare alias from `typing`, such as `typing.List` or `typing.Dict`, reads as
+its class, `list` or `dict`:
+
+```python
+import datetime
+import enum
+
+from eazyrest import JSONObject, json_object
+
+
+class IssueStatus(str, enum.Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+
+
+@json_object
+class Timeline(JSONObject):
+    class_url = "/timelines/"
+
+    id: int
+    starts_at: list[datetime.datetime]
+    statuses: tuple[IssueStatus, ...]
+```
+
+In this example, ISO 8601 strings in `starts_at` become `datetime.datetime`
+objects, and JSON strings in `statuses` become `IssueStatus` values. Assigning
+or creating objects with those typed values encodes the nested items back to
+JSON.
+
+A field that is a collection of related objects, such as `members: list[User]`,
+reads each item as a related object, and `save()` finds a change made in place
+by comparing the items' keys, which is what it would send. The annotation must
+say whether the order of the items counts. A sequence, a `list`, a `tuple`, a
+`deque`, `Sequence`, or `MutableSequence`, compares its keys in order. A set,
+`set`, `frozenset`, `Set`, or `MutableSet`, compares them without order and is
+sent as its distinct keys, sorted. A set field may hold two objects of one key,
+such as `User(id=7)` and `Admin(id=7)`, and sends the key once. A sequence of
+relations takes no set, as any sequence field takes none, which the paragraph
+on collection annotations above describes. Replacing an item with an object of
+the same key, such as one of a subclass, is not a change. `Collection[User]`
+and `Iterable[User]`, also optional or in a `NewType`, raise `TypeError` when
+the class is decorated, naming the field, because neither says. Declare
+`list[User]` or `set[User]` instead. `Iterable` is left for a related
+collection that a query loads. Every item has a key, so no item is `None` and
+no item is a collection of related objects: `list[User | None]` and
+`list[list[User]]`, also optional, in a `NewType`, or under another collection
+type, raise `TypeError` when the class is decorated, naming the field. An item
+that the server embeds without one raises `FieldConversionError` naming the
+field and the item's position when the field is read, as an embedded single
+relation without a key does, and so does a `null` item. A `None` item in a
+list, tuple, deque, or set that you assign, add in place and save, or pass to
+`create()` raises `FieldConversionError` naming the field, and for a sequence
+the item's position, before any request. An item that you add in place is a
+related object, as in `team.members.append(user)`. A bare key added so, as in
+`team.members.append(7)`, raises the same error when you save, where an
+assignment such as `team.members = [7]` takes the keys. A save of another field
+does not read or send a collection that you did not read. Declare items that
+have no key as a `TypedDict` or a dataclass, which need none.
+
+A related object that a field returns keeps your unsaved changes for as long as
+the field's JSON is unchanged. Loading missing fields and merging a payload
+with `update_from_json()` keep related objects whose JSON is unchanged. An
+embedded record must keep its raw values, including their types and shared
+references. A bare key may change spelling if it still builds to the same key.
+An opaque Python value, such as an instance of a user-defined class, matches
+only the same instance.
+
+Assigning a related object or a collection of them keeps the objects you
+assigned. The keys an assignment writes and the objects it keeps come from the
+same iteration. Assigning a field the object or the collection that it holds,
+as in `post.owner = post.owner`, sends nothing, also when the server embedded
+the object, since an assignment compares the keys. Assigning the same bare key
+or collection of keys also keeps the matching related objects the field holds.
+For a collection, the assignment supplies the membership and, for a sequence,
+the order and multiplicity. If a key appears more than once in a sequence, each
+retained object keeps its position in the stored sequence. The field reads a
+missing occurrence from the JSON for that position. When the server changes a
+relation, the field reads new related objects, and an object that you still
+hold keeps its own changes, which its `save()` sends.
+
+The stored value of a collection of relations must be an exact `list`, `tuple`,
+or `collections.deque`. A set field also accepts an exact `set` or `frozenset`.
+A JSON array meets this rule. For caller-supplied JSON and collection hooks,
+materialize each relation field before returning or passing the record,
+including fields in embedded records. Put the items of a sequence field in
+their intended order. If a producer reuses a mutable record, copy the record
+and any descendants it changes at each yield before advancing the producer. The
+outer collection hook may still stream records, and you may still assign an
+iterable to a relation.
+
+Reading or fully saving a relation raises `FieldConversionError` for an
+unsupported carrier without iterating it. Prefetch and assignment also refuse
+an unsupported iterable before scanning the stored relation for keys. A partial
+save of another field can leave an unread relation in place, and assigning
+`None` to an optional field can replace its unread value.
+
+Other collection payloads must be JSON arrays or another iterable collection
+shape. Strings, bytes-like values (`bytes`, `bytearray`, and `memoryview`), and
+dictionaries are rejected for collection fields so malformed payloads fail
+before they can be interpreted item by item. The same holds for values assigned
+to collection fields or passed to `create()`, which raise `TypeError` unless
+they are collections. A single model object is refused for a collection of
+related objects even if it defines `__iter__`, so pass `[user]` and not `user`.
+In `filter()` and `get()`, a single value for a collection field, such as
+`Team.filter(members=user)`, is sent as one item and matches the objects whose
+collection holds it.
+
+A `TypedDict` field reads a JSON object whose declared keys convert by their
+annotations, as fields do, and writes each declared key in its JSON form. A key
+that the `TypedDict` does not declare is kept as JSON, so that writing the
+value back does not delete it on the server. A key may be missing, as a field
+may, and reading it from the dictionary then raises `KeyError`, so `Required`,
+`NotRequired`, and `ReadOnly` do not change conversion. A `TypedDict` may refer
+to itself. `dict[str, T]`, `Mapping[str, T]`, and `MutableMapping[str, T]` read
+a JSON object whose values all convert as `T`, as a `dict`:
+
+```python
+import datetime
+
+from typing import TypedDict
+
+from eazyrest import JSONObject, json_object
+
+
+class Window(TypedDict):
+    start: datetime.datetime
+    length: datetime.timedelta
+    note: str
+
+
+@json_object
+class Reservation(JSONObject):
+    class_url = "/reservations/"
+
+    id: int
+    window: Window
+    holidays: dict[str, datetime.date]
+```
+
+Here `reservation.window["start"]` is a `datetime.datetime`, and after
+`reservation.window["length"] = datetime.timedelta(hours=2)`, `save()` sends
+`"PT2H"`. eazyrest converts these types but does not validate them: as for a
+field, a key declared `int` that holds a string reads the string. An error
+names a declared key, as in `Reservation.window: ['start']: ...`, and a
+collection item's position, as in `[1]`, but shows a key of a `dict[str, T]`,
+which the server chose, as `[key]`. A value under an undeclared key is written
+as it is, so assigning one that is not JSON, such as a `datetime`, raises
+`FieldConversionError`. Validate a `TypedDict` in the application, or register
+a conversion for it, as [Custom field conversion](#custom-field-conversion)
+describes. eazyrest reads and writes keys by their own names, so a key whose
+`Annotated` metadata is for Pydantic, such as `Field(alias=...)`, raises
+`TypeError` when the class is decorated.
+
+A fixed-length tuple, such as `tuple[int, datetime.date]`, reads a JSON array
+of exactly that length, each position by its own annotation, and a `NamedTuple`
+reads one by its fields, in order. Both write lists. A standard library
+dataclass reads a JSON object by the fields that its `__init__` takes, each by
+its annotation, and writes them all. A dataclass cannot keep keys that it does
+not declare, and writing it back would delete them on the server, so a value
+with such a key raises `FieldConversionError`, as does a value without a
+required field. For the same reason, assigning an instance of a subclass that
+adds fields raises `FieldConversionError`, because writing it would drop them.
+
+A union reads and writes its JSON value as it is when every member does, as
+`int | str`'s members do. A union with a member that converts, such as
+`str | datetime.datetime`, or with a `Literal` that holds an enum member, which
+reads as the member, raises `TypeError` when the class is decorated, because a
+JSON value does not say which member it is. That holds for a union in the
+field's own type, also inside an optional, a collection, a mapping, a
+fixed-length tuple, or a `NewType`, and the model's conversions decide which
+members convert. A subclass whose conversions change an inherited field's union
+into one that converts is refused when the subclass is decorated. In a
+`TypedDict`, `NamedTuple`, or dataclass, it raises `FieldConversionError` when
+the field is first used. Annotate such a field as `Any` to keep its JSON, and
+convert it in the application.
+
+Some annotations raise because eazyrest cannot read them as their types. A
+mapping whose keys are not strings is one, because JSON object keys are
+strings. So is a model inside a `TypedDict`, a mapping, a fixed-length tuple, a
+`NamedTuple`, or a dataclass, because eazyrest does not convert related objects
+there yet, so annotate such a key or field with the model's primary key type,
+such as `int`. So are a `TypedDict` that is closed or has extra items (PEP 728)
+or a subclass of one, and a generic `TypedDict`, `NamedTuple`, or dataclass
+with type arguments. Annotate its JSON form, such as `dict[str, Any]`. So is a
+tuple class whose fields have no annotations, as `collections.namedtuple()`
+makes one, unless a conversion converts it. Declare it with `typing.NamedTuple`
+instead. The field's own type raises `TypeError` when the class is decorated,
+except a `TypedDict` that is closed or has extra items. Such a field raises
+`FieldConversionError` when it is first used, also inside an optional or a
+collection, since a conversion of the `TypedDict` may replace the check. A
+member of a `TypedDict`, `NamedTuple`, or dataclass that is a class that
+nothing converts raises `TypeError` when the class is decorated, and any other
+member that eazyrest cannot read raises `FieldConversionError` when the field
+is first used.
+
+A dataclass with an init-only field, of type `dataclasses.InitVar`, is refused
+the same way when a field's type names it, because the dataclass does not keep
+the value that the key would give. Make it a field.
+
+An annotation that is not a type also raises `TypeError` when the class is
+decorated, since its JSON would pass through unconverted. That covers a
+function, a module, a value, a bare special form such as `LiteralString`,
+`Never`, `Self`, or `Final`, and a `TypeVar`. `Literal[...]` is a type. On
+Python 3.14 and later, a method with the name of a field's type, as a method
+`date` beside a field `created: date`, makes the annotation evaluate to the
+method, and the class is refused for the same reason. Annotate the type by a
+name that the class does not shadow, such as `datetime.date`.
+
+A class that nothing converts is refused too, wherever it appears in a field's
+type, at the field or inside an optional, a collection, a mapping, a union, or
+a `TypedDict`, `NamedTuple`, or dataclass. An entry of the model's
+`conversions` for the class admits it, as
+[Custom field conversion](#custom-field-conversion) describes, and a subclass's
+entries admit it for the subclass. Its message names the class and says to
+annotate `Any` or register a `Conversion`.
+
+A field has no default. A default in the class body, as in
+`name: str = "anonymous"`, raises `TypeError` naming the class and the field
+when the class is decorated, since no read applies it and the field raises
+`AttributeError` when the JSON lacks it. Declare a field that the server may
+leave out as optional, as in `name: str | None`. A class that is no
+`JSONObject` subclass raises `TypeError` when `@json_object` decorates it.
+
+A field whose annotation is `None` as a whole is refused the same way. It
+happens when a field is named like its type and has the default `None`, as in
+`date: date = None`, because the default replaces the type in the class body.
+Annotate the type as `datetime.date | None`, or rename the field with
+`field_map=`.
+
+A field's value is cached when it is first read. When a load or write response
+changes the input observed by the field, the next read converts it again. For
+example, a response that changes `7` to `7.0` makes an `Any` field read as a
+float. If you change a cached value in place, `save()` sends the change as it
+does for an assignment. The key cannot change.
+
+```python
+profile.settings["theme"] = "dark"
+profile.save()
+```
+
+The object detects such a change by comparing the value's encoding with its
+encoding when it was read. A collection of related objects, such as
+`list[User]`, is compared by its items' keys instead, in order for a sequence
+and without order for a set. Adding or removing an item, reordering a sequence,
+and replacing an item with an object of another key change the collection, and
+replacing it with an object of the same key, such as one of a subclass, or a
+change to an item's own fields, does not. The change is found only when
+`save()` runs, when an eager assignment sends a `PATCH`, or before the object
+loads missing fields, so `json` does not show the change before then. In eager
+mode, a change made in place is therefore sent by the next `save()` or eager
+assignment, not immediately. Assigning the field, `refresh()`, and an
+`update_from_json()` payload that holds the field each discard a change made in
+place that has not been sent.
 
 ## Custom field conversion
 
@@ -763,7 +1204,8 @@ urllib3 retries only idempotent methods by default, so a `POST` is not resent.
 With the adapters that `API` creates, retry delays and intermediate response
 bodies obey the same total-time and body-size budgets as the final response.
 `reset_session()` keeps the session's configuration but not its adapters, so
-pass the adapter arguments again when you call it.
+pass the adapter arguments again when you call it. If the base URL or adapter
+arguments prevent the reset, the existing session keeps its mounted adapters.
 
 ### Request bodies
 
@@ -912,13 +1354,13 @@ references within the entries. Other Python values use their own
 A model object refuses `copy.copy()`, `copy.deepcopy()`, and `pickle.dumps()`
 with a `TypeError` that names the model and the replacement. A deep copy or
 pickle of a container holding the model also raises. A shallow copy of the
-container shares the model. Loading an object that an earlier release pickled
-raises `TypeError` too. Use `User(json=user.json, api=api)` to build another
-object from the working JSON, passing the same client if needed. An assignment
-still pending on the original becomes a loaded value on the new object. A
-change made in place that has not been queued is absent. A field missing from
-the given JSON raises `AttributeError` on read. To load missing fields, build
-`User(pk=user.pk, api=api)` and call `update_from_json(user.json)` on it.
+container shares the model. Use `User(json=user.json, api=api)` to build
+another object from the working JSON, passing the same client if needed. An
+assignment still pending on the original becomes a loaded value on the new
+object. A change made in place that has not been queued is absent. A field
+missing from the given JSON raises `AttributeError` on read. To load missing
+fields, build `User(pk=user.pk, api=api)` and call
+`update_from_json(user.json)` on it.
 
 A model object inside caller JSON raises `TypeError`. Supply its key or JSON
 instead. The constructor checks the supplied entries and their copies, so a
@@ -1063,14 +1505,6 @@ Constructor keywords follow the same assignment rules. The constructor checks
 their names and encodes their values before applying them. It sets the key
 first and applies the other keywords in order. Constructor keywords bypass a
 model's `__setattr__()` override.
-
-In eager mode each keyword sends its own `PATCH`. A field that `json=` lacks is
-found missing only when its keyword is assigned, after the `PATCH` of each
-keyword before it. The constructor then raises `AttributeError` with those
-writes already sent, unless the response to an earlier `PATCH` held the field,
-in which case its keyword is assigned and sent as well. To have no write fail
-on a missing field, give `json=` every field that a keyword names, or build the
-object from its key, so that it loads.
 
 Field assignments use lazy mode by default. Call `obj.save()` to send pending
 changes in one PATCH. `obj.refresh()` discards them. An object that has no URL
@@ -1573,8 +2007,7 @@ offset reads as a naive time. Writing an offset with seconds raises
 A `uuid.UUID` field reads ASCII hex digits in either case. It accepts
 hyphenated text, 32 digits without hyphens, hyphenated text in braces, and
 hyphenated text prefixed with `urn:uuid:`. Other spellings raise
-`FieldConversionError`. Assign a UUID to write its lowercase hyphenated text,
-whatever a subclass's `str()` prints.
+`FieldConversionError`. Assign a UUID to write its lowercase hyphenated text.
 
 A `datetime.date` field reads and writes a calendar date in `YYYY-MM-DD` form.
 A datetime assigned to a date field raises `FieldConversionError`.
@@ -1770,10 +2203,9 @@ other pages.
 The default adapters bound the decoded bytes of all bodies held by a request.
 The bodies of redirects and authentication challenges count toward the same
 limit as the final response. Set `API.max_response_bytes` to a byte count or to
-`None` to disable the 16 MiB default. A declared `Content-Length` refuses a
-body before it is read only when the body has no content coding, because the
-limit counts decoded bytes. A successful streamed response leaves its body to
-the caller. A size violation closes the response and raises `LimitExceeded`.
+`None` to disable the 16 MiB default. A successful streamed response leaves its
+body to the caller. A size violation closes the response and raises
+`LimitExceeded`.
 
 ## JSON depth
 
