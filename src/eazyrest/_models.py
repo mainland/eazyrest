@@ -3883,18 +3883,24 @@ def _normalize_prefetch(
 T = TypeVar("T", bound="JSONObject")
 
 
-def _check_assignment_name(obj: JSONObject, name: str) -> None:
-    """Refuse a public assignment outside the fields of the model."""
-    if (
-        name != "pk"
-        and not name.startswith("_")
-        and name not in type(obj)._json_fields
-    ):
-        raise AttributeError(
-            f"{name} is no field of {type(obj).__name__}. "
-            "Only a field, pk, or a name that begins with an "
-            "underscore can be assigned"
-        )
+def _declared_fields(
+    cls: type[JSONObject], exclude: AbstractSet[str]
+) -> list[str]:
+    """Return the fields that ``cls`` declares, in declaration order.
+
+    Args:
+        cls: Model class whose annotations are read.
+        exclude: Names to leave out.
+
+    Returns:
+        Names annotated directly on ``cls`` that are not ``ClassVar``
+        annotations and are not in ``exclude``.
+    """
+    return [
+        field
+        for field, annotation in _annotations(cls).items()
+        if field not in exclude and not _is_class_var(annotation)
+    ]
 
 
 def _field_keys(
@@ -3922,61 +3928,143 @@ def _field_keys(
 
 def _check_json_keys(
     cls: type[JSONObject],
-    declared: Mapping[str, Any],
     field_map: Mapping[str, str],
-    write_map: Mapping[str, str],
+    exclude: AbstractSet[str],
+    write_map: Mapping[str, str] | None = None,
 ) -> None:
-    """Refuse two fields that share a read key or share a write key."""
-    by_read_key: dict[str, str] = {}
-    by_write_key: dict[str, str] = {}
-    inherited = sorted(set(getattr(cls, "_json_fields", ())) - declared.keys())
+    """Check that no two fields of ``cls`` share a JSON key.
+
+    Each field caches its own converted value, so assigning one of two fields
+    backed by the same key would leave the other reading a stale value. Two
+    fields written under one key would overwrite each other in a write.
+
+    Args:
+        cls: Class being decorated.
+        field_map: Mapping from Python attribute name to JSON key.
+        exclude: Annotated attribute names to ignore.
+        write_map: Mapping from Python attribute name to the JSON key that
+            writes use.
+
+    Raises:
+        ValueError: If two fields, declared or inherited, map to one key, for
+            reads or for writes.
+    """
+    write_map = write_map or {}
+    declared = _declared_fields(cls, exclude)
+    inherited = sorted(
+        field
+        for field in getattr(cls, "_json_fields", ())
+        if field not in declared
+    )
+
+    fields_by_key: dict[str, str] = {}
     for field in [*inherited, *declared]:
         if field in declared:
-            read, write = _field_keys(field, field_map, write_map)
+            json_field = _field_keys(field, field_map, write_map)[0]
         else:
-            prop = inspect.getattr_static(cls, field)
-            read, write = prop.json_field, prop.write_field
-        if (other := by_read_key.setdefault(read, field)) != field:
-            raise ValueError(
-                f"Fields {cls.__name__}.{other} and "
-                f"{cls.__name__}.{field} both map to the JSON key {read!r}"
-            )
-        if (other := by_write_key.setdefault(write, field)) != field:
+            json_field = getattr(cls, field).json_field
+
+        other = fields_by_key.setdefault(json_field, field)
+        if other != field:
             raise ValueError(
                 f"Fields {cls.__name__}.{other} and {cls.__name__}.{field} "
-                f"are both written under the JSON key {write!r}"
+                f"both map to the JSON key {json_field!r}"
+            )
+
+    write_fields_by_key: dict[str, str] = {}
+    for field in [*inherited, *declared]:
+        if field in declared:
+            write_field = _field_keys(field, field_map, write_map)[1]
+        else:
+            write_field = getattr(cls, field).write_field
+
+        other = write_fields_by_key.setdefault(write_field, field)
+        if other != field:
+            raise ValueError(
+                f"Fields {cls.__name__}.{other} and {cls.__name__}.{field} "
+                f"are both written under the JSON key {write_field!r}"
             )
 
 
 def _check_options(
     cls: type[JSONObject],
-    annotations: Mapping[str, Any],
-    declared: Mapping[str, Any],
     pk: str | None,
     field_map: Mapping[str, str],
     exclude: AbstractSet[str],
+    write_only: AbstractSet[str] = frozenset(),
+    write_map: Mapping[str, str] | None = None,
+    read_only: AbstractSet[str] = frozenset(),
 ) -> None:
-    """Check the names used in decorator options against the model fields."""
-    unknown_excluded = sorted(set(exclude).difference(annotations))
+    """Check that ``json_object()`` options name fields of ``cls``.
+
+    A misspelled option would otherwise be ignored, leaving a field mapped to
+    the wrong JSON key or a model without the intended primary key.
+
+    Args:
+        cls: Class being decorated.
+        pk: Explicit primary-key field name, or ``None``.
+        field_map: Mapping from Python attribute name to JSON key.
+        exclude: Annotated attribute names to ignore.
+        write_only: Names of fields that are written but never read.
+        write_map: Mapping from Python attribute name to the JSON key that
+            writes use.
+        read_only: Names of fields whose Python values cannot be written.
+
+    Raises:
+        ValueError: If an option names no field of ``cls``, or the primary key
+            is write-only.
+    """
+    annotations = _annotations(cls)
+    declared = _declared_fields(cls, exclude)
+
+    unknown_excluded = sorted(set(exclude) - set(annotations))
     if unknown_excluded:
         raise ValueError(
             f"json_object(exclude=...) names {unknown_excluded}, which "
             f"{cls.__name__} does not annotate"
         )
+
     unknown_mapped = sorted(set(field_map).difference(declared))
     if unknown_mapped:
         raise ValueError(
-            f"json_object(field_map=...) maps {unknown_mapped}, which "
+            f"json_object(field_map=...) maps {unknown_mapped}, which are not "
+            f"fields declared on {cls.__name__}"
+        )
+
+    unknown_write_mapped = sorted(set(write_map or {}).difference(declared))
+    if unknown_write_mapped:
+        raise ValueError(
+            f"json_object(write_map=...) maps {unknown_write_mapped}, which "
             f"are not fields declared on {cls.__name__}"
         )
-    inherited_key = inspect.getattr_static(cls, "_pk", None)
+
+    unknown_write_only = sorted(set(write_only).difference(declared))
+    if unknown_write_only:
+        raise ValueError(
+            f"json_object(write_only=...) names {unknown_write_only}, which "
+            f"are not fields declared on {cls.__name__}"
+        )
+
+    unknown_read_only = sorted(set(read_only).difference(declared))
+    if unknown_read_only:
+        raise ValueError(
+            f"json_object(read_only=...) names {unknown_read_only}, which "
+            f"are not fields declared on {cls.__name__}"
+        )
+    if read_only & write_only:
+        raise ValueError("A field cannot be both read-only and write-only")
+
+    inherited_pk: JSONProperty | None = getattr(cls, "_pk", None)
+    key = pk or (inherited_pk.field if inherited_pk is not None else "id")
+    if key in write_only:
+        raise ValueError(
+            f"json_object(write_only=...) names {key!r}, the primary key of "
+            f"{cls.__name__}, which must be readable"
+        )
     if (
         pk is not None
         and pk not in declared
-        and (
-            not isinstance(inherited_key, JSONProperty)
-            or inherited_key.field != pk
-        )
+        and (inherited_pk is None or inherited_pk.field != pk)
     ):
         raise ValueError(
             f"json_object(pk={pk!r}) names no field declared on "
@@ -4403,20 +4491,35 @@ a set to a sequence has no order to match.
 """
 
 
-def _without_metadata(ty: Any) -> Any:
-    """Return a type without the ``Annotated`` metadata inside it.
+def _refuse_unassignable_name(obj: JSONObject, name: str) -> None:
+    """Refuse the assignment of a public name that is no field.
 
-    Expanding an alias can bring in an ``Annotated`` that the hints of the
-    field, which were read without extras, did not have.
+    A misspelled field is caught this way. ``pk`` and a name that begins with
+    an underscore may be set, and so may a field of the object's class, which
+    may be a decorated subclass with more fields than the class that installed
+    the check.
 
     Args:
-        ty: Type to strip.
+        obj: The object that the name is assigned on.
+        name: The name.
 
-    Returns:
-        ``ty``, with each ``Annotated[T, ...]`` replaced by ``T``.
+    Raises:
+        AttributeError: If the name is no field of the object's class and is
+            not ``pk`` or a private name. The message says so, since a property
+            with a setter, a class attribute, or an attribute that a method
+            sets is no field either.
     """
-    holder = type("Holder", (), {"__annotations__": {"value": ty}})
-    return typing.get_type_hints(holder, include_extras=False)["value"]
+    cls = type(obj)
+    if (
+        name != "pk"
+        and not name.startswith("_")
+        and name not in getattr(cls, "_json_fields", ())
+    ):
+        raise AttributeError(
+            f"'{cls.__name__}' object has no attribute '{name}'. {name} is no "
+            f"field of {cls.__name__}, and only a field, pk, or a name that "
+            "begins with an underscore can be assigned"
+        )
 
 
 def _key_in(json: Mapping[str, Any], prop: JSONProperty) -> Any:
@@ -4676,36 +4779,13 @@ def _check_relation_collection(subject: str, analyzed: AnalyzedType) -> None:
     )
 
 
-def _check_field_type(
-    ty: Any, table: Mapping[Any, Conversion], subject: str
-) -> None:
-    """Check a collection of relations, enum members, set items, conversions.
-
-    Args:
-        ty: Type of a field.
-        table: Conversion table of the model that owns the field.
-        subject: The field, for the message, as ``Post.tags``.
-
-    Raises:
-        TypeError: If the type is a collection of relations that is refused, as
-            ``_check_relation_collection()`` describes, if an enum or a
-            ``Literal`` has a value that cannot be read, if a set holds items
-            that have no hash, or if eazyrest has no conversion for the type or
-            an item of it.
-    """
-    analyzed = analyze_type(ty)
-    _check_relation_collection(subject, analyzed)
-    _check_field_unions(analyzed, table)
-    _check_admitted(analyzed, table)
-
-
 def _analyze_field(
     prop: JSONProperty,
     resolved: Any,
     *,
     owner: type[JSONObject],
 ) -> AnalyzedType:
-    """Analyze the resolved type of a field, and check a key's type.
+    """Analyze and check the resolved type of a field.
 
     Args:
         prop: The field.
@@ -4718,11 +4798,21 @@ def _analyze_field(
         The field's analyzed type.
 
     Raises:
-        TypeError: If the type is refused, such as a model without a key, or a
-            primary key that is not a ``str``, an ``int``, or a ``UUID``.
+        TypeError: If the annotation is ``None`` as a whole, or the type is
+            refused, such as a model without a key, or a primary key that is
+            not a ``str``, an ``int``, or a ``UUID``.
         Exception: If a name in a type alias is not defined yet, whatever
             evaluating it raises.
     """
+    if resolved is None or resolved is type(None):
+        raise TypeError(
+            "its annotation is None, so eazyrest cannot convert it. A field "
+            "whose name is the name of its type, as in date: date = None, "
+            "shadows the type in the class body, where the default has "
+            "already replaced it. Rename the field with field_map=, or "
+            "annotate the type by a name that is not shadowed, such as "
+            "datetime.date."
+        )
     try:
         analyzed = analyze_type(resolved)
     except TypeError as err:
@@ -4731,7 +4821,145 @@ def _analyze_field(
         raise
     if prop.is_primary_key:
         _check_key_type(owner, prop.field, analyzed)
+    _check_relation_collection(f"{prop.cls.__name__}.{prop.field}", analyzed)
     return analyzed
+
+
+def _field_type(prop: JSONProperty) -> AnalyzedType:
+    """Resolve, analyze, and check a field's type: the one compilation path.
+
+    Args:
+        prop: The field.
+
+    Returns:
+        The field's analyzed type.
+
+    Raises:
+        TypeError: If the type is refused, as ``_analyze_field()`` describes.
+        Exception: If the annotation cannot be resolved, as for a class that is
+            not defined yet, whatever resolving it raises.
+    """
+    return _analyze_field(prop, prop._resolve_type(), owner=prop._owner)
+
+
+def _refuse_declared_type(
+    cls: type[JSONObject], prop: JSONProperty, *, inherited: bool = False
+) -> None:
+    """Refuse one field whose own type eazyrest does not convert.
+
+    The kinds of error are told apart by where they arise and their type, never
+    by their message. Whatever resolving the annotation raises waits for the
+    field's first use, and so does a type alias that names something not
+    defined yet. Any other ``TypeError`` from analyzing the resolved annotation
+    is a refusal. So is a union in the field's own type with a member that the
+    model's conversion table converts, which reading the field would refuse.
+
+    Args:
+        cls: Decorated model class.
+        prop: The field.
+        inherited: Whether a base class declares the field. Only its unions are
+            checked, against ``cls``'s table, since the base has checked the
+            rest.
+
+    Raises:
+        TypeError: If the field's type is refused. Its message is
+            ``Model.field: `` and the reason, which is its cause. A refusal
+            already marked as a declaration error, and a keyless model, are
+            raised as they are.
+    """
+    resolving = True
+    try:
+        resolved = prop._resolve_type()
+        resolving = False
+        if inherited:
+            analyzed = analyze_type(resolved)
+        else:
+            analyzed = _analyze_field(prop, resolved, owner=cls)
+        _check_field_unions(analyzed, _table_of(cls))
+        _check_admitted(analyzed, _table_of(cls))
+    except Exception as err:
+        if (
+            resolving
+            or not isinstance(err, TypeError)
+            or isinstance(err, _UnresolvedAliasError)
+        ):
+            return
+        if isinstance(err, _KeylessFieldTypeError) or getattr(
+            err, _RAISED_AS_IS, False
+        ):
+            raise
+        refusal = TypeError(_in_field(cls, prop.field, err))
+        setattr(refusal, _RAISED_AS_IS, True)
+        raise refusal from err
+
+
+def _refuse_declared_types(
+    cls: type[JSONObject], declared: Iterable[JSONProperty]
+) -> None:
+    """Refuse at decoration a field whose own type eazyrest does not convert.
+
+    Each declared field and the primary key are resolved and analyzed once. A
+    field whose annotation cannot be resolved yet, or whose type alias names a
+    class that is not defined yet, waits for the field's first use. So does a
+    member of a ``TypedDict``, a dataclass, or a ``NamedTuple``, which is
+    analyzed when it is first needed. Any other ``TypeError`` from analyzing
+    the resolved type is a refusal, whose message names the field and whose
+    cause is the reason. A field that a base declares is checked again for a
+    union, when the class's conversions differ from the base's.
+
+    Args:
+        cls: Decorated model class.
+        declared: The fields that the class declares.
+
+    Raises:
+        TypeError: If a field's type is refused, such as ``Counter[str]``, a
+            union of a scalar and a list, a mapping whose keys are not strings,
+            a model without a primary-key field, or a primary key whose type is
+            not ``int``, ``str``, or ``UUID``, alone or optional. The first
+            field in declaration order raises, and then the primary key.
+    """
+    own = [*declared]
+    props = [*own]
+    pk = _pk_property_of(cls)
+    if pk is not None and pk not in props:
+        props.append(pk)
+    for prop in props:
+        _refuse_declared_type(cls, prop)
+    # An inherited key is checked as the class's own above, and is bound like
+    # any other inherited field, so that its first use reads ``cls``'s table.
+    for prop in _inherited_fields_with_new_table(cls, own):
+        _refuse_declared_type(cls, prop, inherited=True)
+        bound = prop._owned_by(cls)
+        setattr(cls, prop.field, bound)
+        if _pk_property_of(cls) is prop:
+            cls._pk = bound
+
+
+def _inherited_fields_with_new_table(
+    cls: type[JSONObject], checked: Iterable[JSONProperty]
+) -> list[JSONProperty]:
+    """Return the inherited fields that a class's conversions may change.
+
+    A union is refused when a member has a conversion, so a subclass whose
+    table differs from its base's can make an inherited field's union one that
+    eazyrest cannot convert.
+
+    Args:
+        cls: Decorated model class.
+        checked: The fields that were checked as the class's own.
+
+    Returns:
+        The fields that a base declares, in name order, whose owner has a
+        conversion table that differs from ``cls``'s.
+    """
+    table = _table_of(cls)
+    own = {prop.field for prop in checked}
+    props = []
+    for name in sorted(cls._json_fields - own):
+        prop = inspect.getattr_static(cls, name, None)
+        if isinstance(prop, JSONProperty) and _table_of(prop._owner) != table:
+            props.append(prop)
+    return props
 
 
 def _check_api_attribute(
@@ -5359,6 +5587,11 @@ def json_object(
     descriptors, enabling lazy conversion between JSON payload values and typed
     Python values.
 
+    Fields declared on a decorated base class remain fields of a decorated
+    subclass. An attribute annotated with ``ClassVar``, such as
+    ``class_url: ClassVar[str] = "/users/"``, is a class attribute rather than
+    a field.
+
     Args:
         cls: Class being decorated when used as ``@json_object``.
         pk: Name of the primary-key field. It must be a field declared on the
@@ -5369,18 +5602,62 @@ def json_object(
             a key may be" says which types a key may have.
         field_map: Optional mapping from Python attribute name to JSON key.
         exclude: Set of annotated attribute names to ignore.
-        read_only: Fields supplied by the server. An initial primary key can
-            still identify a lazy object.
-        write_map: Names to use in POST and PATCH bodies for declared fields.
-            Stored JSON and response hooks use their read keys.
-        write_only: Fields accepted on writes and hidden on reads. An omitted
-            setting preserves the policy of a redeclared field.
+        write_map: Optional mapping from Python attribute name to the JSON
+            key that writes use, for a field that the API returns under one
+            key and accepts under another. Django REST Framework, for
+            example, often returns a related object nested under ``user`` and
+            accepts its primary key as ``user_id``. Reads, queries, and the
+            object's JSON use the field's key. ``create()``, ``save()``, and
+            eager assignments send the field under its write key.
+        write_only: Names of fields that the API accepts in writes but never
+            returns, such as a password. Such a field can be passed to
+            ``create()`` and assigned, and the next write sends it, but it is
+            not kept in the object's JSON, and reading it raises
+            ``AttributeError``.
+        read_only: Names of fields whose Python values cannot be assigned or
+            passed to ``create()`` and are omitted from full saves. An initial
+            primary key can still identify a lazy object. Files passed in
+            ``files=`` are separate upload values and may name these fields.
+
+    A redeclared field inherits its read and write keys unless a mapping
+    explicitly replaces them. Omitted ``write_only`` and ``read_only`` options
+    inherit those policies too. An explicit set applies to every redeclared
+    field, so an empty set removes its inherited policy.
 
     Returns:
         The decorated class, or a decorator function when used with arguments.
+
+    Raises:
+        ValueError: If a field would replace a ``JSONObject`` attribute, such
+            as ``url`` or ``json``. Map such a JSON key to a different
+            attribute name with ``field_map``. Also raised if ``pk`` names no
+            field of the class, if a ``field_map`` key names no field declared
+            on the class, if ``exclude`` names no annotated attribute of the
+            class, or if two fields, declared or inherited, map to the same
+            JSON key.
+        TypeError: If the class is no ``JSONObject`` subclass, or a field has a
+            default in the class body. Also if it overrides a hook that takes
+            ``api``, such as ``collection_items()``, with a method that takes
+            no ``**kwargs``. Also raised if a field's type is a model without a
+            primary-key field, alone or inside an optional, a collection, or a
+            ``NewType``. Declare nested JSON without a key as a ``TypedDict``
+            or a dataclass. Also raised if a field is a ``Collection`` or an
+            ``Iterable`` of a model, alone or inside an optional or a
+            ``NewType``, which does not say whether order counts, or a
+            collection of models whose item type is optional or is itself a
+            collection of models. A class defined later raises when the field
+            is first used. A key whose type is not yet defined raises when the
+            key is first used. Also raised if the class redeclares the key
+            field that it inherits with another type, such as a ``NewType`` or
+            an optional of the base's type. Also raised if the key's type is
+            not one that a key may have, such as a relation, a ``float``, or a
+            class that Pydantic configures. The message names the types that a
+            key may be.
     """
     if field_map is None:
         field_map = {}
+    if write_map is None:
+        write_map = {}
 
     def install(cls: type[T]) -> type[T]:
         """Install JSON descriptors on a ``JSONObject`` subclass.
@@ -5390,106 +5667,106 @@ def json_object(
 
         Returns:
             The same class after descriptor installation.
+
+        Raises:
+            ValueError: If a field would replace a ``JSONObject`` attribute, if
+                an option names no field of the class, or if two fields map to
+                the same JSON key.
+            TypeError: If ``cls`` is no ``JSONObject`` subclass, or a field has
+                a default in the class body. Also if a field's type is a model
+                without a primary-key field, a ``Collection`` or an
+                ``Iterable`` of a model, or a collection of models with an
+                optional item or an item that is a collection of models. Also
+                if the key's type is not one that a key may have.
         """
-        annotations = _annotations(cls)
-        declared = {
-            field: ty
-            for field, ty in annotations.items()
-            if field not in exclude and not _is_class_var(ty)
-        }
+        reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
         fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
-        inherited_names = frozenset(fields)
-        _refuse_hidden_fields(cls, fields, declared.keys())
+        _refuse_hidden_fields(cls, fields, set(_declared_fields(cls, exclude)))
+        read_keys = dict(field_map)
+        write_keys = dict(write_map)
         hidden = set(write_only or ())
         readonly = set(read_only or ())
-        read_keys = dict(field_map)
-        write_keys = dict(write_map or {})
-        for field in declared:
+        for field in _declared_fields(cls, exclude):
+            # Look the attribute up without running descriptors. A field named
+            # like the class's ``api`` would otherwise resolve the API, which
+            # fails before one is registered, instead of reaching the check
+            # that refuses the name.
             inherited = inspect.getattr_static(cls, field, None)
-            if isinstance(inherited, JSONProperty):
-                read_keys.setdefault(field, inherited.json_field)
-                if inherited.write_field != inherited.json_field:
-                    write_keys.setdefault(field, inherited.write_field)
-                if write_only is None and inherited.write_only:
-                    hidden.add(field)
-                if read_only is None and inherited.read_only:
-                    readonly.add(field)
-        _check_options(cls, annotations, declared, pk, read_keys, exclude)
-        unknown_write_mapped = sorted(set(write_keys).difference(declared))
-        if unknown_write_mapped:
-            raise ValueError(
-                f"json_object(write_map=...) maps {unknown_write_mapped}, "
-                f"which are not fields declared on {cls.__name__}"
-            )
-        _check_json_keys(cls, declared, read_keys, write_keys)
-        unknown = sorted(hidden.difference(declared))
-        if unknown:
-            raise ValueError(
-                f"json_object(write_only=...) names {unknown}, which are "
-                f"not fields declared on {cls.__name__}"
-            )
-
-        unknown = sorted(readonly.difference(declared))
-        if unknown:
-            raise ValueError(
-                f"json_object(read_only=...) names {unknown}, which are "
-                f"not fields declared on {cls.__name__}"
-            )
-        if readonly & hidden:
-            raise ValueError("A field cannot be both read-only and write-only")
-
-        reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
-        inherited_key = getattr(cls, "_pk", None)
-        pk_field = (
-            pk
-            if pk is not None
-            else (inherited_key.field if inherited_key is not None else "id")
+            if not isinstance(inherited, JSONProperty):
+                continue
+            read_keys.setdefault(field, inherited.json_field)
+            if inherited.write_field != inherited.json_field:
+                write_keys.setdefault(field, inherited.write_field)
+            if write_only is None and inherited.write_only:
+                hidden.add(field)
+            if read_only is None and inherited.read_only:
+                readonly.add(field)
+        _check_options(
+            cls, pk, read_keys, exclude, hidden, write_keys, readonly
         )
-        if pk_field in hidden:
-            raise ValueError(
-                f"json_object(write_only=...) names {pk_field!r}, the primary "
-                f"key of {cls.__name__}, which must be readable"
-            )
+        _check_json_keys(cls, read_keys, exclude, write_keys)
+
+        inherited_pk: JSONProperty | None = getattr(cls, "_pk", None)
+        if pk is not None:
+            pk_field = pk
+        elif inherited_pk is not None:
+            # A subclass keeps its primary key, also when it redeclares the
+            # field, rather than switching to a new field named id.
+            pk_field = inherited_pk.field
+        else:
+            pk_field = "id"
+
+        # We only process annotations for this class *without* any annotations
+        # for superclasses, so we don't use typing.get_type_hints. Fields of
+        # decorated superclasses already have descriptors. We also want to
+        # delay resolving references, whereas typing.get_type_hints *does*
+        # resolve references.
+        declared: list[JSONProperty] = []
         defaulted: list[str] = []
-        for field in declared:
+        for field, annotation in _annotations(cls).items():
+            if field in exclude or _is_class_var(annotation):
+                continue
+
+            given = vars(cls).get(field, _MISSING)
+            if given is not _MISSING and not isinstance(given, JSONProperty):
+                defaulted.append(field)
+
             if field in reserved:
                 raise ValueError(
                     f"Field {cls.__name__}.{field} would replace "
                     f"JSONObject.{field}. Use another attribute name and map "
                     f"it to the JSON key {field!r} with field_map."
                 )
-            given = vars(cls).get(field, _MISSING)
-            if given is not _MISSING and not isinstance(given, JSONProperty):
-                defaulted.append(field)
+
             json_field, write_field = _field_keys(field, read_keys, write_keys)
+
             prop = JSONProperty(
                 cls,
                 json_field,
                 field,
+                write_field,
                 is_primary_key=field == pk_field,
                 write_only=field in hidden,
                 read_only=field in readonly,
-                write_field=write_field,
             )
-            prop._check_declaration()
-            setattr(cls, field, prop)
-            fields.add(field)
 
-        # What a field's type may be depends on the conversions of the model
-        # that owns it, so the fields that this class inherits are checked
-        # against its own.
-        for field in sorted(inherited_names - declared.keys()):
-            inherited_prop = inspect.getattr_static(cls, field)
-            assert isinstance(inherited_prop, JSONProperty)
-            inherited_prop._check_declaration(cls)
+            setattr(cls, field, prop)
+
+            fields.add(field)
+            declared.append(prop)
 
         # pylint: disable=protected-access
         cls._json_fields = frozenset(fields)
         above = _key_declared_above(cls, pk_field)
-        if above is not None and pk_field in declared:
-            _check_redeclared_key(cls, above, vars(cls)[pk_field])
-
+        if above is not None:
+            for prop in declared:
+                if prop.field == pk_field:
+                    _check_redeclared_key(cls, above, prop)
+        _refuse_declared_types(cls, declared)
         if defaulted:
+            # A default replaced the descriptor's place in the class body, and
+            # no read applies it. The refusal of a type that the default
+            # shadows, which is a likelier mistake, comes first.
             raise TypeError(
                 f"Field {cls.__name__}.{defaulted[0]} has a default in the "
                 "class body, which eazyrest does not apply, so reading the "
@@ -5507,9 +5784,10 @@ def json_object(
                 value: Attribute value being assigned.
 
             Raises:
-                AttributeError: If assignment targets an undeclared field.
+                AttributeError: If assignment targets a name that is no field.
             """
-            _check_assignment_name(self, name)
+            _refuse_unassignable_name(self, name)
+
             super(cls, self).__setattr__(name, value)
 
         cls.__setattr__ = _setattr  # type: ignore[assignment,method-assign]
@@ -6242,6 +6520,15 @@ class JSONProperty:
     json_field: str
     """Name of JSON field corresponding to this property."""
 
+    write_only: bool = False
+    """Whether the API accepts this field in writes but never returns it."""
+
+    read_only: bool = False
+    """Whether the Python field value cannot be written."""
+
+    write_field: str
+    """JSON key that writes send this field under, usually ``json_field``."""
+
     is_primary_key: bool = False
     """Whether this property is the primary key of the class that owns it.
 
@@ -6254,10 +6541,9 @@ class JSONProperty:
         cls: type[JSONObject],
         json_field: str,
         field: str,
+        write_field: str,
         is_primary_key: bool = False,
         write_only: bool = False,
-        *,
-        write_field: str,
         read_only: bool = False,
     ):
         """Initialize a property descriptor.
@@ -6266,19 +6552,20 @@ class JSONProperty:
             cls: Model class that owns this descriptor.
             json_field: JSON key backing this attribute.
             field: Python attribute name.
+            write_field: JSON key that writes send this field under.
             is_primary_key: Whether this property stores the primary key.
-            write_only: Whether the field can only be written.
-            write_field: JSON key for this field in a write request.
-            read_only: Whether the field can only be read.
+            write_only: Whether the API accepts this field in writes but never
+                returns it.
+            read_only: Whether the Python field value cannot be written.
         """
         self.cls = cls
+        self._owner = cls
         self.field = field
         self.json_field = json_field
         self.is_primary_key = is_primary_key
         self.write_only = write_only
         self.read_only = read_only
         self.write_field = write_field
-        self._admitted: weakref.WeakSet[type[JSONObject]] = weakref.WeakSet()
 
         # If this property is a primary key, then we store a reference to it in
         # the class's _pk attribute and the JSON field corresponding to the
@@ -6452,158 +6739,104 @@ class JSONProperty:
         Returns:
             Whether this property is ``cls``'s key.
         """
-        return getattr(cls, "_pk", None) is self
+        return _pk_property_of(cls) is self
 
-    def _resolve_type(self, *, include_extras: bool = True) -> Any:
-        """Resolve this field, with each named type alias expanded.
+    def _resolve_type(self) -> Any:
+        """Resolve the field type without caching it.
+
+        Returns:
+            Resolved Python type for the owning class attribute.
 
         Raises:
-            TypeError: If an alias refers to itself or cannot be expanded.
+            Exception: If the annotation names something undefined, as a
+                reference to a class defined later does until it is.
         """
-        declared = self._declared_type(include_extras)
-        expanded = _expand_aliases(declared)
-        if include_extras or expanded is declared:
-            return expanded
-        return _without_metadata(expanded)
-
-    def _declared_type(self, include_extras: bool) -> Any:
-        """Resolve this field in its declaring class and module.
-
-        The model's own name denotes the model even inside a function. Other
-        names use the module before the class, and descriptors cannot hide a
-        type. An unrelated field need not resolve.
-        """
-        owner = self.cls
-        holder = type(
-            owner.__name__,
-            (),
-            {
-                "__module__": owner.__module__,
-                "__annotations__": {"value": _annotations(owner)[self.field]},
-            },
-        )
-        module = sys.modules.get(owner.__module__)
-        module_names = vars(module) if module is not None else {}
-        localns = {
-            name: value
-            for name, value in vars(owner).items()
-            if name not in module_names and not isinstance(value, JSONProperty)
+        # json_object() put the fields in the class namespace as descriptors.
+        # In a plain class a field without a default is absent from it, so a
+        # string annotation such as "date" in ``date: date`` names the module's
+        # date, not the field.
+        hidden = {
+            name
+            for name, value in vars(self.cls).items()
+            if isinstance(value, JSONProperty)
         }
-        localns[owner.__name__] = owner
-        return typing.get_type_hints(
-            holder, localns=localns, include_extras=include_extras
-        )["value"]
-
-    def _check_declaration(
-        self, model: type[JSONObject] | None = None
-    ) -> None:
-        """Check an available annotation and retry a failed lookup at use.
-
-        Args:
-            model: The model whose conversions the type is checked against, or
-                ``None`` for the class that declares the field. A decorated
-                subclass checks the fields that it inherits against its own.
-
-        Raises:
-            TypeError: If the annotation is available and the model cannot have
-                a field of that type. The message names the field.
-        """
-        model = self.cls if model is None else model
-        try:
-            declared = self._declared_type(True)
-        except Exception:  # noqa: BLE001
-            return
-        try:
-            resolved = _expand_aliases(declared)
-        except _UnresolvedAliasError:
-            return
-        except TypeError as error:
-            raise TypeError(_in_field(model, self.field, error)) from error
-        except Exception:  # noqa: BLE001
-            return
-        try:
-            self._checked_type(resolved)
-            if self.is_primary_key:
-                _analyze_field(self, resolved, owner=model)
-            _check_field_type(
-                resolved,
-                _table_of(model),
-                f"{self.cls.__name__}.{self.field}",
-            )
-        except TypeError as error:
-            if isinstance(error, _KeylessFieldTypeError) or getattr(
-                error, _RAISED_AS_IS, False
-            ):
-                raise
-            raise TypeError(_in_field(model, self.field, error)) from error
-
-    def _admit(self, model: type[JSONObject]) -> None:
-        """Check once that a model can have this field.
-
-        What a field's type may be depends on the conversions of the model that
-        owns it, and a subclass has its own. A type that could not be resolved
-        when the class was decorated is checked here, the first time a model
-        uses the field.
-
-        Args:
-            model: The model whose object uses the field.
-
-        Raises:
-            TypeError: If the type has no conversion in the model's table, or
-                an enum or a ``Literal`` of the type has a value that cannot be
-                read.
-            FieldConversionError: If the type is a collection of relations that
-                declaring the model would have refused, such as a
-                ``Collection`` of a class that was not defined then.
-        """
-        if model not in self._admitted:
-            try:
-                _check_relation_collection(
-                    f"{self.cls.__name__}.{self.field}", self.analyzed_type
-                )
-            except TypeError as err:
-                raise FieldConversionError(self.cls, self.field, err) from err
-            _check_admitted(self.analyzed_type, _table_of(model), late=True)
-            self._admitted.add(model)
-
-    def _checked_type(self, resolved: Any) -> Any:
-        """Check the resolved annotation for this field."""
-        if resolved is None or resolved is type(None):
-            raise TypeError(
-                "its annotation is None. "
-                "A field named like its type, as in date: date = None, "
-                "shadows that type. Rename the field or qualify its type."
-            )
-        return resolved
-
-    @cached_property
-    def ty(self) -> Any:
-        """Resolve the type at first use and cache a successful result."""
-        try:
-            return self._checked_type(self._resolve_type(include_extras=False))
-        except Exception as err:
-            if (
-                isinstance(err, (NameError, EazyrestError))
-                or getattr(err, _RAISED_AS_IS, False)
-                or (self.is_primary_key and isinstance(err, AttributeError))
-            ):
-                raise
-            if self.is_primary_key and isinstance(err, _UnresolvedAliasError):
-                # The key's own error, not a conversion of a value.
-                setattr(err, _RAISED_AS_IS, True)
-                raise
-            raise FieldConversionError(self.cls, self.field, err) from err
+        return _resolve_annotation(self.cls, self.field, hidden)
 
     @cached_property
     def analyzed_type(self) -> AnalyzedType:
-        """Analyze the resolved type at first use and cache a success.
+        """Resolve and cache recursive type metadata.
+
+        This is the one place that reads a field's type, so every use of the
+        field raises the same errors. Nothing is cached when it raises, so the
+        field reads once what it names is defined.
 
         Raises:
-            TypeError: If the type cannot be analyzed, such as a mapping whose
-                keys are not strings. Nothing is cached then, so the field
-                analyzes once what it names is defined.
+            NameError: If a field's annotation, or a type alias in it, names a
+                class that is not defined. It is raised as it is, for a primary
+                key too.
+            AttributeError: If a primary key's type, or the key type of a model
+                that it relates to, names an attribute that a module does not
+                have yet. It is raised as it is.
+            TypeError: If a primary key's type is refused, such as one that is
+                not a ``str``, an ``int``, or a ``UUID``, or holds a string in
+                a type alias's value that cannot be resolved. It is raised as
+                it is, as is the refusal of a model's declaration, which is
+                marked as one.
+            FieldConversionError: For every other failure to analyze or resolve
+                the type, with the original error as its ``__cause__``, such as
+                a ``TypedDict`` that is closed or has extra items, a member of
+                a structure that names a class that exists only for type
+                checkers, a dotted annotation whose module lacks the attribute
+                yet, or a member that is refused when the field is first used.
         """
-        return _analyze_field(self, self.ty, owner=self.cls)
+        try:
+            analyzed = _field_type(self)
+        except Exception as err:  # noqa: BLE001
+            self._refuse_analysis(err)
+        try:
+            # Decoration could not check a member that names something not
+            # defined yet, so check it, once, now that the field is in use.
+            _check_admitted(analyzed, _table_of(self._owner), late=True)
+        except Exception as err:  # noqa: BLE001
+            self._refuse_analysis(err)
+        return analyzed
+
+    def _refuse_analysis(self, err: Exception) -> NoReturn:
+        """Raise what reading this field's type raises for a failure.
+
+        Args:
+            err: What analyzing or resolving the type raised.
+
+        Raises:
+            Exception: ``err`` itself if the documented errors of a field at
+                first use include it: a ``NameError``, an ``EazyrestError``,
+                the refusal of the declaration of a primary key, and, for a
+                primary key, what resolving its type raised.
+            FieldConversionError: Otherwise, naming the model and the field,
+                with ``err`` as its cause. That includes the refusal of the
+                field's own declaration, as of a collection of relations whose
+                order does not count, which decoration would have raised if the
+                related model had been defined then.
+        """
+        own_declaration = (
+            getattr(err, _RAISED_AS_IS, False) and not self.is_primary_key
+        )
+        if (
+            isinstance(err, FieldConversionError | NameError)
+            or (_passes_through(err) and not own_declaration)
+            or (
+                self.is_primary_key
+                and (
+                    isinstance(err, AttributeError)
+                    or (
+                        isinstance(err, TypeError)
+                        and not _refuses_key_type(err)
+                    )
+                )
+            )
+        ):
+            raise err
+        raise FieldConversionError(self._owner, self.field, err) from err
 
     @cached_property
     def _identifier_kind(self) -> str:
@@ -6616,13 +6849,34 @@ class JSONProperty:
         Raises:
             NameError: As ``analyzed_type`` raises it.
             AttributeError: As ``analyzed_type`` raises it.
-            TypeError: As ``analyzed_type`` raises it. Nothing is cached when
-                any of them is raised.
+            TypeError: As ``analyzed_type`` raises it.
+            FieldConversionError: As ``analyzed_type`` raises it. Nothing is
+                cached when any of them is raised.
         """
-        kind = _key_kind(self.analyzed_type, _table_of(self.cls))
+        kind = _key_kind(self.analyzed_type, _table_of(self._owner))
         # Analyzing the key's type refused every type that is no key type.
         assert kind is not None
         return kind
+
+    def _owned_by(self, owner: type[JSONObject]) -> JSONProperty:
+        """Return this field for a subclass whose conversions differ.
+
+        What eazyrest accepts of a field's type depends on the conversions of
+        the model that owns the field, so the descriptor that a base declares
+        cannot decide it for a subclass with other conversions.
+
+        Args:
+            owner: The subclass.
+
+        Returns:
+            A copy of the descriptor that checks its type against ``owner``'s
+            conversions, when it is first used.
+        """
+        bound = copy.copy(self)
+        bound.__dict__.pop("analyzed_type", None)
+        bound.__dict__.pop("_identifier_kind", None)
+        bound._owner = owner
+        return bound
 
     def __get__(
         self,
@@ -6657,7 +6911,6 @@ class JSONProperty:
             return obj._key_value()
         with _converting(type(obj), self.field):
             conversion = self.analyzed_type
-            self._admit(type(obj))
         # A field that cannot be read, or a relation to a model of another API,
         # is refused whatever the object holds, and before a load, so that it
         # sends no request.
@@ -7018,7 +7271,6 @@ class JSONProperty:
                 # under its JSON key for the response merge.
                 return _build_key(type(obj), value)
             conversion = self.analyzed_type
-            self._admit(type(obj))
             if count_depth:
                 new_value = obj._to_written_json(
                     value, conversion, captured_items=captured_items
@@ -7307,7 +7559,7 @@ class JSONObject:
         keys = {"pk"} if primary is None else {"pk", primary.field}
         assignments: list[tuple[str, Any, JSONProperty | None, Any]] = []
         for name in sorted(kwargs, key=lambda name: name not in keys):
-            _check_assignment_name(self, name)
+            _refuse_unassignable_name(self, name)
             value = kwargs[name]
             prop = (
                 primary
@@ -8746,7 +8998,6 @@ class JSONObject:
             elif not prop.read_only and name in current:
                 with _converting(type(self), field):
                     conversion = prop.analyzed_type
-                    prop._admit(type(self))
                 with (
                     _reading_field(self, field),
                     _reading(type(self), field, conversion),
@@ -9389,14 +9640,13 @@ class JSONObject:
         """
         descriptor = getattr(cls, field)
         with _converting(cls, field):
+            structured = cls._writes_structure(field)
             collection = cls._query_collection(descriptor)
             analyzed = (
                 descriptor.analyzed_type
                 if collection is None
                 else collection.item_type
             )
-            descriptor._admit(cls)
-            structured = cls._writes_structure(field)
             key = None
             key_suffix = None
             if descriptor is _pk_property_of(cls):
@@ -10490,7 +10740,6 @@ class JSONObject:
                     continue
                 key = descriptor.write_field
             with _converting(cls, field):
-                descriptor._admit(cls)
                 properties[key] = (
                     _key_schema(cls, mode)
                     if descriptor._is_key_of_class(cls)
@@ -10522,7 +10771,7 @@ class JSONObject:
             "properties": properties,
             "additionalProperties": True,
         }
-        key_property = getattr(cls, "_pk", None)
+        key_property = _pk_property_of(cls)
         if (
             mode == "read"
             and key_property is not None
