@@ -411,6 +411,252 @@ non-editable key read-only and ignores it in a request. eazyrest refuses the
 assignment of another key instead, so no write can create or overwrite the
 resource at another key by accident.
 
+## Loading and caching
+
+You can construct an object from a primary key or from an already-loaded JSON
+payload:
+
+```python
+lazy_user = User(id=1)
+loaded_user = User(json={"id": 1, "name": "Ada"})
+```
+
+An object constructed from a primary key is lazy. The first access to `json` or
+a JSON-backed field other than the primary key performs a `GET` against the
+object's `url`, caches the payload, and caches converted field values as they
+are read. Reading the primary key returns the canonical key without a request,
+before and after the object loads: the `int` or the `str` that is sent for it,
+or a `UUID` for a `UUID` key, whichever spelling it was given in. The
+constructor raises `FieldConversionError`, a `ValueError`, for a string that is
+not one of the four forms of a UUID. A model object given for the key raises
+`FieldConversionError`, as does a mapping. An object constructed from `json=`
+starts with that payload already loaded. Like `update_from_json()`, it keeps a
+deep copy of the mapping's entries. It copies plain dicts and lists
+recursively. Other Python values follow their own `copy.deepcopy()` behavior,
+which can share values.
+
+Objects compare by key and hash by key, with the rules and the cases that
+[Equality by key](#equality-by-key) describes.
+
+Other keyword arguments to the constructor are applied as assignments are,
+after the primary key is set, but no constructor keyword, the key included,
+passes through the model's `__setattr__()`, which is no hook: a class that
+defines it sees an assignment and does not see a keyword.
+`User(id=1, name="Ada")` therefore loads user 1 and queues a change to its
+name, and in eager mode it also sends a `PATCH`. Use `create()` to create a new
+object. An object needs its key from construction, so `User()` and
+`User(name="Ada")` raise `TypeError`, as [Equality by key](#equality-by-key)
+says. The constructor checks every name and converts every value before its
+first request, as an assignment converts a value before it loads, so a keyword
+that is refused, such as a misspelled field, a read-only field, or a value that
+cannot convert, leaves no `GET` or `PATCH` behind it. Before the first request,
+the constructor also checks the stored container in `json=` for each relation
+collection whose keyword assignment compares its items.
+
+The keywords are then assigned in the order that they are given, and in eager
+mode each sends its own `PATCH`. A field that `json=` lacks is found missing
+only when its keyword is assigned, after the `PATCH` of each keyword before it.
+The constructor then raises `AttributeError` with those writes already sent,
+unless the response to an earlier `PATCH` held the field, in which case its
+keyword is assigned and sent as well. To have no write fail on a missing field,
+give `json=` every field that a keyword names, or build the object from its
+key, so that it loads.
+
+An object refuses the assignment of a public name that is no field. A field,
+`pk`, and a name that begins with an underscore can be assigned. A property
+with a setter, a public attribute that a method sets, and a class attribute are
+no fields, so assigning them raises `AttributeError` whose message says that
+the name is no field. Keep such state under a name that begins with an
+underscore.
+
+Because loading is lazy, reading a field can send a request and can raise the
+same exceptions as one, such as `requests.HTTPError` or
+`requests.ConnectionError`. Related objects load the same way, so reading
+`todo.user.name` can send one request for the todo and another for its user.
+`hasattr()` also loads the object, and it propagates request errors instead of
+returning `False`.
+
+`json` returns a new mapping on each call, with the object's pending changes
+laid over the server's payload. Changing the mapping does not change the
+object. Its values are the object's own, not copies, so do not change a value
+in it in place. That bypasses change tracking, and `save()` may then send
+nothing or the wrong fields. Assign fields to change an object, and copy the
+payload with `copy.deepcopy()` before changing a value in it for another
+purpose.
+
+An object cannot be copied or pickled. `copy.copy()`, `copy.deepcopy()`, and
+`pickle.dumps()` of an object raise `TypeError`, whose message names the model
+and the replacement, as do `copy.deepcopy()` and `pickle.dumps()` of a
+container that holds one. `copy.copy()` of a container that holds an object
+does not raise, since it copies the container and shares the object. Loading an
+object that an earlier release pickled raises `TypeError` too. Build another
+object from the JSON of the first, given the same `api=` if it had one, as
+`User(json=user.json, api=api)`. The new object owns its payload and its
+related objects, and holds the pending changes of the first as loaded values,
+so its `save()` sends nothing for them. It does not hold a write-only value
+that was assigned, since an object never keeps one, or a change that was made
+in place to a value that was read and not yet saved, since `json` does not hold
+it. The new object is not partial, even if the first was, such as an object
+that `create()` returned for a response that lacked fields. Reading a field
+that its JSON lacks raises `AttributeError` and does not load it. To keep that
+loading, build the object from its key, `User(pk=user.pk, api=api)`, and give
+it the JSON with `update_from_json(user.json)`. Read the object from the server
+again instead to start from the server's state. An error, an `API`, and the
+view that a query's hooks receive still pickle.
+
+A model object is no JSON value. `json=` and `update_from_json()` check the
+mapping's entries before copying and check the completed copy before using it.
+They follow container keys and values, sequence and set elements, ordinary
+instance attributes and slots, and a `datetime` or `time` value's timezone.
+They also follow a `defaultdict` factory, a partial's callable and arguments,
+and the receiver of a bound method, including a method held by a property
+accessor or by a weak reference's callback.
+
+A model reached through one of those references raises a `TypeError` that says
+it is no JSON value. Give its key or its `json`. A copy hook that tries to copy
+an unrelated model gets the ordinary error that the model cannot be copied or
+pickled. Either failure leaves the update unapplied.
+
+Functions and classes shared by Python's copy protocol are kept by identity.
+The check leaves function closures and class state alone. It follows a weak
+reference's strongly held callback and leaves the weak target alone. It checks
+Python slots declared by module subclasses, including slots exposed through a
+property. The module's own reference to its namespace is outside the payload. A
+slot that holds that dictionary is checked like any other slot. Other state
+hidden inside extension types is subject to normal Python copy behavior.
+
+An assignment converts the value for its field but does not otherwise check its
+type. A value that cannot be written as JSON, such as an object of a type that
+eazyrest does not convert, a float that is not finite, an integer of more than
+4300 digits, which is the interpreter's limit for writing an integer as text,
+or a value that holds itself or nests more than 127 levels deep, raises
+`FieldConversionError` at the assignment, which leaves the field unchanged and
+queues nothing. A body that holds the value nests one level more, and 128
+levels is the default `max_json_depth`, so what is written can be read back
+from a server that echoes it. Only a write counts the depth. Reading a field
+and comparing JSON take any depth that `max_json_depth` let through, or that
+`json=` and `update_from_json()` were given, and `save()` sends a field that
+was read and not changed in place as it was. If the stack gives out first,
+reading a field whose type is a `TypedDict`, a `NamedTuple`, or a dataclass
+that contains itself raises `FieldConversionError` naming the field. Any other
+field raises the stack's own `RecursionError`. A write that the server refuses
+is different. In lazy mode its updates stay pending, so a later `save()` sends
+them again. In eager mode the refused assignment is not pending, and the field
+keeps its old value.
+
+A field of a plain type writes a subclass's plain value. A member of an enum
+that mixes in `str`, `int`, or `float`, and any other subclass of those types
+except `bool`, is written as the `str`, `int`, or `float` that it holds,
+whatever its `__str__()` gives. That is so wherever a value is encoded: in a
+JSON body, in a form field of a write with `files=`, in a query by the field's
+name, alone or in a lookup of several values, in a value inside `Any`, `list`,
+`dict`, a `TypedDict`, or a dataclass, including a mapping key, and from
+`encode_json()`. The caller's value is not changed. A name that is no field is
+sent as given in a query.
+
+`repr()` shows an object's class and primary key, as in `<User id=1>`, without
+loading it. The key is shown as it is sent, so a `UUID` key shows its lowercase
+hyphenated text.
+
+Call `refresh()` to discard cached JSON, converted field values, prefetched
+related objects, and pending lazy updates. The next field read reloads the
+object from the API. An object that has no URL cannot reload, so `refresh()`
+raises `ValueError` before it discards anything. That is the case for an object
+whose key is empty, `.`, or `..`.
+
+```python
+user.refresh()
+print(user.name)
+```
+
+An object built from JSON, such as an item that `filter()` returns or a related
+object embedded in another object's JSON, counts as loaded. Reading a field
+that its JSON lacks raises `AttributeError` rather than sending a request. An
+API whose collection returns summaries, with fewer fields than its detail
+endpoint, therefore gives objects that lack the other fields. Call `refresh()`
+on such an object to load its detail from its `url` at the next read. Assigning
+a field that the object's JSON lacks raises `AttributeError` too, and a lazy
+object sends its `GET` before it raises. Call `refresh()` first to load the
+detail, and assign the field after it.
+
+A model without a primary-key field can be read on its own, as in
+`Entry(json=item)` for each item of an endpoint's collection. Its objects are
+read-only values with the key `None` and no `url`, so they never load. You read
+their fields, related fields, and `json`, and merge JSON into them with
+`update_from_json()`. Giving field values to the constructor or assigning a
+field raises `UsageError`, as do `save()`, `refresh()`, and `delete()`, even
+`save()` with nothing pending, because there is nothing to address. `create()`
+and `get_or_create()` raise `UsageError` too, before sending anything. To add
+such an object, post to the endpoint with the API and build the object from the
+response with `json=`. `url` raises `ValueError`. It cannot be the type of a
+field, also inside an optional, a collection, or a `NewType`, and such a field
+raises `TypeError`. Declare nested JSON that has no key as a `TypedDict` or a
+dataclass instead, or declare the key field.
+
+## Resource URLs
+
+`url` returns the model resource path built from `class_url` and the primary
+key. `absolute_url` resolves that path against the registered API base URL
+using the same URL resolution as request methods:
+
+```python
+user = User(id=1)
+
+print(user.url)
+# /users/1/
+
+print(user.absolute_url)
+# https://api.example.com/users/1/
+```
+
+If `class_url` is already absolute, `absolute_url` leaves it absolute.
+
+A keyed model that declares no `class_url`, or a `class_url` that is not a
+string, as `None` is in a base class that leaves it to its subclasses, has no
+URL. `url`, a read that loads the object, `refresh()`, `delete()`, `save()`
+when it has something to send, `save(full=True)`, an eager assignment,
+`create()`, and the query methods raise `UsageError` naming the class and
+`class_url`, before any request. Unlike an `AttributeError`, it is not
+swallowed by `hasattr()`.
+
+`url` ends with a slash, as Django REST Framework's routers expect. For an API
+whose object URLs have no trailing slash, set the API's `trailing_slash`
+attribute to `False`, and `url` becomes `/users/1`:
+
+```python
+api = API("https://api.example.com/")
+api.trailing_slash = False
+```
+
+`url` writes the primary key as it is sent before percent-encoding it, so a key
+always forms one path segment. A string key is its own text, an integer key is
+written in decimal, and a `UUID` key in its lowercase hyphenated form. For
+example, the key `a/b` becomes `a%2Fb`.
+
+The keys `""`, `"."`, and `".."` have no resource URL. Accessing `url` raises
+`ValueError` because those keys could address the collection or another
+resource, and so do `delete()` and `refresh()`, and `save()` when it has
+something to send. A `save()` with no pending update and no `files=` sends
+nothing and returns.
+
+Reading `pk` never sends a request, because the object has its key from
+construction, whether or not it has loaded.
+
+A class may override `url`, as one whose detail route adds a suffix to the
+default does, and its objects still need their keys. A resource at a fixed URL,
+such as the current user at `/me/`, is read with the API and built as an object
+of its model, from the response, which names its key:
+
+```python
+me = User(json=api.json(api.get("/me/")))
+```
+
+Its `url` is the model's own, such as `/users/7/`, and it saves and reloads
+there. An override must return a `str`. Any other result raises `TypeError`
+naming the class and `url` from the request that reads it, not an
+`AttributeError`, which `hasattr()` and `getattr()` with a default would
+swallow.
+
 ## Field conversion
 
 Field annotations drive JSON conversion when values are read from or written to
