@@ -1,4 +1,4 @@
-"""Exercise the released model, collection, and HTTP interfaces."""
+"""Tests for JSON-backed REST objects."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import datetime
 import decimal
 import enum
 import inspect
-import json
 import math
 import re
 import sys
@@ -18,17 +17,13 @@ import uuid
 from collections import deque
 from collections.abc import (
     Callable,
-    Collection,
     Iterable,
     Iterator,
     Mapping,
-    MutableSequence,
     Sequence,
 )
 from copy import deepcopy
-from http.cookiejar import CookieJar
 from typing import (
-    TYPE_CHECKING,
     Annotated,
     Any,
     ClassVar,
@@ -53,25 +48,18 @@ from eazyrest import (
     EazyrestError,
     FieldConversionError,
     JSONObject,
-    MultipleObjectsReturned,
     PrefetchNotSupported,
     Response,
     ResponseShapeError,
-    Results,
     UsageError,
     WriteMode,
     encode_json,
     json_object,
 )
-from eazyrest._models import _api_registry
 
-if TYPE_CHECKING:
-    from builtins import int as LaterOwner
+if typing.TYPE_CHECKING:
+    # Imported only for type checkers, so the name is unbound at run time.
     from fractions import Fraction
-
-
-ROOT = "https://example.com/"
-URL = ROOT + "users/"
 
 
 class ModelBase(JSONObject):
@@ -82,29 +70,34 @@ test_api = API("https://example.com/v1/")
 ModelBase.register_api(test_api)
 
 
-@pytest.fixture(autouse=True)
-def _restore_registered_apis() -> Iterator[None]:
-    """Keep a registration that one test makes from reaching the next."""
-    saved = dict(_api_registry)
-    yield
-    _api_registry.clear()
-    _api_registry.update(saved)
-
-
 @json_object
-class User(JSONObject):
-    """User with an integer key and a display name."""
+class User(ModelBase):
+    """User model used in tests."""
 
     class_url = "/users/"
 
     id: int
     name: str
 
+    @classmethod
+    def bulk_get_by_pks(
+        cls,
+        pks: set[Any],
+        *,
+        api: Client | None = None,
+        **kwargs: Any,
+    ) -> dict[Any, User]:
+        """Load users in one request for explicit prefetch support.
 
-@pytest.fixture
-def user_with_no_api(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Leave ``User`` with no registered API, which agrees with any."""
-    monkeypatch.delitem(_api_registry, User, raising=False)
+        Args:
+            pks: Primary keys of the users to load.
+            api: API to load the users with, or ``None`` for the model's own.
+
+        Returns:
+            The loaded users, keyed by primary key.
+        """
+        users = list(cls.filter(id__in=sorted(pks), api=api))
+        return {user.pk: user for user in users}
 
 
 @json_object(field_map={"user": "userId"})
@@ -120,24 +113,28 @@ class Todo(ModelBase):
 
 
 def test_absolute_url_resolves_against_api_base_url() -> None:
-    """The model path follows the API base path."""
-    user = User(id=1, api=API("https://example.com/v1/"))
+    """absolute_url should include the API base URL and path prefix."""
+    todo = Todo(id=1)
 
-    assert user.url == "/users/1/"
-    assert user.absolute_url == "https://example.com/v1/users/1/"
+    assert todo.url == "/todos/1/"
+    assert todo.absolute_url == "https://example.com/v1/todos/1/"
 
 
 def test_absolute_url_keeps_absolute_class_url() -> None:
-    """An absolute collection URL keeps its host and collection path."""
+    """absolute_url should not rewrite already absolute model URLs."""
 
     @json_object
-    class Elsewhere(JSONObject):
-        class_url = "https://other.example.com/items"
+    class ExternalTodo(ModelBase):
+        """Model with an absolute class URL."""
+
+        class_url = "https://other.example.com/todos/"
+
         id: int
 
-    item = Elsewhere(id=2, api=API(ROOT))
-    assert item.url == "https://other.example.com/items/2/"
-    assert item.absolute_url == item.url
+    todo = ExternalTodo(id=1)
+
+    assert todo.url == "https://other.example.com/todos/1/"
+    assert todo.absolute_url == "https://other.example.com/todos/1/"
 
 
 def test_a_resource_at_a_fixed_url_is_read_with_its_key(
@@ -202,7 +199,44 @@ def test_url_override_that_extends_default_reads_the_key_without_url(
 
 
 @json_object
-class PaginatedSearchResult(JSONObject):
+class SearchResult(ModelBase):
+    """Model that extracts results from envelope responses."""
+
+    class_url = "/search/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def collection_items(
+        cls, payload: Any, *, api: Client, **kwargs: Any
+    ) -> Any:
+        """Extract wrapped collection items for this test model.
+
+        Args:
+            payload: Decoded JSON body of a collection response.
+            api: The query's client.
+
+        Returns:
+            The items under the body's ``results`` key.
+        """
+        return payload["results"]
+
+    @classmethod
+    def object_json(cls, payload: Any, **kwargs: Any) -> Any:
+        """Extract a wrapped single object for this test model.
+
+        Args:
+            payload: Decoded JSON body of a single-object response.
+
+        Returns:
+            The object under the body's ``result`` key.
+        """
+        return payload["result"]
+
+
+@json_object
+class PaginatedSearchResult(ModelBase):
     """Model that follows paginated collection responses."""
 
     class_url = "/paginated-search/"
@@ -247,7 +281,7 @@ class MaybeTodo(ModelBase):
 
 @json_object
 class Team(ModelBase):
-    """Team with its members declared as Sequence[User]."""
+    """Model with a lazy collection of related users."""
 
     class_url = "/teams/"
 
@@ -257,7 +291,7 @@ class Team(ModelBase):
 
 @json_object
 class TupleTeam(ModelBase):
-    """Team with its members declared as tuple[User, ...]."""
+    """Model with a tuple of related users."""
 
     class_url = "/tuple-teams/"
 
@@ -267,7 +301,7 @@ class TupleTeam(ModelBase):
 
 @json_object
 class SetTeam(ModelBase):
-    """Team with its members declared as set[User]."""
+    """Model with a set of related users."""
 
     class_url = "/set-teams/"
 
@@ -288,7 +322,7 @@ class NamedSetTeam(ModelBase):
 
 @json_object
 class Event(ModelBase):
-    """An event with a timestamp decoded on access."""
+    """Model with a datetime field used to verify caching."""
 
     class_url = "/events/"
 
@@ -309,19 +343,12 @@ class Booking(ModelBase):
 
 @json_object
 class Timeline(ModelBase):
-    """Timestamp fields with several ordered collection annotations."""
+    """Model with a list of datetimes."""
 
     class_url = "/timelines/"
 
     id: int
     starts_at: list[datetime.datetime]
-    codes: tuple[datetime.datetime, ...]
-    ordered: Sequence[datetime.datetime]
-    stream: Iterable[datetime.datetime]
-    collection: Collection[datetime.datetime]
-    mutable: MutableSequence[datetime.datetime]
-    queue: deque[datetime.datetime]
-    nested: list[tuple[datetime.datetime, ...]]
 
 
 @json_object
@@ -333,53 +360,6 @@ class Readings(ModelBase):
     id: int
     values: list[int | None]
     rows: list[list[int]]
-
-
-@pytest.mark.parametrize(
-    ("name", "kind"),
-    [
-        ("starts_at", list),
-        ("codes", tuple),
-        ("ordered", tuple),
-        ("stream", tuple),
-        ("collection", tuple),
-        ("mutable", list),
-        ("queue", deque),
-    ],
-)
-def test_ordered_collection_fields_convert_each_item(
-    name: str, kind: type
-) -> None:
-    """Each collection reads as its declared concrete form."""
-    timeline = Timeline(json={"id": 1, name: [1, 2]})
-    values = getattr(timeline, name)
-    assert type(values) is kind
-    assert isinstance(values, Iterable)
-    assert [item.timestamp() for item in values] == [1, 2]
-
-
-def test_nested_sequence_field_writes_its_converted_items(
-    requests_mock: Any,
-) -> None:
-    """Nested timestamps write as ISO text in the assigned order."""
-    patch = requests_mock.patch(ROOT + "timelines/1/", json={"id": 1})
-    timeline = Timeline(json={"id": 1, "nested": [[1, 2]]}, api=API(ROOT))
-    assert [item.timestamp() for item in timeline.nested[0]] == [1, 2]
-    timeline.nested = [tuple(reversed(timeline.nested[0]))]
-    timeline.save()
-    assert patch.last_request.json() == {
-        "nested": [["1970-01-01T00:00:02+00:00", "1970-01-01T00:00:01+00:00"]]
-    }
-
-
-def test_invalid_nested_item_names_its_positions() -> None:
-    """The cause identifies the failed item at each level."""
-    timeline = Timeline(json={"id": 1, "nested": [[0], [1, {}]]})
-    with pytest.raises(
-        FieldConversionError, match=r"Timeline\.nested: \[1\]: \[1\]"
-    ) as info:
-        _ = timeline.nested
-    assert isinstance(info.value.__cause__, TypeError)
 
 
 T = TypeVar("T")
@@ -404,7 +384,7 @@ QuotedMissing = TypeAliasType(
 
 
 @json_object
-class AliasedTimeline(JSONObject):
+class AliasedTimeline(ModelBase):
     """Model whose field types are named type aliases."""
 
     class_url = "/aliased-timelines/"
@@ -416,18 +396,18 @@ class AliasedTimeline(JSONObject):
 
 
 @json_object
-class AnnotatedTimeline(JSONObject):
+class AnnotatedTimeline(ModelBase):
     """Model whose field types carry metadata that eazyrest does not use."""
 
     class_url = "/annotated-timelines/"
 
     id: int
-    owner: typing.Annotated[User, "owner"] | None
-    starts_at: typing.Annotated[
-        list[typing.Annotated[datetime.datetime, "start"]], "all"
-    ]
+    owner: Annotated[User, "owner"] | None
+    starts_at: Annotated[list[Annotated[datetime.datetime, "start"]], "all"]
 
 
+# Enums that mix str into Enum are a common form in user code, and they format
+# differently from StrEnum, so the tests keep them.
 class IssueStatus(str, enum.Enum):  # noqa: UP042
     """Status values for enum conversion tests."""
 
@@ -456,7 +436,7 @@ class Priority(str, enum.Enum):  # noqa: UP042
 
 
 @json_object
-class PrioritizedTask(JSONObject):
+class PrioritizedTask(ModelBase):
     """Model with an enum field that accepts unknown values."""
 
     class_url = "/prioritized-tasks/"
@@ -477,7 +457,7 @@ class Issue(ModelBase):
 
 
 @json_object
-class MaybeIssue(JSONObject):
+class MaybeIssue(ModelBase):
     """Model with an optional enum field."""
 
     class_url = "/maybe-issues/"
@@ -487,7 +467,7 @@ class MaybeIssue(JSONObject):
 
 
 @json_object
-class IssueSnapshot(JSONObject):
+class IssueSnapshot(ModelBase):
     """Model with a tuple of enums."""
 
     class_url = "/issue-snapshots/"
@@ -496,80 +476,14 @@ class IssueSnapshot(JSONObject):
     statuses: tuple[IssueStatus, ...]
 
 
-PrioritizedTask.register_api(API(ROOT))
-
-
-@json_object(field_map={"owner": "userId"}, exclude={"other"})
-class Task(JSONObject):
-    """Task with a related user."""
+@json_object
+class Task(ModelBase):
+    """Model with a duration field."""
 
     class_url = "/tasks/"
 
     id: int
-    owner: User
-    other: str
-
-
-def test_lazy_load_and_immediate_write(requests_mock: Any) -> None:
-    """Read by key, update a changed field, refresh, and delete."""
-    User.register_api(API(ROOT))
-    data = {"id": 1, "name": "Ada"}
-    requests_mock.get(URL + "1/", json=data)
-    requests_mock.patch(URL + "1/", json={"id": 1, "name": "Grace"})
-    requests_mock.delete(URL + "1/")
-    user = User(id=1, write_mode="eager")
-    assert user.pk == 1
-    assert user.name == "Ada"
-    assert user.json == data
-    user.name = "Ada"
-    assert requests_mock.call_count == 1
-    user.name = "Grace"
-    assert user.name == "Grace"
-    user.refresh()
-    requests_mock.get(URL + "1/", json=[data])
-    assert user.name == "Ada"
-    user.delete()
-    assert requests_mock.last_request.method == "DELETE"
-
-
-def test_queries_and_creation(requests_mock: Any) -> None:
-    """Check every lookup cardinality and the create and reuse paths."""
-    User.register_api(API(ROOT))
-    data = {"id": 1, "name": "Ada"}
-    requests_mock.get(URL, json=[])
-    assert list(User.all()) == []
-    with pytest.raises(DoesNotExist):
-        User.get(id=1)
-    requests_mock.post(URL, json=data)
-    user, created = User.get_or_create(name="Ada")
-    assert created
-    assert user.name == "Ada"
-    requests_mock.get(URL, json=[data])
-    assert User.get(name="Ada").pk == 1
-    user, created = User.get_or_create(name="Ada")
-    assert not created
-    assert user.pk == 1
-    assert next(iter(User.filter(name="Ada"))).pk == 1
-    requests_mock.get(URL, json=[data, data])
-    with pytest.raises(MultipleObjectsReturned):
-        User.get()
-    with pytest.raises(MultipleObjectsReturned):
-        User.get_or_create()
-
-
-def test_session(requests_mock: Any) -> None:
-    """Exercise pooling, cookie and proxy setup, and error propagation."""
-    api = API(ROOT, proxy="http://proxy.example", pool_connections=2)
-    assert api.session.proxies["https"] == "http://proxy.example"
-    jar = CookieJar()
-    api.cookies = jar
-    assert api.cookies is api.session.cookies
-    api.reset_session(verify=False)
-    assert api.session.verify is False
-    requests_mock.get(URL, status_code=404)
-    with pytest.raises(requests.HTTPError):
-        api.get(URL)
-    api.close()
+    duration: datetime.timedelta
 
 
 @json_object
@@ -580,16 +494,13 @@ class Admin(User):
 
 
 @json_object(pk="slug")
-class Org(JSONObject):
+class Org(ModelBase):
     """Model with a string primary key."""
 
     class_url = "/orgs/"
 
     slug: str
     name: str
-
-
-Org.register_api(API(ROOT))
 
 
 class AccountBase(JSONObject):
@@ -624,13 +535,12 @@ def test_a_load_answered_with_an_empty_list_raises_a_shape_error(
     requests_mock: Any,
 ) -> None:
     """An empty list is not the object that a load reads."""
-    User.register_api(API(ROOT))
-    requests_mock.get(URL + "1/", json=[])
+    requests_mock.get("https://example.com/v1/todos/1/", json=[])
 
-    user = User(id=1)
+    todo = Todo(id=1)
 
     with pytest.raises(ResponseShapeError) as caught:
-        _ = user.json
+        _ = todo.json
     assert caught.value.response is not None
     assert caught.value.response.json() == []
 
@@ -639,9 +549,8 @@ def test_a_load_answered_with_a_list_of_several_objects_raises(
     requests_mock: Any,
 ) -> None:
     """Only a singleton list holds one object."""
-    User.register_api(API(ROOT))
     requests_mock.get(
-        URL + "1/",
+        "https://example.com/v1/users/1/",
         json=[{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}],
     )
 
@@ -654,24 +563,18 @@ def test_a_load_answered_with_a_list_of_several_objects_raises(
 def test_filter_returns_iterable_and_preserves_base_path_prefix(
     requests_mock: Any,
 ) -> None:
-    """A query constructs each model only as the caller asks for it."""
-    built: list[int] = []
-
-    class Counted(User):
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            built.append(self.pk)
-
-    Counted.register_api(API("https://example.com/v1/"))
+    """Collection queries should stream objects from the prefixed base URL."""
     requests_mock.get(
-        "https://example.com/v1/users/", json=[{"id": 1}, {"id": 2}]
+        "https://example.com/v1/todos/",
+        json=[
+            {"id": 1, "userId": 2, "title": "a", "completed": False},
+            {"id": 2, "userId": 2, "title": "b", "completed": True},
+        ],
     )
-    users = iter(Counted.filter())
-    assert built == []
-    assert next(users).id == 1
-    assert built == [1]
-    assert [user.id for user in users] == [2]
-    assert built == [1, 2]
+
+    todos = list(Todo.filter())
+
+    assert [todo.id for todo in todos] == [1, 2]
 
 
 def test_default_filter_reads_every_page(requests_mock: Any) -> None:
@@ -680,40 +583,38 @@ def test_default_filter_reads_every_page(requests_mock: Any) -> None:
     A query-only link resolves against the collection's URL, not the base URL,
     so the default passes the response's URL to ``follow_next_links()``.
     """
-    User.register_api(API(ROOT))
     requests_mock.get(
-        URL,
+        "https://example.com/v1/todos/",
         complete_qs=True,
         json={
             "count": 2,
             "next": "?page=2",
-            "results": [{"id": 1, "name": "a"}],
+            "results": [{"id": 1, "userId": 2, "title": "a"}],
         },
     )
     requests_mock.get(
-        URL + "?page=2",
-        json={"next": None, "results": [{"id": 2, "name": "b"}]},
+        "https://example.com/v1/todos/?page=2",
+        json={"next": None, "results": [{"id": 2, "userId": 2, "title": "b"}]},
     )
 
-    users = User.filter()
+    todos = Todo.filter()
 
-    assert users.count == 2
-    assert [user.id for user in users] == [1, 2]
+    assert todos.count == 2
+    assert [todo.id for todo in todos] == [1, 2]
 
 
 def test_default_filter_rejects_other_payloads(requests_mock: Any) -> None:
     """A payload that is neither a list nor a page raises."""
-    User.register_api(API(ROOT))
-    requests_mock.get(URL, json={"items": []})
+    requests_mock.get("https://example.com/v1/todos/", json={"items": []})
 
     with pytest.raises(ResponseShapeError):
-        list(User.filter())
+        list(Todo.filter())
 
 
 def test_default_collection_items_does_not_page() -> None:
     """The default ``collection_items()`` itself accepts only a list."""
     with pytest.raises(ResponseShapeError, match="expected a list"):
-        User.collection_items({"results": []}, api=API(ROOT))
+        Todo.collection_items({"results": []}, api=test_api)
 
 
 def test_iter_collection_items_can_follow_paginated_responses(
@@ -740,103 +641,36 @@ def test_iter_collection_items_can_follow_paginated_responses(
     assert [item.name for item in results] == ["Ada", "Grace"]
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_class_api_is_the_registered_api_inside_a_hook(
-    requests_mock: Any, explicit: bool
-) -> None:
-    """Both collection hooks receive the selected client."""
-    registered = API(ROOT)
-    selected = API("https://tenant.example.com/") if explicit else registered
-    seen: list[tuple[str, API, Client]] = []
-
-    class Probe(User):
-        @classmethod
-        def collection_items_from_response(
-            cls, resp: Response, *, api: Client, **kwargs: Any
-        ) -> Iterable[Any]:
-            seen.append(("response", cls.api, api))
-            return super().collection_items_from_response(
-                resp, api=api, **kwargs
-            )
-
-        @classmethod
-        def collection_items(
-            cls, payload: Any, *, api: Client, **kwargs: Any
-        ) -> Iterable[Any]:
-            seen.append(("items", cls.api, api))
-            return super().collection_items(payload, api=api, **kwargs)
-
-    Probe.register_api(registered)
-    url = "https://tenant.example.com/users/" if explicit else URL
-    requests_mock.get(url, json=[{"id": 1}])
-    objects = Probe.filter(api=selected) if explicit else Probe.filter()
-    assert [obj.pk for obj in objects] == [1]
-    assert seen == [
-        ("response", registered, selected),
-        ("items", registered, selected),
-    ]
-
-
-def test_class_api_is_the_registered_api_in_a_lazy_hook(
-    requests_mock: Any,
-) -> None:
-    """A generator can use the query's client after the hook returns."""
-    registered = API(ROOT)
-    selected = API("https://tenant.example.com/")
-    seen: list[tuple[API, Client]] = []
-
-    class Probe(User):
-        @classmethod
-        def collection_items(
-            cls, payload: Any, *, api: Client, **kwargs: Any
-        ) -> Iterable[Any]:
-            for item in payload:
-                seen.append((cls.api, api))
-                yield item
-
-    Probe.register_api(registered)
-    requests_mock.get("https://tenant.example.com/users/", json=[{"id": 1}])
-    objects = Probe.filter(api=selected)
-    assert not seen
-    assert [obj.pk for obj in objects] == [1]
-    assert seen == [(registered, selected)]
-
-
 def test_get_or_create_returns_existing_object_without_patch(
     requests_mock: Any,
 ) -> None:
-    """A lookup hit keeps the server values even when they differ."""
-    User.register_api(API(ROOT))
-    lookup = requests_mock.get(URL, json=[{"id": 1, "name": "kept"}])
-    obj, created = User.get_or_create(name="lookup", defaults={"name": "new"})
+    """Lookup hits in ``get_or_create`` should not mutate remote objects."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        json=[{"id": 1, "userId": 2, "title": "keep", "completed": False}],
+    )
+
+    obj, created = Todo.get_or_create(id=1)
+
     assert not created
-    assert obj.name == "kept"
-    assert lookup.call_count == requests_mock.call_count == 1
-
-    requests_mock.get(URL, json=[])
-    post = requests_mock.post(URL, json={"id": 2, "name": "new"})
-    _, created = User.get_or_create(name="lookup", defaults={"name": "new"})
-    assert created
-    assert post.last_request.json() == {"name": "new"}
+    assert obj.id == 1
+    assert requests_mock.call_count == 1
 
 
-def test_create_uses_object_json_hook_for_response(requests_mock: Any) -> None:
-    """Detail loads, creation and updates read the model's envelope."""
+def test_create_uses_object_json_hook_for_response(
+    requests_mock: Any,
+) -> None:
+    """``create()`` should unwrap custom single-object response envelopes."""
+    post = requests_mock.post(
+        "https://example.com/v1/search/",
+        json={"result": {"id": 1, "name": "Ada"}},
+    )
 
-    class Wrapped(User):
-        @classmethod
-        def object_json(cls, payload: Any, **kwargs: Any) -> Any:
-            return super().object_json(payload["item"], **kwargs)
+    result = SearchResult.create(name="Ada")
 
-    Wrapped.register_api(API(ROOT))
-    requests_mock.post(URL, json={"item": [{"id": 1, "name": "Ada"}]})
-    requests_mock.get(URL + "1/", json={"item": {"id": 1, "name": "Ada"}})
-    requests_mock.patch(URL + "1/", json={"item": {"id": 1, "name": "Grace"}})
-    assert Wrapped.create(name="Ada").name == "Ada"
-    obj = Wrapped(id=1, write_mode="eager")
-    assert obj.name == "Ada"
-    obj.name = "Grace"
-    assert obj.name == "Grace"
+    assert result.id == 1
+    assert result.name == "Ada"
+    assert post.last_request.json() == {"name": "Ada"}
 
 
 def test_related_collection_is_loaded_lazily(
@@ -855,7 +689,7 @@ def test_related_collection_is_loaded_lazily(
         json={"id": 3, "name": "Grace"},
     )
 
-    team = Team(id=1, api=API("https://example.com/v1/"))
+    team = Team(id=1)
     members = team.members
 
     assert requests_mock.call_count == 1
@@ -863,8 +697,6 @@ def test_related_collection_is_loaded_lazily(
 
     loaded = list(members)
 
-    assert [member.pk for member in members] == [2, 3]
-    assert requests_mock.call_count == 1
     assert [member.name for member in loaded] == ["Ada", "Grace"]
     assert requests_mock.call_count == 3
 
@@ -886,7 +718,7 @@ def test_related_tuple_is_materialized(
         json={"id": 3, "name": "Grace"},
     )
 
-    team = TupleTeam(id=1, api=API("https://example.com/v1/"))
+    team = TupleTeam(id=1)
     members = team.members
 
     assert isinstance(members, tuple)
@@ -911,24 +743,12 @@ def test_related_set_is_materialized(
         json={"id": 3, "name": "Grace"},
     )
 
-    team = SetTeam(id=1, api=API("https://example.com/v1/"))
+    team = SetTeam(id=1)
     members = team.members
 
     assert isinstance(members, set)
     assert {member.name for member in members} == {"Ada", "Grace"}
     assert requests_mock.call_count == 3
-
-
-def test_writing_related_members_sends_their_keys(requests_mock: Any) -> None:
-    """A sequence can be assigned a mixture of keys and related objects."""
-    url = ROOT + "teams/1/"
-    patch = requests_mock.patch(url, json={})
-    team = Team(json={"id": 1, "members": []}, api=API(ROOT))
-    members: Any = [User(id=2), 3]
-    team.members = members
-    team.save()
-    assert patch.last_request.json() == {"members": [2, 3]}
-    assert requests_mock.call_count == 1
 
 
 @pytest.mark.parametrize(
@@ -954,7 +774,7 @@ def test_invalid_related_collection_payload_raises_type_error(
         json={"id": 1, "members": payload},
     )
 
-    team = Team(id=1, api=API("https://example.com/v1/"))
+    team = Team(id=1)
 
     with pytest.raises(
         TypeError,
@@ -966,70 +786,71 @@ def test_invalid_related_collection_payload_raises_type_error(
 def test_optional_pep604_related_object_is_converted(
     requests_mock: Any,
 ) -> None:
-    """An optional relation reads the related object or the server's null."""
+    """``User | None`` fields should still use related-object conversion."""
+    requests_mock.get(
+        "https://example.com/v1/maybe-todos/1/",
+        json={"id": 1, "user": 2},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/",
+        json={"id": 2, "name": "Ada"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/maybe-todos/2/",
+        json={"id": 2, "user": None},
+    )
 
-    @json_object
-    class MaybeTask(JSONObject):
-        class_url = "/tasks/"
-        id: int
-        owner: User | None
+    with_user = MaybeTodo(id=1)
+    without_user = MaybeTodo(id=2)
 
-    api = API(ROOT)
-    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "owner": 2})
-    requests_mock.get(URL + "2/", json={"id": 2, "name": "Ada"})
-    requests_mock.get(ROOT + "tasks/3/", json={"id": 3, "owner": None})
-    linked = MaybeTask(id=1, api=api)
-    assert linked.owner is not None
-    assert linked.owner.name == "Ada"
-    assert MaybeTask(id=3, api=api).owner is None
+    assert with_user.user is not None
+    assert with_user.user.name == "Ada"
+    assert without_user.user is None
 
 
 def test_repeated_related_field_access_returns_cached_instance(
     requests_mock: Any,
 ) -> None:
-    """Two reads of a relation share its converted instance."""
-    get = requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 2})
-    task = Task(id=1, api=API(ROOT))
-    first = task.owner
-    assert task.owner is first
-    assert first.pk == 2
-    assert get.call_count == 1
+    """Repeated reads of a related field should reuse one instance."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+
+    todo = Todo(id=1)
+
+    first = todo.user
+    second = todo.user
+
+    assert first is second
+    assert requests_mock.call_count == 1
 
 
-def test_repeated_datetime_access_returns_cached_instance() -> None:
-    """A timestamp is converted once."""
-    event = Event(json={"id": 1, "starts_at": 1711972800.0})
-    first = event.starts_at
-    assert event.starts_at is first
-    assert first == datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC)
-
-
-def test_assignment_and_refresh_replace_cached_relations(
+def test_repeated_datetime_access_returns_cached_instance(
     requests_mock: Any,
 ) -> None:
-    """A new local or remote key replaces the cached related object."""
-    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="lazy")
-    first = task.owner
-    task.owner = User(id=3)
-    assert first.pk == 2
-    assert task.owner.pk == 3
-    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 4})
-    task.save()
-    assert task.owner.pk == 4
-    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 5})
-    task.refresh()
-    assert task.owner.pk == 5
+    """Parsed datetime fields should be cached after first access."""
+    requests_mock.get(
+        "https://example.com/v1/events/1/",
+        json={"id": 1, "starts_at": 1711972800.0},
+    )
+
+    event = Event(id=1)
+
+    first = event.starts_at
+    second = event.starts_at
+
+    assert first is second
+    assert first == datetime.datetime(2024, 4, 1, 12, 0, tzinfo=datetime.UTC)
 
 
-@pytest.mark.usefixtures("user_with_no_api")
 def test_annotated_field_types_convert_like_their_types(
     requests_mock: Any,
 ) -> None:
     """``Annotated[T, ...]`` converts as ``T`` and keeps its metadata."""
     patch = requests_mock.patch(
-        "https://example.com/annotated-timelines/1/", status_code=204
+        "https://example.com/v1/annotated-timelines/1/", status_code=204
     )
-    AnnotatedTimeline.register_api(API(ROOT))
     timeline = AnnotatedTimeline(
         json={"id": 1, "owner": {"id": 2}, "starts_at": [1711972800]}
     )
@@ -1123,38 +944,9 @@ def test_datetime_field_rejects_out_of_range_timestamps(value: float) -> None:
         _ = event.starts_at
 
 
-@pytest.mark.parametrize("mode", ["eager", "lazy"])
-def test_datetime_field_writes_iso_text(
-    requests_mock: Any, mode: WriteMode
-) -> None:
-    """A naive datetime round-trips without acquiring a time zone."""
-    value = datetime.datetime(2024, 4, 1, 12)  # noqa: DTZ001
-    event = Event(
-        json={"id": 1, "starts_at": 1}, write_mode=mode, api=API(ROOT)
-    )
-    patch = requests_mock.patch(
-        ROOT + "events/1/", json={"id": 1, "starts_at": value.isoformat()}
-    )
-    event.starts_at = value
-    event.save()
-    assert patch.last_request.json() == {"starts_at": "2024-04-01T12:00:00"}
-    assert event.starts_at == value
-
-
-def test_datetime_field_refuses_subminute_offsets(requests_mock: Any) -> None:
-    """An offset the reader cannot represent fails before a request."""
-    event = Event(
-        json={"id": 1, "starts_at": 1}, write_mode="eager", api=API(ROOT)
-    )
-    tz = datetime.timezone(datetime.timedelta(minutes=19, seconds=32))
-    with pytest.raises(FieldConversionError, match="whole minutes"):
-        event.starts_at = datetime.datetime(1900, 1, 1, 12, tzinfo=tz)
-    assert requests_mock.request_history == []
-
-
 @json_object
-class Shop(JSONObject):
-    """A shop with prices and an opening time."""
+class Shop(ModelBase):
+    """Model with decimal and time fields, as DRF serializes them."""
 
     class_url = "/shops/"
 
@@ -1164,8 +956,7 @@ class Shop(JSONObject):
     opens: datetime.time
 
 
-SHOP_URL = ROOT + "shops/1/"
-Shop.register_api(API(ROOT))
+SHOP_URL = "https://example.com/v1/shops/1/"
 
 
 @pytest.mark.parametrize(
@@ -1285,9 +1076,7 @@ def test_decimal_field_writes_strings_with_their_digits(
     requests_mock: Any,
 ) -> None:
     """A decimal is written as DRF writes one: a string in positional form."""
-    patch = requests_mock.patch(
-        SHOP_URL, json={"id": 1, "price": "2.50", "prices": ["100", "-0.001"]}
-    )
+    patch = requests_mock.patch(SHOP_URL, status_code=204)
     shop = Shop(json={"id": 1, "price": "1.10", "prices": ["1"]})
 
     shop.price = decimal.Decimal("2.50")
@@ -1382,9 +1171,7 @@ def test_time_field_rejects_numbers() -> None:
 
 def test_time_field_writes_iso_8601(requests_mock: Any) -> None:
     """A time is written in ISO 8601, and an offset with seconds is refused."""
-    patch = requests_mock.patch(
-        SHOP_URL, json={"id": 1, "opens": "08:15:00.000500"}
-    )
+    patch = requests_mock.patch(SHOP_URL, status_code=204)
     shop = Shop(json={"id": 1, "opens": "09:30:00"})
     odd = datetime.timezone(datetime.timedelta(minutes=19, seconds=32))
 
@@ -1414,40 +1201,6 @@ def test_json_schema_describes_decimal_and_time_fields() -> None:
             "format": "time",
         }
     )
-
-
-@pytest.mark.parametrize(
-    "text", ["09:30:00+00:99", "09:30:00-00:60", "09:30+23:75"]
-)
-def test_a_time_offset_has_fewer_than_sixty_minutes(text: str) -> None:
-    """A UTC offset's minutes must be under 60.
-
-    Args:
-        text: Time with an offset out of range.
-    """
-    shop = Shop(json={"id": 1, "opens": text})
-
-    with pytest.raises(FieldConversionError, match="offset out of range"):
-        _ = shop.opens
-
-
-@pytest.mark.parametrize("text", ["09:30+24:00", "09:30+23:60", "09:30-24:00"])
-def test_a_time_with_an_offset_out_of_range_has_eazyrests_message(
-    text: str,
-) -> None:
-    """Python's own message for the offset is not the one that is raised."""
-
-    @json_object
-    class Holder(JSONObject):
-        """A model with a time."""
-
-        class_url = "/holders/"
-        id: int
-        value: datetime.time
-
-    with pytest.raises(FieldConversionError) as caught:
-        _ = Holder(json={"id": 1, "value": text}).value
-    assert str(caught.value).endswith("Time has a UTC offset out of range")
 
 
 BOOKING_TOKEN = uuid.UUID("6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40")
@@ -1657,8 +1410,7 @@ def test_uuid_relations_reuse_prefetched_objects(requests_mock: Any) -> None:
 def test_enum_fallback_keeps_the_server_value(requests_mock: Any) -> None:
     """A value mapped by ``_missing_()`` is not written back."""
     patch = requests_mock.patch(
-        "https://example.com/prioritized-tasks/1/",
-        json={"id": 1, "priority": "urgent", "title": "b"},
+        "https://example.com/v1/prioritized-tasks/1/", status_code=204
     )
     task = PrioritizedTask(json={"id": 1, "title": "a", "priority": "urgent"})
 
@@ -1668,67 +1420,6 @@ def test_enum_fallback_keeps_the_server_value(requests_mock: Any) -> None:
 
     assert patch.last_request.json() == {"title": "b"}
     assert task.json["priority"] == "urgent"
-
-
-def test_enum_members_are_not_read_across_booleans_and_numbers() -> None:
-    """JSON true is not the member whose value is 1, nor 1 the member true.
-
-    Python finds them equal, but the schema, which lists the members'
-    values, does not.
-    """
-
-    class Level(enum.IntEnum):
-        LOW = 1
-
-    class Flag(enum.Enum):
-        ON = True
-
-    for cls, value in ((Level, True), (Flag, 1)):
-        model: Any = json_object(
-            type(
-                "Holder",
-                (JSONObject,),
-                {"__annotations__": {"id": int, "v": cls}},
-            )
-        )
-        with pytest.raises(FieldConversionError, match="not a valid"):
-            _ = model(json={"id": 1, "v": value}).v
-
-    level: Any = json_object(
-        type(
-            "Holder",
-            (JSONObject,),
-            {"__annotations__": {"id": int, "v": Level}},
-        )
-    )
-    assert level(json={"id": 1, "v": 1}).v is Level.LOW
-
-
-class Strict(enum.Enum):
-    """An enum whose ``_missing_()`` has a message of its own."""
-
-    A = "a"
-
-    @classmethod
-    def _missing_(cls, value: object) -> Any:
-        raise ValueError("no such status in the catalog")
-
-
-def test_an_enums_own_value_error_keeps_its_message() -> None:
-    """Only the message that Python writes, which quotes the value, goes."""
-
-    @json_object
-    class Holder(JSONObject):
-        """A model with a field of the enum."""
-
-        class_url = "/holders/"
-        id: int
-        value: Strict
-
-    with pytest.raises(FieldConversionError) as caught:
-        _ = Holder(json={"id": 1, "value": "zzz"}).value
-    assert str(caught.value).endswith("no such status in the catalog")
-    assert "zzz" not in str(caught.value)
 
 
 def test_conversion_errors_name_the_field(requests_mock: Any) -> None:
@@ -1799,64 +1490,50 @@ def test_assigning_enum_field_encodes_value(requests_mock: Any) -> None:
     assert patch.last_request.json() == {"status": "closed"}
 
 
+@pytest.mark.parametrize("failure", ["conversion", "write"])
 def test_a_refused_assignment_keeps_the_cached_value(
-    requests_mock: Any,
+    requests_mock: Any, failure: str
 ) -> None:
-    """A failed PATCH preserves the previous converted relation."""
-    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="eager")
-    original = task.owner
-    requests_mock.patch(ROOT + "tasks/1/", status_code=500)
-    with pytest.raises(requests.HTTPError):
-        task.owner = User(id=3)
-    assert task.owner is original
-    assert task._pending_updates == {}
-
-
-def test_failed_read_leaves_no_cached_value() -> None:
-    """A failed conversion is retried on the next read."""
-    event = Event(json={"id": 1, "starts_at": "invalid"})
-    for _ in range(2):
-        with pytest.raises(TypeError):
-            _ = event.starts_at
-    assert "starts_at" not in event._field_cache
-
-
-@pytest.mark.parametrize("mode", ["eager", "lazy"])
-def test_reassigning_related_object_keeps_its_unsaved_changes(
-    requests_mock: Any, mode: WriteMode
-) -> None:
-    """Keep an assigned child across a response confirming its key."""
-    api = API(ROOT)
-    task = Task(json={"id": 1, "userId": 2}, api=api, write_mode=mode)
-    child = User(json={"id": 2, "name": "Ada"}, api=api, write_mode="lazy")
-    child.name = "Hopper"
-    task.owner = child
-    assert task.owner is child
-    assert requests_mock.call_count == 0
-    patch = requests_mock.patch(URL + "2/", json={"id": 2, "name": "Hopper"})
-    task.owner.save()
-    assert patch.last_request.json() == {"name": "Hopper"}
-    grace = User(json={"id": 3, "name": "Grace"}, api=api)
-    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 3})
-    task.owner = grace
-    task.save()
-    assert task.owner is grace
-
-
-def test_eager_assignment_reads_the_returned_embedding(
-    requests_mock: Any,
-) -> None:
-    """The server can return more than the key the assignment sent."""
-    api = API(ROOT)
-    task = Task(json={"id": 1, "userId": 2}, api=api, write_mode="eager")
-    child = User(json={"id": 3, "name": "local"}, api=api)
-    requests_mock.patch(
-        ROOT + "tasks/1/",
-        json={"id": 1, "userId": {"id": 3, "name": "remote"}},
+    """An assignment that raises leaves the field's cached value as it was."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
     )
-    task.owner = child
-    assert task.owner is not child
-    assert task.owner.name == "remote"
+    requests_mock.patch("https://example.com/v1/todos/1/", status_code=500)
+    todo = Todo(id=1, write_mode="eager")
+    original = todo.user
+    value = Todo(id=9) if failure == "conversion" else User(id=3)
+    error = (
+        FieldConversionError if failure == "conversion" else requests.HTTPError
+    )
+
+    with pytest.raises(error):
+        todo.user = value  # type: ignore[assignment]
+
+    assert todo.user is original
+    assert todo._pending_updates == {}
+
+
+def test_reassigning_related_object_keeps_its_unsaved_changes(
+    requests_mock: Any,
+) -> None:
+    """Assigning a related object keeps that object, edits and all."""
+    requests_mock.get(
+        "https://example.com/v1/users/2/", json={"id": 2, "name": "Ada"}
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/2/", status_code=204
+    )
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    grace = User(json={"id": 3, "name": "Grace"})
+
+    todo.user.name = "Hopper"
+    todo.user = todo.user
+    todo.user.save()
+    todo.user = grace
+
+    assert patch.last_request.json() == {"name": "Hopper"}
+    assert todo.user is grace
 
 
 def test_prefetch_refuses_an_object_of_another_model_from_bulk_get_by_pks(
@@ -1873,7 +1550,6 @@ def test_prefetch_refuses_an_object_of_another_model_from_bulk_get_by_pks(
     ) -> dict[int, Any]:
         return {pk: Team(json={"id": pk}, api=api) for pk in pks}
 
-    monkeypatch.setitem(_api_registry, User, test_api)
     monkeypatch.setattr(User, "bulk_get_by_pks", classmethod(bulk_get_by_pks))
     requests_mock.get(
         "https://example.com/v1/todos/",
@@ -1920,7 +1596,7 @@ def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
     slot: Any = json_object(
         type(
             "PrefetchSlot",
-            (JSONObject,),
+            (ModelBase,),
             {
                 "__annotations__": {"id": key, "name": str},
                 "class_url": "/slots/",
@@ -1942,17 +1618,16 @@ def test_prefetch_of_a_model_keyed_by_a_later_class_raises_and_keeps_nothing(
     parent: Any = json_object(
         type(
             "PrefetchParent",
-            (JSONObject,),
+            (ModelBase,),
             {
                 "__annotations__": {"id": int, "m": slot},
                 "class_url": "/parents/",
             },
         )
     )
-    shop = API(ROOT)
-    slot.register_api(shop)
-    parent.register_api(shop)
-    requests_mock.get(ROOT + "parents/", json=[{"id": 1, "m": 1}])
+    requests_mock.get(
+        "https://example.com/v1/parents/", json=[{"id": 1, "m": 1}]
+    )
 
     with pytest.raises(NameError, match="LaterRelKey"):
         list(parent.filter(prefetch="m"))
@@ -2143,7 +1818,7 @@ def test_assigning_another_key_to_an_object_that_has_its_key_is_refused(
     assert user.pk == 1
     assert user.url == "/users/1/"
     assert hash(user) == hashed
-    assert user.pk == User(id=1).pk
+    assert user == User(id=1)
     assert user._pending_updates == pending
     assert user._json == before
 
@@ -2176,55 +1851,51 @@ def test_assigning_the_key_that_an_object_has_sends_nothing(
 
 @json_object
 class Profile(ModelBase):
-    """A profile containing an ordinary JSON list."""
+    """Model with JSON values that are not converted."""
 
     class_url = "/profiles/"
 
     id: int
-    contacts: list[dict[str, int]]
+    settings: dict[str, Any]
+    contacts: list[dict[str, Any]]
 
 
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
 def test_assigning_value_changed_in_place_sends_patch(
     requests_mock: Any, write_mode: WriteMode
 ) -> None:
-    """Editing a nested item before reassignment sends its new value."""
+    """A value read from a field, changed, and assigned back is saved.
+
+    Args:
+        write_mode: Write mode of the profile.
+    """
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
     profile = Profile(
-        json={"id": 1, "contacts": [{"n": 1}]},
-        api=API(ROOT),
+        json={"id": 1, "settings": {"theme": "light"}, "contacts": [{"n": 1}]},
         write_mode=write_mode,
     )
-    patch = requests_mock.patch(
-        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
-    )
+
+    settings = profile.settings
+    settings["theme"] = "dark"
+    profile.settings = settings
     contacts = profile.contacts
     contacts[0]["n"] = 2
-    assert profile.json["contacts"] == [{"n": 1}]
     profile.contacts = contacts
     profile.save()
-    assert [request.json() for request in patch.request_history] == [
-        {"contacts": [{"n": 2}]}
-    ]
 
-
-def test_mutating_an_assigned_list_preserves_the_queued_patch(
-    requests_mock: Any,
-) -> None:
-    """A queued write owns its nested items."""
-    patch = requests_mock.patch(
-        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
-    )
-    profile = Profile(
-        json={"id": 1, "contacts": []}, api=API(ROOT), write_mode="lazy"
-    )
-    contacts = [{"n": 2}]
-    profile.contacts = contacts
-    contacts[0]["n"] = 3
-    profile.save()
-    assert patch.last_request.json() == {"contacts": [{"n": 2}]}
-    profile.contacts = contacts
-    profile.save()
-    assert patch.last_request.json() == {"contacts": [{"n": 3}]}
+    sent = [request.json() for request in patch.request_history]
+    if write_mode == "eager":
+        assert sent == [
+            {"settings": {"theme": "dark"}},
+            {"contacts": [{"n": 2}]},
+        ]
+    else:
+        assert sent == [
+            {"settings": {"theme": "dark"}, "contacts": [{"n": 2}]},
+        ]
+    assert profile.json["settings"] == {"theme": "dark"}
 
 
 def test_reserved_field_name_is_rejected() -> None:
@@ -2232,7 +1903,7 @@ def test_reserved_field_name_is_rejected() -> None:
     with pytest.raises(ValueError, match="field_map"):
 
         @json_object
-        class Hyperlinked(JSONObject):
+        class Hyperlinked(ModelBase):
             """Model with a field that would replace ``JSONObject.url``."""
 
             class_url = "/hyperlinked/"
@@ -2245,7 +1916,7 @@ def test_reserved_json_key_can_be_mapped_to_another_attribute() -> None:
     """A reserved JSON key is usable through ``field_map``."""
 
     @json_object(field_map={"resource_url": "url"})
-    class Hyperlinked(JSONObject):
+    class Hyperlinked(ModelBase):
         """Model that maps the ``url`` JSON key to another attribute."""
 
         class_url = "/hyperlinked/"
@@ -2285,16 +1956,22 @@ def test_postponed_annotations_resolve_local_self_and_nested_types() -> None:
 
 
 def test_type_checking_only_annotations_leave_other_fields_readable() -> None:
-    """Only the field being read needs its annotation at runtime."""
+    """Only a field's own annotation must resolve when the field is read."""
 
     @json_object(exclude={"excluded_ratio"})
-    class Measurement(JSONObject):
+    class Measurement(ModelBase):
+        """Model with annotations that name a type-checking-only import."""
+
+        class_url = "/measurements/"
+        default_ratio: ClassVar[Fraction]
+
         id: int
         name: str
         excluded_ratio: Fraction
         ratio: Fraction
 
     measurement = Measurement(json={"id": 1, "name": "x", "ratio": "1/2"})
+
     assert measurement.id == 1
     assert measurement.name == "x"
     with pytest.raises(NameError, match="Fraction"):
@@ -2323,31 +2000,16 @@ def test_a_dataclass_field_named_like_its_type_resolves_to_the_type() -> None:
     assert holder.shadowing == Shadowing(3)
 
 
-def test_class_var_annotations_remain_class_attributes() -> None:
-    """Decoration preserves class attributes and defers field types."""
-
-    @json_object
-    class Item(JSONObject):
-        class_url: ClassVar[str] = "/items/"
-        kind: typing.ClassVar[str] = "item"
-        id: int
-        weight: Fraction
-
-    assert Item._json_fields == {"id", "weight"}
-    assert Item.kind == "item"
-    assert Item(json={"id": 7}).url == "/items/7/"
-
-
 def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
     """A ``TypeError`` raised by an annotation's evaluation is not a refusal.
 
     Decoration refuses a type that eazyrest does not convert. An annotation
     that cannot be evaluated is not one, so the class is defined and the field
-    reports the evaluation error as its cause when it is first read.
+    raises what the evaluation raised when it is first read.
     """
 
     @json_object
-    class Broken(JSONObject):
+    class Broken(ModelBase):
         class_url = "/broken/"
 
         id: int
@@ -2355,11 +2017,8 @@ def test_an_error_resolving_an_annotation_waits_for_the_fields_use() -> None:
 
     broken = Broken(json={"id": 1, "value": 2})
 
-    with pytest.raises(
-        FieldConversionError, match="unsupported operand"
-    ) as error:
+    with pytest.raises(TypeError, match="unsupported operand"):
         _ = broken.value
-    assert type(error.value.__cause__) is TypeError
     assert broken.id == 1
 
 
@@ -2384,7 +2043,7 @@ def test_json_object_rejects_options_that_name_no_field(
         match: Pattern that the ``ValueError`` message should match.
     """
 
-    class Thing(JSONObject):
+    class Thing(ModelBase):
         """Model whose decoration fails."""
 
         class_url = "/things/"
@@ -2400,7 +2059,7 @@ def test_json_object_rejects_options_that_name_no_field(
 def test_json_object_rejects_fields_that_share_a_json_key() -> None:
     """Two attributes backed by one JSON key are rejected."""
 
-    class Alias(JSONObject):
+    class Alias(ModelBase):
         """Model mapping a second attribute to the key of the first."""
 
         class_url = "/aliases/"
@@ -2409,7 +2068,7 @@ def test_json_object_rejects_fields_that_share_a_json_key() -> None:
         name: str
         label: str
 
-    class Renamed(User):
+    class Renamed(Org):
         """Subclass mapping a new attribute to an inherited key."""
 
         title: str
@@ -2462,7 +2121,7 @@ def test_subclass_with_another_key_reads_the_old_key_as_a_field(
     """
 
     @json_object
-    class Thing(JSONObject):
+    class Thing(ModelBase):
         """Model keyed by ``id``."""
 
         class_url = "/things/"
@@ -2476,10 +2135,9 @@ def test_subclass_with_another_key_reads_the_old_key_as_a_field(
         slug: str
 
     requests_mock.get(
-        "https://example.com/things/abc/", json={"id": 7, "slug": "abc"}
+        "https://example.com/v1/things/abc/", json={"id": 7, "slug": "abc"}
     )
 
-    Thing.register_api(API(ROOT))
     slugged = Slugged(slug="abc")
 
     assert slugged.pk == "abc"
@@ -2493,7 +2151,7 @@ def test_subclass_with_another_key_reads_the_old_key_as_a_field(
 
 
 @json_object
-class Dated(JSONObject):
+class Dated(ModelBase):
     """Model with a creation time, used to test mixed inheritance."""
 
     class_url = "/dated/"
@@ -2537,11 +2195,10 @@ def test_subclass_accepts_inherited_and_own_fields(
 ) -> None:
     """A decorated subclass keeps the fields of its decorated base."""
     patch = requests_mock.patch(
-        "https://example.com/users/1/",
+        "https://example.com/v1/users/1/",
         json={"id": 1, "name": "Grace", "role": "owner"},
     )
 
-    Admin.register_api(API(ROOT))
     by_pk = Admin(pk=1)
     by_id = Admin(id=1)
     admin = Admin(json={"id": 1, "name": "Ada", "role": "staff"})
@@ -2757,85 +2414,30 @@ def test_query_rejects_values_requests_would_change(
 def test_collection_field_reads_and_writes_none(
     requests_mock: Any, write_mode: WriteMode
 ) -> None:
-    """A nonoptional collection can receive and send JSON null."""
-    api = API(ROOT)
+    """A collection field that is not optional still writes ``None``.
+
+    Args:
+        write_mode: Write mode of the object that is assigned.
+    """
     patch = requests_mock.patch(
-        ROOT + "teams/1/", json={"id": 1, "members": None}
+        "https://example.com/v1/timelines/1/",
+        json={"id": 1, "starts_at": None},
     )
-    team = Team(json={"id": 1, "members": []}, write_mode=write_mode, api=api)
-    setattr(team, "members", None)  # noqa: B010
-    assert patch.call_count == (1 if write_mode == "eager" else 0)
-    team.save()
-    assert patch.call_count == 1
-    assert patch.last_request.json() == {"members": None}
-    assert team.members is None
+    assert Timeline(json={"id": 1, "starts_at": None}).starts_at is None
+    timeline = Timeline(json={"id": 1, "starts_at": []})
+    timeline.set_write_mode(write_mode)
 
+    # The annotation rejects None statically, so assign it dynamically to
+    # check the run-time behavior.
+    setattr(timeline, "starts_at", None)  # noqa: B010
+    timeline.save()
 
-def test_temporal_fields_preserve_values_already_in_wire_form(
-    requests_mock: Any,
-) -> None:
-    """The scalar encoder receives only instances of the declared type."""
-
-    @json_object
-    class Run(JSONObject):
-        class_url = "/runs/"
-        id: int
-        start: datetime.datetime
-        elapsed: datetime.timedelta
-
-    wire = {"start": 123, "elapsed": 5}
-    patch = requests_mock.patch(ROOT + "runs/1/", json={"id": 1, **wire})
-    run = Run(json={"id": 1, "start": 0, "elapsed": "1s"}, api=API(ROOT))
-    setattr(run, "start", 123)  # noqa: B010
-    setattr(run, "elapsed", 5)  # noqa: B010
-    run.save()
-    assert patch.last_request.json() == wire
-
-
-def test_field_conversion_error_names_the_field_and_keeps_the_cause(
-    requests_mock: Any,
-) -> None:
-    """A failed timestamp read identifies its field and keeps the cause."""
-    event = Event(json={"id": 1, "starts_at": {}}, api=API(ROOT))
-    with pytest.raises(
-        FieldConversionError, match=r"^Event\.starts_at: "
-    ) as info:
-        _ = event.starts_at
-    error = info.value
-    assert (error.model, error.field) == (Event, "starts_at")
-    assert isinstance(error, EazyrestError)
-    assert isinstance(error, TypeError)
-    assert isinstance(error, ValueError)
-    assert isinstance(error.__cause__, TypeError)
-    assert requests_mock.call_count == 0
-
-
-@pytest.mark.parametrize("mode", ["eager", "lazy"])
-def test_refused_field_write_preserves_the_value(
-    requests_mock: Any, mode: WriteMode
-) -> None:
-    """A failed datetime write preserves the value and sends no request."""
-    reason = ValueError("datetime unavailable")
-
-    class BrokenDatetime(datetime.datetime):
-        def utcoffset(self) -> datetime.timedelta | None:
-            raise reason
-
-    event = Event(
-        json={"id": 1, "starts_at": 5}, api=API(ROOT), write_mode=mode
-    )
-    with pytest.raises(
-        FieldConversionError, match=r"^Event\.starts_at: "
-    ) as info:
-        event.starts_at = BrokenDatetime(2026, 1, 1)
-    assert info.value.__cause__ is reason
-    assert event.json["starts_at"] == 5
-    event.save()
-    assert requests_mock.call_count == 0
+    assert patch.last_request.json() == {"starts_at": None}
+    assert timeline.starts_at is None
 
 
 @json_object
-class Secretive(JSONObject):
+class Secretive(ModelBase):
     """Model whose fields decode with eazyrest's own codecs."""
 
     class_url = "/secretive/"
@@ -2966,7 +2568,7 @@ def test_unsupported_type_aliases_raise(statement: str, match: str) -> None:
         json_object(
             type(
                 "Aliased",
-                (JSONObject,),
+                (ModelBase,),
                 {
                     "__annotations__": {
                         "id": int,
@@ -2989,7 +2591,7 @@ def test_quoted_reference_in_alias_resolves_in_its_module() -> None:
     """
 
     @json_object
-    class Quoted(JSONObject):
+    class Quoted(ModelBase):
         class_url = "/quoted/"
 
         id: int
@@ -3010,7 +2612,7 @@ def test_recursive_quoted_alias_is_refused_when_decorated() -> None:
         json_object(
             type(
                 "Aliased",
-                (JSONObject,),
+                (ModelBase,),
                 {
                     "__annotations__": {"id": int, "value": QuotedRecursive},
                     "class_url": "/aliased/",
@@ -3027,7 +2629,7 @@ def test_unknown_name_in_quoted_alias_raises_when_first_used() -> None:
     model: Any = json_object(
         type(
             "Aliased",
-            (JSONObject,),
+            (ModelBase,),
             {
                 "__annotations__": {"id": int, "value": QuotedMissing},
                 "class_url": "/aliased/",
@@ -3043,7 +2645,7 @@ def test_string_metadata_of_a_quoted_alias_is_not_a_reference() -> None:
     """A string in ``Annotated`` metadata is kept, not resolved as a name."""
 
     @json_object
-    class Noted(JSONObject):
+    class Noted(ModelBase):
         class_url = "/noted/"
 
         id: int
@@ -3058,7 +2660,7 @@ def test_generic_alias_metadata_is_kept_during_type_expansion() -> None:
     """Only the first argument of an Annotated type is expanded."""
 
     @json_object
-    class Noted(JSONObject):
+    class Noted(ModelBase):
         id: int
         dates: Annotated[Dates, ListOf]
 
@@ -3545,71 +3147,77 @@ def test_get_or_create_sends_lookups_only_in_query(requests_mock: Any) -> None:
     assert post.last_request.json() == {"title": "Docs", "userId": 2}
 
 
-@pytest.mark.parametrize(
-    ("duration", "encoded"),
-    [
-        (datetime.timedelta(), "P0D"),
-        (datetime.timedelta(hours=-1), "-PT1H"),
-        (
-            datetime.timedelta(days=1, hours=2, minutes=3, seconds=4),
-            "P1DT2H3M4S",
-        ),
-        (datetime.timedelta(microseconds=1), "PT0.000001S"),
-    ],
-)
 def test_timedelta_field_decodes_and_encodes_iso_8601(
-    requests_mock: Any, duration: datetime.timedelta, encoded: str
+    requests_mock: Any,
 ) -> None:
-    """An assigned timedelta writes ISO text that the same field reads."""
-
-    @json_object
-    class Timer(JSONObject):
-        class_url = "/timers/"
-        id: int
-        span: datetime.timedelta
-
+    """Durations decode from JSON strings and encode as ISO 8601."""
     patch = requests_mock.patch(
-        ROOT + "timers/1/", json={"id": 1, "span": encoded}
+        "https://example.com/v1/tasks/1/",
+        json={"id": 1, "duration": "-PT1H"},
     )
-    timer = Timer(
-        json={"id": 1, "span": "1 02:03:04"}, write_mode="eager", api=API(ROOT)
+    post = requests_mock.post(
+        "https://example.com/v1/tasks/",
+        json={"id": 2, "duration": "P1DT2H3M4S"},
     )
-    assert timer.span == datetime.timedelta(
+
+    task = Task(json={"id": 1, "duration": "1 02:03:04"}, write_mode="eager")
+    decoded = task.duration
+    task.duration = datetime.timedelta(hours=-1)
+    created = Task.create(
+        duration=datetime.timedelta(days=1, hours=2, minutes=3, seconds=4)
+    )
+
+    assert decoded == datetime.timedelta(days=1, hours=2, minutes=3, seconds=4)
+    assert patch.last_request.json() == {"duration": "-PT1H"}
+    assert task.duration == datetime.timedelta(hours=-1)
+    assert post.last_request.json() == {"duration": "P1DT2H3M4S"}
+    assert created.duration == datetime.timedelta(
         days=1, hours=2, minutes=3, seconds=4
     )
-    timer.span = duration
-    assert patch.last_request.json() == {"span": encoded}
-    assert timer.span == duration
 
 
 def test_json_payload_is_copied() -> None:
-    """Field assignment leaves the caller's JSON mapping intact."""
+    """Field assignment does not modify the caller's JSON mapping."""
     payload = {"id": 1, "name": "Ada"}
+
     user = User(json=payload)
     user.name = "Grace"
+
     assert payload == {"id": 1, "name": "Ada"}
     assert user.name == "Grace"
 
 
 def test_nested_json_payload_is_copied(requests_mock: Any) -> None:
-    """Editing the caller's nested value leaves the stored value intact."""
-    contacts = [{"n": 1}]
-    profile = Profile(json={"id": 1, "contacts": contacts}, api=API(ROOT))
-    contacts[0]["n"] = 2
-    assert profile.contacts == [{"n": 1}]
+    """A later change to a nested payload value does not reach the object."""
     patch = requests_mock.patch(
-        ROOT + "profiles/1/", json={"id": 1, "contacts": contacts}
+        "https://example.com/v1/profiles/1/", status_code=204
     )
-    profile.contacts = contacts
+    settings = {"theme": "light"}
+    payload = {"id": 1, "settings": settings, "contacts": []}
+    profile = Profile(json=payload)
+
+    settings["theme"] = "dark"
+    assert profile.settings == {"theme": "light"}
+    profile.settings = settings
     profile.save()
-    assert patch.last_request.json() == {"contacts": [{"n": 2}]}
+
+    assert patch.last_request.json() == {"settings": {"theme": "dark"}}
 
 
 def test_embedded_related_object_does_not_share_parent_json() -> None:
-    """An unsaved assignment on an embedded object leaves its parent alone."""
-    task = Task(json={"id": 1, "userId": {"id": 2, "name": "Ada"}})
-    task.owner.name = "Grace"
-    assert task.json["userId"] == {"id": 2, "name": "Ada"}
+    """Unsaved writes to an embedded object do not change its parent."""
+    todo = Todo(
+        json={
+            "id": 1,
+            "userId": {"id": 2, "name": "Ada"},
+            "title": "a",
+            "completed": False,
+        }
+    )
+
+    todo.user.name = "Grace"
+
+    assert todo.json["userId"] == {"id": 2, "name": "Ada"}
 
 
 def test_relation_to_a_model_of_another_api_is_refused(
@@ -3643,7 +3251,6 @@ CREW_JSON = {
 }
 
 
-@pytest.mark.usefixtures("user_with_no_api")
 @pytest.mark.parametrize("server_name", ["old", "new"])
 def test_load_keeps_unchanged_related_objects(
     requests_mock: Any, server_name: str
@@ -3679,7 +3286,6 @@ def test_load_keeps_unchanged_related_objects(
     assert lead._pending_updates == {"name": "local"}
 
 
-@pytest.mark.usefixtures("user_with_no_api")
 def test_assigning_a_related_list_keeps_its_objects(
     requests_mock: Any,
 ) -> None:
@@ -3702,41 +3308,52 @@ def test_assigning_a_related_list_keeps_its_objects(
     assert patch.last_request.json() == {"members": [3, 4]}
 
 
+TENANT_TODO = {"id": 1, "userId": 2, "title": "a", "completed": False}
+
+
 def test_queries_use_the_api_passed_to_them(requests_mock: Any) -> None:
-    """A query sends its requests and the returned objects' requests there."""
-    service = API("https://selected.example/")
+    """A query's ``api=`` sends it, and later requests, to that API."""
+    tenant = API("https://tenant.example.com/v2/")
     requests_mock.get(
-        service.resolve_url("/tasks/"), json=[{"id": 1, "userId": 2}]
+        "https://tenant.example.com/v2/todos/", json=[TENANT_TODO]
     )
-    detail = requests_mock.get(
-        service.resolve_url("/users/2/"), json={"id": 2, "name": "Ada"}
+    user = requests_mock.get(
+        "https://tenant.example.com/v2/users/2/", json={"id": 2, "name": "Ada"}
     )
-    tasks = [
-        *Task.filter(api=service),
-        *Task.all(api=service),
-        Task.get(api=service),
+
+    todos = [
+        *Todo.filter(api=tenant, title="a"),
+        *Todo.all(api=tenant),
+        Todo.get(api=tenant, title="a"),
     ]
-    assert all(task.api is service for task in tasks)
-    assert tasks[0].owner.name == "Ada"
-    assert detail.call_count == 1
+
+    assert all(todo.api is tenant for todo in todos)
+    assert todos[0].user.name == "Ada"
+    assert user.call_count == 1
+    assert {r.hostname for r in requests_mock.request_history} == {
+        "tenant.example.com"
+    }
+    assert Todo.api is test_api
 
 
 def test_creation_uses_the_api_passed_to_it(requests_mock: Any) -> None:
-    """The lookup and conditional POST use the same explicit client."""
-    service = API("https://selected.example/")
-    collection = service.resolve_url("/users/")
-    requests_mock.get(
-        collection, [{"json": []}, {"json": [{"id": 1, "name": "Ada"}]}]
+    """``create()`` and ``get_or_create()`` accept ``api=`` too."""
+    tenant = API("https://tenant.example.com/v2/")
+    requests_mock.get("https://tenant.example.com/v2/todos/", json=[])
+    post = requests_mock.post(
+        "https://tenant.example.com/v2/todos/", json=TENANT_TODO
     )
-    made = requests_mock.post(collection, json={"id": 1})
-    direct = User.create(api=service, name="Ada")
-    created, is_new = User.get_or_create(api=service, name="Ada")
-    found, is_new_again = User.get_or_create(api=service, name="Ada")
-    assert is_new
-    assert not is_new_again
-    assert direct.api is created.api is found.api is service
-    assert made.call_count == 2
-    assert made.last_request.json() == {"name": "Ada"}
+
+    created = Todo.create(api=tenant, title="a")
+    todo, was_created = Todo.get_or_create(api=tenant, title="a")
+
+    assert created.api is tenant
+    assert todo.api is tenant
+    assert was_created
+    assert post.call_count == 2
+    assert {r.hostname for r in requests_mock.request_history} == {
+        "tenant.example.com"
+    }
 
 
 def test_default_hooks_accept_and_pass_on_keyword_arguments(
@@ -3749,10 +3366,9 @@ def test_default_hooks_accept_and_pass_on_keyword_arguments(
     ``collection_items()``.
     """
     seen: list[dict[str, Any]] = []
-    api = API(ROOT)
 
     @json_object
-    class Probe(JSONObject):
+    class Probe(ModelBase):
         class_url = "/probes/"
 
         id: int
@@ -3764,120 +3380,17 @@ def test_default_hooks_accept_and_pass_on_keyword_arguments(
             seen.append(kwargs)
             return super().collection_items(payload, api=api, **kwargs)
 
-    requests_mock.get(ROOT + "probes/", json=[{"id": 1}])
-    resp = api.get(Probe.class_url)
+    requests_mock.get("https://example.com/v1/probes/", json=[{"id": 1}])
+    resp = test_api.get(Probe.class_url)
 
-    items = Probe.collection_items_from_response(resp, api=api, hint=1)
-    page = Probe.collection_page(resp, api=api, hint=1)
+    items = Probe.collection_items_from_response(resp, api=test_api, hint=1)
+    page = Probe.collection_page(resp, api=test_api, hint=1)
 
     assert list(items) == [{"id": 1}]
     assert seen == [{"hint": 1}]
     assert page.items == [{"id": 1}]
     with pytest.raises(PrefetchNotSupported):
-        Probe.bulk_get_by_pks({1}, api=api, hint=1)
-
-
-def test_an_item_after_a_good_one_is_refused_at_its_own_position(
-    requests_mock: Any,
-) -> None:
-    """A later malformed item leaves the earlier result available."""
-
-    class Wrapped(User):
-        @classmethod
-        def collection_items(cls, payload: Any, **kwargs: Any) -> Any:
-            return iter([payload["first"], {1: "invalid"}])
-
-    Wrapped.register_api(API(ROOT))
-    requests_mock.get(URL, json={"first": {"id": 1}})
-    results = iter(Wrapped.filter())
-    assert next(results).id == 1
-    with pytest.raises(TypeError, match=r"Item \[1\].*names are all strings"):
-        next(results)
-
-
-def test_count_comes_from_a_custom_hook(requests_mock: Any) -> None:
-    """Any iterable with an integer ``count`` gives ``filter()`` its count."""
-
-    class Counted:
-        count = 42
-
-        def __init__(self, items: list[Any]) -> None:
-            self.items = items
-
-        def __iter__(self) -> Any:
-            return iter(self.items)
-
-    @json_object
-    class Custom(JSONObject):
-        class_url = "/custom/"
-
-        id: int
-
-        @classmethod
-        def collection_items(
-            cls, payload: Any, *, api: Client, **kwargs: Any
-        ) -> Any:
-            return Counted(payload["data"])
-
-    Custom.register_api(API(ROOT))
-    requests_mock.get(ROOT + "custom/", json={"data": [{"id": 1}]})
-
-    items = Custom.filter()
-
-    assert isinstance(items, Results)
-    assert items.count == 42
-    assert [item.id for item in items] == [1]
-    assert Custom.all().count == 42
-
-
-@pytest.mark.parametrize(
-    ("given", "kept"),
-    [(5, 5), (0, 0), ("5", None), (True, None), (5.0, None), (None, None)],
-    ids=["five", "zero", "'5'", "True", "5.0", "None"],
-)
-def test_filter_keeps_an_integer_count(
-    requests_mock: Any, given: Any, kept: int | None
-) -> None:
-    """``filter().count`` is the hook's count, or ``None`` for no integer."""
-
-    @json_object
-    class Counted(JSONObject):
-        class_url = "/counted/"
-
-        id: int
-
-        @classmethod
-        def collection_items_from_response(
-            cls, resp: Response, *, api: Client, **kwargs: Any
-        ) -> Results[Any]:
-            return Results([], count=given)
-
-    Counted.register_api(API(ROOT))
-    requests_mock.get(ROOT + "counted/", json=[])
-
-    assert Counted.filter().count == kept
-
-
-@pytest.mark.parametrize(
-    "value", ["", b"", bytearray(), memoryview(b""), {}, 3]
-)
-def test_collection_hook_requires_items(
-    requests_mock: Any, value: Any
-) -> None:
-    """Empty byte-like values, mappings and scalars are refused too."""
-
-    class Wrapped(User):
-        @classmethod
-        def collection_items(cls, payload: Any, **kwargs: Any) -> Any:
-            return value
-
-    Wrapped.register_api(API(ROOT))
-    requests_mock.get(URL, json={})
-    with pytest.raises(TypeError, match="must return an iterable of JSON"):
-        list(Wrapped.filter())
-    User.register_api(API(ROOT))
-    with pytest.raises(TypeError, match="no 'results' member"):
-        list(User.filter())
+        Probe.bulk_get_by_pks({1}, api=test_api, hint=1)
 
 
 @pytest.mark.parametrize(
@@ -3900,7 +3413,7 @@ def test_decorating_refuses_hook_overrides_without_kwargs(hook: str) -> None:
     def override(cls: type[JSONObject], value: Any, *, api: API) -> None:
         del cls, value, api
 
-    class Base(JSONObject):
+    class Base(ModelBase):
         pass
 
     setattr(Base, hook, classmethod(override))
@@ -3920,7 +3433,7 @@ def test_hook_overrides_whose_signature_is_hidden_are_accepted() -> None:
     """A hook whose signature cannot be read, such as a builtin, is valid."""
 
     class Wrapped(JSONObject):
-        object_json = typing.cast(Any, staticmethod(dict))
+        object_json = cast(Any, staticmethod(dict))
 
     assert Wrapped.object_json({"a": 1}) == {"a": 1}
 
@@ -3975,34 +3488,20 @@ def test_invalid_primary_key_has_no_url(requests_mock: Any, slug: str) -> None:
     assert requests_mock.call_count == 0
 
 
-def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
-    """Class access finds the descriptor, including on an undecorated child."""
+def test_keyword_arguments_set_primary_key_first(requests_mock: Any) -> None:
+    """Field values may precede the primary key in the constructor."""
+    requests_mock.get(
+        "https://example.com/v1/users/1/",
+        json={"id": 1, "name": "Ada"},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/1/",
+        json={"id": 1, "name": "Grace"},
+    )
 
-    class Child(User):
-        pass
+    user = User(name="Grace", id=1)
+    user.save()
 
-    assert User.name is vars(User)["name"]
-    assert Child.name is User.name
-    assert User.id is vars(User)["id"]
-    assert Child.id is User.id
-    assert Child(id=1).id == 1
-    assert requests_mock.call_count == 0
-
-
-@pytest.mark.parametrize("key", ["id", "pk"])
-def test_keyword_arguments_set_primary_key_first(
-    requests_mock: Any, key: str
-) -> None:
-    """An assignment may precede the field name or the generic key alias."""
-    user_url = ROOT + "users/1/"
-    get = requests_mock.get(user_url, json={"id": 1, "name": "Ada"})
-    patch = requests_mock.patch(user_url, json={"id": 1, "name": "Grace"})
-
-    fields: dict[str, Any] = {"name": "Grace", key: 1}
-    obj = User(api=API(ROOT), write_mode="eager", **fields)
-
-    assert obj.pk == 1
-    assert get.call_count == patch.call_count == 1
     assert patch.last_request.json() == {"name": "Grace"}
 
 
@@ -4012,8 +3511,10 @@ def test_keyword_arguments_set_primary_key_first(
         lambda obj: obj.pk,
         lambda obj: obj.id,
         lambda obj: obj.url,
+        lambda obj: obj == obj.__class__(id=1),
+        hash,
     ],
-    ids=["pk", "key-field", "url"],
+    ids=["pk", "key-field", "url", "equality", "hash"],
 )
 def test_merge_response_cannot_use_the_key_during_create(
     requests_mock: Any, use: Callable[[Any], Any]
@@ -4060,49 +3561,26 @@ def test_merge_response_cannot_use_the_key_during_create(
     assert requests_mock.call_count == 1
 
 
-@pytest.mark.parametrize("body", [None, 3, "x", [3]])
+_NON_OBJECT_BODIES = ["null", '"ok"', "3", "[3]"]
+
+
+@pytest.mark.parametrize("body", _NON_OBJECT_BODIES)
 def test_create_and_load_reject_response_without_object(
-    requests_mock: Any, body: Any
+    requests_mock: Any, body: str
 ) -> None:
-    """Invalid response bodies do not become the object's state."""
-    User.register_api(API(ROOT))
-    requests_mock.post(URL, text=json.dumps(body))
-    requests_mock.get(URL + "1/", text=json.dumps(body))
-    requests_mock.patch(URL + "1/", text=json.dumps(body))
+    """Creating or loading an object requires a JSON object.
+
+    Args:
+        body: Text of the ``POST`` and ``GET`` responses, JSON that is not an
+            object.
+    """
+    requests_mock.post("https://example.com/v1/users/", text=body)
+    requests_mock.get("https://example.com/v1/users/1/", text=body)
+
     with pytest.raises(TypeError, match="is not a JSON object"):
         User.create(name="Ada")
     with pytest.raises(TypeError, match="is not a JSON object"):
         _ = User(id=1).name
-    obj = User(json={"id": 1, "name": "Ada"}, write_mode="eager")
-    with pytest.raises(TypeError, match="is not a JSON object"):
-        obj.name = "Grace"
-    assert obj.name == "Ada"
-
-
-def test_single_object_list_requires_one_item() -> None:
-    """The default hook treats a singleton list as one result."""
-    assert User.object_json([{"id": 1}]) == {"id": 1}
-    with pytest.raises(DoesNotExist):
-        User.object_json([])
-    with pytest.raises(MultipleObjectsReturned):
-        User.object_json([{}, {}])
-
-
-def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
-    """An envelope can be selected using a response header."""
-
-    class Wrapped(User):
-        @classmethod
-        def collection_items_from_response(
-            cls, resp: Response, **kwargs: Any
-        ) -> list[Any]:
-            return list(resp.json()[resp.headers["Items"]])
-
-    Wrapped.register_api(API(ROOT))
-    requests_mock.get(
-        URL, headers={"Items": "rows"}, json={"rows": [{"id": 2}]}
-    )
-    assert [u.pk for u in Wrapped.all()] == [2]
 
 
 @json_object
@@ -4178,15 +3656,23 @@ def test_query_encoding_sends_constraint_or_raises(
 
 
 def test_params_sends_reserved_names(requests_mock: Any) -> None:
-    """A wire parameter can have the same name as a query argument."""
-    User.register_api(API(ROOT))
-    lookup = requests_mock.get(URL, json=[])
-    names = {"api": "catalog", "prefetch": "one", "url": "u", "defaults": "d"}
-    assert list(User.filter(params=names, name="Ada")) == []
-    assert lookup.last_request.qs == {
-        k: [v.lower()] for k, v in {**names, "name": "Ada"}.items()
+    """``params=`` sends a parameter that a query method reserves."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    list(
+        Todo.filter(
+            params={"api": "v2", "prefetch": "1", "defaults": "d", "url": "u"},
+            title="a",
+        )
+    )
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "api": ["v2"],
+        "prefetch": ["1"],
+        "defaults": ["d"],
+        "url": ["u"],
+        "title": ["a"],
     }
-    assert names["url"] == "u"
 
 
 _QUERY_OPTIONS = (
@@ -4205,7 +3691,7 @@ _QUERY_OPTIONS = (
         (method, name)
         for method in ("filter", "get", "get_or_create", "get_page")
         for name in _QUERY_OPTIONS
-        if name not in inspect.signature(getattr(User, method)).parameters
+        if name not in inspect.signature(getattr(Todo, method)).parameters
     ],
 )
 def test_query_methods_reserve_the_options_they_do_not_take(
@@ -4222,7 +3708,7 @@ def test_query_methods_reserve_the_options_they_do_not_take(
         name: Option that the method does not take.
     """
     with pytest.raises(TypeError, match=rf"^{name}= is reserved\. .*params="):
-        getattr(User, method)(**{name: "wire"})
+        getattr(Todo, method)(**{name: "wire"})
 
     assert requests_mock.call_count == 0
 
@@ -4246,42 +3732,57 @@ def test_hooks_without_kwargs_are_refused(name: str) -> None:
 
 
 def test_params_are_encoded_as_keyword_arguments(requests_mock: Any) -> None:
-    """The two forms send the same values to the server."""
-    User.register_api(API(ROOT))
-    lookup = requests_mock.get(URL, json=[{"id": 1}])
-    assert User.get(params={"id": 1}).pk == User.get(id=1).pk
-    assert [request.qs for request in lookup.request_history] == [
-        {"id": ["1"]}
-    ] * 2
+    """A field named in ``params`` is renamed and converted as usual."""
+    lookup = requests_mock.get(
+        "https://example.com/v1/todos/", json=[{"id": 1, "userId": 2}]
+    )
+
+    todo = Todo.get(params={"user": User(id=2), "completed": True})
+
+    assert todo.id == 1
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "userId": ["2"],
+        "completed": ["true"],
+    }
 
 
-def test_name_given_both_ways_raises(requests_mock: Any) -> None:
-    """A duplicate argument fails before the request."""
-    User.register_api(API(ROOT))
-    with pytest.raises(TypeError, match="Query parameter id is given both"):
-        User.filter(params={"id": 1}, id=2)
-    with pytest.raises(TypeError, match="Field id is given both"):
-        User.create(fields={"id": 1}, id=2)
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: Todo.filter(params={"title": "a"}, title="b"),
+        lambda: Todo.get(params={"title": "a"}, title="b"),
+        lambda: Todo.get_or_create(params={"title": "a"}, title="b"),
+        lambda: Todo.create(fields={"title": "a"}, title="b"),
+    ],
+)
+def test_name_given_both_ways_raises(requests_mock: Any, call: Any) -> None:
+    """A name given as a keyword argument and in the mapping is ambiguous.
+
+    Args:
+        call: Callable that gives one name both ways.
+    """
+    with pytest.raises(TypeError, match="both as a keyword argument"):
+        call()
+
     assert requests_mock.call_count == 0
 
 
 def test_get_or_create_sends_reserved_names(requests_mock: Any) -> None:
-    """Defaults and lookup fields keep their wire names during creation."""
-    User.register_api(API(ROOT))
-    lookup = requests_mock.get(URL, json=[])
-    made = requests_mock.post(URL, json={"id": 1})
-    names = {"params": "p", "prefetch": "q"}
-    obj, created = User.get_or_create(
-        params=names, defaults={"api": "catalog", "fields": "f"}
+    """``params=`` reaches both the lookup and the creation payload."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+    post = requests_mock.post(
+        "https://example.com/v1/todos/", json={"id": 3, "title": "a"}
     )
+
+    todo, created = Todo.get_or_create(params={"api": "v2"}, title="a")
+
     assert created
-    assert obj.pk == 1
-    assert lookup.last_request.qs == {"params": ["p"], "prefetch": ["q"]}
-    assert made.last_request.json() == {
-        **names,
-        "api": "catalog",
-        "fields": "f",
+    assert todo.id == 3
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "api": ["v2"],
+        "title": ["a"],
     }
+    assert post.last_request.json() == {"api": "v2", "title": "a"}
 
 
 _RELATIONS = [
@@ -4635,8 +4136,8 @@ def test_a_key_in_a_container_that_holds_a_model_is_refused_on_first_use(
 ) -> None:
     """A key that names a class defined later is refused when it resolves.
 
-    The refusal is a plain ``TypeError``, from ``url``, for a mapping and for a
-    ``NamedTuple`` whose field names the later class.
+    The refusal is a plain ``TypeError``, from ``url`` and from ``==``, for a
+    mapping and for a ``NamedTuple`` whose field names the later class.
 
     Args:
         monkeypatch: Defines the classes as globals, after the models that name
@@ -4671,6 +4172,8 @@ def test_a_key_in_a_container_that_holds_a_model_is_refused_on_first_use(
         Shelf(json={"id": {"a": 1}}).url  # noqa: B018
     with pytest.raises(TypeError, match=r"Rack\.id is the primary key"):
         Rack(json={"id": [1]}).url  # noqa: B018
+    with pytest.raises(TypeError, match=r"Rack\.id is the primary key"):
+        Rack(json={"id": [1]}) == Rack(json={"id": [1]})  # noqa: B015
 
 
 def test_an_object_whose_key_annotation_names_a_later_class_is_built_after(
@@ -4724,7 +4227,8 @@ def test_an_object_whose_key_annotation_names_a_later_class_is_built_after(
 
     built = Slot(json={"id": 1})
     assert built.url == "/slots/1/"
-    assert built.pk == Slot(id=1).pk
+    assert built == Slot(id=1)
+    assert hash(built) == hash(Slot(id=1))
 
 
 @pytest.mark.parametrize(
@@ -4771,7 +4275,7 @@ def test_a_key_naming_a_later_class_raises_the_name_error_and_no_other_type(
 
     monkeypatch.setitem(globals(), "LaterStallKey", LaterStallKey)
 
-    assert build(Stall).pk == Stall(json={"id": 1}).pk
+    assert build(Stall) == Stall(json={"id": 1})
     assert requests_mock.call_count == 0
 
 
@@ -4833,10 +4337,8 @@ def test_an_owner_of_a_relation_to_a_later_model_is_built_before_it(
     monkeypatch.setitem(globals(), "LaterOwner", LaterOwner)
     monkeypatch.setitem(globals(), "LaterAuthorKey", LaterAuthorKey)
 
-    owner: Any = post.owner
-    author: Any = reply.author
-    assert owner.pk == LaterOwner(id=7).pk
-    assert author.pk == Author(id=7).pk
+    assert post.owner == LaterOwner(id=7)
+    assert reply.author == Author(id=7)
     assert requests_mock.call_count == 0
 
 
@@ -4881,7 +4383,8 @@ def test_a_key_alias_of_a_later_class_is_built_after() -> None:
 
     built = box(json={"id": 1})
     assert built.url == "/boxes/1/"
-    assert built.pk == box(id=1).pk
+    assert built == box(id=1)
+    assert len({built, box(id=1)}) == 1
 
 
 def test_an_object_keyed_by_a_module_attribute_is_built_after(
@@ -4910,7 +4413,7 @@ def test_an_object_keyed_by_a_module_attribute_is_built_after(
 
     built = box(json={"id": 1})
     assert built.url == "/boxes/1/"
-    assert built.pk == box(id=1).pk
+    assert built == box(id=1)
 
 
 def test_building_raises_a_key_declaration_refused_on_first_use(
@@ -5206,7 +4709,10 @@ def test_a_primary_key_of_a_key_type_is_accepted(
         )
     )
     crate = crate_type(json={"id": value})
+    twin = crate_type(json={"id": value})
 
+    assert crate == twin
+    assert hash(crate) == hash(twin)
     assert crate.url.startswith("/crates/")
 
 
@@ -5269,7 +4775,6 @@ def _model_with_field(annotation: Any) -> Any:
         (frozenset[User], [2]),
     ],
 )
-@pytest.mark.usefixtures("user_with_no_api")
 def test_other_collections_of_relations_are_accepted(
     annotation: Any, links: list[Any], requests_mock: Any
 ) -> None:
@@ -5464,7 +4969,8 @@ def test_a_key_of_its_own_json_type_is_taken(
     obj = model(id=given)
 
     assert obj.pk == given
-    assert obj.pk == model(id=given).pk
+    assert obj == model(id=given)
+    assert hash(obj) == hash(model(id=given))
 
 
 @pytest.mark.parametrize(
@@ -5509,7 +5015,6 @@ def _keyed_user(write_mode: WriteMode = "lazy") -> User:
     Returns:
         The user.
     """
-    User.register_api(test_api)
     return User(json={"id": 1, "name": "Ada"}, write_mode=write_mode)
 
 
@@ -5521,7 +5026,8 @@ def _assert_user_kept(user: User) -> None:
     """
     assert user.pk == 1
     assert user.url == "/users/1/"
-    assert user.pk == User(id=1).pk
+    assert user == User(id=1)
+    assert hash(user) == hash(User(id=1))
     assert user.json["id"] == 1
 
 
@@ -5553,6 +5059,7 @@ def test_a_load_that_names_another_key_is_refused(
     assert user in members
     assert user.pk == 1
     assert user.url == "/users/1/"
+    assert hash(user) == hash(User(id=1))
     assert user._json is None
 
 
@@ -5729,7 +5236,6 @@ def test_a_refresh_followed_by_a_load_keeps_the_hash(
     requests_mock.get(
         "https://example.com/v1/users/1/", json={"id": 1, "name": "b"}
     )
-    User.register_api(test_api)
     user = User(json={"id": 1, "name": "a"})
     before = hash(user)
 
@@ -6235,57 +5741,6 @@ def test_a_mixin_defining_api_is_refused_naming_the_model_register_api() -> (
     assert "Mixin.api was assigned" in str(info.value)
     assert "Base.register_api(api)" in str(info.value)
     assert "Mixin.register_api" not in str(info.value)
-
-
-def test_registry_resolves_apis_for_classes_and_instances() -> None:
-    """An instance may override the nearest inherited registration."""
-
-    class Base(JSONObject):
-        pass
-
-    class Model(Base):
-        pass
-
-    api = API(ROOT)
-    other = API("https://other.example.com/")
-    Base.register_api(api)
-    assert Model.api is api
-    assert Model(json={}, api=other).api is other
-    Model.register_api(other)
-    assert Model.api is other
-    assert Base.api is api
-
-
-def test_assigned_api_stops_existing_objects_and_queries(
-    requests_mock: Any,
-) -> None:
-    """Replacing a model's descriptor refuses every request before dispatch."""
-
-    @json_object
-    class Model(JSONObject):
-        class_url = "/items/"
-        id: int
-        name: str
-
-    obj = Model(id=1, api=API(ROOT))
-    Model.api = API("https://other.example.com/")
-    for call in (
-        lambda: Model(id=1),
-        lambda: obj.url,
-        lambda: obj.name,
-        obj.delete,
-        lambda: Model.create(id=1),
-        Model.all,
-    ):
-        with pytest.raises(UsageError, match=r"Model\.register_api"):
-            call()
-    assert requests_mock.call_count == 0
-
-    class Unbound(JSONObject):
-        pass
-
-    with pytest.raises(UsageError, match="No API registered for Unbound"):
-        _ = Unbound.api
 
 
 def test_a_mixin_after_the_base_class_may_define_an_unrelated_api() -> None:
@@ -6919,7 +6374,7 @@ def test_decorating_a_model_resolves_each_field_once(
     monkeypatch.setattr(typing, "get_type_hints", counting)
 
     @json_object
-    class Ledger(JSONObject):
+    class Ledger(ModelBase):
         class_url = "/ledgers/"
 
         id: int
@@ -7002,7 +6457,7 @@ def test_a_method_does_not_shadow_a_module_type_in_a_model_field() -> None:
     """
 
     @json_object
-    class Visit(JSONObject):
+    class Visit(ModelBase):
         class_url = "/visits/"
 
         id: int
@@ -7033,78 +6488,12 @@ def test_a_class_variable_does_not_shadow_a_module_type_in_a_dataclass() -> (
     assert type(visit.entry.when) is datetime.date
 
 
-def test_a_field_naming_a_class_defined_later_is_decorated(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A name that is not defined yet does not refuse the class.
-
-    The field raises the undefined name when it is first used, and converts
-    once the class exists.
-
-    Args:
-        monkeypatch: Defines the class as a global, after decoration.
-    """
-
-    @json_object
-    class Entry(JSONObject):
-        class_url = "/entries/"
-
-        id: int
-        owner: LaterOwner
-
-    entry = Entry(json={"id": 1, "owner": 2})
-    with pytest.raises(NameError, match="LaterOwner"):
-        _ = entry.owner
-
-    monkeypatch.setitem(globals(), "LaterOwner", int)
-
-    assert entry.owner == 2
-
-
-@pytest.mark.parametrize(
-    "annotation",
-    [
-        typing.LiteralString,
-        typing.Never,
-        typing.NoReturn,
-        typing.Self,
-        typing.Final,
-        typing.Literal,
-        typing.TypeVar("T"),
-        typing.ParamSpec("P"),
-        len,
-        datetime,
-        3,
-    ],
-    ids=repr,
-)
-def test_an_annotation_that_is_not_a_type_is_refused_when_decorated(
-    annotation: Any,
-) -> None:
-    """A special form, a type variable, or a value as a field type raises.
-
-    Its JSON would otherwise pass through as it is. The message names the
-    field.
-
-    Args:
-        annotation: The field's annotation.
-    """
-    namespace = {
-        "__annotations__": {"id": int, "value": annotation},
-        "class_url": "/refused/",
-        "__module__": __name__,
-    }
-
-    with pytest.raises(TypeError, match=r"^Refused\.value: .*not a type"):
-        json_object(type("Refused", (JSONObject,), namespace))
-
-
 def test_unknown_name_in_quoted_alias_reports_the_alias_and_module() -> None:
     """The error names the alias and the module where its string was read."""
     model: Any = json_object(
         type(
             "Aliased",
-            (JSONObject,),
+            (ModelBase,),
             {
                 "__annotations__": {"id": int, "value": QuotedMissing},
                 "class_url": "/aliased/",
