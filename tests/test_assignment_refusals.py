@@ -5,6 +5,8 @@ refuse the same values of the same fields with the same error, and send no
 request, since each checks the value before it reads anything.
 """
 
+from __future__ import annotations
+
 import datetime
 from collections import UserDict
 from collections.abc import Callable
@@ -13,11 +15,16 @@ from typing import Any
 import pytest
 import requests_mock
 
-from eazyrest import JSONObject, json_object
+from eazyrest import API, JSONObject, json_object
+
+BASE = "https://assignment-refusals.example/"
 
 
 class Base(JSONObject):
     """Models served by the mocked API."""
+
+
+Base.register_api(API(BASE))
 
 
 @json_object
@@ -50,6 +57,14 @@ class Thing(Base):
     data: Any
     secret: str
     stamp: int
+
+
+@json_object
+class Anonymous(Base):
+    """A model without a key field."""
+
+    class_url = "/anonymous/"
+    name: str
 
 
 def _deep() -> Any:
@@ -112,3 +127,22 @@ def test_a_refused_value_is_refused_alike_by_assignment_and_constructor(
         assert mock.call_count == 0
     assert assigned != "accepted"
     assert built == assigned
+
+
+def test_a_refused_keyword_after_a_good_one_sends_nothing() -> None:
+    """The keywords before a refused one send nothing."""
+    with requests_mock.Mocker() as mock:
+        with pytest.raises(AttributeError, match="read-only"):
+            Thing(id=1, name="a", stamp=2)
+        assert mock.call_count == 0
+
+
+@pytest.mark.parametrize("field", ["name", "pk"])
+def test_a_keyless_model_refuses_every_assignment(field: str) -> None:
+    """A model without a key field has no object to assign to."""
+    with requests_mock.Mocker() as mock:
+        thing = Anonymous(json={"name": "a"})
+        assert _outcome(lambda: setattr(thing, field, "b")) != "accepted"
+        keywords: dict[str, Any] = {field: "b"}
+        assert _outcome(lambda: Anonymous(json={}, **keywords)) != "accepted"
+        assert mock.call_count == 0

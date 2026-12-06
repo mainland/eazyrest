@@ -139,6 +139,29 @@ def test_a_query_takes_a_model_object_for_a_relation_only(field: str) -> None:
             assert mock.call_count == 0
 
 
+@pytest.mark.parametrize(
+    "field", [name for name, (named, _) in RELATIONS.items() if named]
+)
+def test_an_assigned_related_object_is_kept_where_the_type_names_one(
+    field: str,
+) -> None:
+    """Reading the field returns the objects that were assigned."""
+    thing = Thing(json=FULL)
+    owner = Owner(id=2)
+    many = RELATIONS[field][1]
+    with requests_mock.Mocker() as mock:
+        mock.get(BASE + "things/1/", json={"id": 1})
+        mock.patch(BASE + "things/1/", json={"id": 1})
+        setattr(
+            thing,
+            field,
+            {owner} if field == "as_set" else ([owner] if many else owner),
+        )
+        value = getattr(thing, field)
+    kept = list(value) if many else [value]
+    assert kept[0] is owner
+
+
 @pytest.mark.parametrize("field", sorted(RELATIONS))
 def test_a_relation_is_no_key_type(field: str) -> None:
     """A key of a relation's type is refused for being a relation."""
@@ -198,6 +221,77 @@ def test_the_relation_is_found_inside_every_wrapper(
 def test_a_collection_of_collections_names_no_relation() -> None:
     """Such a type is refused at declaration, so it names none."""
     assert _relation_of(CollectionType(list, _MANY)) is None
+
+
+@json_object(field_map={name: f"{name}_json" for name in RELATIONS})
+class Mapped(Base):
+    """A model whose fields are all queried by a JSON key of their own."""
+
+    class_url = "/mapped/"
+    id: int
+    plain: int
+    numbers: list[int]
+    new_numbers: Ints
+    one: Owner
+    maybe: Owner | None
+    many: list[Owner]
+    maybe_many: list[Owner] | None
+    as_set: set[Owner]
+    new_one: Ref
+    new_many: Refs
+    new_maybe: Optional[MaybeRef]  # noqa: UP045
+
+
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_a_json_key_takes_a_model_object_for_a_relation_only(
+    field: str,
+) -> None:
+    """A key that sends no conversion takes a model as its key."""
+    params: dict[str, Any] = {f"{field}_json": Owner(id=1)}
+    with requests_mock.Mocker() as mock:
+        mock.get(BASE + "mapped/", json=[])
+        if RELATIONS[field][0]:
+            list(Mapped.filter(**params))
+            assert mock.last_request is not None
+            assert mock.last_request.qs == {f"{field}_json": ["1"]}
+        else:
+            with pytest.raises(ValueError, match="sends no conversion"):
+                list(Mapped.filter(**params))
+            assert mock.call_count == 0
+
+
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_a_path_through_a_relation_compares_one_value(field: str) -> None:
+    """A collection for the related key is refused for a relation only."""
+    params: dict[str, Any] = {f"{field}__pk": [1, 2]}
+    with requests_mock.Mocker() as mock:
+        mock.get(BASE + "things/", json=[])
+        if RELATIONS[field][0]:
+            with pytest.raises(ValueError, match="compares one value"):
+                list(Thing.filter(**params))
+            assert mock.call_count == 0
+        else:
+            list(Thing.filter(**params))
+            assert mock.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "field", [name for name, (_, many) in RELATIONS.items() if many]
+)
+def test_a_bare_key_added_in_place_to_a_collection_is_refused(
+    field: str,
+) -> None:
+    """Only a collection of relations holds relations, so only it refuses."""
+    thing = Thing(json={**FULL, field: [2]})
+    items = getattr(thing, field)
+    if isinstance(items, set):
+        items.add(5)
+    else:
+        items.append(5)
+    with requests_mock.Mocker() as mock:
+        with pytest.raises(FieldConversionError, match=field):
+            thing.save()
+        assert mock.call_count == 0
 
 
 @pytest.mark.parametrize(

@@ -8,13 +8,55 @@ import pytest
 import requests_mock
 from typing_extensions import TypedDict
 
-from eazyrest import API, FieldConversionError, JSONObject, json_object
+from eazyrest import (
+    API,
+    FieldConversionError,
+    JSONObject,
+    ResponseShapeError,
+    json_object,
+)
 
 if TYPE_CHECKING:
     from nowhere import NotDefined  # type: ignore[import-not-found]
 
 
 api = API("https://timing.example/")
+
+
+@json_object
+class Machine(JSONObject):
+    """A model whose summaries lack a field."""
+
+    class_url = "/machines/"
+    id: int
+    name: str
+    note: str
+
+
+Machine.register_api(api)
+
+
+def test_assigning_a_field_that_the_json_lacks_raises_attribute_error() -> (
+    None
+):
+    """A lazy object loads before it raises, one built from JSON does not."""
+    summary = Machine(json={"id": 1, "name": "a"})
+    with pytest.raises(AttributeError, match="note"):
+        summary.note = "x"
+    lazy = Machine(id=2)
+    with requests_mock.Mocker() as mocker:
+        mocker.get(
+            "https://timing.example/machines/2/", json={"id": 2, "name": "b"}
+        )
+        with pytest.raises(AttributeError, match="note"):
+            lazy.note = "x"
+        assert mocker.call_count == 1
+
+
+def test_the_api_sends_no_head_request() -> None:
+    """There is no method for one, so the redirect policy names only a GET."""
+    assert not hasattr(API, "head")
+    assert not hasattr(API, "request")
 
 
 @json_object
@@ -99,3 +141,8 @@ def test_another_member_is_refused_at_first_use(annotation: Any) -> None:
     holder = declare(annotation)(json={"id": 1, "value": {"member": {}}})
     with pytest.raises(FieldConversionError, match=r"Holder\.value"):
         _ = holder.value
+
+
+def test_a_response_shape_error_may_have_no_response() -> None:
+    """An error from decoded JSON in a hook holds none."""
+    assert ResponseShapeError("not one object").response is None
