@@ -79,7 +79,6 @@ _SESSION_SETTINGS = (
     "max_redirects",
 )
 
-
 _REQUEST_OPTION_NAMES = frozenset(
     {
         "allow_redirects",
@@ -584,6 +583,9 @@ def _redirected_write(
     )
 
 
+_READ_SIZE = 64 * 1024
+
+
 def _unquotable_redirect(
     resp: requests.Response, problem: str, name: str
 ) -> RedirectError:
@@ -632,9 +634,6 @@ def _unpreparable_redirect(
     """
     _drop_response_hooks(resp)
     return _unquotable_redirect(resp, "requests cannot prepare", name)
-
-
-_READ_SIZE = 64 * 1024
 
 
 class _Budget:
@@ -1076,21 +1075,22 @@ class API:
     paths against ``base_url`` while applying a default timeout.
     """
 
-    redirect_origins: tuple[str, ...] | list[str] | frozenset[str] = ()
-    """Additional origins to which a redirect may lead, as HTTP or HTTPS URLs.
-
-    Each request allows its own scheme, host and port and those of the URLs
-    listed here. Every request reads this setting before it sends.
-    """
-
-    trailing_slash: bool = True
-    """Whether object URLs end with a slash, as in ``/users/1/``."""
-
     base_url: str
     """Base API URL."""
 
     session: requests.Session
     """Session object for API requests."""
+
+    timeout: float | tuple[float, float] | None = 10.0
+    """Default request timeout in seconds, as requests accepts it.
+
+    A pair gives the connect and read timeouts separately. With ``None``,
+    only the request deadline limits the wait. A request's own ``timeout``
+    argument takes precedence.
+    """
+
+    total_timeout: float | None = 300.0
+    """Seconds available for one request, or ``None`` for no deadline."""
 
     max_response_bytes: int | None = 16 * 1024 * 1024
     """Greatest size of the response bodies of one request, or ``None``.
@@ -1109,9 +1109,6 @@ class API:
     followed or not, of a challenge, and of a failed response, which eazyrest
     reads.
     """
-
-    total_timeout: float | None = 300.0
-    """Seconds available for one request, or ``None`` for no deadline."""
 
     max_json_depth: int | None = _DEFAULT_MAX_JSON_DEPTH
     """Greatest nesting depth of arrays and objects in a response's JSON.
@@ -1150,12 +1147,14 @@ class API:
     other value raises ``ValueError`` when a query is encoded.
     """
 
-    timeout: float | tuple[float, float] | None = 10.0
-    """Default request timeout in seconds, as requests accepts it.
+    trailing_slash: bool = True
+    """Whether object URLs end with a slash, as in ``/users/1/``."""
 
-    A pair gives the connect and read timeouts separately. With ``None``,
-    only the request deadline limits the wait. A request's own ``timeout``
-    argument takes precedence.
+    redirect_origins: tuple[str, ...] | list[str] | frozenset[str] = ()
+    """Additional origins to which a redirect may lead, as HTTP or HTTPS URLs.
+
+    Each request allows its own scheme, host and port and those of the URLs
+    listed here. Every request reads this setting before it sends.
     """
 
     _request_options: Mapping[str, Any] = MappingProxyType({})

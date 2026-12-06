@@ -19,35 +19,6 @@ from ._urls import Source, _asked_text, _Origin
 if TYPE_CHECKING:
     from .api import _Budget
 
-_request_budget: contextvars.ContextVar[_Budget | None] = (
-    contextvars.ContextVar("_request_budget", default=None)
-)
-
-
-@dataclass(frozen=True)
-class _PageLimit:
-    """The origins that the redirects of one page request may reach."""
-
-    origins: Collection[_Origin]
-    """The origins that a redirect of that request may reach."""
-    refusal: Callable[[], Exception]
-    """Return the error to raise for a redirect outside ``origins``."""
-
-
-def _printable(text: object) -> str:
-    """Return text that a server chose, with its control characters escaped.
-
-    Args:
-        text: Text, such as a reason phrase.
-
-    Returns:
-        The text, with each character that is not printable escaped as
-        ``repr()`` escapes it.
-    """
-    return "".join(
-        char if char.isprintable() else repr(char)[1:-1] for char in str(text)
-    )
-
 
 class EazyrestError(Exception):
     """Base class of the exceptions that eazyrest defines.
@@ -200,110 +171,6 @@ class UsageError(EazyrestError, RuntimeError):
     For example, a model has no registered API, or a lazy related collection
     is iterated a second time.
     """
-
-
-class LimitExceeded(EazyrestError):
-    """Raised when an API request exceeds its size or time limit."""
-
-    limit: str
-    """Name of the ``API`` attribute that sets the exceeded limit."""
-
-    def __init__(self, limit: str, message: str) -> None:
-        """Describe an exceeded limit.
-
-        Args:
-            limit: Name of the ``API`` attribute that sets the limit.
-            message: Description of what exceeded it.
-        """
-        super().__init__(f"{message}, which exceeds API.{limit}")
-        self.limit = limit
-
-
-def _is_failure(status_code: int) -> bool:
-    """Return whether a status reports a failed request.
-
-    A 4xx or 5xx status does, as for ``requests.Response.ok``.
-
-    Args:
-        status_code: HTTP status code.
-
-    Returns:
-        Whether the status is a client or server error.
-    """
-    return 400 <= status_code < 600
-
-
-def _is_unfollowed_redirect(status_code: int) -> bool:
-    """Return whether a final status is a redirect that has no result.
-
-    A request that ends with a 3xx status that was not followed, as with
-    ``allow_redirects=False`` or for a write, has none of the effect or the
-    body that it asked for.
-
-    Args:
-        status_code: HTTP status code of the final response.
-
-    Returns:
-        Whether the status is a 3xx status.
-    """
-    return 300 <= status_code < 400
-
-
-def _asked_url(resp: Response) -> str | None:
-    """Return the URL that eazyrest was asked to send for a response.
-
-    Args:
-        resp: Response, which an ``API`` request returned or recorded in its
-            history.
-
-    Returns:
-        What a message shows of that URL, as ``_shown()`` returns it unquoted,
-        or ``None`` if ``resp`` did not come from an ``API`` request.
-    """
-    return cast("str | None", getattr(resp, "_asked_url", None))
-
-
-def _response_name(resp: Response) -> str:
-    """Name a response by its method and the URL its source permits."""
-    name: object = getattr(resp, "_asked_name", None)
-    if isinstance(name, str):
-        return name
-    budget = _request_budget.get()
-    if budget is not None and budget.request is not None:
-        return budget.request
-    method: object = getattr(resp.request, "method", None)
-    verb = method if isinstance(method, str) else "HTTP request"
-    return f"{verb} {_asked_text(resp.url, None, Source.SERVER)}"
-
-
-def _invalid_json_constant(value: str) -> NoReturn:
-    """Reject the non-finite constants that Python's decoder accepts.
-
-    Args:
-        value: Constant spelling, which is not included in the error.
-
-    Raises:
-        ValueError: Always, because JSON has no non-finite numbers.
-    """
-    raise ValueError("JSON numbers must be finite")
-
-
-def _finite_float(value: str) -> float:
-    """Decode a JSON number without overflowing to infinity.
-
-    Args:
-        value: JSON floating-point number.
-
-    Returns:
-        Its finite Python value.
-
-    Raises:
-        ValueError: If the number is not representable as a finite float.
-    """
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError("JSON numbers must be finite")
-    return number
 
 
 _DEFAULT_MAX_JSON_DEPTH = 128
@@ -497,6 +364,140 @@ def _body_text(resp: Response) -> str:
         return resp.content.decode(charset)
     except UnicodeError as err:
         raise ValueError("The body is not valid text") from err
+
+
+def _invalid_json_constant(value: str) -> NoReturn:
+    """Reject the non-finite constants that Python's decoder accepts.
+
+    Args:
+        value: Constant spelling, which is not included in the error.
+
+    Raises:
+        ValueError: Always, because JSON has no non-finite numbers.
+    """
+    raise ValueError("JSON numbers must be finite")
+
+
+def _finite_float(value: str) -> float:
+    """Decode a JSON number without overflowing to infinity.
+
+    Args:
+        value: JSON floating-point number.
+
+    Returns:
+        Its finite Python value.
+
+    Raises:
+        ValueError: If the number is not representable as a finite float.
+    """
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON numbers must be finite")
+    return number
+
+
+class LimitExceeded(EazyrestError):
+    """Raised when an API request exceeds its size or time limit."""
+
+    limit: str
+    """Name of the ``API`` attribute that sets the exceeded limit."""
+
+    def __init__(self, limit: str, message: str) -> None:
+        """Describe an exceeded limit.
+
+        Args:
+            limit: Name of the ``API`` attribute that sets the limit.
+            message: Description of what exceeded it.
+        """
+        super().__init__(f"{message}, which exceeds API.{limit}")
+        self.limit = limit
+
+
+def _is_failure(status_code: int) -> bool:
+    """Return whether a status reports a failed request.
+
+    A 4xx or 5xx status does, as for ``requests.Response.ok``.
+
+    Args:
+        status_code: HTTP status code.
+
+    Returns:
+        Whether the status is a client or server error.
+    """
+    return 400 <= status_code < 600
+
+
+def _is_unfollowed_redirect(status_code: int) -> bool:
+    """Return whether a final status is a redirect that has no result.
+
+    A request that ends with a 3xx status that was not followed, as with
+    ``allow_redirects=False`` or for a write, has none of the effect or the
+    body that it asked for.
+
+    Args:
+        status_code: HTTP status code of the final response.
+
+    Returns:
+        Whether the status is a 3xx status.
+    """
+    return 300 <= status_code < 400
+
+
+_request_budget: contextvars.ContextVar[_Budget | None] = (
+    contextvars.ContextVar("_request_budget", default=None)
+)
+
+
+@dataclass(frozen=True)
+class _PageLimit:
+    """The origins that the redirects of one page request may reach."""
+
+    origins: Collection[_Origin]
+    """The origins that a redirect of that request may reach."""
+    refusal: Callable[[], Exception]
+    """Return the error to raise for a redirect outside ``origins``."""
+
+
+def _asked_url(resp: Response) -> str | None:
+    """Return the URL that eazyrest was asked to send for a response.
+
+    Args:
+        resp: Response, which an ``API`` request returned or recorded in its
+            history.
+
+    Returns:
+        What a message shows of that URL, as ``_shown()`` returns it unquoted,
+        or ``None`` if ``resp`` did not come from an ``API`` request.
+    """
+    return cast("str | None", getattr(resp, "_asked_url", None))
+
+
+def _response_name(resp: Response) -> str:
+    """Name a response by its method and the URL its source permits."""
+    name: object = getattr(resp, "_asked_name", None)
+    if isinstance(name, str):
+        return name
+    budget = _request_budget.get()
+    if budget is not None and budget.request is not None:
+        return budget.request
+    method: object = getattr(resp.request, "method", None)
+    verb = method if isinstance(method, str) else "HTTP request"
+    return f"{verb} {_asked_text(resp.url, None, Source.SERVER)}"
+
+
+def _printable(text: object) -> str:
+    """Return text that a server chose, with its control characters escaped.
+
+    Args:
+        text: Text, such as a reason phrase.
+
+    Returns:
+        The text, with each character that is not printable escaped as
+        ``repr()`` escapes it.
+    """
+    return "".join(
+        char if char.isprintable() else repr(char)[1:-1] for char in str(text)
+    )
 
 
 _SHOWN_LENGTH = 40

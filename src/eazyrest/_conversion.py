@@ -48,6 +48,8 @@ except ImportError:  # pragma: no cover
 else:
     _typing_extensions = _typing_extensions_module
 
+_ONE_MINUTE = datetime.timedelta(minutes=1)
+
 
 @dataclass(frozen=True, kw_only=True)
 class Conversion:
@@ -376,27 +378,87 @@ def _check_embeddable(schema: Any) -> None:
             )
 
 
-_ONE_MINUTE = datetime.timedelta(minutes=1)
+_UUID_TEXT = re.compile(
+    r"(?:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
+    r"|\{[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\}"
+    r"|urn:uuid:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
+    r"|[0-9a-fA-F]{32})"
+)
+"""The spellings of a ``UUID``'s text that eazyrest reads, in ASCII hex.
+
+These are the hyphenated, compact, braced, and URN forms. ``uuid.UUID`` reads
+more, such as a ``0x`` prefix, a sign, an underscore, hyphens anywhere,
+surrounding whitespace, and digits that are not ASCII.
+"""
 
 
-def _check_whole_minute_offset(
-    value: datetime.time | datetime.datetime, kind: str
-) -> None:
-    """Check that a value's UTC offset is a whole number of minutes.
+def _decode_uuid(value: Any) -> uuid.UUID:
+    """Decode a JSON UUID string.
 
     Args:
-        value: Time or datetime to write.
-        kind: Name of its type, for the message.
+        value: UUID in the hyphenated, compact, braced, or URN form, in ASCII
+            hex of either case, such as
+            ``"6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40"``.
+
+    Returns:
+        Decoded ``UUID``.
 
     Raises:
-        ValueError: If ``value`` has a UTC offset that is not a whole number of
-            minutes, which ISO 8601 cannot write.
+        TypeError: If ``value`` is not a string.
+        ValueError: If ``value`` is not a UUID. The message does not quote
+            ``value``, as Python's may.
     """
-    offset = value.utcoffset()
-    if offset is not None and offset % _ONE_MINUTE:
-        raise ValueError(
-            f"{kind} field values must have a UTC offset of whole minutes"
+    if not isinstance(value, str):
+        raise TypeError(
+            f"UUID values must be strings, got {type(value).__name__}"
         )
+
+    if _UUID_TEXT.fullmatch(value) is None:
+        raise ValueError("UUID is not valid")
+    return uuid.UUID(value)
+
+
+def _uuid_wire_text(value: uuid.UUID) -> str:
+    """Return the text that a UUID field or key sends for a UUID.
+
+    Args:
+        value: UUID to send, of any subclass.
+
+    Returns:
+        The lowercase hyphenated form of ``value``'s integer value, whatever
+        ``str()`` of its class prints.
+    """
+    return str(uuid.UUID(int=value.int))
+
+
+def _decode_date(value: Any) -> datetime.date:
+    """Decode a JSON ISO 8601 date string.
+
+    Args:
+        value: ISO 8601 date, such as ``"2024-04-01"``.
+
+    Returns:
+        Decoded ``date``.
+
+    Raises:
+        TypeError: If ``value`` is not a string.
+        ValueError: If ``value`` is not an ISO 8601 date. The message does not
+            quote ``value``.
+    """
+    if not isinstance(value, str):
+        raise TypeError(
+            f"Date values must be strings, got {type(value).__name__}"
+        )
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
+        raise ValueError("Date is not in ISO 8601 format (YYYY-MM-DD)")
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError as err:
+        # Python's message names a field out of range, and from Python 3.14
+        # its value.
+        raise ValueError(
+            "Date has a year, month, or day out of range"
+        ) from err
 
 
 _DECIMAL = re.compile(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
@@ -574,6 +636,26 @@ def _decode_time(value: Any) -> datetime.time:
         ) from err
 
 
+def _check_whole_minute_offset(
+    value: datetime.time | datetime.datetime, kind: str
+) -> None:
+    """Check that a value's UTC offset is a whole number of minutes.
+
+    Args:
+        value: Time or datetime to write.
+        kind: Name of its type, for the message.
+
+    Raises:
+        ValueError: If ``value`` has a UTC offset that is not a whole number of
+            minutes, which ISO 8601 cannot write.
+    """
+    offset = value.utcoffset()
+    if offset is not None and offset % _ONE_MINUTE:
+        raise ValueError(
+            f"{kind} field values must have a UTC offset of whole minutes"
+        )
+
+
 def _encode_time(value: datetime.time) -> str:
     """Encode a time as an ISO 8601 string.
 
@@ -588,126 +670,6 @@ def _encode_time(value: datetime.time) -> str:
             minutes, which ISO 8601 cannot write.
     """
     _check_whole_minute_offset(value, "Time")
-    return value.isoformat()
-
-
-def _encode_datetime(value: Any) -> Any:
-    """Encode a ``datetime`` as ISO 8601.
-
-    Args:
-        value: Value of a ``datetime`` field.
-
-    Returns:
-        The ISO 8601 text.
-
-    Raises:
-        ValueError: If the UTC offset is not a whole number of minutes.
-    """
-    # isoformat() writes an offset such as +00:19:32, which a zone gives some
-    # old dates, but ISO 8601 offsets are whole minutes, so neither the field
-    # nor a server reads it.
-    _check_whole_minute_offset(value, "Datetime")
-    return value.isoformat()
-
-
-_UUID_TEXT = re.compile(
-    r"(?:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
-    r"|\{[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\}"
-    r"|urn:uuid:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
-    r"|[0-9a-fA-F]{32})"
-)
-"""The spellings of a ``UUID``'s text that eazyrest reads, in ASCII hex.
-
-These are the hyphenated, compact, braced, and URN forms. ``uuid.UUID`` reads
-more, such as a ``0x`` prefix, a sign, an underscore, hyphens anywhere,
-surrounding whitespace, and digits that are not ASCII.
-"""
-
-
-def _decode_uuid(value: Any) -> uuid.UUID:
-    """Decode a JSON UUID string.
-
-    Args:
-        value: UUID in the hyphenated, compact, braced, or URN form, in ASCII
-            hex of either case, such as
-            ``"6f1c0f5e-0d3c-4bd9-9c3e-2f6a1d1a7b40"``.
-
-    Returns:
-        Decoded ``UUID``.
-
-    Raises:
-        TypeError: If ``value`` is not a string.
-        ValueError: If ``value`` is not a UUID. The message does not quote
-            ``value``, as Python's may.
-    """
-    if not isinstance(value, str):
-        raise TypeError(
-            f"UUID values must be strings, got {type(value).__name__}"
-        )
-
-    if _UUID_TEXT.fullmatch(value) is None:
-        raise ValueError("UUID is not valid")
-    return uuid.UUID(value)
-
-
-def _uuid_wire_text(value: uuid.UUID) -> str:
-    """Return the text that a UUID field or key sends for a UUID.
-
-    Args:
-        value: UUID to send, of any subclass.
-
-    Returns:
-        The lowercase hyphenated form of ``value``'s integer value, whatever
-        ``str()`` of its class prints.
-    """
-    return str(uuid.UUID(int=value.int))
-
-
-def _decode_date(value: Any) -> datetime.date:
-    """Decode a JSON ISO 8601 date string.
-
-    Args:
-        value: ISO 8601 date, such as ``"2024-04-01"``.
-
-    Returns:
-        Decoded ``date``.
-
-    Raises:
-        TypeError: If ``value`` is not a string.
-        ValueError: If ``value`` is not an ISO 8601 date. The message does not
-            quote ``value``.
-    """
-    if not isinstance(value, str):
-        raise TypeError(
-            f"Date values must be strings, got {type(value).__name__}"
-        )
-    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
-        raise ValueError("Date is not in ISO 8601 format (YYYY-MM-DD)")
-    try:
-        return datetime.date.fromisoformat(value)
-    except ValueError as err:
-        # Python's message names a field out of range, and from Python 3.14
-        # its value.
-        raise ValueError(
-            "Date has a year, month, or day out of range"
-        ) from err
-
-
-def _encode_date(value: Any) -> Any:
-    """Encode a ``date`` as an ISO 8601 date.
-
-    Args:
-        value: Value of a ``date`` field.
-
-    Returns:
-        The ISO 8601 text.
-
-    Raises:
-        TypeError: If ``value`` is a ``datetime``, whose ISO 8601 form has a
-            time, which a date field cannot read back.
-    """
-    if isinstance(value, datetime.datetime):
-        raise TypeError("Date field values must be dates, got datetime")
     return value.isoformat()
 
 
@@ -824,6 +786,43 @@ def _decode_enum_value(value: Any, cls: type[Any]) -> enum.Enum:
         The member of ``cls`` whose value is ``value``.
     """
     return _decode_enum(cls, value)
+
+
+def _encode_datetime(value: Any) -> Any:
+    """Encode a ``datetime`` as ISO 8601.
+
+    Args:
+        value: Value of a ``datetime`` field.
+
+    Returns:
+        The ISO 8601 text.
+
+    Raises:
+        ValueError: If the UTC offset is not a whole number of minutes.
+    """
+    # isoformat() writes an offset such as +00:19:32, which a zone gives some
+    # old dates, but ISO 8601 offsets are whole minutes, so neither the field
+    # nor a server reads it.
+    _check_whole_minute_offset(value, "Datetime")
+    return value.isoformat()
+
+
+def _encode_date(value: Any) -> Any:
+    """Encode a ``date`` as an ISO 8601 date.
+
+    Args:
+        value: Value of a ``date`` field.
+
+    Returns:
+        The ISO 8601 text.
+
+    Raises:
+        TypeError: If ``value`` is a ``datetime``, whose ISO 8601 form has a
+            time, which a date field cannot read back.
+    """
+    if isinstance(value, datetime.datetime):
+        raise TypeError("Date field values must be dates, got datetime")
+    return value.isoformat()
 
 
 def _encode_enum(value: Any, cls: type[Any]) -> Any:
@@ -1008,7 +1007,6 @@ _OWN_TYPES: frozenset[type[Any]] = frozenset(
 An entry for one would also convert its subclasses, as one for ``int``
 would convert ``bool`` and ``IntEnum`` fields, or would compete with the
 conversion of a collection's items."""
-
 
 _TABLES: weakref.WeakKeyDictionary[type[Any], Mapping[Any, Conversion]] = (
     weakref.WeakKeyDictionary()
