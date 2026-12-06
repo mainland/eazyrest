@@ -3883,6 +3883,30 @@ def _normalize_prefetch(
 T = TypeVar("T", bound="JSONObject")
 
 
+def _sole_lookup_match(
+    results: Iterator[T], model: type, params: Mapping[str, Any]
+) -> T | None:
+    """Return a lookup's match, if any, and refuse multiple matches.
+
+    Args:
+        results: Results to read.
+        model: Model being looked up.
+        params: Parameters of the lookup, by name.
+
+    Returns:
+        The single match or ``None`` if the lookup found none.
+
+    Raises:
+        MultipleObjectsReturned: If there is a second match.
+    """
+    first = next(results, None)
+    if first is not None and next(results, None) is not None:
+        raise MultipleObjectsReturned(
+            f"More than one {_describe_lookup(model, params)} exists"
+        )
+    return first
+
+
 def _declared_fields(
     cls: type[JSONObject], exclude: AbstractSet[str]
 ) -> list[str]:
@@ -7413,8 +7437,12 @@ class JSONObject:
     _api_override: _AnyAPI | None
     """The API passed to this instance."""
 
-    _json: Any | None
-    """Object's JSON representation."""
+    _json: Any
+    """The JSON that the server sent, or ``None`` before the object loads.
+
+    It holds no pending update and no write-only field. A field read and
+    ``json`` see the pending updates laid over it.
+    """
 
     _write_options: Mapping[str, Any] = types.MappingProxyType({})
     """Request options of the enclosing write blocks."""
@@ -8661,6 +8689,19 @@ class JSONObject:
         return {"data": form, "files": uploads}
 
     @classmethod
+    def _write_only_keys(cls) -> frozenset[str]:
+        """Return the JSON keys of this class's write-only fields.
+
+        Returns:
+            The JSON key of each write-only field.
+        """
+        return frozenset(
+            descriptor.json_field
+            for field in getattr(cls, "_json_fields", ())
+            if (descriptor := getattr(cls, field)).write_only
+        )
+
+    @classmethod
     def _readable_json(cls, values: Mapping[str, Any]) -> dict[str, Any]:
         """Return only values that the object may keep after a write."""
         hidden = {
@@ -9318,6 +9359,69 @@ class JSONObject:
         return value
 
     @classmethod
+    def _encode_fields(
+        cls,
+        fields: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Encode field values as JSON object members.
+
+        Args:
+            fields: Values keyed by Python attribute name for JSON-backed
+                fields, or by JSON key for other values.
+
+        Returns:
+            JSON values keyed by JSON key. JSON-backed fields are renamed by
+            ``field_map`` and converted by ``_to_json()``. The key, by its
+            field's name, by ``pk``, or by its JSON or write key, is built as
+            every key is. Other values are unchanged.
+
+        Raises:
+            AttributeError: If a value names a read-only field, the key among
+                them, by any of its names.
+            TypeError: If two values name one field, or a name is the key's
+                JSON or write key and also another field's.
+            FieldConversionError: If a value cannot be converted, as a key that
+                is not of the key's type cannot, or the key is ``None``.
+        """
+        payload: dict[str, Any] = {}
+        names: dict[str, str] = {}
+        key_property = _pk_property_of(cls)
+
+        for given, value in fields.items():
+            field = cls._created_field(given, key_property)
+            descriptor = _field_named(cls, field)
+            key = field if descriptor is None else descriptor.json_field
+            if key in payload:
+                raise TypeError(
+                    f"Multiple fields use the JSON key {key}: {names[key]} "
+                    f"and {given}"
+                )
+            names[key] = given
+            if descriptor is not None:
+                if descriptor.read_only:
+                    raise AttributeError(
+                        f"{cls.__name__}.{field} is read-only"
+                    )
+                with _converting(cls, field):
+                    if descriptor is key_property:
+                        if value is None:
+                            raise ValueError(
+                                "A new object's key cannot be None. Leave "
+                                "the key out to let the server assign it"
+                            )
+                        # The key is sent as it is built, under its write key,
+                        # and kept under its JSON key for the response merge.
+                        payload[key] = _build_key(cls, value)
+                    else:
+                        descriptor._check_relation_apis(cls)
+                        conversion = descriptor.analyzed_type
+                        payload[key] = cls._to_written_json(value, conversion)
+            else:
+                payload[key] = value
+
+        return payload
+
+    @classmethod
     def _creation_names_field(
         cls, name: str, key_property: JSONProperty | None
     ) -> bool:
@@ -9385,6 +9489,19 @@ class JSONObject:
                 f"{', '.join(others)}. Pass each by its Python name."
             )
         return key_property.field
+
+    @classmethod
+    def _json_keys(cls) -> set[str]:
+        """Return the JSON keys of this class's JSON-backed fields.
+
+        Returns:
+            The JSON key of each JSON-backed field, or an empty set if the
+            class has none.
+        """
+        return {
+            getattr(cls, field).json_field
+            for field in getattr(cls, "_json_fields", ())
+        }
 
     @classmethod
     def _query_collection(
@@ -10172,7 +10289,7 @@ class JSONObject:
     def _encode_query(
         cls, params: Mapping[str, Any], client: Client
     ) -> dict[str, Any]:
-        """Encode query parameters as ``create()`` encodes fields.
+        """Encode query parameters as ``_encode_fields()`` encodes fields.
 
         Each parameter becomes a list of operands, which requests sends as the
         parameter repeated. A parameter named after a field is encoded by the
@@ -10185,7 +10302,7 @@ class JSONObject:
         one comma-separated value or as the parameter repeated.
 
         Args:
-            params: Query parameter values keyed by field name or by wire name.
+            params: Query parameter values keyed as for ``_encode_fields()``.
             client: The client that sends the query, whose
                 ``list_lookup_style`` decides how a lookup of several values is
                 sent.
@@ -10231,64 +10348,37 @@ class JSONObject:
         return payload
 
     @classmethod
-    def _creation_payload(
-        cls, values: Mapping[str, Any], query: _Query
-    ) -> tuple[Self, dict[str, Any]]:
-        """Encode the values of a creation under their JSON keys.
-
-        Args:
-            values: Field names and values, with any additional JSON members.
-            query: The client choice that the creation uses.
-
-        Returns:
-            An object that reads the response of the creation, and the payload.
-
-        Raises:
-            TypeError: If two members are written under one JSON key.
-            FieldConversionError: If a field's conversion refuses a value, as a
-                key that is not of the key's type does.
-        """
-        # Conversion and response merging use the model's instance hooks before
-        # the server supplies an identity for the returned object.
-        reader = cls._before_creation(query.api)
-        payload: dict[str, Any] = {}
-        names: dict[str, str] = {}
-        key_property = _pk_property_of(cls)
-        for given, value in values.items():
-            name = cls._created_field(given, key_property)
-            if name in cls._json_fields:
-                descriptor: JSONProperty = getattr(cls, name)
-                key = descriptor.json_field
-                value = descriptor._encode_value(reader, value)
-            else:
-                key = name
-            if key in payload:
-                raise TypeError(
-                    f"Multiple fields use the JSON key {key}: {names[key]} "
-                    f"and {given}"
-                )
-            names[key] = given
-            payload[key] = value
-        return reader, payload
-
-    @classmethod
     def create(
         cls: type[Self],
         *,
         api: Client | None = None,
-        files: Mapping[str, Any] | None = None,
         fields: Mapping[str, Any] | None = None,
+        files: Mapping[str, Any] | None = None,
         request_options: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> Self:
         """Create and return a new remote object.
 
+        The new object's JSON is the result of ``merge_response()``. By
+        default, it holds the JSON-backed fields that were sent, with the
+        object that the response body holds merged over them. If a field is in
+        neither, as when the body holds only the new primary key, reading it
+        loads the object.
+
         Args:
-            api: Optional client for the request and the returned object.
-            request_options: Transport options for the creation request.
-            files: Files to upload, keyed by model field or form field name.
-            fields: Field names and values, with any additional JSON members.
-            **kwargs: Declared fields in Python form and extra JSON members.
+            api: Optional API to send the request with, instead of the API
+                registered for the class. The new object keeps it as their API,
+                so their later requests use it too.
+            fields: Optional field values as a mapping, used as the keyword
+                arguments are. A key in it may be anything, including ``api``,
+                ``fields``, ``files``, or ``request_options``.
+            files: Optional files to upload, as for ``save()``. The request is
+                then multipart, with the fields as form fields.
+            request_options: Optional keyword arguments for the request, such
+                as ``headers``, as ``requests`` takes them. They cannot set the
+                body.
+            **kwargs: Field values submitted in Python form for JSON-backed
+                fields, or already-JSON values for unknown extra keys.
 
         Returns:
             Newly created object instance.
@@ -10296,17 +10386,42 @@ class JSONObject:
         Raises:
             UsageError: If the model has no primary-key field, so there is
                 nothing to create. Post with the API and build the object with
-                ``json=`` instead. Also if a field that is given is a relation
-                to a model that is registered on another API than this model.
+                ``json=`` instead. Also if the model declares no ``class_url``,
+                or no API is registered for it and no ``api=`` is given. Also
+                if a field that is given is a relation to a model that is
+                registered on another API than this model.
+
             Exception: Whatever resolving a name in the key's type raises, such
                 as a ``NameError`` for a class that is not defined, before any
                 request.
-            ResponseShapeError: If the object's JSON after ``merge_response()``
-                lacks the key, holds ``null`` for it, or holds a key that is
-                not of the key's type. The resource may have been created, and
-                the error's ``response`` holds the response.
+            ResponseShapeError: If the response does not hold a JSON object, as
+                when it is an empty list or a list of several objects, or the
+                object's JSON after ``merge_response()`` lacks the key, holds
+                ``null`` for it, holds a key that is not of the key's type, or
+                names another key than the one that the request sent. The
+                resource may have been created, and the error's ``response``
+                holds the response.
+            ValueError: If an extra, a value under a name that is no field, is
+                a float that is not finite, or holds itself or nests too deeply
+                to be JSON. The error names the extra as ``[key]``, and nothing
+                is sent.
             TypeError: If the model's key type is refused, which is checked
-                before any request.
+                before any request. Also raised if ``files`` is not a mapping
+                of string names, if a field is given both as a keyword argument
+                and in ``fields``, if ``request_options`` is not a mapping,
+                sets the body, or has ``headers`` or ``hooks`` that cannot be
+                merged, or if a field's value cannot be sent as a form field
+                with ``files``. Also raised for response streaming or
+                conflicting wire names, and for a value under a name that is no
+                field that is not made of JSON types, as a tuple, or a mapping
+                with a key that is not a string.
+            AttributeError: If an ordinary value names a read-only field.
+            APIError: If the server returns an HTTP error status.
+            RedirectError: If the server answers the write with a redirect.
+            LimitExceeded: If a request or its JSON exceeds the API's limits.
+            FieldConversionError: If a field's value cannot be converted, or
+                the key is ``None``. Leave the key out to let the server assign
+                it.
         """
         _check_files(files)
         _require_decorated(cls)
@@ -10316,43 +10431,43 @@ class JSONObject:
         _resolve_key(cls)
         options = _checked_request_options(request_options, "write")
         query = _Query.choose(cls, api)
-        values = _query_params(
-            fields, kwargs, "Field", "fields", reserved=frozenset()
+        payload = cls._encode_fields(
+            _query_params(
+                fields, kwargs, "Field", "fields", reserved=frozenset()
+            ),
         )
-        reader, payload = cls._creation_payload(values, query)
         if not files:
             # The body is JSON, as _write_body() decides. An extra has no
             # annotation, so eazyrest cannot say how a tuple, or a mapping with
             # a key that is not a string, reads back as JSON.
             payload = _checked_payload(cls, payload)
-        names = {
-            descriptor.json_field
-            for field in cls._json_fields
-            if not (descriptor := getattr(cls, field)).write_only
-        }
+        # The object keeps neither a write-only field nor an extra key.
+        json_keys = cls._json_keys() - cls._write_only_keys()
         # The payload can hold the caller's own containers, such as a dict
         # field's value, and merge_response() may change what it is given, so
         # it gets copies. The object copies the result again. The copy comes
         # before the request, so that a value that cannot be copied is refused
         # while no resource exists.
         sent = {
-            name: _copy_json(value, collection_root=True)
-            for name, value in payload.items()
-            if name in names
+            key: _copy_json(value, collection_root=True)
+            for key, value in payload.items()
+            if key in json_keys
         }
         resp = query.client.post(
             _class_url_of(cls), **cls._write_body(payload, files), **options
         )
+
         # The server may have made the resource, which only the response names,
         # so every refusal of the response holds it.
         try:
-            result = reader._merged_response(resp, {}, sent)
-            cls._refuse_other_created_key(payload, result, resp)
-            obj = (
-                cls(json=result)
-                if query.api is None
-                else cls(json=result, api=query.api)
+            merged = _hook_result(
+                cls,
+                "merge_response",
+                cls._before_creation(query.api).merge_response(resp, {}, sent),
+                resp=resp,
             )
+            cls._refuse_other_created_key(payload, merged, resp)
+            obj = cls(json=merged, api=query.api)
         except ResponseShapeError as err:
             if err.response is None:
                 err.response = resp
@@ -10366,7 +10481,9 @@ class JSONObject:
                 f"created: {err}",
                 response=resp,
             ) from err
-        obj._json_is_partial = not names.issubset(result)
+        # A new object has no earlier state, so a field that neither the
+        # payload nor the response holds is unknown rather than absent.
+        obj._json_is_partial = not json_keys.issubset(obj._json)
         return obj
 
     @classmethod
@@ -11371,10 +11488,10 @@ class JSONObject:
         way as ``create()``. JSON-backed fields are renamed by ``field_map``
         and converted to JSON values, so ``user=User(id=2)`` is sent as
         ``userId=2`` when ``field_map={"user": "userId"}``. Other keys are sent
-        unchanged, except that the lookup sends a model instance as its primary
-        key, as ``filter()`` does. Every key in ``kwargs`` is sent in the
-        lookup's query string, which servers and proxies may log, so pass a
-        value that only the creation needs, such as a password, in
+        unchanged, except that the lookup sends a model instance as its
+        primary key, as ``filter()`` does. Every key in ``kwargs`` is sent in
+        the lookup's query string, which servers and proxies may log, so pass
+        a value that only the creation needs, such as a password, in
         ``defaults``. The lookup sends a key that is given under its JSON or
         write name as it is built, as the creation sends it, where ``filter()``
         sends that name as given.
@@ -11385,6 +11502,12 @@ class JSONObject:
         field's JSON key or write key that holds ``__`` is neither, since the
         lookup would read it as a field and a suffix, so it raises. Pass the
         field by its name.
+
+        As in ``get()``, the server must apply every lookup parameter. If it
+        ignores one, this method can return an object that does not match it,
+        with ``created`` false. The lookup and the creation are separate
+        requests, so two clients can both create the object. A uniqueness
+        constraint on the server must prevent that.
 
         As in ``filter()``, a lookup parameter must have a value that requests
         sends intact, because the query would otherwise ignore or change it
@@ -11404,10 +11527,17 @@ class JSONObject:
         does not depend on whether the lookup finds an object.
 
         Args:
-            defaults: Values applied only to the creation payload.
-            api: Optional client for the lookup, creation, and returned object.
-            request_options: Transport options for the lookup and any creation.
-            params: Lookup parameters supplied as a mapping of wire names.
+            defaults: Optional fields applied only when creating a new object.
+            api: Optional API to send the lookup and any creation with, instead
+                of the API registered for the class. The returned object keeps
+                it as its API, so its later requests use it too.
+            request_options: Optional keyword arguments for the lookup's
+                requests, as for ``filter()``, and for any creation, as for
+                ``create()``.
+            params: Optional fields and lookups as a mapping, used as the
+                keyword arguments are. A name in it may be anything, including
+                one that the query methods take for themselves, such as
+                ``api``.
             **kwargs: Fields used for lookup and included in creation.
 
         Returns:
@@ -11416,24 +11546,40 @@ class JSONObject:
 
         Raises:
             UsageError: If the model has no primary-key field, so there is
-                nothing to create. No request is sent. Also if a field that the
-                creation would send is a relation to a model that is registered
-                on another API than this model, which the creation refuses.
+                nothing to create, or declares no ``class_url``, or no API is
+                registered for it and no ``api=`` is given. Also if a field
+                that the creation would send is a relation to a model that is
+                registered on another API than this model. No request is sent.
+
             MultipleObjectsReturned: If lookup matches multiple objects.
-            FieldConversionError: If the creation could not send a value, such
-                as a model for a field of another type. No request is sent.
             ValueError: If a lookup parameter has a value that requests would
                 not send intact, or is the JSON key or write key of a field,
                 which differs from the field's name, and holds ``__``, as the
                 key's JSON name ``doc__id`` does.
+            FieldConversionError: If a field's value cannot be converted, as
+                when a field that holds a collection is given a single item, or
+                if the creation's key is ``None``. Also if a lookup value is of
+                the wrong type for its field.
+            ResponseShapeError: If an item of the lookup's response is not a
+                JSON object, or holds no key, or a key that is not of the key's
+                type. The creation raises what ``create()`` raises, as
+                ``APIError`` for an HTTP error status and
+                ``ResponseShapeError`` for a response that names no key.
             TypeError: If a parameter is given both as a keyword argument and
                 in ``params``, ``params`` or ``defaults`` is not a mapping or
-                has a name that is not a string, or a creation payload value is
+                has a name that is not a string, ``request_options`` is not
+                valid for a query and a creation, including ``headers`` or
+                ``hooks`` that cannot be merged, or a creation payload value is
                 not made of JSON types, as a model under a name that is no
                 field.
             Exception: Whatever resolving a name in the key's type raises, such
                 as a ``NameError`` for a class that is not defined, before the
                 lookup.
+            RedirectError: If a response is a redirect that was not followed.
+            APIError: If the server returns an HTTP error status, as
+                ``NotFound`` for a 404.
+            LimitExceeded: If a request or the traversal exceeds a limit of the
+                API.
             PaginationError: If a next-page link of the lookup leads to another
                 origin, or to a page that was already read.
         """
@@ -11442,6 +11588,10 @@ class JSONObject:
         # The creation reads its response for a key of this type, so raise
         # before the lookup if the type cannot be resolved or is refused.
         _resolve_key(cls)
+        # Check the options for both requests before sending either.
+        _checked_request_options(request_options, "query")
+        _checked_request_options(request_options, "write")
+
         if defaults is not None:
             _check_names_mapping(defaults, "defaults")
         query = _query_params(params, kwargs)
@@ -11514,25 +11664,27 @@ class JSONObject:
                 for name, value in values.items()
             }
 
-        query = read_once(query)
-        if defaults is not None:
-            defaults = read_once(defaults, creates=True)
-        creation = {
-            name: value for name, value in query.items() if sets_field(name)
+        kwargs = read_once(query)
+
+        create_kwargs = {
+            name: value for name, value in kwargs.items() if sets_field(name)
         }
         if defaults is not None:
-            creation.update(defaults)
-        # Refuse a value that the creation could not send before the lookup,
-        # so that the outcome does not depend on what the server holds.
+            create_kwargs.update(read_once(defaults, creates=True))
+
+        # Refuse an argument that the lookup or the creation could not send
+        # before sending anything. The lookup's own checks come first, then the
+        # payload's, so the outcome does not depend on what the server holds.
+        # filter() sends its request when it is called, so its checks are made
+        # here, ahead of the payload's.
         chosen = _Query.choose(cls, api)
-        cls._encode_query(query, chosen.client)
-        _checked_payload(cls, cls._creation_payload(creation, chosen)[1])
-        options = _checked_request_options(request_options, "query")
+        cls._encode_query(kwargs, chosen.client)
+        _checked_payload(cls, cls._encode_fields(create_kwargs))
         # The creation sends the key as it is built, so the lookup does too,
         # under the JSON or write name that the caller gave. filter() sends
         # such a name as given, because it is an ordinary query parameter.
-        lookup_params = {}
-        for name, value in query.items():
+        lookup = {}
+        for name, value in kwargs.items():
             named = names[name]
             if (
                 key_property is not None
@@ -11543,27 +11695,21 @@ class JSONObject:
             ):
                 with _converting(cls, key_property.field):
                     value = _build_key(cls, value)
-            lookup_params[name] = value
-        lookup: dict[str, Any] = {"api": api, "params": lookup_params}
+            lookup[name] = value
         if request_options is not None:
             request_options = _reusable_response_hooks(
                 request_options, defer=True
             )
-            if "hooks" in options:
-                options["hooks"] = request_options["hooks"]
-        if options:
-            lookup["request_options"] = options
-        results = iter(cls.filter(**lookup))
-        obj = next(results, None)
-        if obj is not None:
-            if next(results, None) is not None:
-                raise MultipleObjectsReturned(
-                    f"More than one {_describe_lookup(cls, query)} exists"
-                )
-            return obj, False
+        results = cls.filter(
+            api=api, request_options=request_options, params=lookup
+        )
+        first = _sole_lookup_match(results, cls, kwargs)
+        if first is not None:
+            return first, False
 
-        if request_options is not None:
-            return cls.create(
-                api=api, fields=creation, request_options=request_options
-            ), True
-        return cls.create(api=api, fields=creation), True
+        return (
+            cls.create(
+                api=api, fields=create_kwargs, request_options=request_options
+            ),
+            True,
+        )
