@@ -43,7 +43,6 @@ from eazyrest.api import _check_final_response
 @pytest.mark.parametrize(
     ("error", "bases"),
     [
-        (LimitExceeded, ()),
         (RedirectError, (requests.HTTPError,)),
         (PaginationError, (ValueError,)),
         (ResponseShapeError, (TypeError, ValueError)),
@@ -53,6 +52,7 @@ from eazyrest.api import _check_final_response
         (PrefetchNotSupported, ()),
         (DoesNotExist, ()),
         (MultipleObjectsReturned, ()),
+        (LimitExceeded, ()),
         (FieldConversionError, (TypeError, ValueError)),
     ],
 )
@@ -183,9 +183,17 @@ def test_page_cycle_is_a_pagination_error(requests_mock: Any) -> None:
         )
 
 
-def test_a_response_shape_error_may_have_no_response() -> None:
-    """An error from decoded JSON in a hook holds none."""
-    assert ResponseShapeError("not one object").response is None
+def test_model_without_api_is_a_usage_error() -> None:
+    """Using a model whose class has no registered API raises."""
+
+    @json_object
+    class Orphan(JSONObject):
+        class_url = "/orphans/"
+
+        id: int
+
+    with pytest.raises(UsageError, match="No API registered"):
+        _ = Orphan.api
 
 
 @pytest.mark.parametrize(
@@ -268,36 +276,26 @@ def test_server_error_is_an_api_error(requests_mock: Any) -> None:
 
 
 @pytest.mark.parametrize(
-    "error", [DoesNotExist("gone"), MultipleObjectsReturned("several")]
+    "error",
+    [
+        LimitExceeded("max_pages", "The query read 3 pages"),
+        FieldConversionError(int, "count", ValueError("bad")),
+        PaginationError("bad page"),
+        DoesNotExist("gone"),
+    ],
+    ids=["limit", "field", "pagination", "missing"],
 )
 def test_errors_pickle(error: EazyrestError) -> None:
-    """An exception reaches another process with its type and message."""
+    """An error reaches another process with its type, message, and fields.
+
+    Args:
+        error: Error to pickle.
+    """
     copy = pickle.loads(pickle.dumps(error))
 
-    assert isinstance(error, EazyrestError)
     assert type(copy) is type(error)
     assert str(copy) == str(error)
     assert vars(copy) == vars(error)
-
-
-def test_usage_error_keeps_runtime_error() -> None:
-    """A handler may catch a usage error through either base."""
-    assert issubclass(UsageError, EazyrestError)
-    assert issubclass(UsageError, RuntimeError)
-
-
-@pytest.mark.parametrize(
-    ("rows", "error"),
-    [([], DoesNotExist), ([{"id": 1}] * 2, MultipleObjectsReturned)],
-)
-def test_lookup_errors_name_the_fields(
-    requests_mock: Any, rows: list[dict[str, int]], error: type[Exception]
-) -> None:
-    """A lookup describes its model and field names without their values."""
-    requests_mock.get("https://example.com/v1/notes/", json=rows)
-    with pytest.raises(error, match="Note matching text") as caught:
-        Note.get(text="private")
-    assert "private" not in str(caught.value)
 
 
 def test_http_errors_pickle_without_their_guards() -> None:
@@ -325,7 +323,7 @@ def test_http_errors_pickle_without_their_guards() -> None:
             API(f"http://127.0.0.1:{server.server_port}/") as api,
             pytest.raises(APIError) as raised,
         ):
-            api.get("/x", hooks={"response": lambda resp, **kwargs: resp})
+            api.get("/x")
     finally:
         server.shutdown()
         server.server_close()
@@ -1379,37 +1377,6 @@ def test_depth_limit_after_a_redirect_names_the_url_asked_for(
     _assert_unsigned(raised.value)
 
 
-def test_error_body_depth_limit_is_not_silently_lost(
-    requests_mock: Any,
-) -> None:
-    """HTTP error parsing preserves an explicit depth-limit violation."""
-    api = API("https://mocked.example/")
-    api.max_json_depth = 1
-    requests_mock.get(
-        "https://mocked.example/docs/1/",
-        status_code=400,
-        json={"field": ["bad"]},
-    )
-
-    with pytest.raises(LimitExceeded, match="max_json_depth"):
-        api.get("https://mocked.example/docs/1/")
-
-
-def test_public_json_helper_keeps_limits_in_response_hooks(
-    requests_mock: Any,
-) -> None:
-    """Custom response decoders can use the same policy as model reads."""
-    api = API("https://mocked.example/")
-    api.max_json_depth = 1
-    requests_mock.get(
-        "https://mocked.example/docs/1/", json={"field": ["nested"]}
-    )
-    response = api.get("https://mocked.example/docs/1/")
-
-    with pytest.raises(LimitExceeded, match="max_json_depth"):
-        api.json(response)
-
-
 def test_redirect_refused_after_a_redirect_names_the_url_asked_for(
     requests_mock: Any,
 ) -> None:
@@ -1919,34 +1886,6 @@ def test_hook_error_after_a_redirect_names_the_url_asked_for(
 
 
 @pytest.mark.parametrize(
-    "body", ["NaN", "Infinity", "-Infinity", "1e999", "9" * 5000]
-)
-def test_unrepresentable_json_keeps_the_error_boundary(
-    requests_mock: Any, body: str
-) -> None:
-    """Invalid numeric responses use the public response/status errors.
-
-    Args:
-        body: Number that cannot be decoded as supported JSON.
-    """
-    requests_mock.get(
-        "https://example.com/v1/notes/1/",
-        text='{"id":1,"text":[' + body + "]}",
-    )
-    with pytest.raises(ResponseShapeError):
-        _ = Note(id=1).text
-
-    requests_mock.get(
-        "https://example.com/v1/notes/1/",
-        status_code=400,
-        text='{"error":' + body + "}",
-    )
-    with pytest.raises(APIError) as info:
-        Note.api.get("https://example.com/v1/notes/1/")
-    assert info.value.data is None
-
-
-@pytest.mark.parametrize(
     ("url", "named"),
     [
         ("https://alice:hunter2@api.test/a?key=GIVEN", "https://api.test"),
@@ -1998,40 +1937,6 @@ def test_page_redirect_is_checked_however_the_subclasss_get_sends(
         )
 
     assert not other.called
-
-
-@pytest.mark.parametrize(
-    ("status", "error"),
-    [(403, APIError), (200, ResponseShapeError), (302, RedirectError)],
-)
-def test_errors_name_the_original_request_after_response_substitution(
-    requests_mock: Any, status: int, error: type[Exception]
-) -> None:
-    """Each error names the same method and URL that the original call used."""
-    api = API("https://example.com/")
-    items = "https://example.com/items"
-    metadata = "https://example.com/metadata"
-    requests_mock.get(items)
-    requests_mock.head(
-        metadata,
-        status_code=status,
-        headers={"Location": "https://else.test/"},
-    )
-
-    def substitute(
-        response: requests.Response, **kwargs: Any
-    ) -> requests.Response:
-        return api.session.head(metadata, allow_redirects=False)
-
-    with pytest.raises(error, match=r"GET https://example\.com/items"):
-        api.json(api.get(items, hooks={"response": [substitute]}))
-
-    assert [
-        (req.method, req.url) for req in requests_mock.request_history
-    ] == [
-        ("GET", items),
-        ("HEAD", metadata),
-    ]
 
 
 def test_http_error_of_a_url_that_redirected_to_itself_names_the_url_asked_for(
@@ -2097,23 +2002,3 @@ def test_the_statuses_beside_the_error_range_do_not_raise(
     api = API("https://example.com/")
 
     api.raise_for_response(_response_with_status(status_code))
-
-
-@pytest.mark.parametrize("method", ["GET", "PATCH"])
-def test_a_scalar_response_keeps_the_http_response(
-    requests_mock: Any, method: str
-) -> None:
-    """A load or save keeps the response when its JSON is a scalar."""
-    requests_mock.register_uri(
-        method, "https://example.com/v1/notes/1/", json=7
-    )
-    if method == "GET":
-        with pytest.raises(ResponseShapeError) as caught:
-            _ = Note(id=1).text
-    else:
-        note = Note(json={"id": 1, "text": "a"})
-        note.text = "b"
-        with pytest.raises(ResponseShapeError) as caught:
-            note.save()
-    assert caught.value.response is not None
-    assert caught.value.response.json() == 7

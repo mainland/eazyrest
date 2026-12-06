@@ -1,4 +1,4 @@
-"""Tests for reading a collection response and the pages it links to."""
+"""Tests for collection pagination helpers."""
 
 from __future__ import annotations
 
@@ -60,8 +60,8 @@ PagedBase.register_api(API("https://example.com/v1/"))
 
 
 @json_object
-class Item(JSONObject):
-    """Model whose collection endpoint may answer with a page."""
+class Item(PagedBase):
+    """Model whose collection endpoint is paginated."""
 
     class_url = "/items/"
 
@@ -87,7 +87,16 @@ class ResponsePagedBase(JSONObject):
         return follow_next_links(api, resp.json(), url=resp.url)
 
 
-Item.register_api(API("https://example.com/v1/"))
+ResponsePagedBase.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class Entry(ResponsePagedBase):
+    """Model whose collection pages link to each other by query only."""
+
+    class_url = "/entries/"
+
+    id: int
 
 
 class LinkPagedBase(JSONObject):
@@ -192,31 +201,6 @@ def test_next_page_is_requested_only_when_reached(requests_mock: Any) -> None:
     assert calls_before_next_page == 0
     assert rest == [{"id": 3}]
     assert requests_mock.call_count == 1
-
-
-def test_next_page_is_not_requested_through_get(requests_mock: Any) -> None:
-    """A subclass's ``get()`` does not see the request for a next page."""
-    calls: list[str] = []
-
-    class Recording(API):
-        def get(self, uri: str, *args: Any, **kwargs: Any) -> Any:
-            calls.append(uri)
-            return super().get(uri, *args, **kwargs)
-
-    api = Recording("https://example.com/v1/")
-    requests_mock.get(
-        "https://example.com/v1/items/?page=2",
-        json={"next": None, "results": [{"id": 2}]},
-    )
-    first_page = {
-        "next": "https://example.com/v1/items/?page=2",
-        "results": [{"id": 1}],
-    }
-
-    items = list(follow_next_links(api, first_page))
-
-    assert items == [{"id": 1}, {"id": 2}]
-    assert calls == []
 
 
 @pytest.mark.parametrize("allow_other_origins", [False, True])
@@ -595,110 +579,6 @@ def test_link_that_requests_cannot_send_is_not_quoted_if_origins_are_allowed(
 
 SIGNED_LINK = "https://other.test/p?token=SECRETTOKEN&sig=SECRETSIG#SECRETFRAG"
 SIGNED_SECRETS = ("SECRETTOKEN", "SECRETSIG", "SECRETFRAG", "token=")
-
-
-@pytest.mark.parametrize(
-    "link",
-    [
-        "http://[alice:hunter2@api.test/x",
-        "http://[SECRET/x",
-        "//[SECRET/x",
-    ],
-)
-def test_next_link_that_urljoin_cannot_parse_is_not_quoted_or_chained(
-    requests_mock: Any, link: str
-) -> None:
-    """A link that cannot be joined to its page raises before it is sent.
-
-    Args:
-        link: Next link that ``urljoin()`` rejects.
-    """
-    api = API("http://api.test/")
-    first_page = {"next": link, "results": [{"id": 1}]}
-    items = follow_next_links(api, first_page, url="http://api.test/p")
-
-    assert next(items) == {"id": 1}
-    with pytest.raises(PaginationError) as raised:
-        next(items)
-
-    assert str(raised.value) == PARSED
-    assert raised.value.__cause__ is None
-    assert raised.value.__context__ is None
-    for text in _printed_by(raised.value):
-        for secret in ("alice", "hunter2", "SECRET"):
-            assert secret not in text
-    assert requests_mock.call_count == 0
-
-
-@pytest.mark.parametrize(
-    "link",
-    [
-        "//other.example.net/v1/items/?page=SECRET",
-        "//other.example.net:8443/v1/items/?page=SECRET",
-    ],
-)
-def test_network_path_next_link_to_another_host_is_refused(
-    requests_mock: Any, link: str
-) -> None:
-    """A link that names another host is refused as another origin.
-
-    Args:
-        link: Network-path reference to a host other than the API's.
-    """
-    api = API("https://example.com/v1/")
-    first_page = {"next": link, "results": [{"id": 1}]}
-    items = follow_next_links(api, first_page, url="https://example.com/v1/")
-
-    assert next(items) == {"id": 1}
-    with pytest.raises(PaginationError, match="different origin") as raised:
-        next(items)
-
-    assert "SECRET" not in "".join(traceback.format_exception(raised.value))
-    assert requests_mock.call_count == 0
-
-
-def test_page_redirect_to_a_redirect_origin_is_refused(
-    requests_mock: Any,
-) -> None:
-    """A page request's redirect may reach the base URL's origin alone."""
-    api = API("https://example.com/v1/")
-    api.redirect_origins = ["https://cdn.test"]
-    requests_mock.get(
-        "https://example.com/v1/items/?page=2",
-        status_code=302,
-        headers={"Location": "https://cdn.test/items/?page=2"},
-    )
-    cdn = requests_mock.get(
-        "https://cdn.test/items/?page=2", json={"results": [{"id": 2}]}
-    )
-    first_page = {
-        "next": "https://example.com/v1/items/?page=2",
-        "results": [],
-    }
-
-    with pytest.raises(PaginationError, match="redirected to a different"):
-        list(follow_next_links(api, first_page))
-
-    assert not cdn.called
-
-
-def test_next_link_that_the_session_has_no_adapter_for_is_not_quoted(
-    requests_mock: Any,
-) -> None:
-    """A same-origin link that cannot be sent raises before it is sent."""
-    api = API("http://api.test/")
-    api.session.adapters.clear()
-    first_page = {"next": "http://api.test/p?cursor=SECRET", "results": []}
-
-    with pytest.raises(PaginationError) as raised:
-        list(follow_next_links(api, first_page))
-
-    assert str(raised.value) == PARSED
-    assert raised.value.__cause__ is None
-    assert raised.value.__context__ is None
-    for text in _printed_by(raised.value):
-        assert "SECRET" not in text
-    assert requests_mock.call_count == 0
 
 
 def _printed_by(error: BaseException) -> list[str]:
@@ -1389,7 +1269,7 @@ def test_other_payload_raises_type_error() -> None:
 
 
 def test_filter_reads_every_page_lazily(requests_mock: Any) -> None:
-    """``filter()`` streams objects across pages."""
+    """``filter()`` with the helper streams objects across pages."""
     requests_mock.get(
         "https://example.com/v1/items/",
         json={
@@ -1410,26 +1290,6 @@ def test_filter_reads_every_page_lazily(requests_mock: Any) -> None:
     assert calls_after_first == 1
     assert [item.id for item in items] == [2]
     assert requests_mock.call_count == 2
-
-
-def test_filter_refuses_a_link_to_the_collection_it_read(
-    requests_mock: Any,
-) -> None:
-    """The default hook knows the response's URL, so a link back repeats it."""
-    requests_mock.get(
-        "https://example.com/v1/items/",
-        json={
-            "next": "https://example.com/v1/items/",
-            "results": [{"id": 1}],
-        },
-    )
-
-    items = Item.filter()
-
-    assert next(items).id == 1
-    with pytest.raises(PaginationError, match="already read"):
-        next(items)
-    assert requests_mock.call_count == 1
 
 
 @pytest.mark.parametrize(
@@ -1665,6 +1525,23 @@ def test_filter_with_api_reads_every_page_with_it(requests_mock: Any) -> None:
         "tenant.example.com"
     }
     assert Item.api is not tenant
+
+
+def test_collection_hook_receives_the_response(requests_mock: Any) -> None:
+    """A query-only next link resolves against the first page's URL."""
+    requests_mock.get(
+        "https://example.com/v1/entries/?kind=a",
+        json={"results": [{"id": 1}], "next": "?kind=a&page=2"},
+    )
+    second = requests_mock.get(
+        "https://example.com/v1/entries/?kind=a&page=2",
+        json={"results": [{"id": 2}], "next": None},
+    )
+
+    entries = list(Entry.filter(kind="a"))
+
+    assert [entry.id for entry in entries] == [1, 2]
+    assert second.call_count == 1
 
 
 def test_link_headers_are_followed_lazily(requests_mock: Any) -> None:

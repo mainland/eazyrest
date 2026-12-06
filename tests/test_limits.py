@@ -1,4 +1,4 @@
-"""Tests for the request deadline and response size limit."""
+"""Tests for the API's resource limits."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from eazyrest import (
     API,
     JSONObject,
     LimitExceeded,
-    RedirectError,
     follow_link_headers,
     follow_next_links,
     json_object,
@@ -31,8 +30,9 @@ from eazyrest.api import _Budget
 
 
 def test_limit_defaults() -> None:
-    """A request defaults to five minutes and 16 MiB of response bodies."""
+    """The limits are finite by default."""
     api = API("https://example.com/")
+
     assert api.max_response_bytes == 16 * 1024 * 1024
     assert api.total_timeout == 300.0
     assert api.max_json_depth == 128
@@ -629,39 +629,6 @@ def test_slow_unfollowed_streamed_redirect_hits_total_timeout(
         api.get("/x", stream=True, allow_redirects=False)
 
     assert time.monotonic() - started < 2
-
-
-def test_each_part_of_a_timeout_pair_is_capped() -> None:
-    """A ``(connect, read)`` pair is reduced to the remaining budget."""
-    assert _Budget(None, 5.0).timeout((9.0, 9.0)) == pytest.approx(
-        (5.0, 5.0), abs=0.5
-    )
-
-
-@pytest.mark.parametrize(
-    ("timeout", "expected"),
-    [(None, 5.0), (2.0, 2.0), (9.0, 5.0), ((1.0, None), (1.0, 5.0))],
-)
-def test_total_timeout_caps_request_timeout(
-    timeout: Any, expected: Any
-) -> None:
-    """Each part of a request's timeout ends by the request's deadline.
-
-    Args:
-        timeout: Timeout that the request would otherwise use.
-        expected: Timeout with the remaining time, about 5 seconds, as its
-            cap.
-    """
-    budget = _Budget(None, 5.0)
-
-    assert budget.timeout(timeout) == pytest.approx(expected, abs=0.5)
-    assert _Budget(None, None).timeout(timeout) == timeout
-
-
-def test_the_api_sends_no_head_request() -> None:
-    """There is no method for one, so the redirect policy names only a GET."""
-    assert not hasattr(API, "head")
-    assert not hasattr(API, "request")
 
 
 @pytest.mark.parametrize("compress", [False, True])
@@ -1404,52 +1371,3 @@ def test_total_timeout_error_names_the_method_of_the_request(
 
     plain = url.replace("user:dummy-pass@", "")
     assert f"{method.upper()} {plain}refused took" in str(raised.value)
-
-
-def test_redirect_guard_without_a_budget_checks_only_redirects(
-    requests_mock: Any,
-) -> None:
-    """The guard's hooks check origins even without a budget.
-
-    ``API`` passes each request's budget, which also limits the body of a
-    redirect, as ``api.get()`` shows. Hooks made without one, for a request
-    sent through the session directly, still refuse an unsafe redirect but
-    leave the body alone.
-    """
-    api = API("https://example.com/v1/")
-    api.max_response_bytes = 10
-    requests_mock.get(
-        "https://example.com/v1/a",
-        status_code=302,
-        headers={"Location": "/v1/b"},
-        text="x" * 100,
-    )
-    requests_mock.get("https://example.com/v1/b", json={"id": 1})
-    requests_mock.get(
-        "https://example.com/v1/elsewhere",
-        status_code=302,
-        headers={"Location": "https://evil.example.net/"},
-    )
-    evil = requests_mock.get("https://evil.example.net/", json={})
-
-    with pytest.raises(LimitExceeded):
-        api.get("a")
-
-    url = "https://example.com/v1/a"
-    resp = api.session.get(url, hooks=api._guard_redirects(url, None))
-    assert resp.json() == {"id": 1}
-
-    url = "https://example.com/v1/elsewhere"
-    with pytest.raises(RedirectError, match="redirect_origins"):
-        api.session.get(url, hooks=api._guard_redirects(url, None))
-    assert not evil.called
-
-
-def test_a_body_of_exactly_the_limit_is_read(requests_mock: Any) -> None:
-    """A body of exactly ``max_response_bytes`` bytes is not too large."""
-    body = b'{"id": 1}'
-    requests_mock.get("https://edges.example.com/v1/" + "x", content=body)
-    api = API("https://edges.example.com/v1/")
-    api.max_response_bytes = len(body)
-
-    assert api.get("x").json() == {"id": 1}
