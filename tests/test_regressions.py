@@ -265,6 +265,70 @@ def test_redeclared_fields_keep_their_options() -> None:
         _ = child.password
 
 
+def test_read_only_value_changed_in_place_is_not_sent(
+    requests_mock: Any,
+) -> None:
+    """A read-only value changed in place does not block later writes.
+
+    It used to be queued, and then every ``save()`` raised
+    ``AttributeError``, whatever else it sent.
+    """
+
+    @json_object(read_only={"tags"})
+    class Tagged(MockedBase):
+        class_url = "/tagged/"
+
+        id: int
+        title: str
+        tags: list[str]
+
+    patch = requests_mock.patch(
+        "https://mocked.example/tagged/1/", status_code=204
+    )
+    tagged = Tagged(json={"id": 1, "title": "old", "tags": ["a"]})
+
+    tagged.tags.append("b")
+    tagged.save()
+    tagged.title = "new"
+    tagged.save()
+
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"title": "new"}
+
+
+@pytest.mark.parametrize(
+    "source", ["constructor", "push", "load", "create", "save"]
+)
+def test_write_only_values_never_enter_json(
+    requests_mock: Any, source: str
+) -> None:
+    """Both response and caller JSON exclude declared write-only values.
+
+    Args:
+        source: Source of JSON containing a write-only member.
+    """
+    payload = {**DOC_JSON, "password": "dummy"}
+    if source == "constructor":
+        doc = MockedDoc(json=payload)
+    elif source == "create":
+        requests_mock.post("https://mocked.example/docs/", json=payload)
+        doc = MockedDoc.create(title="old", password="dummy")
+    elif source == "load":
+        requests_mock.get(DOC_URL, json=payload)
+        doc = MockedDoc(id=1)
+    else:
+        doc = MockedDoc(json=DOC_JSON)
+        if source == "push":
+            doc.update_from_json(payload)
+        else:
+            requests_mock.patch(DOC_URL, json=payload)
+            doc.title = "new"
+            doc.save()
+
+    assert "password" not in doc.json
+    assert "password" in payload
+
+
 @pytest.mark.parametrize("prefetch", [None, "owner"])
 @pytest.mark.parametrize("item", [1, "ab", [["id", 1]]])
 def test_collection_items_must_be_objects(
@@ -526,6 +590,24 @@ def test_non_field_lookup_encodes_a_single_model_key(
     assert query.last_request.qs == {"owner__exact": ["2"]}
 
 
+def test_write_only_save_with_empty_body_leaves_object_unloaded(
+    requests_mock: Any,
+) -> None:
+    """Saving only a secret needs no load, and a later read loads."""
+    patch = requests_mock.patch(DOC_URL, status_code=204)
+    detail = requests_mock.get(DOC_URL, json=DOC_JSON)
+    doc = MockedDoc(id=1)
+    doc.password = "dummy"
+
+    doc.save()
+
+    assert patch.last_request.json() == {"password": "dummy"}
+    assert not detail.called
+    assert doc.title == "old"
+    assert detail.call_count == 1
+    assert "password" not in doc.json
+
+
 @json_object
 class Diary(MockedBase):
     """Resource with two collection fields that can be changed in place."""
@@ -573,3 +655,28 @@ def test_failed_in_place_encoding_queues_nothing(
 
     assert patch.last_request.json() == {"tags": ["a", "b"]}
     assert diary._pending_updates == {}
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+@pytest.mark.parametrize("named", [False, True])
+def test_update_from_json_discards_only_named_write_only_changes(
+    requests_mock: Any, loaded: bool, named: bool
+) -> None:
+    """An authoritative field name clears its queued write and stays hidden."""
+    doc = MockedDoc(json=DOC_JSON) if loaded else MockedDoc(id=1)
+    doc.password = "dummy-local"
+    patch = requests_mock.patch(DOC_URL, status_code=204)
+    payload = {"title": "server"}
+    if named:
+        payload["password"] = "dummy-server"
+
+    doc.update_from_json(payload)
+    doc.save()
+
+    assert doc.title == "server"
+    assert "password" not in doc.json
+    if named:
+        assert requests_mock.call_count == 0
+    else:
+        assert requests_mock.call_count == 1
+        assert patch.last_request.json() == {"password": "dummy-local"}
