@@ -10,6 +10,7 @@ object mapping layer for typed Python models.
 
 quickstart
 guide
+reference
 changelog
 ```
 
