@@ -16,30 +16,6 @@ from eazyrest import FieldConversionError, JSONObject, json_object
 BASE = "https://constructor-keywords.example/"
 
 
-BODY = {"id": 1, "title": "t", "done": False, "stamp": "s", "owner": 7}
-
-
-REFUSED: dict[str, tuple[dict[str, Any], type[Exception], str]] = {
-    "a name that is no field": (
-        {"tilte": "typo"},
-        AttributeError,
-        "no field of Todo",
-    ),
-    "a read-only field": ({"stamp": "x"}, AttributeError, "read-only"),
-    "a value that cannot convert": (
-        {"owner": "7"},
-        FieldConversionError,
-        r"Todo\.owner",
-    ),
-    "a value that cannot convert in a write-only field": (
-        {"secret": object()},
-        FieldConversionError,
-        r"Todo\.secret",
-    ),
-    "a second key": ({"pk": 2}, AttributeError, "cannot change"),
-}
-
-
 class Base(JSONObject):
     """Models served by the mocked API."""
 
@@ -68,6 +44,29 @@ class Todo(Base):
     secret: str
     owner: Optional[User]  # noqa: UP045
     reviewers: list[User] | None
+
+
+BODY = {"id": 1, "title": "t", "done": False, "stamp": "s", "owner": 7}
+
+REFUSED: dict[str, tuple[dict[str, Any], type[Exception], str]] = {
+    "a name that is no field": (
+        {"tilte": "typo"},
+        AttributeError,
+        "no field of Todo",
+    ),
+    "a read-only field": ({"stamp": "x"}, AttributeError, "read-only"),
+    "a value that cannot convert": (
+        {"owner": "7"},
+        FieldConversionError,
+        r"Todo\.owner",
+    ),
+    "a value that cannot convert in a write-only field": (
+        {"secret": object()},
+        FieldConversionError,
+        r"Todo\.secret",
+    ),
+    "a second key": ({"pk": 2}, AttributeError, "cannot change"),
+}
 
 
 @pytest.mark.parametrize("position", ["first", "last"])

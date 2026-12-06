@@ -86,14 +86,6 @@ def test_a_bare_key_added_in_place_to_a_newtype_collection_is_refused(
         obj.save()
 
 
-def test_a_merge_keeps_the_objects_of_a_newtype_collection() -> None:
-    """The alias does not hide the relation from a merge."""
-    obj = post()
-    tag = obj.tags[0]
-    obj.update_from_json({"tags": ["a"]})
-    assert obj.tags[0] is tag
-
-
 def test_a_newtype_of_a_model_is_prefetched_in_one_request() -> None:
     """Each alias is a relation that a prefetch can load."""
     with requests_mock.Mocker() as mocker:
@@ -104,6 +96,14 @@ def test_a_newtype_of_a_model_is_prefetched_in_one_request() -> None:
         (obj,) = Post.filter(prefetch=["tags", "first", "tagset"])
     assert mocker.call_count == 1
     assert obj.first.json == {"slug": "a"}
+
+
+def test_a_merge_keeps_the_objects_of_a_newtype_collection() -> None:
+    """The alias does not hide the relation from a merge."""
+    obj = post()
+    tag = obj.tags[0]
+    obj.update_from_json({"tags": ["a"]})
+    assert obj.tags[0] is tag
 
 
 class Point(NamedTuple):

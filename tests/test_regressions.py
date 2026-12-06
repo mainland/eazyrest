@@ -87,50 +87,6 @@ def test_non_field_queries_encode_model_keys(requests_mock: Any) -> None:
     assert query.last_request.qs == {"owner__in": ["2,3"]}
 
 
-def test_api_descriptor_resolves_without_an_owner_class() -> None:
-    """The descriptor falls back to the instance's class, or refuses."""
-
-    class Model(JSONObject):
-        pass
-
-    Model.register_api(API("https://example.com/"))
-    descriptor = vars(JSONObject)["api"]
-    obj = Model(json={})
-
-    assert descriptor.__get__(obj, None) is Model.api
-    with pytest.raises(UsageError, match="owner class"):
-        descriptor.__get__(None, None)
-
-
-def test_single_collection_item_cannot_share_a_raw_key(
-    requests_mock: Any,
-) -> None:
-    """A one-item collection query and a raw key cannot both send ``t``."""
-
-    @json_object(field_map={"tags": "t"})
-    class Tagged(MockedBase):
-        class_url = "/tagged/"
-
-        id: int
-        tags: list[str]
-
-    with pytest.raises(ValueError, match=r"tags and t .* send t"):
-        Tagged.filter(tags="a", t="b")
-
-    assert not requests_mock.called
-
-
-def test_non_field_lookup_encodes_a_single_model_key(
-    requests_mock: Any,
-) -> None:
-    """A model instance as a lookup value is sent as its primary key."""
-    query = requests_mock.get("https://mocked.example/docs/", json=[])
-
-    list(MockedDoc.filter(owner__exact=MockedUser(id=2)))
-
-    assert query.last_request.qs == {"owner__exact": ["2"]}
-
-
 class PagedMockedBase(MockedBase):
     """Models whose collection hook reads DRF pages from the response."""
 
@@ -194,3 +150,47 @@ def test_count_survives_hooks_cross_page_prefetch_and_api(
     assert {r.hostname for r in requests_mock.request_history} == {
         "tenant.example"
     }
+
+
+def test_api_descriptor_resolves_without_an_owner_class() -> None:
+    """The descriptor falls back to the instance's class, or refuses."""
+
+    class Model(JSONObject):
+        pass
+
+    Model.register_api(API("https://example.com/"))
+    descriptor = vars(JSONObject)["api"]
+    obj = Model(json={})
+
+    assert descriptor.__get__(obj, None) is Model.api
+    with pytest.raises(UsageError, match="owner class"):
+        descriptor.__get__(None, None)
+
+
+def test_single_collection_item_cannot_share_a_raw_key(
+    requests_mock: Any,
+) -> None:
+    """A one-item collection query and a raw key cannot both send ``t``."""
+
+    @json_object(field_map={"tags": "t"})
+    class Tagged(MockedBase):
+        class_url = "/tagged/"
+
+        id: int
+        tags: list[str]
+
+    with pytest.raises(ValueError, match=r"tags and t .* send t"):
+        Tagged.filter(tags="a", t="b")
+
+    assert not requests_mock.called
+
+
+def test_non_field_lookup_encodes_a_single_model_key(
+    requests_mock: Any,
+) -> None:
+    """A model instance as a lookup value is sent as its primary key."""
+    query = requests_mock.get("https://mocked.example/docs/", json=[])
+
+    list(MockedDoc.filter(owner__exact=MockedUser(id=2)))
+
+    assert query.last_request.qs == {"owner__exact": ["2"]}

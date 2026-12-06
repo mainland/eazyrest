@@ -89,13 +89,6 @@ def test_a_set_has_no_order_to_write_to_a_sequence_or_collection(
         assert mocker.call_count == 0
 
 
-@pytest.mark.parametrize("field", REFUSING)
-def test_a_list_is_taken_by_a_sequence_or_collection(field: str) -> None:
-    """A list is the order to write, so it is taken."""
-    holder = loaded()
-    setattr(holder, field, [4, 2, 3, 1])
-
-
 @pytest.mark.parametrize(
     ("field", "kind"), [("abstract_set", frozenset), ("mutable_set", set)]
 )
@@ -105,3 +98,10 @@ def test_a_set_field_takes_a_set(field: str, kind: type) -> None:
     assert type(getattr(obj, field)) is kind
     setattr(obj, field, {3, 1, 2})
     assert obj.json[field] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("field", REFUSING)
+def test_a_list_is_taken_by_a_sequence_or_collection(field: str) -> None:
+    """A list is the order to write, so it is taken."""
+    holder = loaded()
+    setattr(holder, field, [4, 2, 3, 1])

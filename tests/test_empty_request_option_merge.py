@@ -21,7 +21,6 @@ from eazyrest.api import _merge_request_options
 BASE = "https://option-merge.example/v1/"
 URL = BASE + "notes/1/"
 api = API(BASE)
-Merge = Callable[[Any, dict[str, Any], dict[str, Any]], Any]
 
 
 @json_object
@@ -35,6 +34,8 @@ class Note(JSONObject):
 
 
 Note.register_api(api)
+
+Merge = Callable[[Any, dict[str, Any], dict[str, Any]], Any]
 
 
 def _call_over_block(
@@ -85,6 +86,99 @@ MERGES: dict[str, Merge] = {
     "a request over a view": _request_over_view,
     "a view of a view": _view_of_a_view,
 }
+
+HEADERS = {
+    "an empty mapping": ({}, {"X-Base": "b"}),
+    "None": (None, {"X-Base": "b"}),
+    "a mapping": ({"X-Top": "t"}, {"X-Base": "b", "X-Top": "t"}),
+    "a mapping that names a header of the base": (
+        {"x-base": "t"},
+        {"X-Base": "t"},
+    ),
+}
+
+
+@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
+@pytest.mark.parametrize(("top", "expected"), HEADERS.values(), ids=HEADERS)
+def test_headers_are_merged_when_the_top_options_hold_a_mapping(
+    requests_mock: Any,
+    merge: Merge,
+    top: dict[str, str] | None,
+    expected: dict[str, str],
+) -> None:
+    """An empty mapping adds nothing, and ``None`` is absent."""
+    request = merge(
+        requests_mock, {"headers": {"X-Base": "b"}}, {"headers": top}
+    )
+
+    for name, value in expected.items():
+        assert request.headers[name] == value
+
+
+@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
+@pytest.mark.parametrize("top", [{}, None], ids=["empty", "none"])
+def test_if_match_survives_empty_headers(
+    requests_mock: Any, merge: Merge, top: dict[str, Any] | None
+) -> None:
+    """A precondition from a lower layer is still sent."""
+    request = merge(
+        requests_mock,
+        {"headers": {"If-Match": '"v1"'}},
+        {"headers": top},
+    )
+
+    assert request.headers["If-Match"] == '"v1"'
+
+
+HOOKS = {
+    "an empty mapping": ({}, ["base"]),
+    "None": (None, ["base"]),
+    "a mapping": ({"response": ["top"]}, ["base", "top"]),
+}
+
+
+@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
+@pytest.mark.parametrize(("top", "expected"), HOOKS.values(), ids=HOOKS)
+def test_hooks_are_merged_when_the_top_options_hold_a_mapping(
+    requests_mock: Any,
+    merge: Merge,
+    top: dict[str, list[str]] | None,
+    expected: list[str],
+) -> None:
+    """A hook of the base still runs, and the top's runs after it."""
+    calls: list[str] = []
+
+    def hook(name: str) -> Callable[..., None]:
+        def run(resp: Any, **kwargs: Any) -> None:
+            calls.append(name)
+
+        return run
+
+    top_hooks = (
+        None
+        if top is None
+        else {event: [hook(n) for n in names] for event, names in top.items()}
+    )
+    merge(
+        requests_mock,
+        {"hooks": {"response": [hook("base")]}},
+        {"hooks": top_hooks},
+    )
+
+    assert calls == expected
+
+
+def test_headers_that_differ_in_case_are_one_header() -> None:
+    """The top's value replaces the base's for the same name."""
+    merged = _merge_request_options(
+        {"headers": {"X-Base": "b", "X-Keep": "k"}},
+        {"headers": {"x-base": "t"}},
+    )
+
+    assert dict(merged["headers"].lower_items()) == {
+        "x-base": "t",
+        "x-keep": "k",
+    }
 
 
 def _noop(resp: Any, **kwargs: Any) -> None:
@@ -208,6 +302,30 @@ SERVER.session.headers["X-Session"] = "s"
 RAN: list[str] = []
 
 
+@json_object
+class Item(JSONObject):
+    """Model whose queries and writes exercise response callbacks."""
+
+    class_url = "/items/"
+
+    id: int
+    text: str
+
+
+Item.register_api(SERVER)
+
+
+def test_refused_prefetch_leaves_response_hooks_unread(server: Any) -> None:
+    """A valid retry can reuse the callbacks supplied to an invalid query."""
+    hooks = iter([_ran])
+    options = {"hooks": {"response": hooks}}
+    with pytest.raises(ValueError, match="missing is not a JSON-backed field"):
+        list(Item.filter(prefetch="missing", request_options=options))
+    assert not server.called
+    list(Item.filter(request_options=options))
+    assert RAN == ["ran"]
+
+
 def _ran(resp: Any, **kwargs: Any) -> None:
     """Response hook that records that it ran."""
     RAN.append("ran")
@@ -221,6 +339,13 @@ def server(requests_mock: Any) -> Any:
     for method in ("get", "put", "patch", "post", "delete"):
         requests_mock.register_uri(method, SBASE + "items/1/", json={})
     return requests_mock
+
+
+def _lazy_item() -> Item:
+    """Return an object with a pending change to its text."""
+    item = Item(json={"id": 1, "text": "a"}, write_mode="lazy")
+    item.text = "b"
+    return item
 
 
 def _view(lower: dict[str, Any]) -> Any:
@@ -364,6 +489,59 @@ def test_none_over_a_value_keeps_the_value(
     assert seen != OMITTED
 
 
+@pytest.mark.parametrize("run", ENTRY_POINTS.values(), ids=ENTRY_POINTS)
+def test_a_header_set_to_none_removes_the_sessions_header(
+    server: Any, run: Merge
+) -> None:
+    """Only an option's own ``None`` is absent. A header's ``None`` stays."""
+    run(server, {}, {})
+    assert server.last_request.headers["X-Session"] == "s"
+
+    run(server, {}, {"headers": {"X-Session": None}})
+    assert "X-Session" not in server.last_request.headers
+
+
+# The reads that follow a redirect. Each takes a client and the request's
+# options, and returns the ids that it read.
+READS: dict[str, Callable[[Any, dict[str, Any]], list[int]]] = {
+    "filter()": lambda api, top: [
+        i.id for i in Item.filter(api=api, request_options=top)
+    ],
+    "all()": lambda api, top: [
+        i.id for i in Item.all(api=api, request_options=top)
+    ],
+    "get()": lambda api, top: [
+        Item.get(id=1, api=api, request_options=top).id
+    ],
+    "get_page()": lambda api, top: [
+        i.id for i in Item.get_page(api=api, request_options=top)
+    ],
+    "a request of the API or a view": lambda api, top: [
+        o["id"] for o in api.get(SBASE + "items/", **top).json()
+    ],
+}
+
+
+@pytest.mark.parametrize("read", READS.values(), ids=READS)
+@pytest.mark.parametrize("under", [False, True], ids=["alone", "under"])
+def test_none_for_allow_redirects_follows_a_redirect_as_omission_does(
+    requests_mock: Any,
+    read: Callable[[Any, dict[str, Any]], list[int]],
+    under: bool,
+) -> None:
+    """The redirect is followed, as when the option is omitted."""
+    requests_mock.get(
+        SBASE + "items/", status_code=302, headers={"Location": "/v1/final/"}
+    )
+    requests_mock.get(SBASE + "final/", json=[{"id": 1, "text": "a"}])
+    none = {"allow_redirects": None}
+
+    if under:
+        assert read(_view(none), {}) == [1]
+    else:
+        assert read(SERVER, none) == [1]
+
+
 def test_a_merge_leaves_out_every_option_that_is_none() -> None:
     """``None`` is absent in either argument, and the result holds none."""
     assert _merge_request_options({"timeout": None}, {}) == {}
@@ -371,32 +549,6 @@ def test_a_merge_leaves_out_every_option_that_is_none() -> None:
     assert _merge_request_options(
         {"timeout": None, "auth": "a"}, {"timeout": None, "cert": None}
     ) == {"auth": "a"}
-
-
-@pytest.mark.parametrize("run", ENTRY_POINTS.values(), ids=ENTRY_POINTS)
-def test_none_for_verify_leaves_the_sessions_setting_in_force(
-    server: Any, monkeypatch: pytest.MonkeyPatch, run: Merge
-) -> None:
-    """A CA bundle in the environment does not replace the session's."""
-    monkeypatch.setattr(SERVER.session, "verify", False)
-    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/environment/bundle.pem")
-
-    run(server, {}, {"verify": None})
-
-    assert server.last_request.verify is False
-
-
-@pytest.mark.parametrize("run", ENTRY_POINTS.values(), ids=ENTRY_POINTS)
-def test_none_for_proxies_leaves_the_sessions_proxies_in_force(
-    server: Any, monkeypatch: pytest.MonkeyPatch, run: Merge
-) -> None:
-    """A proxy in the environment does not replace the session's."""
-    monkeypatch.setitem(SERVER.session.proxies, "https", "http://session:1")
-    monkeypatch.setenv("HTTPS_PROXY", "http://environment:2")
-
-    run(server, {}, {"proxies": None})
-
-    assert server.last_request.proxies["https"] == "http://session:1"
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["stock", "wrapped"])
@@ -441,96 +593,30 @@ def test_request_options_are_independent_of_the_method_at_import(
     )
 
 
-@pytest.mark.parametrize("scoped", [False, True], ids=["direct", "scoped"])
-def test_private_parameter_names_reach_a_custom_sender(
-    server: Any, monkeypatch: pytest.MonkeyPatch, scoped: bool
+@pytest.mark.parametrize("run", ENTRY_POINTS.values(), ids=ENTRY_POINTS)
+def test_none_for_verify_leaves_the_sessions_setting_in_force(
+    server: Any, monkeypatch: pytest.MonkeyPatch, run: Merge
 ) -> None:
-    """Transport helper arguments do not capture sender keywords."""
-    client = _view({"timeout": 4}) if scoped else SERVER
-    stock_post = SERVER.session.post
-    options: list[tuple[Any, Any]] = []
+    """A CA bundle in the environment does not replace the session's."""
+    monkeypatch.setattr(SERVER.session, "verify", False)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/environment/bundle.pem")
 
-    def post(uri: str, *, send: Any, method: Any, **kwargs: Any) -> Any:
-        options.append((send, method))
-        return stock_post(uri, **kwargs)
+    run(server, {}, {"verify": None})
 
-    with pytest.raises(TypeError, match="unexpected keyword argument 'send'"):
-        client.post(SBASE + "items/1/", send=None)
-    assert not server.called
-
-    monkeypatch.setattr(SERVER.session, "post", post)
-    client.post(SBASE + "items/1/", send=None, method="extension")
-
-    assert server.call_count == 1
-    assert options == [(None, "extension")]
-
-
-HEADERS = {
-    "an empty mapping": ({}, {"X-Base": "b"}),
-    "None": (None, {"X-Base": "b"}),
-    "a mapping": ({"X-Top": "t"}, {"X-Base": "b", "X-Top": "t"}),
-    "a mapping that names a header of the base": (
-        {"x-base": "t"},
-        {"X-Base": "t"},
-    ),
-}
-
-
-@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
-@pytest.mark.parametrize(("top", "expected"), HEADERS.values(), ids=HEADERS)
-def test_headers_are_merged_when_the_top_options_hold_a_mapping(
-    requests_mock: Any,
-    merge: Merge,
-    top: dict[str, str] | None,
-    expected: dict[str, str],
-) -> None:
-    """An empty mapping adds nothing, and ``None`` is absent."""
-    request = merge(
-        requests_mock, {"headers": {"X-Base": "b"}}, {"headers": top}
-    )
-
-    for name, value in expected.items():
-        assert request.headers[name] == value
-
-
-@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
-@pytest.mark.parametrize("top", [{}, None], ids=["empty", "none"])
-def test_if_match_survives_empty_headers(
-    requests_mock: Any, merge: Merge, top: dict[str, Any] | None
-) -> None:
-    """A precondition from a lower layer is still sent."""
-    request = merge(
-        requests_mock,
-        {"headers": {"If-Match": '"v1"'}},
-        {"headers": top},
-    )
-
-    assert request.headers["If-Match"] == '"v1"'
-
-
-def test_headers_that_differ_in_case_are_one_header() -> None:
-    """The top's value replaces the base's for the same name."""
-    merged = _merge_request_options(
-        {"headers": {"X-Base": "b", "X-Keep": "k"}},
-        {"headers": {"x-base": "t"}},
-    )
-
-    assert dict(merged["headers"].lower_items()) == {
-        "x-base": "t",
-        "x-keep": "k",
-    }
+    assert server.last_request.verify is False
 
 
 @pytest.mark.parametrize("run", ENTRY_POINTS.values(), ids=ENTRY_POINTS)
-def test_a_header_set_to_none_removes_the_sessions_header(
-    server: Any, run: Merge
+def test_none_for_proxies_leaves_the_sessions_proxies_in_force(
+    server: Any, monkeypatch: pytest.MonkeyPatch, run: Merge
 ) -> None:
-    """Only an option's own ``None`` is absent. A header's ``None`` stays."""
-    run(server, {}, {})
-    assert server.last_request.headers["X-Session"] == "s"
+    """A proxy in the environment does not replace the session's."""
+    monkeypatch.setitem(SERVER.session.proxies, "https", "http://session:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://environment:2")
 
-    run(server, {}, {"headers": {"X-Session": None}})
-    assert "X-Session" not in server.last_request.headers
+    run(server, {}, {"proxies": None})
+
+    assert server.last_request.proxies["https"] == "http://session:1"
 
 
 @pytest.mark.parametrize("run", LAYERED.values(), ids=LAYERED)
@@ -605,44 +691,6 @@ def test_text_and_bytes_names_match_against_session_headers(
         for request in server.request_history
     )
     assert session_headers[session_name] == "old"
-
-
-HOOKS = {
-    "an empty mapping": ({}, ["base"]),
-    "None": (None, ["base"]),
-    "a mapping": ({"response": ["top"]}, ["base", "top"]),
-}
-
-
-@pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
-@pytest.mark.parametrize(("top", "expected"), HOOKS.values(), ids=HOOKS)
-def test_hooks_are_merged_when_the_top_options_hold_a_mapping(
-    requests_mock: Any,
-    merge: Merge,
-    top: dict[str, list[str]] | None,
-    expected: list[str],
-) -> None:
-    """A hook of the base still runs, and the top's runs after it."""
-    calls: list[str] = []
-
-    def hook(name: str) -> Callable[..., None]:
-        def run(resp: Any, **kwargs: Any) -> None:
-            calls.append(name)
-
-        return run
-
-    top_hooks = (
-        None
-        if top is None
-        else {event: [hook(n) for n in names] for event, names in top.items()}
-    )
-    merge(
-        requests_mock,
-        {"hooks": {"response": [hook("base")]}},
-        {"hooks": top_hooks},
-    )
-
-    assert calls == expected
 
 
 class FalseResponseHooks:
@@ -758,30 +806,6 @@ def test_an_unreadable_page_leaves_its_response_hook_iterator_unread(
     Item.get_page(url="items/?page=2", request_options=options)
 
     assert server.call_count == 1
-    assert RAN == ["ran"]
-
-
-@json_object
-class Item(JSONObject):
-    """Model whose queries and writes exercise response callbacks."""
-
-    class_url = "/items/"
-    id: int
-
-    text: str
-
-
-Item.register_api(SERVER)
-
-
-def test_refused_prefetch_leaves_response_hooks_unread(server: Any) -> None:
-    """A valid retry can reuse the callbacks supplied to an invalid query."""
-    hooks = iter([_ran])
-    options = {"hooks": {"response": hooks}}
-    with pytest.raises(ValueError, match="missing is not a JSON-backed field"):
-        list(Item.filter(prefetch="missing", request_options=options))
-    assert not server.called
-    list(Item.filter(request_options=options))
     assert RAN == ["ran"]
 
 
@@ -956,13 +980,6 @@ def test_invalid_collection_leaves_callbacks_available_for_retry(
     assert ["ran"] * len(methods) == RAN
 
 
-def _lazy_item() -> Item:
-    """Return an object with a pending change to its text."""
-    item = Item(json={"id": 1, "text": "a"}, write_mode="lazy")
-    item.text = "b"
-    return item
-
-
 def test_a_write_block_reuses_hooks_from_an_iterator(server: Any) -> None:
     """Both writes run the hook supplied to the block."""
     item = _lazy_item()
@@ -992,42 +1009,25 @@ def test_a_surviving_write_block_keeps_its_hooks(server: Any) -> None:
     assert RAN == ["outer", "ran", "ran"]
 
 
-# The reads that follow a redirect. Each takes a client and the request's
-# options, and returns the ids that it read.
-READS: dict[str, Callable[[Any, dict[str, Any]], list[int]]] = {
-    "filter()": lambda api, top: [
-        i.id for i in Item.filter(api=api, request_options=top)
-    ],
-    "all()": lambda api, top: [
-        i.id for i in Item.all(api=api, request_options=top)
-    ],
-    "get()": lambda api, top: [
-        Item.get(id=1, api=api, request_options=top).id
-    ],
-    "get_page()": lambda api, top: [
-        i.id for i in Item.get_page(api=api, request_options=top)
-    ],
-    "a request of the API or a view": lambda api, top: [
-        o["id"] for o in api.get(SBASE + "items/", **top).json()
-    ],
-}
-
-
-@pytest.mark.parametrize("read", READS.values(), ids=READS)
-@pytest.mark.parametrize("under", [False, True], ids=["alone", "under"])
-def test_none_for_allow_redirects_follows_a_redirect_as_omission_does(
-    requests_mock: Any,
-    read: Callable[[Any, dict[str, Any]], list[int]],
-    under: bool,
+@pytest.mark.parametrize("scoped", [False, True], ids=["direct", "scoped"])
+def test_private_parameter_names_reach_a_custom_sender(
+    server: Any, monkeypatch: pytest.MonkeyPatch, scoped: bool
 ) -> None:
-    """The redirect is followed, as when the option is omitted."""
-    requests_mock.get(
-        SBASE + "items/", status_code=302, headers={"Location": "/v1/final/"}
-    )
-    requests_mock.get(SBASE + "final/", json=[{"id": 1, "text": "a"}])
-    none = {"allow_redirects": None}
+    """Transport helper arguments do not capture sender keywords."""
+    client = _view({"timeout": 4}) if scoped else SERVER
+    stock_post = SERVER.session.post
+    options: list[tuple[Any, Any]] = []
 
-    if under:
-        assert read(_view(none), {}) == [1]
-    else:
-        assert read(SERVER, none) == [1]
+    def post(uri: str, *, send: Any, method: Any, **kwargs: Any) -> Any:
+        options.append((send, method))
+        return stock_post(uri, **kwargs)
+
+    with pytest.raises(TypeError, match="unexpected keyword argument 'send'"):
+        client.post(SBASE + "items/1/", send=None)
+    assert not server.called
+
+    monkeypatch.setattr(SERVER.session, "post", post)
+    client.post(SBASE + "items/1/", send=None, method="extension")
+
+    assert server.call_count == 1
+    assert options == [(None, "extension")]

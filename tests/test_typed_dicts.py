@@ -39,7 +39,6 @@ from eazyrest._models import (
 
 URL = "https://typed.example.com/jobs/1/"
 
-
 KeyT = TypeVar("KeyT")
 
 
@@ -142,7 +141,6 @@ WINDOW_JSON: dict[str, Any] = {
     "server": {"kept": True},
 }
 
-
 WINDOW: dict[str, Any] = {
     "start": datetime.datetime(2026, 11, 7, 9, tzinfo=datetime.UTC),
     "length": datetime.timedelta(hours=1),
@@ -150,7 +148,6 @@ WINDOW: dict[str, Any] = {
     "day": datetime.date(2026, 11, 7),
     "server": {"kept": True},
 }
-
 
 JOB_JSON: dict[str, Any] = {
     "id": 1,

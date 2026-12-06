@@ -49,45 +49,25 @@ class Feed(RelatedBase):
 
 
 @json_object
-class Roster(RelatedBase):
-    """Model with a list of relations, a set, and a plain field."""
-
-    class_url = "/rosters/"
+class Slot(RelatedBase):
+    """Model whose class formats its URL from its key."""
 
     id: int
-    title: str
-    staff: list[User]
-    crew: set[User]
+
+    @property
+    def url(self) -> str:
+        """Return a URL built from the key."""
+        return f"/slots/{self.pk}/detail/"
 
 
-def _roster(requests_mock: Any, **over: Any) -> Roster:
-    """Return a lazy roster read from JSON, and serve its saves.
+@json_object
+class Booking(RelatedBase):
+    """Model that relates to a slot."""
 
-    Args:
-        requests_mock: The mocked transport.
-        **over: Members of the JSON to replace.
+    class_url = "/bookings/"
 
-    Returns:
-        The roster.
-    """
-    requests_mock.patch("https://related.example/rosters/1/", json={})
-    return Roster(
-        json={
-            "id": 1,
-            "title": "t",
-            "staff": [1, 2],
-            "crew": [5, 6],
-            **over,
-        },
-        write_mode="lazy",
-    )
-
-
-def _sent_bodies(requests_mock: Any) -> list[Any]:
-    """Return the JSON body of each write that the transport received."""
-    return [
-        r.json() for r in requests_mock.request_history if r.method == "PATCH"
-    ]
+    id: int
+    slot: Slot
 
 
 BAD_KEYS = [
@@ -173,6 +153,15 @@ def test_a_related_object_with_a_key_is_written_as_that_key(
     Post.create(id=2, owner=User(json={"id": 7}), readers=[User(id=8)])
 
     assert posted.last_request.json() == {"id": 2, "owner": 7, "readers": [8]}
+
+
+def test_a_class_that_overrides_url_takes_its_key_as_it_is_built() -> None:
+    """A URL that is formatted from the key needs the key given at once."""
+    slot = Slot(id=3)
+    booking = Booking(json={"id": 1, "slot": 4})
+
+    assert slot.url == "/slots/3/detail/"
+    assert booking.slot.url == "/slots/4/detail/"
 
 
 def test_the_error_of_a_list_relation_names_the_field_once(
@@ -341,6 +330,53 @@ def test_save_refuses_a_key_replaced_by_an_equal_value_that_is_no_key(
     assert requests_mock.call_count == sent
 
 
+@pytest.mark.parametrize("key", BAD_BARE_KEYS)
+def test_a_query_refuses_a_bare_key_that_cannot_be_built(
+    key: Any, requests_mock: Any
+) -> None:
+    """The query sends no key that the related model would not read."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
+        list(Post.filter(readers=[2, key]))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("key", ["7", True, 1.5, {"id": 5}])
+def test_a_query_refuses_a_single_bare_key_that_cannot_be_built(
+    key: Any, requests_mock: Any
+) -> None:
+    """A key given alone is built as one of several is."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+        list(Post.filter(owner=key))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
+@pytest.mark.parametrize("key", ["7", True, 1.5])
+def test_a_query_for_the_key_field_refuses_a_key_that_cannot_be_built(
+    method: str, key: Any, requests_mock: Any
+) -> None:
+    """The key field is compared as every key is, before any request."""
+    requests_mock.get("https://related.example/users/", json=[])
+
+    queries: dict[str, Callable[..., Any]] = {
+        "filter": lambda **kwargs: list(User.filter(**kwargs)),
+        "get": User.get,
+        "get_or_create": User.get_or_create,
+    }
+    query = queries[method]
+
+    with pytest.raises(FieldConversionError, match=r"User\.id"):
+        query(id=key)
+
+    assert requests_mock.call_count == 0
+
+
 def test_a_query_for_the_key_field_sends_the_built_key(
     requests_mock: Any,
 ) -> None:
@@ -358,6 +394,45 @@ def test_a_query_for_the_key_field_sends_the_built_key(
         {"id__in": ["7,8"]},
         {"id__range": ["1,9"]},
     ]
+
+
+def test_a_bare_key_that_builds_is_written_as_the_wire_key(
+    requests_mock: Any,
+) -> None:
+    """A valid key is sent as it was, and a key of None still clears."""
+    posted = requests_mock.post("https://related.example/posts/", json={})
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    Post.create(id=2, owner=7, readers=[8, 9])
+    list(Post.filter(owner=7))
+
+    assert posted.last_request.json() == {
+        "id": 2,
+        "owner": 7,
+        "readers": [8, 9],
+    }
+    assert requests_mock.last_request.qs == {"owner": ["7"]}
+
+
+@pytest.mark.parametrize("lookup", ["owner__in", "owner__exact"])
+@pytest.mark.parametrize("key", ["7", True, 1.5, {"id": 5}])
+def test_a_lookup_refuses_a_bare_key_that_cannot_be_built(
+    lookup: str, key: Any, requests_mock: Any
+) -> None:
+    """A lookup that compares the relation's key builds it as a filter does."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    # A lookup of several values takes a collection, not one key.
+    refused = ValueError if lookup == "owner__in" else FieldConversionError
+    with pytest.raises(refused, match=r"Post\.owner|owner__in"):
+        list(Post.filter(params={lookup: key}))
+    if lookup == "owner__in":
+        with pytest.raises(FieldConversionError, match=r"Post\.owner"):
+            list(Post.filter(params={lookup: [7, key]}))
+    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
+        list(Post.filter(readers__in=[key]))
+
+    assert requests_mock.call_count == 0
 
 
 def test_a_lookup_sends_a_bare_key_that_builds(requests_mock: Any) -> None:
@@ -401,6 +476,13 @@ def test_a_bare_key_on_a_path_to_the_key_is_sent_as_the_relation_sends_it(
     }
 
 
+@json_object(pk="slug")
+class Badge(User):
+    """Subclass that chooses another key field, which holds an integer."""
+
+    slug: int
+
+
 @pytest.mark.parametrize("lookup", ["owner__in", "owner__exact"])
 def test_a_lookup_on_a_relation_refuses_an_object_of_another_model(
     lookup: str, requests_mock: Any
@@ -417,13 +499,6 @@ def test_a_lookup_on_a_relation_refuses_an_object_of_another_model(
         )
 
     assert requests_mock.call_count == 0
-
-
-@json_object(pk="slug")
-class Badge(User):
-    """Subclass that chooses another key field, which holds an integer."""
-
-    slug: int
 
 
 def test_a_lookup_on_a_relation_refuses_an_object_of_another_key(
@@ -483,6 +558,24 @@ class Renamed(RelatedBase):
     uid: int
 
 
+@pytest.mark.parametrize(
+    "lookup", ["account__user__in", "account__pk__in", "account__user__id__in"]
+)
+def test_a_lookup_on_a_path_that_the_class_does_not_know_sends_a_key(
+    lookup: str, requests_mock: Any
+) -> None:
+    """A model object on a path of no known field is sent as its key.
+
+    The class cannot check such a path, so the value is sent as given, except
+    that an object of a model is sent as its key.
+    """
+    requests_mock.get("https://related.example/tickets/", json=[])
+
+    list(Ticket.filter(params={lookup: [User(id=7)]}))
+
+    assert requests_mock.last_request.qs == {lookup: ["7"]}
+
+
 def test_a_lookup_on_a_field_of_a_related_model_takes_that_models_objects(
     requests_mock: Any,
 ) -> None:
@@ -520,236 +613,52 @@ def test_a_lookup_that_compares_no_value_needs_no_type_of_its_field(
         list(Waiting.filter(owner__in=[7]))
 
 
-def test_a_model_operand_of_its_own_key_is_sent_as_its_key(
+@json_object
+class Tag(RelatedBase):
+    """Model keyed by a UUID that a bulk hook records."""
+
+    class_url = "/tags/"
+
+    id: uuid.UUID
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, Tag]:
+        """Return a tag for each key, recording the keys."""
+        tag_keys.append(set(pks))
+        return {pk: cls(json={"id": pk}, api=api) for pk in pks}
+
+
+tag_keys: list[set[Any]] = []
+
+
+@json_object
+class Tagged(RelatedBase):
+    """Model whose relation prefetch loads in bulk."""
+
+    class_url = "/tagged/"
+
+    id: int
+    tag: Tag
+
+
+def test_prefetch_hands_the_hook_the_key_as_the_related_model_writes_it(
     requests_mock: Any,
 ) -> None:
-    """An object compares as its key, as a related object does."""
-    requests_mock.get("https://related.example/users/", json=[{"id": 7}])
-
-    list(User.filter(pk__in=[User(id=7), User(id=8)]))
-    User.get(pk=User(id=7))
-    list(User.filter(id=User(id=7)))
-
-    assert [r.qs for r in requests_mock.request_history] == [
-        {"pk__in": ["7,8"]},
-        {"pk": ["7"]},
-        {"id": ["7"]},
-    ]
-
-
-def test_an_item_without_a_key_names_its_position(
-    requests_mock: Any,
-) -> None:
-    """The error names the position, and a save of another field is sent."""
-    roster = _roster(requests_mock, staff=[1, {"x": 1}])
-
-    roster.title = "u"
-    roster.save()
-
-    assert _sent_bodies(requests_mock) == [{"title": "u"}]
-    with pytest.raises(
-        FieldConversionError, match=r"Roster\.staff: \[1\]: The item"
-    ):
-        roster.staff  # noqa: B018
-
-
-def test_a_saved_list_is_not_sent_with_the_next_save(
-    requests_mock: Any,
-) -> None:
-    """After a save, the list that was sent is the one that the server has."""
-    roster = _roster(requests_mock)
-
-    roster.staff.append(User(id=4))
-    roster.save()
-    roster.title = "z"
-    roster.save()
-
-    assert _sent_bodies(requests_mock) == [
-        {"staff": [1, 2, 4]},
-        {"title": "z"},
-    ]
-
-
-def test_a_set_member_removed_and_added_again_is_not_a_change(
-    requests_mock: Any,
-) -> None:
-    """A set is compared without order, so a new order sends nothing."""
-    roster = _roster(requests_mock)
-
-    for key in (5, 6):
-        roster.crew.discard(User(id=key))
-        roster.crew.add(User(id=key))
-    roster.save()
-
-    assert _sent_bodies(requests_mock) == []
-
-
-def test_a_refused_save_of_a_list_names_the_item_and_a_later_save_sends_it(
-    requests_mock: Any,
-) -> None:
-    """The position of a bad item is named, and a mended list is one PATCH."""
-    patch = requests_mock.patch("https://related.example/posts/1/", json={})
-    post = Post(
-        json={"id": 1, "owner": 1, "readers": [2, 3]}, write_mode="lazy"
+    """A parent's upper-case UUID is the canonical text for the hook."""
+    tag_keys.clear()
+    requests_mock.get(
+        "https://related.example/tagged/",
+        json=[
+            {"id": 1, "tag": "5f2a9f5b-0b6f-4f0e-9b7a-3a1c3b8a7c11"},
+            {"id": 2, "tag": "5F2A9F5B-0B6F-4F0E-9B7A-3A1C3B8A7C11"},
+        ],
     )
-    post.readers.append("4")  # type: ignore[arg-type]
 
-    with pytest.raises(FieldConversionError, match=r"Post\.readers: \[2\]"):
-        post.save()
-    assert not patch.called
+    list(Tagged.filter(prefetch=["tag"]))
 
-    post.readers[2] = User(id=4)
-    post.save()
-
-    assert [call.json() for call in patch.request_history] == [
-        {"readers": [2, 3, 4]}
-    ]
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "id",
-        "id__exact",
-        "id__gt",
-        "id__gte",
-        "id__lt",
-        "id__lte",
-        "owner",
-        "owner__exact",
-        "owner__gt",
-    ],
-)
-@pytest.mark.parametrize("value", [[7, 8], (7, 8), {7, 8}])
-def test_a_lookup_of_one_value_refuses_a_collection(
-    name: str, value: Any, requests_mock: Any
-) -> None:
-    """A server applies one of a repeated parameter, so none is sent."""
-    requests_mock.get("https://related.example/posts/", json=[])
-
-    for call in (
-        lambda: list(Post.filter(**{name: value})),
-        lambda: list(Post.filter(params={name: value})),
-        lambda: Post.get(**{name: value}),
-    ):
-        with pytest.raises(ValueError, match=rf"parameter {name} for Post"):
-            call()
-
-    assert requests_mock.call_count == 0
-
-
-def test_a_lookup_of_several_values_and_a_collection_field_take_a_collection(
-    requests_mock: Any,
-) -> None:
-    """The refusal leaves the parameters that are meant to take several."""
-    requests_mock.get("https://related.example/posts/", json=[])
-
-    list(Post.filter(id__in=[7, 8], readers=[1, 2]))
-
-    assert requests_mock.last_request.qs == {
-        "id__in": ["7,8"],
-        "readers": ["1", "2"],
-    }
-
-
-@pytest.mark.parametrize(
-    ("name", "value"), [("owner__id__isnull", "true"), ("pk__icontains", "7")]
-)
-def test_a_name_that_is_no_value_lookup_of_a_key_is_sent_as_given(
-    name: str, value: str, requests_mock: Any
-) -> None:
-    """Only a suffix that compares values is built as the key."""
-    requests_mock.get("https://related.example/posts/", json=[])
-
-    list(Post.filter(params={name: value}))
-
-    assert requests_mock.last_request.qs == {name: [value]}
-
-
-@pytest.mark.parametrize("key", BAD_BARE_KEYS)
-def test_a_query_refuses_a_bare_key_that_cannot_be_built(
-    key: Any, requests_mock: Any
-) -> None:
-    """The query sends no key that the related model would not read."""
-    requests_mock.get("https://related.example/posts/", json=[])
-
-    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
-        list(Post.filter(readers=[2, key]))
-
-    assert requests_mock.call_count == 0
-
-
-@pytest.mark.parametrize("key", ["7", True, 1.5, {"id": 5}])
-def test_a_query_refuses_a_single_bare_key_that_cannot_be_built(
-    key: Any, requests_mock: Any
-) -> None:
-    """A key given alone is built as one of several is."""
-    requests_mock.get("https://related.example/posts/", json=[])
-
-    with pytest.raises(FieldConversionError, match=r"Post\.owner"):
-        list(Post.filter(owner=key))
-
-    assert requests_mock.call_count == 0
-
-
-@pytest.mark.parametrize("method", ["filter", "get", "get_or_create"])
-@pytest.mark.parametrize("key", ["7", True, 1.5])
-def test_a_query_for_the_key_field_refuses_a_key_that_cannot_be_built(
-    method: str, key: Any, requests_mock: Any
-) -> None:
-    """The key field is compared as every key is, before any request."""
-    requests_mock.get("https://related.example/users/", json=[])
-
-    queries: dict[str, Callable[..., Any]] = {
-        "filter": lambda **kwargs: list(User.filter(**kwargs)),
-        "get": User.get,
-        "get_or_create": User.get_or_create,
-    }
-    query = queries[method]
-
-    with pytest.raises(FieldConversionError, match=r"User\.id"):
-        query(id=key)
-
-    assert requests_mock.call_count == 0
-
-
-def test_a_bare_key_that_builds_is_written_as_the_wire_key(
-    requests_mock: Any,
-) -> None:
-    """A valid key is sent as it was, and a key of None still clears."""
-    posted = requests_mock.post("https://related.example/posts/", json={})
-    requests_mock.get("https://related.example/posts/", json=[])
-
-    Post.create(id=2, owner=7, readers=[8, 9])
-    list(Post.filter(owner=7))
-
-    assert posted.last_request.json() == {
-        "id": 2,
-        "owner": 7,
-        "readers": [8, 9],
-    }
-    assert requests_mock.last_request.qs == {"owner": ["7"]}
-
-
-@pytest.mark.parametrize("lookup", ["owner__in", "owner__exact"])
-@pytest.mark.parametrize("key", ["7", True, 1.5, {"id": 5}])
-def test_a_lookup_refuses_a_bare_key_that_cannot_be_built(
-    lookup: str, key: Any, requests_mock: Any
-) -> None:
-    """A lookup that compares the relation's key builds it as a filter does."""
-    requests_mock.get("https://related.example/posts/", json=[])
-
-    # A lookup of several values takes a collection, not one key.
-    refused = ValueError if lookup == "owner__in" else FieldConversionError
-    with pytest.raises(refused, match=r"Post\.owner|owner__in"):
-        list(Post.filter(params={lookup: key}))
-    if lookup == "owner__in":
-        with pytest.raises(FieldConversionError, match=r"Post\.owner"):
-            list(Post.filter(params={lookup: [7, key]}))
-    with pytest.raises(FieldConversionError, match=r"Post\.readers"):
-        list(Post.filter(readers__in=[key]))
-
-    assert requests_mock.call_count == 0
+    assert tag_keys == [{"5f2a9f5b-0b6f-4f0e-9b7a-3a1c3b8a7c11"}]
 
 
 def test_a_refused_lookup_names_the_field_and_not_the_parameter(
@@ -765,74 +674,21 @@ def test_a_refused_lookup_names_the_field_and_not_the_parameter(
     assert str(info.value).startswith("Post.owner:")
 
 
-def test_the_error_of_a_creation_with_a_bad_list_item_names_the_field_once(
+def test_a_model_operand_of_its_own_key_is_sent_as_its_key(
     requests_mock: Any,
 ) -> None:
-    """The field is named once, at the position of the item."""
-    post = requests_mock.post("https://related.example/posts/", json={"id": 2})
+    """An object compares as its key, as a related object does."""
+    requests_mock.get("https://related.example/users/", json=[{"id": 7}])
 
-    with pytest.raises(FieldConversionError) as error:
-        Post.create(id=2, owner=1, readers=["7"])
+    list(User.filter(pk__in=[User(id=7), User(id=8)]))
+    User.get(pk=User(id=7))
+    list(User.filter(id=User(id=7)))
 
-    assert str(error.value).count("Post.readers") == 1
-    assert "[0]" in str(error.value)
-    assert not post.called
-
-
-@json_object
-class Slot(RelatedBase):
-    """Model whose class formats its URL from its key."""
-
-    id: int
-
-    @property
-    def url(self) -> str:
-        """Return a URL built from the key."""
-        return f"/slots/{self.pk}/detail/"
-
-
-@json_object
-class Booking(RelatedBase):
-    """Model that relates to a slot."""
-
-    class_url = "/bookings/"
-
-    id: int
-    slot: Slot
-
-
-def test_a_class_that_overrides_url_takes_its_key_as_it_is_built() -> None:
-    """A URL that is formatted from the key needs the key given at once."""
-    slot = Slot(id=3)
-    booking = Booking(json={"id": 1, "slot": 4})
-
-    assert slot.url == "/slots/3/detail/"
-    assert booking.slot.url == "/slots/4/detail/"
-
-
-@pytest.mark.parametrize(
-    "lookup", ["account__user__in", "account__pk__in", "account__user__id__in"]
-)
-def test_a_lookup_on_a_path_that_the_class_does_not_know_sends_a_key(
-    lookup: str, requests_mock: Any
-) -> None:
-    """A model object on a path of no known field is sent as its key.
-
-    The class cannot check such a path, so the value is sent as given, except
-    that an object of a model is sent as its key.
-    """
-    requests_mock.get("https://related.example/tickets/", json=[])
-
-    list(Ticket.filter(params={lookup: [User(id=7)]}))
-
-    assert requests_mock.last_request.qs == {lookup: ["7"]}
-
-
-def test_a_key_given_as_none_through_pk_is_refused() -> None:
-    """``pk=None`` names no resource, as ``id=None`` does."""
-    for kwargs in ({"pk": None}, {"id": None}):
-        with pytest.raises(TypeError, match=r"User\.id"):
-            User(**kwargs)
+    assert [r.qs for r in requests_mock.request_history] == [
+        {"pk__in": ["7,8"]},
+        {"pk": ["7"]},
+        {"id": ["7"]},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -896,49 +752,193 @@ def test_parameters_that_compare_one_key_differently_are_sent(
     }
 
 
-tag_keys: list[set[Any]] = []
-
-
 @json_object
-class Tag(RelatedBase):
-    """Model keyed by a UUID that a bulk hook records."""
+class Roster(RelatedBase):
+    """Model with a list of relations, a set, and a plain field."""
 
-    class_url = "/tags/"
-
-    id: uuid.UUID
-
-    @classmethod
-    def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
-    ) -> dict[Any, Tag]:
-        """Return a tag for each key, recording the keys."""
-        tag_keys.append(set(pks))
-        return {pk: cls(json={"id": pk}, api=api) for pk in pks}
-
-
-@json_object
-class Tagged(RelatedBase):
-    """Model whose relation prefetch loads in bulk."""
-
-    class_url = "/tagged/"
+    class_url = "/rosters/"
 
     id: int
-    tag: Tag
+    title: str
+    staff: list[User]
+    crew: set[User]
 
 
-def test_prefetch_hands_the_hook_the_key_as_the_related_model_writes_it(
-    requests_mock: Any,
-) -> None:
-    """A parent's upper-case UUID is the canonical text for the hook."""
-    tag_keys.clear()
-    requests_mock.get(
-        "https://related.example/tagged/",
-        json=[
-            {"id": 1, "tag": "5f2a9f5b-0b6f-4f0e-9b7a-3a1c3b8a7c11"},
-            {"id": 2, "tag": "5F2A9F5B-0B6F-4F0E-9B7A-3A1C3B8A7C11"},
-        ],
+def _roster(requests_mock: Any, **over: Any) -> Roster:
+    """Return a lazy roster read from JSON, and serve its saves.
+
+    Args:
+        requests_mock: The mocked transport.
+        **over: Members of the JSON to replace.
+
+    Returns:
+        The roster.
+    """
+    requests_mock.patch("https://related.example/rosters/1/", json={})
+    return Roster(
+        json={
+            "id": 1,
+            "title": "t",
+            "staff": [1, 2],
+            "crew": [5, 6],
+            **over,
+        },
+        write_mode="lazy",
     )
 
-    list(Tagged.filter(prefetch=["tag"]))
 
-    assert tag_keys == [{"5f2a9f5b-0b6f-4f0e-9b7a-3a1c3b8a7c11"}]
+def _sent_bodies(requests_mock: Any) -> list[Any]:
+    """Return the JSON body of each write that the transport received."""
+    return [
+        r.json() for r in requests_mock.request_history if r.method == "PATCH"
+    ]
+
+
+def test_an_item_without_a_key_names_its_position(
+    requests_mock: Any,
+) -> None:
+    """The error names the position, and a save of another field is sent."""
+    roster = _roster(requests_mock, staff=[1, {"x": 1}])
+
+    roster.title = "u"
+    roster.save()
+
+    assert _sent_bodies(requests_mock) == [{"title": "u"}]
+    with pytest.raises(
+        FieldConversionError, match=r"Roster\.staff: \[1\]: The item"
+    ):
+        roster.staff  # noqa: B018
+
+
+def test_a_saved_list_is_not_sent_with_the_next_save(
+    requests_mock: Any,
+) -> None:
+    """After a save, the list that was sent is the one that the server has."""
+    roster = _roster(requests_mock)
+
+    roster.staff.append(User(id=4))
+    roster.save()
+    roster.title = "z"
+    roster.save()
+
+    assert _sent_bodies(requests_mock) == [
+        {"staff": [1, 2, 4]},
+        {"title": "z"},
+    ]
+
+
+def test_a_set_member_removed_and_added_again_is_not_a_change(
+    requests_mock: Any,
+) -> None:
+    """A set is compared without order, so a new order sends nothing."""
+    roster = _roster(requests_mock)
+
+    for key in (5, 6):
+        roster.crew.discard(User(id=key))
+        roster.crew.add(User(id=key))
+    roster.save()
+
+    assert _sent_bodies(requests_mock) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("owner__id__isnull", "true"), ("pk__icontains", "7")]
+)
+def test_a_name_that_is_no_value_lookup_of_a_key_is_sent_as_given(
+    name: str, value: str, requests_mock: Any
+) -> None:
+    """Only a suffix that compares values is built as the key."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    list(Post.filter(params={name: value}))
+
+    assert requests_mock.last_request.qs == {name: [value]}
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "id",
+        "id__exact",
+        "id__gt",
+        "id__gte",
+        "id__lt",
+        "id__lte",
+        "owner",
+        "owner__exact",
+        "owner__gt",
+    ],
+)
+@pytest.mark.parametrize("value", [[7, 8], (7, 8), {7, 8}])
+def test_a_lookup_of_one_value_refuses_a_collection(
+    name: str, value: Any, requests_mock: Any
+) -> None:
+    """A server applies one of a repeated parameter, so none is sent."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    for call in (
+        lambda: list(Post.filter(**{name: value})),
+        lambda: list(Post.filter(params={name: value})),
+        lambda: Post.get(**{name: value}),
+    ):
+        with pytest.raises(ValueError, match=rf"parameter {name} for Post"):
+            call()
+
+    assert requests_mock.call_count == 0
+
+
+def test_a_lookup_of_several_values_and_a_collection_field_take_a_collection(
+    requests_mock: Any,
+) -> None:
+    """The refusal leaves the parameters that are meant to take several."""
+    requests_mock.get("https://related.example/posts/", json=[])
+
+    list(Post.filter(id__in=[7, 8], readers=[1, 2]))
+
+    assert requests_mock.last_request.qs == {
+        "id__in": ["7,8"],
+        "readers": ["1", "2"],
+    }
+
+
+def test_a_refused_save_of_a_list_names_the_item_and_a_later_save_sends_it(
+    requests_mock: Any,
+) -> None:
+    """The position of a bad item is named, and a mended list is one PATCH."""
+    patch = requests_mock.patch("https://related.example/posts/1/", json={})
+    post = Post(
+        json={"id": 1, "owner": 1, "readers": [2, 3]}, write_mode="lazy"
+    )
+    post.readers.append("4")  # type: ignore[arg-type]
+
+    with pytest.raises(FieldConversionError, match=r"Post\.readers: \[2\]"):
+        post.save()
+    assert not patch.called
+
+    post.readers[2] = User(id=4)
+    post.save()
+
+    assert [call.json() for call in patch.request_history] == [
+        {"readers": [2, 3, 4]}
+    ]
+
+
+def test_the_error_of_a_creation_with_a_bad_list_item_names_the_field_once(
+    requests_mock: Any,
+) -> None:
+    """The field is named once, at the position of the item."""
+    post = requests_mock.post("https://related.example/posts/", json={"id": 2})
+
+    with pytest.raises(FieldConversionError) as error:
+        Post.create(id=2, owner=1, readers=["7"])
+
+    assert str(error.value).count("Post.readers") == 1
+    assert "[0]" in str(error.value)
+    assert not post.called
+
+
+def test_a_key_given_as_none_through_pk_is_refused() -> None:
+    """``pk=None`` names no resource, as ``id=None`` does."""
+    for kwargs in ({"pk": None}, {"id": None}):
+        with pytest.raises(TypeError, match=r"User\.id"):
+            User(**kwargs)

@@ -46,13 +46,6 @@ class Shade(enum.Enum):
     DARK = "dark"
 
 
-class StructureBase(JSONObject):
-    """Base model of these tests."""
-
-
-StructureBase.register_api(API(BASE))
-
-
 class Point(NamedTuple):
     """Named tuple, whose JSON form is an array."""
 
@@ -86,6 +79,13 @@ class Pair:
 
     left: int
     right: uuid.UUID
+
+
+class StructureBase(JSONObject):
+    """Base model of these tests."""
+
+
+StructureBase.register_api(API(BASE))
 
 
 @json_object
@@ -327,22 +327,216 @@ def test_dataclass_with_an_init_only_field_is_refused_when_decorated(
     assert "init-only field scale" in str(refused.value)
 
 
-def test_a_field_that_cannot_convert_is_refused_naming_the_field() -> None:
-    """A ``Counter[str]`` field raises ``TypeError`` when it is decorated.
+@pytest.mark.parametrize(
+    ("alias", "origin"),
+    [
+        (typing.List, list),  # noqa: UP006
+        (typing.Dict, dict),  # noqa: UP006
+        (typing.Tuple, tuple),  # noqa: UP006
+        (typing.Set, set),  # noqa: UP006
+        (typing.Type, type),  # noqa: UP006
+        (typing.Hashable, collections.abc.Hashable),
+        (typing.Sequence, collections.abc.Sequence),
+    ],
+    ids=repr,
+)
+def test_a_bare_typing_alias_converts_as_its_origin(
+    alias: Any, origin: type[Any]
+) -> None:
+    """``typing.List`` and the other bare aliases read as ``list`` and so on.
 
-    The message names the model and the field, and the reason is the cause.
+    They are not parameterized, so refusing them as a parameterized type, or as
+    a mapping with keys that are not strings, names a defect that is not there.
+
+    Args:
+        alias: Bare alias from ``typing``.
+        origin: The class that it stands for.
     """
-    with pytest.raises(TypeError, match=r"^Tally\.counts: ") as refused:
+    assert analyze_type(alias) == analyze_type(origin)
 
-        @json_object
-        class Tally(StructureBase):
-            class_url = "/tallies/"
 
-            id: int
-            counts: collections.Counter[str]
+def test_a_bare_typing_alias_is_a_field_type() -> None:
+    """A field typed by ``typing.Dict`` reads its JSON object as it is."""
+    namespace = {
+        "__annotations__": {"id": int, "value": typing.Dict},  # noqa: UP006
+        "class_url": "/bare/",
+        "__module__": __name__,
+    }
+    model: Any = json_object(type("Bare", (StructureBase,), namespace))
+
+    assert model(json={"id": 1, "value": {"a": 1}}).value == {"a": 1}
+
+
+def test_an_empty_tuple_type_is_still_a_fixed_tuple() -> None:
+    """``tuple[()]`` has no arguments but is not a bare alias."""
+    assert analyze_type(tuple[()]) == FixedTupleType(())
+
+
+_Code = NewType("_Code", str)
+
+_Address = NewType("_Address", str)
+
+_CODE_CONVERSION = Conversion(
+    decode=lambda value, _: _Code(value), encode=lambda value, _: str(value)
+)
+
+
+def test_inherited_union_is_refused_when_a_subclass_converts_it() -> None:
+    """A subclass's conversions can make an inherited union one that converts.
+
+    The base passes the ``NewType`` ``_Code`` through, and the subclass
+    converts it, so the subclass is refused when it is decorated, as it would
+    be if it declared the field itself.
+    """
+
+    @json_object
+    class Base(StructureBase):
+        class_url = "/bases/"
+
+        id: int
+        value: int | _Code
+
+    namespace = {
+        "conversions": {_Code: _CODE_CONVERSION},
+        "__module__": __name__,
+    }
+    with pytest.raises(TypeError, match=r"^Sub\.value: ") as refused:
+        json_object(type("Sub", (Base,), namespace))
 
     assert not isinstance(refused.value, FieldConversionError)
-    assert isinstance(refused.value.__cause__, TypeError)
+    assert "do not all pass through" in str(refused.value)
+
+
+def test_inherited_union_is_kept_when_a_subclass_converts_other_types() -> (
+    None
+):
+    """A subclass that converts other types keeps an inherited union."""
+
+    @json_object
+    class Base(StructureBase):
+        class_url = "/bases/"
+
+        id: int
+        value: int | _Code
+
+    namespace = {
+        "conversions": {_Address: _CODE_CONVERSION},
+        "__module__": __name__,
+    }
+    sub: Any = json_object(type("Sub", (Base,), namespace))
+
+    assert sub(json={"id": 1, "value": "a"}).value == "a"
+
+
+_WhenName = NewType(  # type: ignore[valid-newtype]
+    "_WhenName", str | datetime.datetime
+)
+
+
+def test_union_inside_a_new_type_is_refused_when_decorated() -> None:
+    """A ``NewType`` of a union with a converting member is refused."""
+    with pytest.raises(TypeError, match=r"^Named\.value: ") as refused:
+
+        @json_object
+        class Named(StructureBase):
+            class_url = "/named/"
+
+            id: int
+            value: _WhenName
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert "do not all pass through" in str(refused.value)
+
+
+_WHEN = datetime.datetime(2026, 11, 7, 1, 2, 3, tzinfo=datetime.UTC)
+_WHEN_JSON = "2026-11-07T01:02:03+00:00"
+_OPTIONAL = typing.Optional[datetime.datetime]  # noqa: UP045
+_UNION = typing.Union[None, datetime.datetime]  # noqa: UP007
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "expected"),
+    [
+        (_OPTIONAL, _WHEN_JSON, _WHEN),
+        (datetime.datetime | None, _WHEN_JSON, _WHEN),
+        (_UNION, _WHEN_JSON, _WHEN),
+        (
+            list[datetime.datetime] | None,
+            [_WHEN_JSON],
+            [_WHEN],
+        ),
+    ],
+    ids=["Optional", "pipe", "Union", "list"],
+)
+def test_an_optional_type_is_not_a_refused_union(
+    annotation: Any, value: Any, expected: Any
+) -> None:
+    """``T | None`` in any spelling is an optional, which converts ``T``.
+
+    Args:
+        annotation: The field's annotation.
+        value: JSON value that the field reads.
+        expected: The converted value.
+    """
+    namespace = {
+        "__annotations__": {"id": int, "value": annotation},
+        "class_url": "/optionals/",
+        "__module__": __name__,
+    }
+    model: Any = json_object(type("Optional_", (StructureBase,), namespace))
+
+    assert model(json={"id": 1, "value": value}).value == expected
+    assert model(json={"id": 1, "value": None}).value is None
+
+
+def test_union_of_members_that_pass_through_is_decorated() -> None:
+    """A union whose members all pass through unchanged converts."""
+
+    @json_object
+    class Plain(StructureBase):
+        class_url = "/plain/"
+
+        id: int
+        either: int | str
+        literal: Literal["dark", 1] | None
+
+    item = Plain(json={"id": 1, "either": "a", "literal": "dark"})
+
+    assert item.either == "a"
+    assert item.literal == "dark"
+
+
+class _MixedMembers(TypedDict):
+    """A ``TypedDict`` whose members are unions that convert."""
+
+    when: str | datetime.datetime
+    maybe: str | datetime.datetime | None
+
+
+def test_union_in_a_typed_dict_is_refused_when_used() -> None:
+    """A structure's members are checked when the field is first used."""
+
+    @json_object
+    class Holder(StructureBase):
+        class_url = "/holders/"
+
+        id: int
+        record: _MixedMembers
+
+    item = Holder(
+        json={"id": 1, "record": {"when": "2026-11-07", "maybe": None}}
+    )
+
+    with pytest.raises(FieldConversionError, match="do not all pass through"):
+        _ = item.record
+    with pytest.raises(FieldConversionError, match="do not all pass through"):
+        item.record = {"when": "2026-11-07", "maybe": None}
+
+
+"""String type that a subclass's conversions may convert."""
+
+
+"""Another string type, which a subclass converts, off the union."""
 
 
 @pytest.mark.parametrize(
@@ -373,6 +567,24 @@ def test_types_that_cannot_convert_are_refused(annotation: Any) -> None:
 
     assert not isinstance(refused.value, FieldConversionError)
     assert str(refused.value).startswith("Refused.value: ")
+
+
+def test_a_field_that_cannot_convert_is_refused_naming_the_field() -> None:
+    """A ``Counter[str]`` field raises ``TypeError`` when it is decorated.
+
+    The message names the model and the field, and the reason is the cause.
+    """
+    with pytest.raises(TypeError, match=r"^Tally\.counts: ") as refused:
+
+        @json_object
+        class Tally(StructureBase):
+            class_url = "/tallies/"
+
+            id: int
+            counts: collections.Counter[str]
+
+    assert not isinstance(refused.value, FieldConversionError)
+    assert isinstance(refused.value.__cause__, TypeError)
 
 
 def test_a_field_naming_a_class_defined_later_is_decorated(
@@ -461,306 +673,6 @@ def test_a_type_alias_naming_a_class_defined_later_is_decorated() -> None:
     namespace["LaterItem"] = int
 
     assert obj.items == [1, 2]
-
-
-@dataclasses.dataclass(eq=False)
-class Counter:
-    """Mutable dataclass that hashes by identity, so a set can hold it."""
-
-    n: int
-
-
-@pytest.mark.parametrize(
-    "annotation", [AbstractSet[Counter], frozenset[Counter], set[Counter]]
-)
-def test_items_of_a_set_changed_in_place_are_saved(annotation: Any) -> None:
-    """A change to an item of a set, even a frozenset, is saved.
-
-    Args:
-        annotation: Set annotation of the field.
-    """
-    tally_type: Any = json_object(
-        type(
-            "Tally",
-            (JSONObject,),
-            {
-                "class_url": "/tallies/",
-                "__annotations__": {"id": int, "counters": annotation},
-            },
-        )
-    )
-    tally_type.register_api(API(BASE))
-    tally = tally_type(json={"id": 1, "counters": [{"n": 1}]})
-    next(iter(tally.counters)).n = 2
-
-    with requests_mock.Mocker() as mock:
-        patch = mock.patch(f"{BASE}tallies/1/", status_code=204)
-        tally.save()
-
-    assert patch.last_request.json() == {"counters": [{"n": 2}]}
-    assert tally.json["counters"] == [{"n": 2}]
-
-
-class NamesNothingTuple(NamedTuple):
-    """Named tuple whose annotation names nothing."""
-
-    value: Nowhere  # type: ignore[name-defined]  # noqa: F821
-
-
-@dataclasses.dataclass
-class NamesNothingDataclass:
-    """Dataclass whose annotation names nothing."""
-
-    value: Nowhere  # type: ignore[name-defined]  # noqa: F821
-
-
-@pytest.mark.parametrize(
-    ("ty", "name"),
-    [
-        (NamesNothingTuple, "NamesNothingTuple"),
-        (NamesNothingDataclass, "NamesNothingDataclass"),
-    ],
-)
-def test_a_structure_annotation_naming_nothing_reports_the_annotations(
-    ty: Any, name: str
-) -> None:
-    """The error is a ``TypeError`` that names the class and the name.
-
-    Args:
-        ty: Class whose annotation names nothing.
-        name: Its name.
-    """
-    analyzed = analyze_type(ty)
-    assert isinstance(analyzed, NamedTupleType | DataclassType)
-
-    with pytest.raises(
-        TypeError,
-        match=(
-            rf"^The annotations of {name} cannot be resolved: "
-            r"name 'Nowhere' is not defined$"
-        ),
-    ):
-        _ = analyzed.fields
-
-
-@pytest.mark.parametrize(
-    ("alias", "origin"),
-    [
-        (typing.List, list),  # noqa: UP006
-        (typing.Dict, dict),  # noqa: UP006
-        (typing.Tuple, tuple),  # noqa: UP006
-        (typing.Set, set),  # noqa: UP006
-        (typing.Type, type),  # noqa: UP006
-        (typing.Hashable, collections.abc.Hashable),
-        (typing.Sequence, collections.abc.Sequence),
-    ],
-    ids=repr,
-)
-def test_a_bare_typing_alias_converts_as_its_origin(
-    alias: Any, origin: type[Any]
-) -> None:
-    """``typing.List`` and the other bare aliases read as ``list`` and so on.
-
-    They are not parameterized, so refusing them as a parameterized type, or as
-    a mapping with keys that are not strings, names a defect that is not there.
-
-    Args:
-        alias: Bare alias from ``typing``.
-        origin: The class that it stands for.
-    """
-    assert analyze_type(alias) == analyze_type(origin)
-
-
-def test_a_bare_typing_alias_is_a_field_type() -> None:
-    """A field typed by ``typing.Dict`` reads its JSON object as it is."""
-    namespace = {
-        "__annotations__": {"id": int, "value": typing.Dict},  # noqa: UP006
-        "class_url": "/bare/",
-        "__module__": __name__,
-    }
-    model: Any = json_object(type("Bare", (StructureBase,), namespace))
-
-    assert model(json={"id": 1, "value": {"a": 1}}).value == {"a": 1}
-
-
-def test_an_empty_tuple_type_is_still_a_fixed_tuple() -> None:
-    """``tuple[()]`` has no arguments but is not a bare alias."""
-    assert analyze_type(tuple[()]) == FixedTupleType(())
-
-
-_Code = NewType("_Code", str)
-
-
-_Address = NewType("_Address", str)
-
-
-_CODE_CONVERSION = Conversion(
-    decode=lambda value, _: _Code(value), encode=lambda value, _: str(value)
-)
-
-
-def test_inherited_union_is_refused_when_a_subclass_converts_it() -> None:
-    """A subclass's conversions can make an inherited union one that converts.
-
-    The base passes the ``NewType`` ``_Code`` through, and the subclass
-    converts it, so the subclass is refused when it is decorated, as it would
-    be if it declared the field itself.
-    """
-
-    @json_object
-    class Base(StructureBase):
-        class_url = "/bases/"
-
-        id: int
-        value: int | _Code
-
-    namespace = {
-        "conversions": {_Code: _CODE_CONVERSION},
-        "__module__": __name__,
-    }
-    with pytest.raises(TypeError, match=r"^Sub\.value: ") as refused:
-        json_object(type("Sub", (Base,), namespace))
-
-    assert not isinstance(refused.value, FieldConversionError)
-    assert "do not all pass through" in str(refused.value)
-
-
-def test_inherited_union_is_kept_when_a_subclass_converts_other_types() -> (
-    None
-):
-    """A subclass that converts other types keeps an inherited union."""
-
-    @json_object
-    class Base(StructureBase):
-        class_url = "/bases/"
-
-        id: int
-        value: int | _Code
-
-    namespace = {
-        "conversions": {_Address: _CODE_CONVERSION},
-        "__module__": __name__,
-    }
-    sub: Any = json_object(type("Sub", (Base,), namespace))
-
-    assert sub(json={"id": 1, "value": "a"}).value == "a"
-
-
-_WhenName = NewType(  # type: ignore[valid-newtype]
-    "_WhenName", str | datetime.datetime
-)
-
-
-def test_union_inside_a_new_type_is_refused_when_decorated() -> None:
-    """A ``NewType`` of a union with a converting member is refused."""
-    with pytest.raises(TypeError, match=r"^Named\.value: ") as refused:
-
-        @json_object
-        class Named(StructureBase):
-            class_url = "/named/"
-
-            id: int
-            value: _WhenName
-
-    assert not isinstance(refused.value, FieldConversionError)
-    assert "do not all pass through" in str(refused.value)
-
-
-_WHEN = datetime.datetime(2026, 11, 7, 1, 2, 3, tzinfo=datetime.UTC)
-
-
-_WHEN_JSON = "2026-11-07T01:02:03+00:00"
-
-
-_OPTIONAL = typing.Optional[datetime.datetime]  # noqa: UP045
-
-
-_UNION = typing.Union[None, datetime.datetime]  # noqa: UP007
-
-
-@pytest.mark.parametrize(
-    ("annotation", "value", "expected"),
-    [
-        (_OPTIONAL, _WHEN_JSON, _WHEN),
-        (datetime.datetime | None, _WHEN_JSON, _WHEN),
-        (_UNION, _WHEN_JSON, _WHEN),
-        (
-            list[datetime.datetime] | None,
-            [_WHEN_JSON],
-            [_WHEN],
-        ),
-    ],
-    ids=["Optional", "pipe", "Union", "list"],
-)
-def test_an_optional_type_is_not_a_refused_union(
-    annotation: Any, value: Any, expected: Any
-) -> None:
-    """``T | None`` in any spelling is an optional, which converts ``T``.
-
-    Args:
-        annotation: The field's annotation.
-        value: JSON value that the field reads.
-        expected: The converted value.
-    """
-    namespace = {
-        "__annotations__": {"id": int, "value": annotation},
-        "class_url": "/optionals/",
-        "__module__": __name__,
-    }
-    model: Any = json_object(type("Optional_", (StructureBase,), namespace))
-
-    assert model(json={"id": 1, "value": value}).value == expected
-    assert model(json={"id": 1, "value": None}).value is None
-
-
-def test_union_of_members_that_pass_through_is_decorated() -> None:
-    """A union whose members all pass through unchanged converts."""
-
-    @json_object
-    class Plain(StructureBase):
-        class_url = "/plain/"
-
-        id: int
-        either: int | str
-        literal: Literal["dark", 1] | None
-
-    item = Plain(json={"id": 1, "either": "a", "literal": "dark"})
-
-    assert item.either == "a"
-    assert item.literal == "dark"
-
-
-class _MixedMembers(TypedDict):
-    """A ``TypedDict`` whose members are unions that convert."""
-
-    when: str | datetime.datetime
-    maybe: str | datetime.datetime | None
-
-
-def test_union_in_a_typed_dict_is_refused_when_used() -> None:
-    """A structure's members are checked when the field is first used."""
-
-    @json_object
-    class Holder(StructureBase):
-        class_url = "/holders/"
-
-        id: int
-        record: _MixedMembers
-
-    item = Holder(
-        json={"id": 1, "record": {"when": "2026-11-07", "maybe": None}}
-    )
-
-    with pytest.raises(FieldConversionError, match="do not all pass through"):
-        _ = item.record
-    with pytest.raises(FieldConversionError, match="do not all pass through"):
-        item.record = {"when": "2026-11-07", "maybe": None}
-
-
-"""String type that a subclass's conversions may convert."""
-
-
-"""Another string type, which a subclass converts, off the union."""
 
 
 def test_structure_schemas() -> None:
@@ -916,3 +828,83 @@ def test_structures_inside_themselves_have_finite_schemas() -> None:
     )
     assert tree.node == Node(1, [])
     assert tree.link == Link(1, None)
+
+
+@dataclasses.dataclass(eq=False)
+class Counter:
+    """Mutable dataclass that hashes by identity, so a set can hold it."""
+
+    n: int
+
+
+@pytest.mark.parametrize(
+    "annotation", [AbstractSet[Counter], frozenset[Counter], set[Counter]]
+)
+def test_items_of_a_set_changed_in_place_are_saved(annotation: Any) -> None:
+    """A change to an item of a set, even a frozenset, is saved.
+
+    Args:
+        annotation: Set annotation of the field.
+    """
+    tally_type: Any = json_object(
+        type(
+            "Tally",
+            (JSONObject,),
+            {
+                "class_url": "/tallies/",
+                "__annotations__": {"id": int, "counters": annotation},
+            },
+        )
+    )
+    tally_type.register_api(API(BASE))
+    tally = tally_type(json={"id": 1, "counters": [{"n": 1}]})
+    next(iter(tally.counters)).n = 2
+
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(f"{BASE}tallies/1/", status_code=204)
+        tally.save()
+
+    assert patch.last_request.json() == {"counters": [{"n": 2}]}
+    assert tally.json["counters"] == [{"n": 2}]
+
+
+class NamesNothingTuple(NamedTuple):
+    """Named tuple whose annotation names nothing."""
+
+    value: Nowhere  # type: ignore[name-defined]  # noqa: F821
+
+
+@dataclasses.dataclass
+class NamesNothingDataclass:
+    """Dataclass whose annotation names nothing."""
+
+    value: Nowhere  # type: ignore[name-defined]  # noqa: F821
+
+
+@pytest.mark.parametrize(
+    ("ty", "name"),
+    [
+        (NamesNothingTuple, "NamesNothingTuple"),
+        (NamesNothingDataclass, "NamesNothingDataclass"),
+    ],
+)
+def test_a_structure_annotation_naming_nothing_reports_the_annotations(
+    ty: Any, name: str
+) -> None:
+    """The error is a ``TypeError`` that names the class and the name.
+
+    Args:
+        ty: Class whose annotation names nothing.
+        name: Its name.
+    """
+    analyzed = analyze_type(ty)
+    assert isinstance(analyzed, NamedTupleType | DataclassType)
+
+    with pytest.raises(
+        TypeError,
+        match=(
+            rf"^The annotations of {name} cannot be resolved: "
+            r"name 'Nowhere' is not defined$"
+        ),
+    ):
+        _ = analyzed.fields

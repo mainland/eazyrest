@@ -78,6 +78,77 @@ def team() -> Team:
     return Team(json=BODY)
 
 
+def test_a_single_relation_keeps_its_unsaved_change() -> None:
+    """The payload repeats the relation's JSON, so the object stays."""
+    obj = team()
+    lead = obj.lead
+    assert lead is not None
+    lead.name = "edited"
+    obj.update_from_json({"lead": {"id": 7, "name": "a"}})
+    assert obj.lead is lead
+    with requests_mock.Mocker() as mocker:
+        mocker.patch("https://merge-keys.example/members/7/", json={})
+        lead.save()
+        assert mocker.last_request.json() == {"name": "edited"}
+
+
+def test_a_list_and_a_set_keep_their_objects() -> None:
+    """The items of a collection keep their unsaved changes too."""
+    obj = team()
+    first = obj.members[0]
+    guest = next(iter(obj.guests))
+    first.name = "edited"
+    guest.name = "edited"
+    obj.update_from_json(
+        {"members": BODY["members"], "guests": BODY["guests"]}
+    )
+    assert obj.members[0] is first
+    assert next(iter(obj.guests)) is guest
+    assert first.name == "edited"
+    assert guest.name == "edited"
+
+
+def test_a_payload_that_changes_a_key_gives_new_objects() -> None:
+    """A changed key is a new object, whatever the field held."""
+    obj = team()
+    lead = obj.lead
+    first = obj.members[0]
+    obj.update_from_json(
+        {
+            "lead": 8,
+            "members": [{"id": 9, "name": "c"}, {"id": 8, "name": "b"}],
+        }
+    )
+    assert obj.lead is not lead
+    assert obj.lead is not None
+    assert obj.lead.pk == 8
+    assert obj.members[0] is not first
+    assert [m.pk for m in obj.members] == [9, 8]
+
+
+def test_a_change_in_place_to_a_collection_is_discarded() -> None:
+    """The list is read again from the payload, without the added item."""
+    obj = team()
+    obj.members.append(Member(json={"id": 10, "name": "d"}))
+    obj.update_from_json({"members": BODY["members"]})
+    assert [m.pk for m in obj.members] == [7, 8]
+    with requests_mock.Mocker() as mocker:
+        obj.save()
+        assert mocker.call_count == 0
+
+
+def test_a_pending_update_of_the_field_is_discarded() -> None:
+    """The payload is the server's state, so the assigned object goes."""
+    obj = team()
+    obj.lead = Member(json={"id": 11, "name": "e"})
+    obj.update_from_json({"lead": BODY["lead"]})
+    assert obj.lead is not None
+    assert obj.lead.pk == 7
+    with requests_mock.Mocker() as mocker:
+        obj.save()
+        assert mocker.call_count == 0
+
+
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
 def test_a_single_relation_assigned_its_key_keeps_the_loaded_child(
     mode: Literal["lazy", "eager"],
@@ -101,68 +172,74 @@ def test_a_single_relation_assigned_its_key_keeps_the_loaded_child(
     assert mocker.last_request.json() == {"name": "edited"}
 
 
-@json_object(pk="badge")
-class BadgeMember(Member):
-    """A subclass that identifies a different resource by its badge."""
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+@pytest.mark.parametrize("field", ["members", "guests"])
+def test_keys_restore_membership_and_keep_matching_children(
+    mode: Literal["lazy", "eager"], field: str
+) -> None:
+    """A no-op assignment discards changes in place to the collection."""
+    members = [{"id": 7, "name": "a"}, {"id": 8, "name": "b"}]
+    stored = members + members[:1] if field == "members" else members
+    obj = Team(json={**BODY, field: stored}, write_mode=mode)
+    old = getattr(obj, field)
+    child = next(item for item in old if item.pk == 7)
+    missing = next(item for item in old if item.pk == 8)
+    child.set_write_mode("lazy")
+    child.name = "edited"
+    extra = Member(json={"id": 10, "name": "extra"})
+    if field == "members":
+        duplicate = old[2]
+        old.remove(missing)
+        old.append(extra)
+        keys: Any = [7, 8, 7]
+    else:
+        old.remove(missing)
+        old.add(extra)
+        keys = {8, 7}
 
-    badge: int
+    with requests_mock.Mocker() as mocker:
+        mocker.patch("https://merge-keys.example/members/7/", json={})
+        setattr(obj, field, keys)
+        restored = getattr(obj, field)
+        assert restored is not old
+        if field == "members":
+            assert [item.pk for item in restored] == keys
+            assert restored[2] is duplicate
+        else:
+            assert {item.pk for item in restored} == keys
+        assert next(item for item in restored if item.pk == 8).name == "b"
+        retained = next(item for item in restored if item.pk == 7)
+        assert retained is child
+        assert retained.name == "edited"
+        obj.save()
+        assert mocker.call_count == 0
+        retained.save()
 
-
-@json_object
-class RegisteredMember(Member):
-    """A subclass that keeps its parent's primary key."""
+    assert mocker.call_count == 1
+    assert mocker.last_request.json() == {"name": "edited"}
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
-@pytest.mark.parametrize("compatible", [True, False])
-def test_assigning_keys_retains_only_children_with_the_declared_key(
-    mode: Literal["eager", "lazy"], compatible: bool
+def test_explicit_objects_replace_matching_cached_children(
+    mode: Literal["lazy", "eager"],
 ) -> None:
-    """Recover the stored child if a local replacement has another key."""
+    """Explicit objects with the same keys supply the new cache."""
     obj = Team(json=BODY, write_mode=mode)
-    replacement = (
-        RegisteredMember(json={"id": 7, "name": "replacement"})
-        if compatible
-        else BadgeMember(json={"id": 99, "badge": 7, "name": "replacement"})
-    )
-    obj.members[0] = replacement
+    old_lead = obj.lead
+    old_members = obj.members
+    lead = Member(json={"id": 7, "name": "replacement"})
+    members = [lead, Member(json={"id": 8, "name": "replacement"})]
 
     with requests_mock.Mocker() as mocker:
-        setattr(obj, "members", [7, 8])  # noqa: B010
-        if compatible:
-            assert obj.members[0] is replacement
-        else:
-            assert type(obj.members[0]) is Member
-            assert obj.members[0].name == "a"
-        obj.save()
+        obj.lead = lead
+        obj.members = members
         assert mocker.call_count == 0
 
-
-def test_a_list_and_a_set_keep_their_objects() -> None:
-    """The items of a collection keep their unsaved changes too."""
-    obj = team()
-    first = obj.members[0]
-    guest = next(iter(obj.guests))
-    first.name = "edited"
-    guest.name = "edited"
-    obj.update_from_json(
-        {"members": BODY["members"], "guests": BODY["guests"]}
-    )
-    assert obj.members[0] is first
-    assert next(iter(obj.guests)) is guest
-    assert first.name == "edited"
-    assert guest.name == "edited"
-
-
-def test_a_change_in_place_to_a_collection_is_discarded() -> None:
-    """The list is read again from the payload, without the added item."""
-    obj = team()
-    obj.members.append(Member(json={"id": 10, "name": "d"}))
-    obj.update_from_json({"members": BODY["members"]})
-    assert [m.pk for m in obj.members] == [7, 8]
-    with requests_mock.Mocker() as mocker:
-        obj.save()
-        assert mocker.call_count == 0
+    assert obj.lead is lead
+    assert obj.lead is not old_lead
+    assert obj.members[0] is members[0]
+    assert obj.members[1] is members[1]
+    assert obj.members is not old_members
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
@@ -401,118 +478,41 @@ def test_ordered_assignment_accepts_a_one_shot_iterator() -> None:
         assert mocker.call_count == 0
 
 
+@json_object(pk="badge")
+class BadgeMember(Member):
+    """A subclass that identifies a different resource by its badge."""
+
+    badge: int
+
+
+@json_object
+class RegisteredMember(Member):
+    """A subclass that keeps its parent's primary key."""
+
+
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
-def test_explicit_objects_replace_matching_cached_children(
-    mode: Literal["lazy", "eager"],
+@pytest.mark.parametrize("compatible", [True, False])
+def test_assigning_keys_retains_only_children_with_the_declared_key(
+    mode: Literal["eager", "lazy"], compatible: bool
 ) -> None:
-    """Explicit objects with the same keys supply the new cache."""
+    """Recover the stored child if a local replacement has another key."""
     obj = Team(json=BODY, write_mode=mode)
-    old_lead = obj.lead
-    old_members = obj.members
-    lead = Member(json={"id": 7, "name": "replacement"})
-    members = [lead, Member(json={"id": 8, "name": "replacement"})]
-
-    with requests_mock.Mocker() as mocker:
-        obj.lead = lead
-        obj.members = members
-        assert mocker.call_count == 0
-
-    assert obj.lead is lead
-    assert obj.lead is not old_lead
-    assert obj.members[0] is members[0]
-    assert obj.members[1] is members[1]
-    assert obj.members is not old_members
-
-
-def test_a_single_relation_keeps_its_unsaved_change() -> None:
-    """The payload repeats the relation's JSON, so the object stays."""
-    obj = team()
-    lead = obj.lead
-    assert lead is not None
-    lead.name = "edited"
-    obj.update_from_json({"lead": {"id": 7, "name": "a"}})
-    assert obj.lead is lead
-    with requests_mock.Mocker() as mocker:
-        mocker.patch("https://merge-keys.example/members/7/", json={})
-        lead.save()
-        assert mocker.last_request.json() == {"name": "edited"}
-
-
-def test_a_payload_that_changes_a_key_gives_new_objects() -> None:
-    """A changed key is a new object, whatever the field held."""
-    obj = team()
-    lead = obj.lead
-    first = obj.members[0]
-    obj.update_from_json(
-        {
-            "lead": 8,
-            "members": [{"id": 9, "name": "c"}, {"id": 8, "name": "b"}],
-        }
+    replacement = (
+        RegisteredMember(json={"id": 7, "name": "replacement"})
+        if compatible
+        else BadgeMember(json={"id": 99, "badge": 7, "name": "replacement"})
     )
-    assert obj.lead is not lead
-    assert obj.lead is not None
-    assert obj.lead.pk == 8
-    assert obj.members[0] is not first
-    assert [m.pk for m in obj.members] == [9, 8]
-
-
-def test_a_pending_update_of_the_field_is_discarded() -> None:
-    """The payload is the server's state, so the assigned object goes."""
-    obj = team()
-    obj.lead = Member(json={"id": 11, "name": "e"})
-    obj.update_from_json({"lead": BODY["lead"]})
-    assert obj.lead is not None
-    assert obj.lead.pk == 7
-    with requests_mock.Mocker() as mocker:
-        obj.save()
-        assert mocker.call_count == 0
-
-
-@pytest.mark.parametrize("mode", ["lazy", "eager"])
-@pytest.mark.parametrize("field", ["members", "guests"])
-def test_keys_restore_membership_and_keep_matching_children(
-    mode: Literal["lazy", "eager"], field: str
-) -> None:
-    """A no-op assignment discards changes in place to the collection."""
-    members = [{"id": 7, "name": "a"}, {"id": 8, "name": "b"}]
-    stored = members + members[:1] if field == "members" else members
-    obj = Team(json={**BODY, field: stored}, write_mode=mode)
-    old = getattr(obj, field)
-    child = next(item for item in old if item.pk == 7)
-    missing = next(item for item in old if item.pk == 8)
-    child.set_write_mode("lazy")
-    child.name = "edited"
-    extra = Member(json={"id": 10, "name": "extra"})
-    if field == "members":
-        duplicate = old[2]
-        old.remove(missing)
-        old.append(extra)
-        keys: Any = [7, 8, 7]
-    else:
-        old.remove(missing)
-        old.add(extra)
-        keys = {8, 7}
+    obj.members[0] = replacement
 
     with requests_mock.Mocker() as mocker:
-        mocker.patch("https://merge-keys.example/members/7/", json={})
-        setattr(obj, field, keys)
-        restored = getattr(obj, field)
-        assert restored is not old
-        if field == "members":
-            assert [item.pk for item in restored] == keys
-            assert restored[2] is duplicate
+        setattr(obj, "members", [7, 8])  # noqa: B010
+        if compatible:
+            assert obj.members[0] is replacement
         else:
-            assert {item.pk for item in restored} == keys
-        assert next(item for item in restored if item.pk == 8).name == "b"
-        retained = next(item for item in restored if item.pk == 7)
-        assert retained is child
-        assert retained.name == "edited"
+            assert type(obj.members[0]) is Member
+            assert obj.members[0].name == "a"
         obj.save()
         assert mocker.call_count == 0
-        retained.save()
-
-    assert mocker.call_count == 1
-    assert mocker.last_request.json() == {"name": "edited"}
 
 
 @pytest.mark.parametrize("source", ["direct", "load", "save"])

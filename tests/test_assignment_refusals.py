@@ -21,6 +21,14 @@ class Base(JSONObject):
 
 
 @json_object
+class Owner(Base):
+    """A related model."""
+
+    class_url = "/owners/"
+    id: int
+
+
+@json_object
 class Other(Base):
     """Another related model."""
 
@@ -28,12 +36,20 @@ class Other(Base):
     id: int
 
 
-@json_object
-class Owner(Base):
-    """A related model."""
+@json_object(write_only={"secret"}, read_only={"stamp"})
+class Thing(Base):
+    """A model with a field of every kind that an assignment may name."""
 
-    class_url = "/owners/"
+    class_url = "/things/"
     id: int
+    name: str
+    tags: list[str]
+    owner: Owner
+    owners: list[Owner]
+    when: datetime.datetime
+    data: Any
+    secret: str
+    stamp: int
 
 
 def _deep() -> Any:
@@ -66,22 +82,6 @@ REFUSED: list[tuple[str, Callable[[], Any]]] = [
     ("pk", lambda: "2"),
     ("pk", lambda: {"id": 1}),
 ]
-
-
-@json_object(write_only={"secret"}, read_only={"stamp"})
-class Thing(Base):
-    """A model with a field of every kind that an assignment may name."""
-
-    class_url = "/things/"
-    id: int
-    name: str
-    tags: list[str]
-    owner: Owner
-    owners: list[Owner]
-    when: datetime.datetime
-    data: Any
-    secret: str
-    stamp: int
 
 
 def _outcome(action: Callable[[], Any]) -> str:

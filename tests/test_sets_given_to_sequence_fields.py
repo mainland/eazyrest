@@ -123,6 +123,22 @@ def test_a_set_inside_a_nested_sequence_is_refused_before_a_request(
     refused(write, "grid", [make()])
 
 
+@pytest.mark.parametrize("mode", ["lazy", "eager"])
+def test_a_set_put_into_a_nested_sequence_in_place_is_refused_by_save(
+    mode: str,
+) -> None:
+    """A set that no assignment gave is refused where it would be sent."""
+    obj = loaded(mode)
+    obj.grid.append({"b", "a"})  # type: ignore[arg-type]
+    with requests_mock.Mocker() as mocker:
+        mocker.register_uri(requests_mock.ANY, requests_mock.ANY, json={})
+        with pytest.raises(
+            FieldConversionError, match=r"Labeled\.grid: .*no order"
+        ):
+            obj.save()
+        assert mocker.call_count == 0
+
+
 @pytest.mark.parametrize("field", ["labels", "codes", "queue", "grid"])
 def test_a_refused_set_leaves_nothing_for_save_to_send(field: str) -> None:
     """The refused assignment changes no field, so a save sends nothing."""
@@ -140,6 +156,12 @@ def test_a_refused_set_leaves_nothing_for_save_to_send(field: str) -> None:
     assert obj.json == before
 
 
+def test_a_set_for_a_fixed_length_tuple_is_refused() -> None:
+    """A fixed-length tuple keeps its own message."""
+    with pytest.raises(FieldConversionError, match="Fixed-length"):
+        loaded().pair = {1, 2}  # type: ignore[assignment]
+
+
 def test_a_list_and_a_tuple_for_a_sequence_keep_their_order() -> None:
     """Only a set has no order to keep."""
     obj = loaded()
@@ -152,42 +174,6 @@ def test_a_list_and_a_tuple_for_a_sequence_keep_their_order() -> None:
     assert obj.json["codes"] == [3, 1, 2]
     obj.grid = [["b", "a"], ["c"]]
     assert obj.json["grid"] == [["b", "a"], ["c"]]
-
-
-@pytest.mark.parametrize("mode", ["lazy", "eager"])
-def test_a_set_put_into_a_nested_sequence_in_place_is_refused_by_save(
-    mode: str,
-) -> None:
-    """A set that no assignment gave is refused where it would be sent."""
-    obj = loaded(mode)
-    obj.grid.append({"b", "a"})  # type: ignore[arg-type]
-    with requests_mock.Mocker() as mocker:
-        mocker.register_uri(requests_mock.ANY, requests_mock.ANY, json={})
-        with pytest.raises(
-            FieldConversionError, match=r"Labeled\.grid: .*no order"
-        ):
-            obj.save()
-        assert mocker.call_count == 0
-
-
-def test_a_set_for_a_fixed_length_tuple_is_refused() -> None:
-    """A fixed-length tuple keeps its own message."""
-    with pytest.raises(FieldConversionError, match="Fixed-length"):
-        loaded().pair = {1, 2}  # type: ignore[assignment]
-
-
-@pytest.mark.parametrize("make", SETS.values(), ids=SETS)
-def test_encode_json_refuses_a_set_for_a_sequence_annotation(
-    make: Callable[[], Any],
-) -> None:
-    """The function refuses what an assignment refuses."""
-    with pytest.raises(TypeError, match="no order"):
-        encode_json(make(), list[str])
-
-
-def test_encode_json_sorts_a_set_for_a_set_annotation() -> None:
-    """A set annotation writes the items sorted."""
-    assert encode_json({"d", "b", "a"}, set[str]) == ["a", "b", "d"]
 
 
 def test_a_query_sends_a_set_for_a_sequence_field_sorted() -> None:
@@ -208,3 +194,17 @@ def test_a_query_of_a_set_in_a_nested_sequence_keeps_its_own_error() -> None:
             list(Labeled.filter(grid=[{"b", "a"}]))
         assert type(info.value) is ValueError
         assert mocker.call_count == 0
+
+
+@pytest.mark.parametrize("make", SETS.values(), ids=SETS)
+def test_encode_json_refuses_a_set_for_a_sequence_annotation(
+    make: Callable[[], Any],
+) -> None:
+    """The function refuses what an assignment refuses."""
+    with pytest.raises(TypeError, match="no order"):
+        encode_json(make(), list[str])
+
+
+def test_encode_json_sorts_a_set_for_a_set_annotation() -> None:
+    """A set annotation writes the items sorted."""
+    assert encode_json({"d", "b", "a"}, set[str]) == ["a", "b", "d"]

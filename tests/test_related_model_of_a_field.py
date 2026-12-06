@@ -123,6 +123,41 @@ def test_prefetch_reads_a_relation_where_the_type_names_one(
     assert (type(caught.value) is PrefetchNotSupported) is RELATIONS[field][0]
 
 
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_a_query_takes_a_model_object_for_a_relation_only(field: str) -> None:
+    """The object is its key for a relation, and refused for any other."""
+    params: dict[str, Any] = {field: Owner(id=1)}
+    with requests_mock.Mocker() as mock:
+        mock.get(BASE + "things/", json=[])
+        if RELATIONS[field][0]:
+            list(Thing.filter(**params))
+            assert mock.last_request is not None
+            assert mock.last_request.qs == {field: ["1"]}
+        else:
+            with pytest.raises((FieldConversionError, ValueError)):
+                list(Thing.filter(**params))
+            assert mock.call_count == 0
+
+
+@pytest.mark.parametrize("field", sorted(RELATIONS))
+def test_a_relation_is_no_key_type(field: str) -> None:
+    """A key of a relation's type is refused for being a relation."""
+    body: dict[str, Any] = {
+        "__module__": __name__,
+        "__annotations__": {"id": Thing.__annotations__[field]},
+    }
+    named, many = RELATIONS[field]
+    keyed = type("Keyed", (Base,), body)
+    if named and not many:
+        with pytest.raises(TypeError, match="relation"):
+            json_object(keyed)
+    else:
+        try:
+            json_object(keyed)
+        except TypeError as err:
+            assert "relation" not in str(err).lower()  # noqa: PT017
+
+
 _RELATED = RelatedType(Owner)
 _MANY = CollectionType(list, _RELATED)
 
@@ -184,18 +219,6 @@ def test_assigning_the_objects_that_a_field_holds_changes_nothing(
         assert mock.call_count == 0
 
 
-@pytest.mark.parametrize("stored", [{"x": 1}, {"id": None}])
-def test_an_object_without_a_key_is_not_replaced_by_the_key_zero(
-    stored: dict[str, Any],
-) -> None:
-    """Embedded JSON that names no key differs from every key, zero too."""
-    thing = Thing(json={**FULL, "one": stored}, write_mode="eager")
-    with requests_mock.Mocker() as mock:
-        mock.patch(BASE + "things/1/", json={**FULL, "one": 0})
-        thing.one = Owner(id=0)
-        assert mock.call_count == 1
-
-
 _WRAPPED_ITEMS = CollectionType(list, NewTypeType(Ref, _RELATED))
 
 
@@ -216,36 +239,13 @@ def test_a_wrapped_relation_is_an_item_that_is_never_null_when_written() -> (
         Thing._encode_value([None], _WRAPPED_ITEMS)
 
 
-@pytest.mark.parametrize("field", sorted(RELATIONS))
-def test_a_query_takes_a_model_object_for_a_relation_only(field: str) -> None:
-    """The object is its key for a relation, and refused for any other."""
-    params: dict[str, Any] = {field: Owner(id=1)}
+@pytest.mark.parametrize("stored", [{"x": 1}, {"id": None}])
+def test_an_object_without_a_key_is_not_replaced_by_the_key_zero(
+    stored: dict[str, Any],
+) -> None:
+    """Embedded JSON that names no key differs from every key, zero too."""
+    thing = Thing(json={**FULL, "one": stored}, write_mode="eager")
     with requests_mock.Mocker() as mock:
-        mock.get(BASE + "things/", json=[])
-        if RELATIONS[field][0]:
-            list(Thing.filter(**params))
-            assert mock.last_request is not None
-            assert mock.last_request.qs == {field: ["1"]}
-        else:
-            with pytest.raises((FieldConversionError, ValueError)):
-                list(Thing.filter(**params))
-            assert mock.call_count == 0
-
-
-@pytest.mark.parametrize("field", sorted(RELATIONS))
-def test_a_relation_is_no_key_type(field: str) -> None:
-    """A key of a relation's type is refused for being a relation."""
-    body: dict[str, Any] = {
-        "__module__": __name__,
-        "__annotations__": {"id": Thing.__annotations__[field]},
-    }
-    named, many = RELATIONS[field]
-    keyed = type("Keyed", (Base,), body)
-    if named and not many:
-        with pytest.raises(TypeError, match="relation"):
-            json_object(keyed)
-    else:
-        try:
-            json_object(keyed)
-        except TypeError as err:
-            assert "relation" not in str(err).lower()  # noqa: PT017
+        mock.patch(BASE + "things/1/", json={**FULL, "one": 0})
+        thing.one = Owner(id=0)
+        assert mock.call_count == 1

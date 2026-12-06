@@ -843,11 +843,7 @@ class Owned:
 
 
 Price = NewType("Price", Money)
-
-
 Fee = NewType("Fee", Money)
-
-
 Stamps = NewType("Stamps", list[datetime.datetime])
 
 
@@ -1132,6 +1128,74 @@ def test_sets_write_their_items_in_order() -> None:
     assert encode_json([10, 9, 1], list[int]) == [10, 9, 1]
 
 
+def test_set_query_parameters_are_sent_in_order() -> None:
+    """A set passed as a query parameter sends its items in order."""
+
+    @json_object
+    class Tagged(TableBase):
+        class_url = "/tagged/"
+
+        id: int
+        tags: set[str]
+
+    with requests_mock.Mocker() as mock:
+        mock.get("https://table.example.com/tagged/", json=[])
+        list(Tagged.filter(tags={"c", "a", "b"}))
+
+        assert mock.last_request.query == "tags=a&tags=b&tags=c"
+
+
+Ends = NewType("Ends", tuple)  # type: ignore[type-arg]
+Ids = NewType("Ids", list[int])
+
+ENDS = Conversion(
+    decode=lambda value, cls: tuple(int(part) for part in value.split(",")),
+    encode=lambda value, cls: ",".join(str(part) for part in value),
+    schema={"type": "string"},
+)
+
+
+class EndsBase(JSONObject):
+    """Base whose table converts a ``NewType`` of ``tuple``."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {Ends: ENDS}
+
+
+EndsBase.register_api(API("https://ends.example.com/"))
+
+
+@json_object
+class Segment(EndsBase):
+    """Model with ``NewType`` fields over collections."""
+
+    class_url = "/segments/"
+
+    id: int
+    ends: Ends
+    more: list[Ends | None]
+    ids: Ids
+
+
+def test_a_new_type_of_a_collection_converts_by_its_own_entry() -> None:
+    """A ``NewType`` of a tuple converts by its entry, wherever it appears."""
+    segment = Segment(
+        json={"id": 1, "ends": "1,2", "more": ["3,4", None], "ids": [5, 6]}
+    )
+
+    assert segment.ends == (1, 2)
+    assert segment.more == [(3, 4), None]
+    assert encode_json(Ends((7, 8)), Ends, model=Segment) == "7,8"
+    assert encode_json(
+        [Ends((7, 8)), None], list[Ends | None], model=Segment
+    ) == ["7,8", None]
+    for mode in ("read", "write"):
+        properties = Segment.json_schema(mode)["properties"]
+        assert properties["ends"] == {"type": "string"}
+        assert properties["more"]["items"] == {
+            "anyOf": [{"type": "string"}, {"type": "null"}]
+        }
+
+
 QuotedStamps = NewType("QuotedStamps", list["datetime.datetime"])
 ChainedStamps = NewType("ChainedStamps", QuotedStamps)
 Described = NewType("Described", Annotated[int, "a note, not a name"])
@@ -1187,6 +1251,28 @@ def test_a_new_type_may_hold_strings_that_name_nothing() -> None:
     assert described.choice == "a"
 
 
+def test_a_new_type_of_a_collection_without_an_entry_is_its_supertype() -> (
+    None
+):
+    """Without an entry, a ``NewType`` of a list converts and queries as one.
+
+    A single query value is one item of the list, as for a list field.
+    """
+    segment = Segment(json={"id": 1, "ends": "1,2", "more": [], "ids": [5]})
+
+    assert segment.ids == [5]
+    assert Segment.json_schema()["properties"]["ids"] == {
+        "type": "array",
+        "items": {"type": "integer"},
+    }
+    with requests_mock.Mocker() as mock:
+        mock.get("https://ends.example.com/segments/", json=[])
+        list(Segment.filter(ids=5))
+        assert mock.last_request.qs == {"ids": ["5"]}
+        list(Segment.filter(ids=Ids([5, 6])))
+        assert mock.last_request.qs == {"ids": ["5", "6"]}
+
+
 class _Count(TypedDict):
     """``TypedDict`` keyed through a chain of ``NewType``s."""
 
@@ -1240,96 +1326,6 @@ def test_a_new_type_of_a_typed_dict_converts_by_its_entry() -> None:
 
 
 ClassBase.register_api(API("https://classes.example.com/"))
-
-
-Ends = NewType("Ends", tuple)  # type: ignore[type-arg]
-Ids = NewType("Ids", list[int])
-
-ENDS = Conversion(
-    decode=lambda value, cls: tuple(int(part) for part in value.split(",")),
-    encode=lambda value, cls: ",".join(str(part) for part in value),
-    schema={"type": "string"},
-)
-
-
-class EndsBase(JSONObject):
-    """Base whose table converts a ``NewType`` of ``tuple``."""
-
-    conversions: ClassVar[Mapping[Any, Conversion]] = {Ends: ENDS}
-
-
-EndsBase.register_api(API("https://ends.example.com/"))
-
-
-@json_object
-class Segment(EndsBase):
-    """Model with ``NewType`` fields over collections."""
-
-    class_url = "/segments/"
-
-    id: int
-    ends: Ends
-    more: list[Ends | None]
-    ids: Ids
-
-
-def test_a_new_type_of_a_collection_converts_by_its_own_entry() -> None:
-    """A ``NewType`` of a tuple converts by its entry, wherever it appears."""
-    segment = Segment(
-        json={"id": 1, "ends": "1,2", "more": ["3,4", None], "ids": [5, 6]}
-    )
-
-    assert segment.ends == (1, 2)
-    assert segment.more == [(3, 4), None]
-    assert encode_json(Ends((7, 8)), Ends, model=Segment) == "7,8"
-    assert encode_json(
-        [Ends((7, 8)), None], list[Ends | None], model=Segment
-    ) == ["7,8", None]
-    for mode in ("read", "write"):
-        properties = Segment.json_schema(mode)["properties"]
-        assert properties["ends"] == {"type": "string"}
-        assert properties["more"]["items"] == {
-            "anyOf": [{"type": "string"}, {"type": "null"}]
-        }
-
-
-def test_set_query_parameters_are_sent_in_order() -> None:
-    """A set passed as a query parameter sends its items in order."""
-
-    @json_object
-    class Tagged(TableBase):
-        class_url = "/tagged/"
-
-        id: int
-        tags: set[str]
-
-    with requests_mock.Mocker() as mock:
-        mock.get("https://table.example.com/tagged/", json=[])
-        list(Tagged.filter(tags={"c", "a", "b"}))
-
-        assert mock.last_request.query == "tags=a&tags=b&tags=c"
-
-
-def test_a_new_type_of_a_collection_without_an_entry_is_its_supertype() -> (
-    None
-):
-    """Without an entry, a ``NewType`` of a list converts and queries as one.
-
-    A single query value is one item of the list, as for a list field.
-    """
-    segment = Segment(json={"id": 1, "ends": "1,2", "more": [], "ids": [5]})
-
-    assert segment.ids == [5]
-    assert Segment.json_schema()["properties"]["ids"] == {
-        "type": "array",
-        "items": {"type": "integer"},
-    }
-    with requests_mock.Mocker() as mock:
-        mock.get("https://ends.example.com/segments/", json=[])
-        list(Segment.filter(ids=5))
-        assert mock.last_request.qs == {"ids": ["5"]}
-        list(Segment.filter(ids=Ids([5, 6])))
-        assert mock.last_request.qs == {"ids": ["5", "6"]}
 
 
 @pytest.mark.parametrize(

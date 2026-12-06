@@ -172,6 +172,23 @@ def _page(api: API, requests_mock: Any, link: str, **headers: Any) -> Any:
     )
 
 
+def _walk(api: API, link: str, **kwargs: Any) -> Any:
+    """Follow a collection whose first page links to ``link``.
+
+    Args:
+        api: Client that reads the pages.
+        link: The next-page link.
+        **kwargs: Further arguments of ``follow_next_links()``.
+
+    Returns:
+        The items, which the call has read.
+    """
+    first = {"results": [1], "next": link}
+    return list(
+        follow_next_links(api, first, url="https://h.test/items", **kwargs)
+    )
+
+
 def _caller_status(status: int) -> Callable[[Any], object]:
     """Return a case for a failed request that the caller named.
 
@@ -227,6 +244,125 @@ def _caller_too_deep(mock: Any) -> object:
     return _caught(lambda: api.json(resp))
 
 
+def _caller_too_large(mock: Any) -> object:
+    """Read a body larger than the limit.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, text="abcdefgh")
+    api = _api(max_response_bytes=2)
+    return _caught(lambda: api.get(_url("h.test", "CALLERPATH")))
+
+
+def _caller_out_of_time(mock: Any) -> object:
+    """Send a request that outlasts the total timeout.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, text="x")
+    api = _api(total_timeout=1e-9)
+    return _caught(lambda: api.get(_url("h.test", "CALLERPATH")))
+
+
+def _caller_redirected_away(mock: Any) -> object:
+    """Send a request that a server redirects to another origin.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(
+        ANY,
+        status_code=302,
+        headers={"Location": _url("other.test", "SERVERPATH", header=True)},
+    )
+    return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
+
+
+def _caller_redirect_unparsable(mock: Any) -> object:
+    """Send a request that a server redirects to a port that is no number.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(
+        ANY,
+        status_code=302,
+        headers={
+            "Location": _url("other.test:99999", "SERVERPATH", header=True)
+        },
+    )
+    return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
+
+
+def _caller_write_redirected(mock: Any) -> object:
+    """Send a write that a server answers with a redirect.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.post(
+        ANY,
+        status_code=302,
+        headers={"Location": _url("h.test", "SERVERPATH", header=True)},
+    )
+    return _caught(lambda: _api().post(_url("h.test", "CALLERPATH"), json={}))
+
+
+def _caller_final_redirect(mock: Any) -> object:
+    """Accept a final response that is a redirect.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(
+        ANY,
+        status_code=302,
+        headers={"Location": _url("h.test", "SERVERPATH", header=True)},
+    )
+    resp = _api().get(_url("h.test", "CALLERPATH"), allow_redirects=False)
+    return _caught(lambda: _check_final_response(resp, "nothing was read"))
+
+
+def _caller_failure_after_redirect(mock: Any) -> object:
+    """Send a request that a server redirects, and the target fails.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    target = _url("h.test", "SERVERPATH", header=True)
+    mock.get(
+        ANY,
+        [
+            {"status_code": 302, "headers": {"Location": target}},
+            {"status_code": 500, "reason": "Boom"},
+        ],
+    )
+    return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
+
+
 def _caller_unpreparable(url: str) -> Callable[[Any], object]:
     """Return a case for a URL that requests cannot send.
 
@@ -278,125 +414,6 @@ def _caller_resolution(mock: Any) -> object:
     del mock
     url = f"https://{USER}:{PASSWORD}@{HOST}{NORMALIZED}/x"
     return _caught(lambda: _api().resolve_url(url))
-
-
-def _caller_redirected_away(mock: Any) -> object:
-    """Send a request that a server redirects to another origin.
-
-    Args:
-        mock: The ``requests_mock`` fixture.
-
-    Returns:
-        The error.
-    """
-    mock.get(
-        ANY,
-        status_code=302,
-        headers={"Location": _url("other.test", "SERVERPATH", header=True)},
-    )
-    return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
-
-
-def _caller_write_redirected(mock: Any) -> object:
-    """Send a write that a server answers with a redirect.
-
-    Args:
-        mock: The ``requests_mock`` fixture.
-
-    Returns:
-        The error.
-    """
-    mock.post(
-        ANY,
-        status_code=302,
-        headers={"Location": _url("h.test", "SERVERPATH", header=True)},
-    )
-    return _caught(lambda: _api().post(_url("h.test", "CALLERPATH"), json={}))
-
-
-def _caller_failure_after_redirect(mock: Any) -> object:
-    """Send a request that a server redirects, and the target fails.
-
-    Args:
-        mock: The ``requests_mock`` fixture.
-
-    Returns:
-        The error.
-    """
-    target = _url("h.test", "SERVERPATH", header=True)
-    mock.get(
-        ANY,
-        [
-            {"status_code": 302, "headers": {"Location": target}},
-            {"status_code": 500, "reason": "Boom"},
-        ],
-    )
-    return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
-
-
-def _caller_final_redirect(mock: Any) -> object:
-    """Accept a final response that is a redirect.
-
-    Args:
-        mock: The ``requests_mock`` fixture.
-
-    Returns:
-        The error.
-    """
-    mock.get(
-        ANY,
-        status_code=302,
-        headers={"Location": _url("h.test", "SERVERPATH", header=True)},
-    )
-    resp = _api().get(_url("h.test", "CALLERPATH"), allow_redirects=False)
-    return _caught(lambda: _check_final_response(resp, "nothing was read"))
-
-
-def _caller_redirect_unparsable(mock: Any) -> object:
-    """Send a request that a server redirects to a port that is no number.
-
-    Args:
-        mock: The ``requests_mock`` fixture.
-
-    Returns:
-        The error.
-    """
-    mock.get(
-        ANY,
-        status_code=302,
-        headers={
-            "Location": _url("other.test:99999", "SERVERPATH", header=True)
-        },
-    )
-    return _caught(lambda: _api().get(_url("h.test", "CALLERPATH")))
-
-
-def _caller_too_large(mock: Any) -> object:
-    """Read a body larger than the limit.
-
-    Args:
-        mock: The ``requests_mock`` fixture.
-
-    Returns:
-        The error.
-    """
-    mock.get(ANY, text="abcdefgh")
-    api = _api(max_response_bytes=2)
-    return _caught(lambda: api.get(_url("h.test", "CALLERPATH")))
-
-
-def _caller_out_of_time(mock: Any) -> object:
-    """Send a request that outlasts the total timeout.
-
-    Args:
-        mock: The ``requests_mock`` fixture.
-
-    Returns:
-        The error.
-    """
-    mock.get(ANY, text="x")
-    api = _api(total_timeout=1e-9)
-    return _caught(lambda: api.get(_url("h.test", "CALLERPATH")))
 
 
 CALLER_CASES = {
@@ -548,23 +565,6 @@ def _server_page_is_no_json(mock: Any) -> object:
     """
     mock.get(ANY, text="nope")
     return _caught(lambda: _walk(_api(), _url("h.test", "SERVERPATH")))
-
-
-def _walk(api: API, link: str, **kwargs: Any) -> Any:
-    """Follow a collection whose first page links to ``link``.
-
-    Args:
-        api: Client that reads the pages.
-        link: The next-page link.
-        **kwargs: Further arguments of ``follow_next_links()``.
-
-    Returns:
-        The items, which the call has read.
-    """
-    first = {"results": [1], "next": link}
-    return list(
-        follow_next_links(api, first, url="https://h.test/items", **kwargs)
-    )
 
 
 def _server_unpreparable_link(
@@ -721,48 +721,6 @@ def _server_link_header_that_normalizes(mock: Any) -> object:
     return _caught(lambda: link_headers_page(api, resp))
 
 
-def _config_failure(mock: Any) -> object:
-    """Fail a request that is relative to the base URL.
-
-    Args:
-        mock: The ``requests_mock`` fixture.
-
-    Returns:
-        The error.
-    """
-    mock.get(ANY, status_code=500, reason="Boom")
-    base = _url("h.test", "CONFIGPATH", query=False)
-    return _caught(lambda: _api(base).get("item"))
-
-
-def _config_unpreparable(
-    base: str, **attributes: Any
-) -> Callable[[Any], object]:
-    """Return a case for a configured URL that requests cannot send.
-
-    Args:
-        base: Base URL.
-        **attributes: Attributes to set on the API before the request.
-
-    Returns:
-        The case's driver.
-    """
-
-    def run(mock: Any) -> object:
-        """Send a request relative to the base URL.
-
-        Args:
-            mock: The ``requests_mock`` fixture.
-
-        Returns:
-            The error.
-        """
-        del mock
-        return _caught(lambda: _api(base, **attributes).get("x"))
-
-    return run
-
-
 SERVER_CASES = {
     "server-link-fails": Case(
         _server_failed_page,
@@ -887,6 +845,48 @@ def _config_page_redirected(mock: Any) -> object:
     )
 
 
+def _config_failure(mock: Any) -> object:
+    """Fail a request that is relative to the base URL.
+
+    Args:
+        mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The error.
+    """
+    mock.get(ANY, status_code=500, reason="Boom")
+    base = _url("h.test", "CONFIGPATH", query=False)
+    return _caught(lambda: _api(base).get("item"))
+
+
+def _config_unpreparable(
+    base: str, **attributes: Any
+) -> Callable[[Any], object]:
+    """Return a case for a configured URL that requests cannot send.
+
+    Args:
+        base: Base URL.
+        **attributes: Attributes to set on the API before the request.
+
+    Returns:
+        The case's driver.
+    """
+
+    def run(mock: Any) -> object:
+        """Send a request relative to the base URL.
+
+        Args:
+            mock: The ``requests_mock`` fixture.
+
+        Returns:
+            The error.
+        """
+        del mock
+        return _caught(lambda: _api(base, **attributes).get("x"))
+
+    return run
+
+
 CONFIG_CASES = {
     "config-page-refused": Case(
         _config_page_refused,
@@ -938,7 +938,6 @@ CONFIG_CASES = {
         mocked=False,
     ),
 }
-
 
 CASES: dict[str, tuple[str, Case]] = {
     **{name: ("caller", case) for name, case in CALLER_CASES.items()},

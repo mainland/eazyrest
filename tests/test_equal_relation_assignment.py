@@ -12,8 +12,10 @@ from eazyrest import API, JSONObject, json_object
 
 api = API("https://assign.example/")
 TARGET = uuid.UUID("abcdef12-1234-5678-1234-567812345abc")
+OTHER = uuid.UUID("abcdef12-1234-5678-1234-567812345abd")
 LOWER = str(TARGET)
 UPPER = LOWER.upper()
+COMPACT = TARGET.hex.upper()
 
 
 @json_object
@@ -60,30 +62,11 @@ def sent(assign: Any, mode: Any) -> list[Any]:
         return [r.json() for r in mocker.request_history]
 
 
-def test_reassigning_the_field_that_was_read_sends_nothing() -> None:
-    """The object that the field returns equals the stored key."""
-    obj = holder(UPPER)
-
-    def assign(_: Any) -> None:
-        obj.doc = obj.doc
-        obj.docs = obj.docs
-        obj.docset = obj.docset
-        obj.save()
-
-    assert sent(assign, "lazy") == []
-
-
 ASSIGNMENTS = {
     "doc": lambda h, key: setattr(h, "doc", Doc(id=key)),
     "docs": lambda h, key: setattr(h, "docs", [Doc(id=key)]),
     "docset": lambda h, key: setattr(h, "docset", {Doc(id=key)}),
 }
-
-
-COMPACT = TARGET.hex.upper()
-
-
-OTHER = uuid.UUID("abcdef12-1234-5678-1234-567812345abd")
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
@@ -117,3 +100,16 @@ def test_a_different_key_is_still_sent(field: str, mode: str) -> None:
     assert len(body) == 1
     value = body[0][field]
     assert value in (expected, [expected])
+
+
+def test_reassigning_the_field_that_was_read_sends_nothing() -> None:
+    """The object that the field returns equals the stored key."""
+    obj = holder(UPPER)
+
+    def assign(_: Any) -> None:
+        obj.doc = obj.doc
+        obj.docs = obj.docs
+        obj.docset = obj.docset
+        obj.save()
+
+    assert sent(assign, "lazy") == []

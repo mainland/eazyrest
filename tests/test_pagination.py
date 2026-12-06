@@ -271,7 +271,6 @@ def test_unrequestable_next_link_raises_pagination_error(
 PARSED = "A page URL cannot be parsed, so nothing was sent."
 REQUESTED = "A page URL cannot be requested, so nothing was sent."
 
-
 # Links that a server can send, with the text of each after its scheme that no
 # message may quote, and the message that a client gives for it when it refuses
 # links to other origins and when it allows them.
@@ -595,8 +594,6 @@ def test_link_that_requests_cannot_send_is_not_quoted_if_origins_are_allowed(
 
 
 SIGNED_LINK = "https://other.test/p?token=SECRETTOKEN&sig=SECRETSIG#SECRETFRAG"
-
-
 SIGNED_SECRETS = ("SECRETTOKEN", "SECRETSIG", "SECRETFRAG", "token=")
 
 
@@ -702,6 +699,118 @@ def test_next_link_that_the_session_has_no_adapter_for_is_not_quoted(
     for text in _printed_by(raised.value):
         assert "SECRET" not in text
     assert requests_mock.call_count == 0
+
+
+def _printed_by(error: BaseException) -> list[str]:
+    """Return every text that logging an error prints from it.
+
+    Args:
+        error: The error.
+
+    Returns:
+        Its message, representation, arguments, and formatted traceback.
+    """
+    return [
+        str(error),
+        repr(error),
+        repr(error.args),
+        "".join(traceback.format_exception(error)),
+    ]
+
+
+@pytest.mark.parametrize("how", READ_LINKS)
+def test_server_link_to_another_origin_is_quoted_by_its_origin_alone(
+    requests_mock: Any, how: str
+) -> None:
+    """A link that the server sent and eazyrest refuses leaves out its query.
+
+    Args:
+        how: How the link is read, as an item of ``READ_LINKS``.
+    """
+    with pytest.raises(PaginationError) as raised:
+        _read_link(requests_mock, how, SIGNED_LINK, False)
+
+    assert str(raised.value) == (
+        f"The request for {_request_for(how)} of 'https://other.test' has a "
+        "different origin from the API's base URL 'http://api.test/'. Pass "
+        "allow_other_origins=True to follow it."
+    )
+    for text in _printed_by(raised.value):
+        for secret in SIGNED_SECRETS:
+            assert secret not in text
+
+
+def test_caller_link_to_another_origin_is_quoted_with_a_marker_for_its_query(
+    requests_mock: Any,
+) -> None:
+    """A caller's page URL shows its path, and ?... for its query."""
+    link = "https://alice:hunter2@other.example/p?cursor=KEPT"
+
+    with pytest.raises(PaginationError) as raised:
+        Item.get_page(url=link)
+
+    message = str(raised.value)
+    assert message.startswith(
+        "Page URL 'https://other.example/p?...' has a different "
+        "origin from the API's base URL "
+    )
+    for text in _printed_by(raised.value):
+        assert "hunter2" not in text
+        assert "alice" not in text
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("link", "quoted"),
+    [
+        ("https://[2001:DB8::1]:8443/p?q=X", "https://[2001:db8::1]:8443"),
+        ("http://Other.TEST:8080/p", "http://other.test:8080"),
+        ("https://b\u00fccher.test/p", "https://xn--bcher-kva.test"),
+        ("https://alice:hunter2@other.test/p", "https://other.test"),
+        ("https://alice:hunter2@H.test:8443/x[1]", "https://h.test:8443"),
+    ],
+)
+def test_server_link_to_another_origin_is_quoted_as_requests_reads_it(
+    requests_mock: Any, link: str, quoted: str
+) -> None:
+    """The quoted origin is the one that requests reads, without a user.
+
+    The host is lower case, an international name is its ASCII form, and an
+    IPv6 address is in brackets.
+
+    Args:
+        link: The link.
+        quoted: The origin that the message quotes.
+    """
+    with pytest.raises(PaginationError) as raised:
+        _read_link(requests_mock, "next links", link, False)
+
+    assert str(raised.value).startswith(
+        f"The request for page 2 of {quoted!r} has a"
+    )
+    for text in _printed_by(raised.value):
+        assert "hunter2" not in text
+        assert "alice" not in text
+
+
+def test_next_link_to_a_page_already_read_is_quoted_by_its_origin_alone(
+    requests_mock: Any,
+) -> None:
+    """A cycle's message quotes the origin of the link that closes it."""
+    api = API("http://api.test/")
+    link = "http://alice:hunter2@api.test/p?cursor=KEPT"
+    first_page = {"next": link, "results": []}
+
+    with pytest.raises(PaginationError) as raised:
+        list(follow_next_links(api, first_page, url=link))
+
+    assert str(raised.value) == (
+        "The request for page 2 of 'http://api.test' names a page that was "
+        "already read, so following it would never end"
+    )
+    for text in _printed_by(raised.value):
+        assert "hunter2" not in text
+        assert "KEPT" not in text
 
 
 def test_next_link_to_an_unpreparable_page_already_read_is_not_quoted(
@@ -1062,118 +1171,6 @@ def test_page_query_suppresses_session_names_by_their_bytes(
 
     query = urlsplit(requests_mock.request_history[-1].url).query
     assert query == f"{page_query}&a%2526b=distinct&%FE=distinct&other=kept"
-
-
-def _printed_by(error: BaseException) -> list[str]:
-    """Return every text that logging an error prints from it.
-
-    Args:
-        error: The error.
-
-    Returns:
-        Its message, representation, arguments, and formatted traceback.
-    """
-    return [
-        str(error),
-        repr(error),
-        repr(error.args),
-        "".join(traceback.format_exception(error)),
-    ]
-
-
-@pytest.mark.parametrize("how", READ_LINKS)
-def test_server_link_to_another_origin_is_quoted_by_its_origin_alone(
-    requests_mock: Any, how: str
-) -> None:
-    """A link that the server sent and eazyrest refuses leaves out its query.
-
-    Args:
-        how: How the link is read, as an item of ``READ_LINKS``.
-    """
-    with pytest.raises(PaginationError) as raised:
-        _read_link(requests_mock, how, SIGNED_LINK, False)
-
-    assert str(raised.value) == (
-        f"The request for {_request_for(how)} of 'https://other.test' has a "
-        "different origin from the API's base URL 'http://api.test/'. Pass "
-        "allow_other_origins=True to follow it."
-    )
-    for text in _printed_by(raised.value):
-        for secret in SIGNED_SECRETS:
-            assert secret not in text
-
-
-def test_caller_link_to_another_origin_is_quoted_with_a_marker_for_its_query(
-    requests_mock: Any,
-) -> None:
-    """A caller's page URL shows its path, and ?... for its query."""
-    link = "https://alice:hunter2@other.example/p?cursor=KEPT"
-
-    with pytest.raises(PaginationError) as raised:
-        Item.get_page(url=link)
-
-    message = str(raised.value)
-    assert message.startswith(
-        "Page URL 'https://other.example/p?...' has a different "
-        "origin from the API's base URL "
-    )
-    for text in _printed_by(raised.value):
-        assert "hunter2" not in text
-        assert "alice" not in text
-    assert requests_mock.call_count == 0
-
-
-@pytest.mark.parametrize(
-    ("link", "quoted"),
-    [
-        ("https://[2001:DB8::1]:8443/p?q=X", "https://[2001:db8::1]:8443"),
-        ("http://Other.TEST:8080/p", "http://other.test:8080"),
-        ("https://b\u00fccher.test/p", "https://xn--bcher-kva.test"),
-        ("https://alice:hunter2@other.test/p", "https://other.test"),
-        ("https://alice:hunter2@H.test:8443/x[1]", "https://h.test:8443"),
-    ],
-)
-def test_server_link_to_another_origin_is_quoted_as_requests_reads_it(
-    requests_mock: Any, link: str, quoted: str
-) -> None:
-    """The quoted origin is the one that requests reads, without a user.
-
-    The host is lower case, an international name is its ASCII form, and an
-    IPv6 address is in brackets.
-
-    Args:
-        link: The link.
-        quoted: The origin that the message quotes.
-    """
-    with pytest.raises(PaginationError) as raised:
-        _read_link(requests_mock, "next links", link, False)
-
-    assert str(raised.value).startswith(
-        f"The request for page 2 of {quoted!r} has a"
-    )
-    for text in _printed_by(raised.value):
-        assert "hunter2" not in text
-        assert "alice" not in text
-
-
-def test_next_link_to_a_page_already_read_is_quoted_by_its_origin_alone(
-    requests_mock: Any,
-) -> None:
-    """A cycle's message quotes the origin of the link that closes it."""
-    api = API("http://api.test/")
-    link = "http://alice:hunter2@api.test/p?cursor=KEPT"
-    first_page = {"next": link, "results": []}
-
-    with pytest.raises(PaginationError) as raised:
-        list(follow_next_links(api, first_page, url=link))
-
-    assert str(raised.value) == (
-        "The request for page 2 of 'http://api.test' names a page that was "
-        "already read, so following it would never end"
-    )
-    for text in _printed_by(raised.value):
-        assert "hunter2" not in text
-        assert "KEPT" not in text
 
 
 def test_path_next_link_resolves_against_origin(requests_mock: Any) -> None:
@@ -1670,6 +1667,138 @@ def test_filter_with_api_reads_every_page_with_it(requests_mock: Any) -> None:
     assert Item.api is not tenant
 
 
+def test_link_headers_are_followed_lazily(requests_mock: Any) -> None:
+    """Absolute and relative next links are followed only when reached."""
+    requests_mock.get(
+        LINKED,
+        json=[{"id": 1}],
+        headers={
+            "Link": f'<{LINKED}?page=2>; rel="next", '
+            f'<{LINKED}?page=3>; rel="last"'
+        },
+    )
+    requests_mock.get(
+        LINKED + "?page=2",
+        json=[{"id": 2}],
+        headers={"Link": '</v1/linked/?page=3>; rel="next"'},
+    )
+    requests_mock.get(LINKED + "?page=3", json=[{"id": 3}])
+
+    items = LinkedItem.filter()
+    first = next(items)
+
+    assert first.id == 1
+    assert requests_mock.call_count == 1
+    assert [item.id for item in items] == [2, 3]
+    assert requests_mock.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "rel", ['"next last"', '"last next"', "next", '"NEXT"', '"Next prev"']
+)
+def test_link_headers_find_next_among_relation_types(
+    requests_mock: Any, rel: str
+) -> None:
+    """A link is followed when ``next`` is one of its relation types.
+
+    Args:
+        rel: Value of the link's ``rel`` parameter.
+    """
+    requests_mock.get(
+        LINKED,
+        json=[{"id": 1}],
+        headers={"Link": f"<{LINKED}?page=2>; rel={rel}"},
+    )
+    requests_mock.get(LINKED + "?page=2", json=[{"id": 2}])
+
+    assert [item.id for item in LinkedItem.filter()] == [1, 2]
+    assert requests_mock.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("link", "error", "match"),
+    [
+        (
+            '<https://other.example.com/linked/?page=2>; rel="next"',
+            ValueError,
+            "different origin",
+        ),
+        (f'<{LINKED}>; rel="next"', ValueError, "already read"),
+    ],
+)
+def test_link_headers_reject_unsafe_links(
+    requests_mock: Any, link: str, error: type[Exception], match: str
+) -> None:
+    """A link to another origin or to a page already read raises.
+
+    Args:
+        link: ``Link`` header of the first page.
+        error: Exception type that reading the collection raises.
+        match: Pattern that the exception's message matches.
+    """
+    requests_mock.get(LINKED, json=[{"id": 1}], headers={"Link": link})
+
+    with pytest.raises(error, match=match):
+        list(LinkedItem.filter())
+
+    assert requests_mock.call_count == 1
+
+
+def test_link_header_pages_must_be_lists(requests_mock: Any) -> None:
+    """A page body that is not a list raises ``TypeError``."""
+    requests_mock.get(LINKED, json={"results": []})
+
+    with pytest.raises(TypeError, match="must be JSON lists"):
+        list(LinkedItem.filter())
+
+
+def test_prefetch_reads_ahead_across_pages(requests_mock: Any) -> None:
+    """A prefetch batch fills from later pages before the first object."""
+    requests_mock.get(
+        "https://example.com/v1/owned-items/",
+        json={
+            "next": "https://example.com/v1/owned-items/?page=2",
+            "results": [{"id": 1, "owner": 10}],
+        },
+    )
+    requests_mock.get(
+        "https://example.com/v1/owned-items/?page=2",
+        json={"next": None, "results": [{"id": 2, "owner": 20}]},
+    )
+
+    items = OwnedItem.filter(prefetch="owner")
+    first = next(items)
+
+    assert requests_mock.call_count == 2
+    assert first.owner.pk == 10
+    assert [item.owner.pk for item in items] == [20]
+    assert requests_mock.call_count == 2
+
+
+def test_single_callable_session_hook_is_kept(requests_mock: Any) -> None:
+    """A session hook given as one callable, as requests allows, still runs."""
+    api = API("https://example.com/v1/")
+    seen: list[str] = []
+
+    def record(resp: requests.Response, **kwargs: Any) -> None:
+        seen.append(resp.url)
+
+    api.session.hooks["response"] = record
+    requests_mock.get(
+        "https://example.com/v1/items/?page=2",
+        json={"next": None, "results": [{"id": 2}]},
+    )
+
+    items = list(
+        follow_next_links(
+            api, {"next": "/v1/items/?page=2", "results": [{"id": 1}]}
+        )
+    )
+
+    assert items == [{"id": 1}, {"id": 2}]
+    assert seen == ["https://example.com/v1/items/?page=2"]
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -1817,35 +1946,6 @@ def test_filter_reports_the_collection_count(requests_mock: Any) -> None:
     assert items.count == 3
     assert not second.called
     assert [item.id for item in items] == [1, 2, 3]
-
-
-def test_default_page_hook_reads_pages_lazily_and_reports_the_count(
-    requests_mock: Any,
-) -> None:
-    """A class with no override reads pages of Django REST Framework lazily."""
-
-    @json_object
-    class Plain(JSONObject):
-        class_url = "/plain/"
-
-        id: int
-
-    Plain.register_api(API("https://example.com/v1/"))
-    requests_mock.get(
-        "https://example.com/v1/plain/",
-        json={"count": 2, "next": "?page=2", "results": [{"id": 1}]},
-    )
-    requests_mock.get(
-        "https://example.com/v1/plain/?page=2",
-        json={"count": 2, "next": None, "results": [{"id": 2}]},
-    )
-
-    items = Plain.filter()
-
-    assert items.count == 2
-    assert next(items).id == 1
-    assert requests_mock.call_count == 1
-    assert [item.id for item in items] == [2]
 
 
 @pytest.mark.parametrize(
@@ -2043,6 +2143,36 @@ def test_class_api_is_the_registered_api_in_a_lazy_hook(
     assert Probe.api is not tenant
 
 
+def test_class_api_is_the_registered_api_in_the_page_hook(
+    requests_mock: Any,
+) -> None:
+    """``cls.api`` in ``collection_page()`` is the registered API."""
+    tenant = API("https://tenant.example.com/v1/")
+    seen: list[tuple[API, Client]] = []
+
+    @json_object
+    class Probe(PagedBase):
+        class_url = "/probes/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Any, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            seen.append((cls.api, api))
+            return super().collection_page(resp, api=api, **kwargs)
+
+    requests_mock.get(
+        "https://tenant.example.com/v1/probes/", json=[{"id": 1}]
+    )
+
+    Probe.get_page(api=tenant)
+
+    assert seen == [(Probe.api, tenant)]
+    assert Probe.api is not tenant
+
+
 def test_query_request_options_reach_later_pages(requests_mock: Any) -> None:
     """A query's options reach every page that its hook requests."""
     first = requests_mock.get(
@@ -2154,497 +2284,6 @@ class Scoped(PagedBase):
     class_url = "/scoped/"
 
     id: int
-
-
-def test_link_headers_are_followed_lazily(requests_mock: Any) -> None:
-    """Absolute and relative next links are followed only when reached."""
-    requests_mock.get(
-        LINKED,
-        json=[{"id": 1}],
-        headers={
-            "Link": f'<{LINKED}?page=2>; rel="next", '
-            f'<{LINKED}?page=3>; rel="last"'
-        },
-    )
-    requests_mock.get(
-        LINKED + "?page=2",
-        json=[{"id": 2}],
-        headers={"Link": '</v1/linked/?page=3>; rel="next"'},
-    )
-    requests_mock.get(LINKED + "?page=3", json=[{"id": 3}])
-
-    items = LinkedItem.filter()
-    first = next(items)
-
-    assert first.id == 1
-    assert requests_mock.call_count == 1
-    assert [item.id for item in items] == [2, 3]
-    assert requests_mock.call_count == 3
-
-
-@pytest.mark.parametrize(
-    "rel", ['"next last"', '"last next"', "next", '"NEXT"', '"Next prev"']
-)
-def test_link_headers_find_next_among_relation_types(
-    requests_mock: Any, rel: str
-) -> None:
-    """A link is followed when ``next`` is one of its relation types.
-
-    Args:
-        rel: Value of the link's ``rel`` parameter.
-    """
-    requests_mock.get(
-        LINKED,
-        json=[{"id": 1}],
-        headers={"Link": f"<{LINKED}?page=2>; rel={rel}"},
-    )
-    requests_mock.get(LINKED + "?page=2", json=[{"id": 2}])
-
-    assert [item.id for item in LinkedItem.filter()] == [1, 2]
-    assert requests_mock.call_count == 2
-
-
-@pytest.mark.parametrize(
-    ("link", "error", "match"),
-    [
-        (
-            '<https://other.example.com/linked/?page=2>; rel="next"',
-            ValueError,
-            "different origin",
-        ),
-        (f'<{LINKED}>; rel="next"', ValueError, "already read"),
-    ],
-)
-def test_link_headers_reject_unsafe_links(
-    requests_mock: Any, link: str, error: type[Exception], match: str
-) -> None:
-    """A link to another origin or to a page already read raises.
-
-    Args:
-        link: ``Link`` header of the first page.
-        error: Exception type that reading the collection raises.
-        match: Pattern that the exception's message matches.
-    """
-    requests_mock.get(LINKED, json=[{"id": 1}], headers={"Link": link})
-
-    with pytest.raises(error, match=match):
-        list(LinkedItem.filter())
-
-    assert requests_mock.call_count == 1
-
-
-def test_link_header_pages_must_be_lists(requests_mock: Any) -> None:
-    """A page body that is not a list raises ``TypeError``."""
-    requests_mock.get(LINKED, json={"results": []})
-
-    with pytest.raises(TypeError, match="must be JSON lists"):
-        list(LinkedItem.filter())
-
-
-def test_prefetch_reads_ahead_across_pages(requests_mock: Any) -> None:
-    """A prefetch batch fills from later pages before the first object."""
-    requests_mock.get(
-        "https://example.com/v1/owned-items/",
-        json={
-            "next": "https://example.com/v1/owned-items/?page=2",
-            "results": [{"id": 1, "owner": 10}],
-        },
-    )
-    requests_mock.get(
-        "https://example.com/v1/owned-items/?page=2",
-        json={"next": None, "results": [{"id": 2, "owner": 20}]},
-    )
-
-    items = OwnedItem.filter(prefetch="owner")
-    first = next(items)
-
-    assert requests_mock.call_count == 2
-    assert first.owner.pk == 10
-    assert [item.owner.pk for item in items] == [20]
-    assert requests_mock.call_count == 2
-
-
-def test_single_callable_session_hook_is_kept(requests_mock: Any) -> None:
-    """A session hook given as one callable, as requests allows, still runs."""
-    api = API("https://example.com/v1/")
-    seen: list[str] = []
-
-    def record(resp: requests.Response, **kwargs: Any) -> None:
-        seen.append(resp.url)
-
-    api.session.hooks["response"] = record
-    requests_mock.get(
-        "https://example.com/v1/items/?page=2",
-        json={"next": None, "results": [{"id": 2}]},
-    )
-
-    items = list(
-        follow_next_links(
-            api, {"next": "/v1/items/?page=2", "results": [{"id": 1}]}
-        )
-    )
-
-    assert items == [{"id": 1}, {"id": 2}]
-    assert seen == ["https://example.com/v1/items/?page=2"]
-
-
-def test_class_api_is_the_registered_api_in_the_page_hook(
-    requests_mock: Any,
-) -> None:
-    """``cls.api`` in ``collection_page()`` is the registered API."""
-    tenant = API("https://tenant.example.com/v1/")
-    seen: list[tuple[API, Client]] = []
-
-    @json_object
-    class Probe(PagedBase):
-        class_url = "/probes/"
-
-        id: int
-
-        @classmethod
-        def collection_page(
-            cls, resp: Any, *, api: Client, **kwargs: Any
-        ) -> Page[Any]:
-            seen.append((cls.api, api))
-            return super().collection_page(resp, api=api, **kwargs)
-
-    requests_mock.get(
-        "https://tenant.example.com/v1/probes/", json=[{"id": 1}]
-    )
-
-    Probe.get_page(api=tenant)
-
-    assert seen == [(Probe.api, tenant)]
-    assert Probe.api is not tenant
-
-
-class PageHookBase(JSONObject):
-    """Base object that overrides only the page hook, for Link headers."""
-
-    @classmethod
-    def collection_page(
-        cls, resp: Response, *, api: Client, **kwargs: Any
-    ) -> Page[Any]:
-        """Read a page and the pages that it links to by ``Link`` headers.
-
-        Args:
-            resp: Response for the page.
-            api: The query's client.
-
-        Returns:
-            The page of JSON items.
-        """
-        return link_headers_page(api, resp)
-
-
-PageHookBase.register_api(API("https://example.com/v1/"))
-
-
-@json_object
-class Hooked(PageHookBase):
-    """Model whose pages are linked by headers and read by the page hook."""
-
-    class_url = "/hooked/"
-
-    id: int
-
-
-HOOKED = "https://example.com/v1/hooked/"
-
-
-def _serve_hooked_pages(requests_mock: Any, count: int = 3) -> None:
-    """Serve ``count`` pages of one item each, linked by headers.
-
-    Args:
-        requests_mock: The mocker that serves the pages.
-        count: Number of pages.
-    """
-    for number in range(1, count + 1):
-        headers = (
-            {"Link": f'<{HOOKED}?page={number + 1}>; rel="next"'}
-            if number < count
-            else {}
-        )
-        url = HOOKED if number == 1 else f"{HOOKED}?page={number}"
-        requests_mock.get(url, json=[{"id": number}], headers=headers)
-
-
-def test_page_hook_alone_reads_every_page_through_filter_and_all(
-    requests_mock: Any,
-) -> None:
-    """A class that overrides only ``collection_page()`` reads all pages."""
-    _serve_hooked_pages(requests_mock)
-
-    assert [item.id for item in Hooked.filter()] == [1, 2, 3]
-    assert [item.id for item in Hooked.all()] == [1, 2, 3]
-    assert [item.id for item in Hooked.get_page()] == [1]
-
-
-def test_page_hook_reads_the_next_page_only_when_reached(
-    requests_mock: Any,
-) -> None:
-    """Reading through the page hook is lazy, as following links is."""
-    _serve_hooked_pages(requests_mock)
-
-    items = Hooked.filter()
-
-    assert requests_mock.call_count == 1
-    assert next(items).id == 1
-    assert requests_mock.call_count == 1
-    assert [item.id for item in items] == [2, 3]
-    assert requests_mock.call_count == 3
-
-
-def test_page_hook_traversal_refuses_a_link_to_a_page_already_read(
-    requests_mock: Any,
-) -> None:
-    """A cycle of links raises ``PaginationError``, not an endless read."""
-    requests_mock.get(
-        HOOKED,
-        json=[{"id": 1}],
-        headers={"Link": f'<{HOOKED}?p=2>; rel="next"'},
-    )
-    requests_mock.get(
-        HOOKED + "?p=2",
-        json=[{"id": 2}],
-        headers={"Link": f'<{HOOKED}>; rel="next"'},
-    )
-
-    items = Hooked.filter()
-
-    assert next(items).id == 1
-    assert next(items).id == 2
-    with pytest.raises(PaginationError, match="already read"):
-        next(items)
-
-
-def test_page_hook_traversal_refuses_a_link_to_another_origin(
-    requests_mock: Any,
-) -> None:
-    """A page that links to another origin is not requested."""
-    requests_mock.get(
-        HOOKED,
-        json=[{"id": 1}],
-        headers={"Link": '<https://other.example/hooked/>; rel="next"'},
-    )
-    other = requests_mock.get("https://other.example/hooked/", json=[])
-
-    items = Hooked.filter()
-
-    assert next(items).id == 1
-    with pytest.raises(PaginationError, match="different origin"):
-        next(items)
-    assert not other.called
-
-
-def test_page_hook_traversal_counts_pages_and_items_together(
-    requests_mock: Any,
-) -> None:
-    """``max_pages`` and ``max_items`` bound the whole traversal."""
-    _serve_hooked_pages(requests_mock)
-    paged = API("https://example.com/v1/")
-    paged.max_pages = 2
-    capped = API("https://example.com/v1/")
-    capped.max_items = 2
-
-    with pytest.raises(LimitExceeded, match="more than 2 pages"):
-        list(Hooked.filter(api=paged))
-    with pytest.raises(LimitExceeded, match="more than 2 items"):
-        list(Hooked.filter(api=capped))
-
-
-def test_page_built_without_a_source_ends_the_traversal(
-    requests_mock: Any,
-) -> None:
-    """A page that a hook builds by hand yields its items and ends."""
-
-    @json_object
-    class Built(JSONObject):
-        class_url = "/built/"
-
-        id: int
-
-        @classmethod
-        def collection_page(
-            cls, resp: Response, *, api: Client, **kwargs: Any
-        ) -> Page[Any]:
-            return Page(
-                api.json(resp), url=resp.url, count=7, next_url="?page=2"
-            )
-
-    Built.register_api(API("https://example.com/v1/"))
-    requests_mock.get("https://example.com/v1/built/", json=[{"id": 1}])
-
-    items = Built.filter()
-
-    assert items.count == 7
-    assert [item.id for item in items] == [1]
-    assert requests_mock.call_count == 1
-
-
-def test_collection_items_override_still_receives_the_payload(
-    requests_mock: Any,
-) -> None:
-    """A class that overrides ``collection_items()`` keeps its override."""
-    payloads: list[Any] = []
-
-    @json_object
-    class Wrapped(JSONObject):
-        class_url = "/wrapped/"
-
-        id: int
-
-        @classmethod
-        def collection_items(
-            cls, payload: Any, *, api: Client, **kwargs: Any
-        ) -> Any:
-            payloads.append(payload)
-            return payload["rows"]
-
-        @classmethod
-        def collection_page(
-            cls, resp: Response, *, api: Client, **kwargs: Any
-        ) -> Page[Any]:
-            raise AssertionError("the override replaces the page hook")
-
-    Wrapped.register_api(API("https://example.com/v1/"))
-    requests_mock.get(
-        "https://example.com/v1/wrapped/", json={"rows": [{"id": 1}]}
-    )
-
-    assert [item.id for item in Wrapped.filter()] == [1]
-    assert payloads == [{"rows": [{"id": 1}]}]
-
-
-def test_collection_items_from_response_override_still_replaces_the_default(
-    requests_mock: Any,
-) -> None:
-    """A class that overrides the response hook is read through it alone."""
-
-    @json_object
-    class Custom(JSONObject):
-        class_url = "/custom/"
-
-        id: int
-
-        @classmethod
-        def collection_items_from_response(
-            cls, resp: Response, *, api: Client, **kwargs: Any
-        ) -> Any:
-            return api.json(resp)["rows"]
-
-        @classmethod
-        def collection_page(
-            cls, resp: Response, *, api: Client, **kwargs: Any
-        ) -> Page[Any]:
-            raise AssertionError("the override replaces the page hook")
-
-    Custom.register_api(API("https://example.com/v1/"))
-    requests_mock.get(
-        "https://example.com/v1/custom/", json={"rows": [{"id": 1}]}
-    )
-
-    assert [item.id for item in Custom.filter()] == [1]
-
-
-def test_collection_page_hook_must_return_a_page(requests_mock: Any) -> None:
-    """A hook that returns something other than a page fails clearly."""
-
-    @json_object
-    class Wrong(PagedBase):
-        class_url = "/wrong/"
-
-        id: int
-
-        @classmethod
-        def collection_page(
-            cls, resp: Response, *, api: Client, **kwargs: Any
-        ) -> Any:
-            return api.json(resp)
-
-    requests_mock.get("https://example.com/v1/wrong/", json=[{"id": 1}])
-
-    with pytest.raises(TypeError, match="must return a Page"):
-        Wrong.get_page()
-
-
-def test_page_built_by_a_hook_holds_objects_but_cannot_navigate(
-    requests_mock: Any,
-) -> None:
-    """A hook may build its own page, which then cannot read its links."""
-
-    @json_object
-    class Built(PagedBase):
-        class_url = "/built/"
-
-        id: int
-
-        @classmethod
-        def collection_page(
-            cls, resp: Response, *, api: Client, **kwargs: Any
-        ) -> Page[Any]:
-            return Page(api.json(resp), url=resp.url, next_url="?page=2")
-
-    requests_mock.get("https://example.com/v1/built/", json=[{"id": 1}])
-
-    page = Built.get_page()
-
-    assert [item.id for item in page] == [1]
-    with pytest.raises(UsageError, match="cannot read other pages"):
-        page.next_page()
-
-
-def test_page_request_redirected_twice_is_named_by_its_position(
-    requests_mock: Any,
-) -> None:
-    """A redirect from a redirect is named by the page's position.
-
-    The link's origin is quoted, but not its path or query, which a server
-    chose, and not the URL that a redirect chose.
-    """
-    api = API("https://api.test/")
-    requests_mock.get(
-        "https://api.test/p",
-        status_code=302,
-        headers={"Location": "https://api.test/q?sig=SECRETSIG#SECRETFRAG"},
-    )
-    requests_mock.get(
-        "https://api.test/q",
-        status_code=302,
-        headers={"Location": "https://files.test/z?sig=SECRETSIG"},
-    )
-    first_page = {"next": "https://api.test/p?cursor=KEPT", "results": []}
-
-    with pytest.raises(PaginationError) as raised:
-        list(follow_next_links(api, first_page))
-
-    assert str(raised.value) == (
-        "The request for page 2 of 'https://api.test' was redirected to a "
-        "different origin from the API's base URL 'https://api.test/'. Pass "
-        "allow_other_origins=True to follow it."
-    )
-
-
-def test_page_link_that_is_redirected_away_is_named_by_its_position(
-    requests_mock: Any,
-) -> None:
-    """A page link that no redirect reached is named by its position."""
-    api = API("https://api.test/")
-    requests_mock.get(
-        "https://api.test/p",
-        status_code=302,
-        headers={"Location": "https://files.test/z?sig=SECRETSIG"},
-    )
-    first_page = {"next": "https://api.test/p?cursor=KEPT", "results": []}
-
-    with pytest.raises(PaginationError) as raised:
-        list(follow_next_links(api, first_page))
-
-    assert str(raised.value).startswith(
-        "The request for page 2 of 'https://api.test' was redirected to a "
-        "different origin "
-    )
-    assert "SECRETSIG" not in str(raised.value)
 
 
 @pytest.mark.parametrize("link", [5, ["/v1/items/?page=2"], {"href": "x"}])
@@ -2838,104 +2477,6 @@ def test_built_page_cannot_read_other_pages() -> None:
 
     with pytest.raises(UsageError, match="cannot read other pages"):
         page.next_page()
-
-
-@json_object
-class Team(JSONObject):
-    """Model of a team, which has its own endpoint."""
-
-    class_url = "/teams/"
-
-    id: int
-    name: str
-
-
-@json_object
-class LeaderboardEntry(JSONObject):
-    """Model without a key, read whole from a paginated endpoint."""
-
-    rank: int
-    points: float
-    team: Team
-
-    @classmethod
-    def collection_items(
-        cls, payload: Any, *, api: Client, **kwargs: Any
-    ) -> Any:
-        """Read every page of a collection response.
-
-        Args:
-            payload: Decoded JSON body of the collection's first page.
-            api: The query's client.
-
-        Returns:
-            An iterator over the items of every page, following next links.
-        """
-        return follow_next_links(api, payload)
-
-
-def test_a_model_without_a_key_is_read_from_the_items_of_an_endpoint(
-    requests_mock: Any,
-) -> None:
-    """An object without a key reads its fields from the item it is built on.
-
-    Its related object, of a model with a key, is embedded or named by its key.
-    A key alone loads from the object's own URL when a field is read.
-    """
-    api = API("https://example.com/v1/")
-    Team.register_api(api)
-    LeaderboardEntry.register_api(api)
-    first = requests_mock.get(
-        "https://example.com/v1/leaderboard/",
-        json={
-            "count": 3,
-            "next": "https://example.com/v1/leaderboard/?page=2",
-            "previous": None,
-            "results": [
-                {"rank": 1, "points": 9.5, "team": 7},
-                {"rank": 2, "points": 8.0, "team": 8},
-            ],
-        },
-    )
-    second = requests_mock.get(
-        "https://example.com/v1/leaderboard/?page=2",
-        json={
-            "count": 3,
-            "next": None,
-            "previous": "https://example.com/v1/leaderboard/",
-            "results": [
-                {
-                    "rank": 3,
-                    "points": 4.25,
-                    "team": {"id": 9, "name": "Greens"},
-                }
-            ],
-        },
-    )
-    team = requests_mock.get(
-        "https://example.com/v1/teams/7/", json={"id": 7, "name": "Reds"}
-    )
-
-    response = api.get("/leaderboard/")
-    entries = [
-        LeaderboardEntry(json=item)
-        for item in LeaderboardEntry.collection_items(response.json(), api=api)
-    ]
-
-    assert first.call_count == 1
-    assert second.call_count == 1
-    assert [entry.rank for entry in entries] == [1, 2, 3]
-    assert [entry.points for entry in entries] == [9.5, 8.0, 4.25]
-    assert all(entry.pk is None for entry in entries)
-    assert [entry.team.pk for entry in entries] == [7, 8, 9]
-    assert team.call_count == 0
-    assert entries[2].team.name == "Greens"
-    assert team.call_count == 0
-    assert entries[0].team.name == "Reds"
-    assert team.call_count == 1
-    assert team.last_request.url == "https://example.com/v1/teams/7/"
-    with pytest.raises(ValueError, match="has no primary-key field"):
-        _ = entries[0].url
 
 
 def test_link_headers_page_reads_next_and_previous(requests_mock: Any) -> None:
@@ -3212,6 +2753,462 @@ def test_collection_page_hook_reads_link_headers(requests_mock: Any) -> None:
     assert all(item.api is tenant for item in second)
     assert seen == [(Linked.api, tenant), (Linked.api, tenant)]
     assert Linked.api is not tenant
+
+
+class PageHookBase(JSONObject):
+    """Base object that overrides only the page hook, for Link headers."""
+
+    @classmethod
+    def collection_page(
+        cls, resp: Response, *, api: Client, **kwargs: Any
+    ) -> Page[Any]:
+        """Read a page and the pages that it links to by ``Link`` headers.
+
+        Args:
+            resp: Response for the page.
+            api: The query's client.
+
+        Returns:
+            The page of JSON items.
+        """
+        return link_headers_page(api, resp)
+
+
+PageHookBase.register_api(API("https://example.com/v1/"))
+
+
+@json_object
+class Hooked(PageHookBase):
+    """Model whose pages are linked by headers and read by the page hook."""
+
+    class_url = "/hooked/"
+
+    id: int
+
+
+HOOKED = "https://example.com/v1/hooked/"
+
+
+def _serve_hooked_pages(requests_mock: Any, count: int = 3) -> None:
+    """Serve ``count`` pages of one item each, linked by headers.
+
+    Args:
+        requests_mock: The mocker that serves the pages.
+        count: Number of pages.
+    """
+    for number in range(1, count + 1):
+        headers = (
+            {"Link": f'<{HOOKED}?page={number + 1}>; rel="next"'}
+            if number < count
+            else {}
+        )
+        url = HOOKED if number == 1 else f"{HOOKED}?page={number}"
+        requests_mock.get(url, json=[{"id": number}], headers=headers)
+
+
+def test_page_hook_alone_reads_every_page_through_filter_and_all(
+    requests_mock: Any,
+) -> None:
+    """A class that overrides only ``collection_page()`` reads all pages."""
+    _serve_hooked_pages(requests_mock)
+
+    assert [item.id for item in Hooked.filter()] == [1, 2, 3]
+    assert [item.id for item in Hooked.all()] == [1, 2, 3]
+    assert [item.id for item in Hooked.get_page()] == [1]
+
+
+def test_page_hook_reads_the_next_page_only_when_reached(
+    requests_mock: Any,
+) -> None:
+    """Reading through the page hook is lazy, as following links is."""
+    _serve_hooked_pages(requests_mock)
+
+    items = Hooked.filter()
+
+    assert requests_mock.call_count == 1
+    assert next(items).id == 1
+    assert requests_mock.call_count == 1
+    assert [item.id for item in items] == [2, 3]
+    assert requests_mock.call_count == 3
+
+
+def test_default_page_hook_reads_pages_lazily_and_reports_the_count(
+    requests_mock: Any,
+) -> None:
+    """A class with no override reads pages of Django REST Framework lazily."""
+
+    @json_object
+    class Plain(JSONObject):
+        class_url = "/plain/"
+
+        id: int
+
+    Plain.register_api(API("https://example.com/v1/"))
+    requests_mock.get(
+        "https://example.com/v1/plain/",
+        json={"count": 2, "next": "?page=2", "results": [{"id": 1}]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/plain/?page=2",
+        json={"count": 2, "next": None, "results": [{"id": 2}]},
+    )
+
+    items = Plain.filter()
+
+    assert items.count == 2
+    assert next(items).id == 1
+    assert requests_mock.call_count == 1
+    assert [item.id for item in items] == [2]
+
+
+def test_page_hook_traversal_refuses_a_link_to_a_page_already_read(
+    requests_mock: Any,
+) -> None:
+    """A cycle of links raises ``PaginationError``, not an endless read."""
+    requests_mock.get(
+        HOOKED,
+        json=[{"id": 1}],
+        headers={"Link": f'<{HOOKED}?p=2>; rel="next"'},
+    )
+    requests_mock.get(
+        HOOKED + "?p=2",
+        json=[{"id": 2}],
+        headers={"Link": f'<{HOOKED}>; rel="next"'},
+    )
+
+    items = Hooked.filter()
+
+    assert next(items).id == 1
+    assert next(items).id == 2
+    with pytest.raises(PaginationError, match="already read"):
+        next(items)
+
+
+def test_page_hook_traversal_refuses_a_link_to_another_origin(
+    requests_mock: Any,
+) -> None:
+    """A page that links to another origin is not requested."""
+    requests_mock.get(
+        HOOKED,
+        json=[{"id": 1}],
+        headers={"Link": '<https://other.example/hooked/>; rel="next"'},
+    )
+    other = requests_mock.get("https://other.example/hooked/", json=[])
+
+    items = Hooked.filter()
+
+    assert next(items).id == 1
+    with pytest.raises(PaginationError, match="different origin"):
+        next(items)
+    assert not other.called
+
+
+def test_page_hook_traversal_counts_pages_and_items_together(
+    requests_mock: Any,
+) -> None:
+    """``max_pages`` and ``max_items`` bound the whole traversal."""
+    _serve_hooked_pages(requests_mock)
+    paged = API("https://example.com/v1/")
+    paged.max_pages = 2
+    capped = API("https://example.com/v1/")
+    capped.max_items = 2
+
+    with pytest.raises(LimitExceeded, match="more than 2 pages"):
+        list(Hooked.filter(api=paged))
+    with pytest.raises(LimitExceeded, match="more than 2 items"):
+        list(Hooked.filter(api=capped))
+
+
+def test_page_built_without_a_source_ends_the_traversal(
+    requests_mock: Any,
+) -> None:
+    """A page that a hook builds by hand yields its items and ends."""
+
+    @json_object
+    class Built(JSONObject):
+        class_url = "/built/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            return Page(
+                api.json(resp), url=resp.url, count=7, next_url="?page=2"
+            )
+
+    Built.register_api(API("https://example.com/v1/"))
+    requests_mock.get("https://example.com/v1/built/", json=[{"id": 1}])
+
+    items = Built.filter()
+
+    assert items.count == 7
+    assert [item.id for item in items] == [1]
+    assert requests_mock.call_count == 1
+
+
+def test_collection_items_override_still_receives_the_payload(
+    requests_mock: Any,
+) -> None:
+    """A class that overrides ``collection_items()`` keeps its override."""
+    payloads: list[Any] = []
+
+    @json_object
+    class Wrapped(JSONObject):
+        class_url = "/wrapped/"
+
+        id: int
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            payloads.append(payload)
+            return payload["rows"]
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            raise AssertionError("the override replaces the page hook")
+
+    Wrapped.register_api(API("https://example.com/v1/"))
+    requests_mock.get(
+        "https://example.com/v1/wrapped/", json={"rows": [{"id": 1}]}
+    )
+
+    assert [item.id for item in Wrapped.filter()] == [1]
+    assert payloads == [{"rows": [{"id": 1}]}]
+
+
+def test_collection_items_from_response_override_still_replaces_the_default(
+    requests_mock: Any,
+) -> None:
+    """A class that overrides the response hook is read through it alone."""
+
+    @json_object
+    class Custom(JSONObject):
+        class_url = "/custom/"
+
+        id: int
+
+        @classmethod
+        def collection_items_from_response(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Any:
+            return api.json(resp)["rows"]
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            raise AssertionError("the override replaces the page hook")
+
+    Custom.register_api(API("https://example.com/v1/"))
+    requests_mock.get(
+        "https://example.com/v1/custom/", json={"rows": [{"id": 1}]}
+    )
+
+    assert [item.id for item in Custom.filter()] == [1]
+
+
+def test_collection_page_hook_must_return_a_page(requests_mock: Any) -> None:
+    """A hook that returns something other than a page fails clearly."""
+
+    @json_object
+    class Wrong(PagedBase):
+        class_url = "/wrong/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Any:
+            return api.json(resp)
+
+    requests_mock.get("https://example.com/v1/wrong/", json=[{"id": 1}])
+
+    with pytest.raises(TypeError, match="must return a Page"):
+        Wrong.get_page()
+
+
+def test_page_built_by_a_hook_holds_objects_but_cannot_navigate(
+    requests_mock: Any,
+) -> None:
+    """A hook may build its own page, which then cannot read its links."""
+
+    @json_object
+    class Built(PagedBase):
+        class_url = "/built/"
+
+        id: int
+
+        @classmethod
+        def collection_page(
+            cls, resp: Response, *, api: Client, **kwargs: Any
+        ) -> Page[Any]:
+            return Page(api.json(resp), url=resp.url, next_url="?page=2")
+
+    requests_mock.get("https://example.com/v1/built/", json=[{"id": 1}])
+
+    page = Built.get_page()
+
+    assert [item.id for item in page] == [1]
+    with pytest.raises(UsageError, match="cannot read other pages"):
+        page.next_page()
+
+
+@json_object
+class Team(JSONObject):
+    """Model of a team, which has its own endpoint."""
+
+    class_url = "/teams/"
+
+    id: int
+    name: str
+
+
+@json_object
+class LeaderboardEntry(JSONObject):
+    """Model without a key, read whole from a paginated endpoint."""
+
+    rank: int
+    points: float
+    team: Team
+
+    @classmethod
+    def collection_items(
+        cls, payload: Any, *, api: Client, **kwargs: Any
+    ) -> Any:
+        """Read every page of a collection response.
+
+        Args:
+            payload: Decoded JSON body of the collection's first page.
+            api: The query's client.
+
+        Returns:
+            An iterator over the items of every page, following next links.
+        """
+        return follow_next_links(api, payload)
+
+
+def test_a_model_without_a_key_is_read_from_the_items_of_an_endpoint(
+    requests_mock: Any,
+) -> None:
+    """An object without a key reads its fields from the item it is built on.
+
+    Its related object, of a model with a key, is embedded or named by its key.
+    A key alone loads from the object's own URL when a field is read.
+    """
+    api = API("https://example.com/v1/")
+    Team.register_api(api)
+    LeaderboardEntry.register_api(api)
+    first = requests_mock.get(
+        "https://example.com/v1/leaderboard/",
+        json={
+            "count": 3,
+            "next": "https://example.com/v1/leaderboard/?page=2",
+            "previous": None,
+            "results": [
+                {"rank": 1, "points": 9.5, "team": 7},
+                {"rank": 2, "points": 8.0, "team": 8},
+            ],
+        },
+    )
+    second = requests_mock.get(
+        "https://example.com/v1/leaderboard/?page=2",
+        json={
+            "count": 3,
+            "next": None,
+            "previous": "https://example.com/v1/leaderboard/",
+            "results": [
+                {
+                    "rank": 3,
+                    "points": 4.25,
+                    "team": {"id": 9, "name": "Greens"},
+                }
+            ],
+        },
+    )
+    team = requests_mock.get(
+        "https://example.com/v1/teams/7/", json={"id": 7, "name": "Reds"}
+    )
+
+    response = api.get("/leaderboard/")
+    entries = [
+        LeaderboardEntry(json=item)
+        for item in LeaderboardEntry.collection_items(response.json(), api=api)
+    ]
+
+    assert first.call_count == 1
+    assert second.call_count == 1
+    assert [entry.rank for entry in entries] == [1, 2, 3]
+    assert [entry.points for entry in entries] == [9.5, 8.0, 4.25]
+    assert all(entry.pk is None for entry in entries)
+    assert [entry.team.pk for entry in entries] == [7, 8, 9]
+    assert team.call_count == 0
+    assert entries[2].team.name == "Greens"
+    assert team.call_count == 0
+    assert entries[0].team.name == "Reds"
+    assert team.call_count == 1
+    assert team.last_request.url == "https://example.com/v1/teams/7/"
+    with pytest.raises(ValueError, match="has no primary-key field"):
+        _ = entries[0].url
+
+
+def test_page_request_redirected_twice_is_named_by_its_position(
+    requests_mock: Any,
+) -> None:
+    """A redirect from a redirect is named by the page's position.
+
+    The link's origin is quoted, but not its path or query, which a server
+    chose, and not the URL that a redirect chose.
+    """
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://api.test/q?sig=SECRETSIG#SECRETFRAG"},
+    )
+    requests_mock.get(
+        "https://api.test/q",
+        status_code=302,
+        headers={"Location": "https://files.test/z?sig=SECRETSIG"},
+    )
+    first_page = {"next": "https://api.test/p?cursor=KEPT", "results": []}
+
+    with pytest.raises(PaginationError) as raised:
+        list(follow_next_links(api, first_page))
+
+    assert str(raised.value) == (
+        "The request for page 2 of 'https://api.test' was redirected to a "
+        "different origin from the API's base URL 'https://api.test/'. Pass "
+        "allow_other_origins=True to follow it."
+    )
+
+
+def test_page_link_that_is_redirected_away_is_named_by_its_position(
+    requests_mock: Any,
+) -> None:
+    """A page link that no redirect reached is named by its position."""
+    api = API("https://api.test/")
+    requests_mock.get(
+        "https://api.test/p",
+        status_code=302,
+        headers={"Location": "https://files.test/z?sig=SECRETSIG"},
+    )
+    first_page = {"next": "https://api.test/p?cursor=KEPT", "results": []}
+
+    with pytest.raises(PaginationError) as raised:
+        list(follow_next_links(api, first_page))
+
+    assert str(raised.value).startswith(
+        "The request for page 2 of 'https://api.test' was redirected to a "
+        "different origin "
+    )
+    assert "SECRETSIG" not in str(raised.value)
 
 
 def test_page_link_that_fails_is_named_by_its_position(
