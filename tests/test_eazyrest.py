@@ -4039,6 +4039,83 @@ def test_name_given_both_ways_raises(requests_mock: Any, call: Any) -> None:
     assert requests_mock.call_count == 0
 
 
+def test_query_accepts_stream_false(requests_mock: Any) -> None:
+    """``stream=False`` asks for what a query does anyway, so it is allowed."""
+    requests_mock.get("https://example.com/v1/todos/", json=[TENANT_TODO])
+
+    (todo,) = Todo.filter(request_options={"stream": False})
+
+    assert todo.title == "a"
+
+
+@pytest.mark.parametrize("options", [None, {"timeout": 5}])
+def test_hook_that_does_not_follow_a_redirect_gets_it_back(
+    requests_mock: Any, options: dict[str, Any] | None
+) -> None:
+    """A hook's client returns a 3xx, in a query with options and without.
+
+    Args:
+        options: The query's ``request_options``, or ``None`` for none.
+    """
+    statuses: list[int] = []
+
+    @json_object
+    class Probe(ModelBase):
+        class_url = "/probes/"
+
+        id: int
+
+        @classmethod
+        def collection_items(
+            cls, payload: Any, *, api: Client, **kwargs: Any
+        ) -> Any:
+            statuses.append(
+                api.get("/moved/", allow_redirects=False).status_code
+            )
+            return super().collection_items(payload, api=api, **kwargs)
+
+    requests_mock.get("https://example.com/v1/probes/", json=[{"id": 1}])
+    requests_mock.get(
+        "https://example.com/v1/moved/",
+        status_code=301,
+        headers={"Location": "/v1/elsewhere/"},
+    )
+
+    list(Probe.filter(request_options=options))
+
+    assert statuses == [301]
+
+
+def test_get_or_create_sends_request_options_to_both_requests(
+    requests_mock: Any,
+) -> None:
+    """``get_or_create()`` sends its options with the lookup and creation."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+    post = requests_mock.post(
+        "https://example.com/v1/todos/", json={"id": 3, "title": "a"}
+    )
+
+    todo, created = Todo.get_or_create(
+        title="a", request_options={"headers": {"X-Trace": "t2"}}
+    )
+
+    assert created
+    assert todo.id == 3
+    assert lookup.last_request.headers["X-Trace"] == "t2"
+    assert post.last_request.headers["X-Trace"] == "t2"
+
+
+def test_params_sends_request_options_parameter(requests_mock: Any) -> None:
+    """``params=`` sends a parameter named ``request_options``."""
+    lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    list(Todo.filter(params={"request_options": "x"}))
+
+    assert parse_qs(urlparse(lookup.last_request.url).query) == {
+        "request_options": ["x"]
+    }
+
+
 def test_get_or_create_sends_reserved_names(requests_mock: Any) -> None:
     """``params=`` reaches both the lookup and the creation payload."""
     lookup = requests_mock.get("https://example.com/v1/todos/", json=[])
@@ -4055,6 +4132,15 @@ def test_get_or_create_sends_reserved_names(requests_mock: Any) -> None:
         "title": ["a"],
     }
     assert post.last_request.json() == {"api": "v2", "title": "a"}
+
+
+def test_delete_takes_request_options_by_keyword_only() -> None:
+    """``delete()`` takes neither positional nor bare request arguments."""
+    todo = Todo(id=1)
+    with pytest.raises(TypeError):
+        todo.delete({"headers": {}})  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        todo.delete(headers={})  # type: ignore[call-arg]
 
 
 @json_object(write_map={"owner": "owner_id"})
@@ -5883,6 +5969,108 @@ def test_a_load_that_omits_the_key_keeps_the_key_the_object_was_saved_under(
     assert operator.pk == 4
     assert operator.url == "/operators/4/"
     assert repr(operator) == "<Operator id=4>"
+
+
+TODO_URL = "https://example.com/v1/todos/1/"
+
+
+def test_write_options_reach_eager_assignments(requests_mock: Any) -> None:
+    """Each eager ``PATCH`` in the block sends the block's options."""
+    patch = requests_mock.patch(TODO_URL, status_code=204)
+    todo = Todo(json=TENANT_TODO, write_mode="eager")
+
+    with todo.write_options(headers={"If-Match": '"v1"'}) as same:
+        assert same is todo
+        todo.title = "b"
+
+    assert patch.last_request.headers["If-Match"] == '"v1"'
+
+    todo.title = "c"
+
+    assert "If-Match" not in patch.last_request.headers
+
+
+def test_write_options_reach_save_and_delete_but_not_loads(
+    requests_mock: Any,
+) -> None:
+    """A lazy object sends the block's options with ``save()``, ``delete()``.
+
+    Loading the object inside the block does not send them.
+    """
+    get = requests_mock.get(TODO_URL, json=TENANT_TODO)
+    patch = requests_mock.patch(TODO_URL, status_code=204)
+    delete = requests_mock.delete(TODO_URL, status_code=204)
+    todo = Todo(id=1)
+
+    with todo.write_options(headers={"If-Match": '"v1"'}):
+        todo.title = "b"
+        assert not patch.called
+        todo.save()
+        todo.delete()
+
+    assert "If-Match" not in get.last_request.headers
+    assert patch.last_request.headers["If-Match"] == '"v1"'
+    assert delete.last_request.headers["If-Match"] == '"v1"'
+
+
+def test_write_options_nest_and_yield_to_request_options(
+    requests_mock: Any,
+) -> None:
+    """Inner blocks and a call's ``request_options`` merge over outer ones."""
+    patch = requests_mock.patch(TODO_URL, status_code=204)
+    todo = Todo(json=TENANT_TODO)
+
+    with todo.write_options(headers={"X-Outer": "o", "X-Shared": "outer"}):
+        with todo.write_options(headers={"X-Shared": "inner"}, timeout=7):
+            todo.title = "b"
+            todo.save(request_options={"headers": {"X-Call": "c"}})
+            inner = patch.last_request
+        todo.title = "c"
+        todo.save()
+        outer = patch.last_request
+
+    assert inner.headers["X-Outer"] == "o"
+    assert inner.headers["X-Shared"] == "inner"
+    assert inner.headers["X-Call"] == "c"
+    assert inner.timeout == 7
+    assert outer.headers["X-Shared"] == "outer"
+    assert outer.timeout != 7
+    assert dict(todo._write_options) == {}
+
+
+def test_write_options_are_restored_when_the_block_raises() -> None:
+    """The block's options end with the block, even when it raises."""
+    todo = Todo(json=TENANT_TODO)
+
+    with pytest.raises(RuntimeError), todo.write_options(timeout=1):
+        raise RuntimeError
+
+    assert dict(todo._write_options) == {}
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"json": {}}, "cannot set json"),
+        ({"stream": True}, "stream"),
+        ({"method": "PUT"}, "cannot set method"),
+    ],
+)
+def test_write_options_reject_invalid_options(
+    options: dict[str, Any], match: str
+) -> None:
+    """Options that a write cannot send raise at the ``with`` statement.
+
+    Args:
+        options: Options that a write rejects.
+        match: Pattern that the ``TypeError`` message should match.
+    """
+    todo = Todo(json=TENANT_TODO)
+
+    with pytest.raises(TypeError, match=match), todo.write_options(**options):
+        pass
+
+    assert dict(todo._write_options) == {}
 
 
 class Shade(enum.Enum):
