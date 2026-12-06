@@ -5226,25 +5226,6 @@ def _at_position(err: FieldConversionError, index: int) -> Exception:
     return error
 
 
-def _ordered_items(
-    values: Iterable[Any], convert: Callable[[Any], Any]
-) -> list[Any]:
-    """Convert items in order, retaining a failed item's position and cause."""
-    result = []
-    for index, value in enumerate(values):
-        try:
-            item = convert(value)
-        except FieldConversionError as err:
-            error = _at_position(err, index)
-            raise error from error.__cause__
-        except TypeError as err:
-            raise TypeError(f"[{index}]: {err}") from err
-        except ValueError as err:
-            raise ValueError(f"[{index}]: {err}") from err
-        result.append(item)
-    return result
-
-
 def _without_metadata(ty: Any) -> Any:
     """Return a type without the ``Annotated`` metadata inside it.
 
@@ -5259,6 +5240,58 @@ def _without_metadata(ty: Any) -> Any:
     """
     holder = type("Holder", (), {"__annotations__": {"value": ty}})
     return typing.get_type_hints(holder, include_extras=False)["value"]
+
+
+def _each_item(
+    convert: Callable[[Any], Any],
+    items: Iterable[Any],
+    *,
+    positioned: bool = True,
+) -> list[Any]:
+    """Convert each item of a collection, naming its position in an error.
+
+    One ``try`` covers the loop, so a long collection pays for naming the
+    position only when an item fails.
+
+    Args:
+        convert: Function that converts one item.
+        items: The items.
+        positioned: Whether the items have positions. A set's iteration order
+            varies from one run to the next, so an error for one of its items
+            names none.
+
+    Returns:
+        The converted items, in order.
+
+    Raises:
+        TypeError: If converting an item raises a ``TypeError``. A refusal of a
+            model's declaration is raised as it is, without the position, and
+            so is a ``FieldConversionError``, which names its field.
+        ValueError: If converting an item raises a ``ValueError`` that is
+            not a ``TypeError``.
+    """
+    converted: list[Any] = []
+    index = 0
+    try:
+        # The except clauses read index.
+        for index, item in enumerate(items):  # noqa: B007
+            converted.append(convert(item))
+    except FieldConversionError as err:
+        if not positioned:
+            raise
+        # It names its field, and a second conversion would name it again, so
+        # the position goes into its message.
+        positioned_error = _at_position(err, index)
+        raise positioned_error from positioned_error.__cause__
+    except TypeError as err:
+        if not positioned or _passes_through(err):
+            raise
+        raise TypeError(f"[{index}]: {err}") from err
+    except ValueError as err:
+        if not positioned or _passes_through(err):
+            raise
+        raise ValueError(f"[{index}]: {err}") from err
+    return converted
 
 
 def _json_order(value: Any) -> tuple[int, Any]:
@@ -6808,8 +6841,11 @@ class JSONObject:
                         )
                     return self._from_json(item, item_type, field=field)
 
-                items = _ordered_items(value, read_item)
-                return _read_collection(_READ_AS[collection_type], items)
+                converted_items = _each_item(read_item, value)
+
+                return _read_collection(
+                    _READ_AS[collection_type], converted_items
+                )
 
             case _:
                 raise TypeError(
@@ -7003,7 +7039,50 @@ class JSONObject:
                 # A value that is not JSON must fail here, naming the field,
                 # rather than in json.dumps() when it is sent.
                 return _checked_json(value)
+            case CollectionType(collection_type, item_type):
+                relation = _relation_of(conversion)
+                if not _is_collection_value(value) or (
+                    isinstance(value, JSONObject) and relation is not None
+                ):
+                    # A model that defines __iter__ is iterable, but its
+                    # members are not the items of a collection of models.
+                    raise TypeError(
+                        "Collection field values must be collections, "
+                        f"got {type(value).__name__}"
+                    )
 
+                relates = relation is not None
+                is_set = _READ_AS[collection_type] in (set, frozenset)
+                if (
+                    not is_set
+                    and _WRITING.get()
+                    and isinstance(value, AbstractSet)
+                ):
+                    # A set's iteration order depends on how it was built, a
+                    # string's hash on the process, and an object's hash on its
+                    # address, so a sequence written from one would differ from
+                    # one run to the next.
+                    raise TypeError(
+                        "A set has no order to write as a sequence. Give a "
+                        "list or a tuple, or declare the field as a set"
+                    )
+
+                def write_item(item: Any) -> Any:
+                    if relates and item is None:
+                        raise ValueError(_NULL_ITEM)
+                    if captured_items is not None:
+                        captured_items.append(item)
+                    return cls._encode_value(item, item_type)
+
+                items = _each_item(write_item, value, positioned=not is_set)
+                if is_set:
+                    # A set's iteration order depends on how it was built, and
+                    # a string's hash on the process, so a set writes its items
+                    # sorted by their JSON, each value once. Equal sets then
+                    # write equal JSON, and replacing one with another is not a
+                    # change.
+                    items = _distinct_sorted(items)
+                return items
             case FixedTupleType(item_types):
                 items = _fixed_items(value, len(item_types), "write")
                 return [
@@ -7069,38 +7148,6 @@ class JSONObject:
                     with _at_key("[key]"):
                         written[key] = cls._encode_value(item, value_type)
                 return written
-
-            case CollectionType(collection_type, item_type):
-                relation = _relation_of(conversion)
-                if not _is_collection_value(value) or (
-                    isinstance(value, JSONObject) and relation is not None
-                ):
-                    # A model that defines __iter__ is iterable, but its
-                    # members are not the items of a collection of models.
-                    raise TypeError(
-                        "Collection field values must be collections, "
-                        f"got {type(value).__name__}"
-                    )
-
-                def write_item(item: Any) -> Any:
-                    if relation is not None and item is None:
-                        raise ValueError(_NULL_ITEM)
-                    if captured_items is not None:
-                        captured_items.append(item)
-                    return cls._encode_value(item, item_type)
-
-                if _READ_AS[collection_type] in (set, frozenset):
-                    return _distinct_sorted(write_item(arg) for arg in value)
-                if _WRITING.get() and isinstance(value, AbstractSet):
-                    # A set's iteration order depends on how it was built, a
-                    # string's hash on the process, and an object's hash on its
-                    # address, so a sequence written from one would differ from
-                    # one run to the next.
-                    raise TypeError(
-                        "A set has no order to write as a sequence. Give a "
-                        "list or a tuple, or declare the field as a set"
-                    )
-                return _ordered_items(value, write_item)
             case _:
                 raise TypeError(
                     f"Unsupported analyzed type {type(conversion).__name__}"
