@@ -913,8 +913,19 @@ def _is_sent_as_given(value: Any) -> bool:
     return type(value) in (str, int, float, type(None))
 
 
-def _is_collection_value(value: object) -> typing.TypeGuard[Iterable[Any]]:
-    """Return whether a value supplies collection items."""
+def _is_collection_value(value: Any) -> bool:
+    """Return whether a value is a collection of items.
+
+    A string, a bytes-like value, or a mapping is iterable but is not a
+    collection of items.
+
+    Args:
+        value: Value to test.
+
+    Returns:
+        Whether ``value`` is iterable and is not a string, a ``bytes``,
+        ``bytearray``, or ``memoryview``, or a mapping.
+    """
     return isinstance(value, Iterable) and not isinstance(
         value, (str, bytes, bytearray, memoryview, Mapping)
     )
@@ -2965,6 +2976,22 @@ class _OwnedJSON(dict[str, Any]):
     because the caller may change it later. Internal construction from a
     response or a parent's JSON wraps the mapping in this class instead.
     """
+
+    def __init__(self, value: Mapping[str, Any]) -> None:
+        """Validate an object response before taking ownership of it.
+
+        Args:
+            value: JSON object from a response or collection hook.
+
+        Raises:
+            ResponseShapeError: If the value is not a mapping.
+        """
+        if not isinstance(value, Mapping):
+            raise ResponseShapeError(
+                "Collection items must be JSON objects, "
+                f"got {type(value).__name__}"
+            )
+        super().__init__(value)
 
 
 _UNCHANGEABLE_VALUES = (
@@ -10035,13 +10062,19 @@ class JSONObject:
                 holds a key that is not of the key's type. The message names
                 the item's position.
         """
-        if not isinstance(item, Mapping) or not all(
-            isinstance(name, str) for name in item
-        ):
+        if not isinstance(item, Mapping):
             raise ResponseShapeError(
-                f"Item [{index}] of {cls.__name__} must be an object "
-                "whose names are all strings"
+                f"Item [{index}] of the {cls.__name__} collection must be a "
+                f"JSON object, got {type(item).__name__}"
             )
+        place = f"Item [{index}] of the {cls.__name__} collection"
+        _check_names_mapping(
+            item,
+            place,
+            message=f"{place} must be a JSON object whose names are all "
+            "strings",
+            refuse=ResponseShapeError,
+        )
         try:
             return cls(json=_OwnedJSON(item), api=api)
         except FieldConversionError as err:
@@ -10055,7 +10088,11 @@ class JSONObject:
 
     @classmethod
     def bulk_get_by_pks(
-        cls, pks: set[Any], *, api: Client, **kwargs: Any
+        cls: type[Self],
+        pks: set[Any],
+        *,
+        api: Client,
+        **kwargs: Any,
     ) -> Mapping[Any, Self]:
         """Bulk-load objects by primary key for explicit prefetch support.
 
@@ -10072,16 +10109,20 @@ class JSONObject:
 
         Returns:
             The loaded objects, in a mapping whose keys are not read. Prefetch
-            matches each object by the key that it holds, so the mapping may
-            key them as it likes. An object of another model, which is not an
-            instance of this class or of a subclass, raises ``TypeError``.
+            matches each object by the key that it holds, as ``==`` compares
+            keys, so the mapping may key them as it likes, and a ``UUID`` key
+            matches in any spelling. An object of another model, which is not
+            an instance of this class or of a subclass, raises ``TypeError``.
 
         Raises:
             PrefetchNotSupported: Always, unless overridden by a subclass.
             UsageError: Raised by prefetch, if the class is registered on
                 another API than the model that holds the relation.
         """
-        raise PrefetchNotSupported(f"{cls.__name__} does not support prefetch")
+        del pks, api, kwargs
+        raise PrefetchNotSupported(
+            f"{cls.__name__} does not support bulk prefetch"
+        )
 
     @classmethod
     def collection_page(
@@ -10218,11 +10259,14 @@ class JSONObject:
             ResponseShapeError: If the payload is not a supported collection
                 response.
         """
-        if not isinstance(payload, list):
-            raise ResponseShapeError(
-                f"{cls.__name__}.collection_items() expected a list"
-            )
-        return payload
+        del kwargs
+        if isinstance(payload, list):
+            return payload
+
+        raise ResponseShapeError(
+            f"{cls.__name__}.collection_items() expected a list response, "
+            f"got {type(payload).__name__}"
+        )
 
     @classmethod
     def json_schema(
