@@ -1,9 +1,23 @@
 # Changelog
 
-Development requires Python 3.12 or newer. The package supports Python 3.11 and
-newer.
+## 1.0.0 (unreleased)
 
-## Migrating from 0.9.0
+eazyrest 1.0 is the first stable release. From 1.0 on, the names that the
+`eazyrest` package exports and the behavior that the guide documents follow
+semantic versioning. A breaking change waits for 2.0. A minor release may add
+attributes to `JSONObject`, such as methods and hooks, so a model with a field
+of a new attribute's name raises `ValueError` when it is decorated, until
+`field_map=` gives the field another attribute name.
+
+The tags `v1.0.0a1` through `v1.0.0a5` name commits from an earlier history
+that was later rewritten. They are not ancestors of 1.0.0.
+
+### Migrating from 0.9.0
+
+Some entries refer to the `v1.0.0a5` development snapshot to explain changes
+made on the way to 1.0.
+
+#### Other changes
 
 Queries and creation accept an explicit `api=`. Returned objects use that
 client for subsequent requests. Collection hooks receive that client as `api=`.
