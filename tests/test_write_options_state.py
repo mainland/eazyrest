@@ -317,6 +317,11 @@ def read_by_get(obj: Item, options: Any) -> None:
     Item.get(id=1, request_options=options)
 
 
+def read_by_get_page(obj: Item, options: Any) -> None:
+    """Read a page with ``request_options``."""
+    Item.get_page(request_options=options)
+
+
 ENTRY_POINTS = {
     func.__name__: func
     for func in (
@@ -326,6 +331,7 @@ ENTRY_POINTS = {
         write_by_get_or_create,
         read_by_filter,
         read_by_get,
+        read_by_get_page,
     )
 }
 

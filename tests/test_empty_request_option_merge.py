@@ -1,4 +1,14 @@
-"""Check how direct requests and scoped clients combine request options."""
+"""Request options laid over others keep them unless they say otherwise.
+
+``headers`` and ``hooks`` merge whenever the options laid on top hold a
+mapping, an empty one included. ``None`` means the option is absent, so the
+options under it apply, as they do for requests. Every place that lays options
+over others merges them the same way: a write's ``request_options`` over the
+open ``write_options()`` blocks, nested blocks, a request through a view over
+the view's options, and a view of a view.
+"""
+
+from __future__ import annotations
 
 import subprocess
 import sys
@@ -117,10 +127,10 @@ def test_headers_are_merged_when_the_top_options_hold_a_mapping(
 
 @pytest.mark.parametrize("merge", MERGES.values(), ids=MERGES)
 @pytest.mark.parametrize("top", [{}, None], ids=["empty", "none"])
-def test_if_match_survives_empty_headers(
+def test_if_match_of_a_block_survives_empty_headers(
     requests_mock: Any, merge: Merge, top: dict[str, Any] | None
 ) -> None:
-    """A precondition from a lower layer is still sent."""
+    """A precondition that a block sets is still sent."""
     request = merge(
         requests_mock,
         {"headers": {"If-Match": '"v1"'}},
@@ -194,7 +204,8 @@ UNMERGEABLE = {
     "hooks as a callable": ("hooks", _noop),
 }
 
-# Exercise a base with and without the option being merged.
+# What the base holds, so that a view or block has options of that name or has
+# none of them.
 BASES = {
     "a base that has the option": {
         "headers": {"X-Base": "b"},
@@ -295,16 +306,20 @@ def test_a_request_without_a_view_refuses_a_value_that_cannot_merge(
     assert not requests_mock.called
 
 
+# `None` for an option is absent at every entry point, whether or not anything
+# lies under it. The API below has its own timeout and a session header, so
+# that the settings under a request can be seen.
 SBASE = "https://absent-option.example/v1/"
 SERVER = API(SBASE)
 SERVER.timeout = 1.25
+SERVER.total_timeout = None
 SERVER.session.headers["X-Session"] = "s"
 RAN: list[str] = []
 
 
 @json_object
 class Item(JSONObject):
-    """Model whose queries and writes exercise response callbacks."""
+    """Model whose queries and writes the tests send."""
 
     class_url = "/items/"
 
@@ -315,17 +330,6 @@ class Item(JSONObject):
 Item.register_api(SERVER)
 
 
-def test_refused_prefetch_leaves_response_hooks_unread(server: Any) -> None:
-    """A valid retry can reuse the callbacks supplied to an invalid query."""
-    hooks = iter([_ran])
-    options = {"hooks": {"response": hooks}}
-    with pytest.raises(ValueError, match="missing is not a JSON-backed field"):
-        list(Item.filter(prefetch="missing", request_options=options))
-    assert not server.called
-    list(Item.filter(request_options=options))
-    assert RAN == ["ran"]
-
-
 def _ran(resp: Any, **kwargs: Any) -> None:
     """Response hook that records that it ran."""
     RAN.append("ran")
@@ -333,11 +337,20 @@ def _ran(resp: Any, **kwargs: Any) -> None:
 
 @pytest.fixture
 def server(requests_mock: Any) -> Any:
-    """Register the endpoints exercised by the client and its views."""
+    """Serve the model's collection, object, and writes without a redirect."""
     RAN.clear()
-    requests_mock.get(SBASE + "items/", json=[])
-    for method in ("get", "put", "patch", "post", "delete"):
-        requests_mock.register_uri(method, SBASE + "items/1/", json={})
+    item = {"id": 1, "text": "a"}
+    requests_mock.get(
+        SBASE + "items/",
+        json={"results": [item], "next": SBASE + "items/?page=2"},
+    )
+    requests_mock.get(
+        SBASE + "items/?page=2", json={"results": [], "next": None}
+    )
+    requests_mock.post(SBASE + "items/", json=item)
+    for method in ("get", "put", "patch", "post"):
+        requests_mock.register_uri(method, SBASE + "items/1/", json=item)
+    requests_mock.delete(SBASE + "items/1/", status_code=204)
     return requests_mock
 
 
@@ -374,6 +387,45 @@ def _delete(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
     return mock.last_request
 
 
+def _create(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    Item.create(text="x", api=_view(lower), request_options=top)
+    return mock.last_request
+
+
+def _get_or_create(
+    mock: Any, lower: dict[str, Any], top: dict[str, Any]
+) -> Any:
+    Item.get_or_create(id=1, api=_view(lower), request_options=top)
+    return mock.last_request
+
+
+def _filter(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    list(Item.filter(api=_view(lower), request_options=top))
+    return mock.last_request
+
+
+def _all(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    list(Item.all(api=_view(lower), request_options=top))
+    return mock.last_request
+
+
+def _get(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    Item.get(id=1, api=_view(lower), request_options=top)
+    return mock.last_request
+
+
+def _get_page(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    Item.get_page(
+        url=SBASE + "items/?page=2", api=_view(lower), request_options=top
+    )
+    return mock.last_request
+
+
+def _next_page(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
+    Item.get_page(api=_view(lower), request_options=top).next_page()
+    return mock.last_request
+
+
 def _view_method(method: str) -> Merge:
     def send(mock: Any, lower: dict[str, Any], top: dict[str, Any]) -> Any:
         getattr(_view(lower), method)(SBASE + "items/1/", **top)
@@ -403,6 +455,13 @@ LAYERED: dict[str, Merge] = {
     "save()": _save,
     "an assignment that writes": _assign,
     "delete()": _delete,
+    "create()": _create,
+    "get_or_create()": _get_or_create,
+    "filter()": _filter,
+    "all()": _all,
+    "get()": _get,
+    "get_page(url=)": _get_page,
+    "next_page()": _next_page,
     "a view's get()": _view_method("get"),
     "a view's post()": _view_method("post"),
     "a view's put()": _view_method("put"),
@@ -517,7 +576,7 @@ READS: dict[str, Callable[[Any, dict[str, Any]], list[int]]] = {
         i.id for i in Item.get_page(api=api, request_options=top)
     ],
     "a request of the API or a view": lambda api, top: [
-        o["id"] for o in api.get(SBASE + "items/", **top).json()
+        o["id"] for o in api.get(SBASE + "items/", **top).json()["results"]
     ],
 }
 
@@ -533,7 +592,9 @@ def test_none_for_allow_redirects_follows_a_redirect_as_omission_does(
     requests_mock.get(
         SBASE + "items/", status_code=302, headers={"Location": "/v1/final/"}
     )
-    requests_mock.get(SBASE + "final/", json=[{"id": 1, "text": "a"}])
+    requests_mock.get(
+        SBASE + "final/", json={"results": [{"id": 1, "text": "a"}]}
+    )
     none = {"allow_redirects": None}
 
     if under:
@@ -549,6 +610,21 @@ def test_a_merge_leaves_out_every_option_that_is_none() -> None:
     assert _merge_request_options(
         {"timeout": None, "auth": "a"}, {"timeout": None, "cert": None}
     ) == {"auth": "a"}
+
+
+@pytest.mark.parametrize("view", [False, True], ids=["direct", "view"])
+def test_an_unknown_option_set_to_none_refuses_a_write_before_sending(
+    requests_mock: Any, view: bool
+) -> None:
+    """An invalid keyword still reaches requests for its refusal."""
+    url = SBASE + "items/"
+    requests_mock.post(url, status_code=201)
+    client = _view({}) if view else SERVER
+
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        client.post(url, json={"id": 1}, not_a_request_option=None)
+
+    assert not requests_mock.called
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["stock", "wrapped"])
@@ -578,6 +654,7 @@ def test_request_options_are_independent_of_the_method_at_import(
         url = "https://request-option.example/items/"
         api = API(url)
         api.timeout = 3.5
+        api.total_timeout = None
         with Mocker() as mock:
             mock.get(url, json=[])
             mock.post(url, status_code=201)
@@ -792,6 +869,30 @@ def test_response_hook_selection_uses_the_callbacks(
     assert [expected] == RAN
 
 
+def test_a_refused_query_leaves_its_response_hook_iterator_unread(
+    server: Any,
+) -> None:
+    """A corrected query can reuse the options of a refused lookup."""
+    reads = []
+
+    def hooks() -> Iterator[Callable[..., None]]:
+        reads.append("read")
+        yield _ran
+
+    options = {"hooks": {"response": hooks()}}
+    with pytest.raises(ValueError, match="value is None"):
+        Item.filter(id=None, request_options=options)
+
+    assert not server.called
+    assert not reads
+
+    list(Item.filter(id=1, request_options=options))
+
+    assert server.call_count == 2
+    assert reads == ["read"]
+    assert RAN == ["ran", "ran"]
+
+
 def test_an_unreadable_page_leaves_its_response_hook_iterator_unread(
     server: Any,
 ) -> None:
@@ -823,15 +924,6 @@ def test_a_query_reuses_hooks_from_an_iterator_on_later_pages(
     server: Any,
 ) -> None:
     """The separate next-page sender runs the query's hook too."""
-    server.get(
-        SBASE + "items/",
-        json={
-            "results": [{"id": 1, "text": "a"}],
-            "next": SBASE + "items/?page=2",
-        },
-    )
-    server.get(SBASE + "items/?page=2", json={"results": [], "next": None})
-
     list(Item.all(request_options={"hooks": {"response": iter([_ran])}}))
 
     assert server.call_count == len(RAN) == 2
@@ -841,8 +933,7 @@ def test_get_or_create_reuses_hooks_between_the_lookup_and_creation(
     server: Any,
 ) -> None:
     """The POST uses the hooks from the same options as the lookup."""
-    server.get(SBASE + "items/", json=[])
-    server.post(SBASE + "items/", json={"id": 1})
+    server.get(SBASE + "items/", json={"results": [], "next": None})
 
     _, created = Item.get_or_create(
         id=1, request_options={"hooks": {"response": iter([_ran])}}
@@ -909,8 +1000,7 @@ def test_get_or_create_captures_hooks_after_checking_the_collection_url(
     options = {"hooks": {"response": source}}
     monkeypatch.setitem(SERVER.session.hooks, "response", [session_hook])
     results = [] if expect_creation else [{"id": 1, "text": "a"}]
-    server.get(SBASE + "items/", json=results)
-    server.post(SBASE + "items/", json={"id": 1})
+    server.get(SBASE + "items/", json={"results": results, "next": None})
     client = SERVER
     if scoped:
         client = _view({"headers": {"X-Outer": "outer"}})._scoped(
@@ -949,35 +1039,6 @@ def test_get_or_create_captures_hooks_after_checking_the_collection_url(
         for request in server.request_history:
             assert request.headers["X-Outer"] == "outer"
             assert request.headers["X-Inner"] == "inner"
-
-
-@pytest.mark.parametrize("initial", [None, b"/items/"])
-@pytest.mark.parametrize("create_on_miss", [False, True])
-def test_invalid_collection_leaves_callbacks_available_for_retry(
-    server: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    initial: object,
-    create_on_miss: bool,
-) -> None:
-    """Correcting the collection preserves the callbacks on every request."""
-    monkeypatch.setattr(Item, "class_url", initial)
-    options = {"hooks": {"response": iter([_ran])}}
-    server.post(SBASE + "items/", json={"id": 1})
-
-    def lookup() -> None:
-        if create_on_miss:
-            Item.get_or_create(id=1, request_options=options)
-        else:
-            list(Item.filter(request_options=options))
-
-    with pytest.raises(UsageError, match="class_url"):
-        lookup()
-    assert not server.called
-    monkeypatch.setattr(Item, "class_url", "/items/")
-    lookup()
-    methods = ["GET", "POST"] if create_on_miss else ["GET"]
-    assert [r.method for r in server.request_history] == methods
-    assert ["ran"] * len(methods) == RAN
 
 
 def test_a_write_block_reuses_hooks_from_an_iterator(server: Any) -> None:
@@ -1023,11 +1084,11 @@ def test_private_parameter_names_reach_a_custom_sender(
         return stock_post(uri, **kwargs)
 
     with pytest.raises(TypeError, match="unexpected keyword argument 'send'"):
-        client.post(SBASE + "items/1/", send=None)
+        client.post(SBASE + "items/", send=None)
     assert not server.called
 
     monkeypatch.setattr(SERVER.session, "post", post)
-    client.post(SBASE + "items/1/", send=None, method="extension")
+    client.post(SBASE + "items/", send=None, method="extension")
 
     assert server.call_count == 1
     assert options == [(None, "extension")]
