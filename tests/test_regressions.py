@@ -5,11 +5,12 @@ from __future__ import annotations
 import datetime
 import io
 from collections.abc import Callable
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 import requests
 from requests_mock import ANY as requests_mock_ANY
+from typing_extensions import TypeAliasType
 
 from eazyrest import (
     API,
@@ -765,19 +766,136 @@ def test_unfollowed_redirects_allow_a_completed_write(
     assert doc._pending_updates == {}
 
 
+@json_object
+class CountingUser(MockedBase):
+    """Related resource whose bulk lookup omits one key."""
+
+    class_url = "/counting-users/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, CountingUser]:
+        """Return loaded users for every key except 99.
+
+        Args:
+            pks: Keys to load.
+            api: Query API override.
+
+        Returns:
+            Users keyed by their primary keys.
+        """
+        return {
+            pk: cls(json={"id": pk, "name": "Ada"}, api=api)
+            for pk in pks
+            if pk != 99
+        }
+
+
+@json_object(pk="user")
+class Profile(MockedBase):
+    """Resource keyed by the key of the user whose profile it is."""
+
+    class_url = "/profiles/"
+
+    user: int
+    bio: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, Profile]:
+        """Return loaded profiles for the requested keys.
+
+        Args:
+            pks: Keys to load.
+            api: Query API override.
+
+        Returns:
+            Profiles keyed by their primary keys.
+        """
+        return {pk: cls(json={"user": pk, "bio": "b"}, api=api) for pk in pks}
+
+
+@json_object
+class Post(MockedBase):
+    """Resource relating to a profile and to a user."""
+
+    class_url = "/posts/"
+
+    id: int
+    profile: Profile
+    author: CountingUser
+
+
+def test_prefetch_matches_keys_and_loads_misses(
+    requests_mock: Any,
+) -> None:
+    """Prefetched objects are found by their keys, and missing keys load."""
+    requests_mock.get(
+        "https://mocked.example/posts/",
+        json=[{"id": 1, "profile": 3, "author": 99}],
+    )
+    missing = requests_mock.get(
+        "https://mocked.example/counting-users/99/",
+        json={"id": 99, "name": "Zed"},
+    )
+
+    (post,) = Post.filter(prefetch=["profile", "author"])
+
+    assert post.profile.bio == "b"
+    assert not missing.called
+    assert post.author.name == "Zed"
+    assert missing.call_count == 1
+
+
 def test_api_descriptor_resolves_without_an_owner_class() -> None:
     """The descriptor falls back to the instance's class, or refuses."""
-
-    class Model(JSONObject):
-        pass
-
-    Model.register_api(API("https://example.com/"))
     descriptor = vars(JSONObject)["api"]
-    obj = Model(json={})
+    doc = MockedDoc(json=DOC_JSON)
 
-    assert descriptor.__get__(obj, None) is Model.api
+    assert descriptor.__get__(doc, None) is MockedBase.api
     with pytest.raises(UsageError, match="owner class"):
         descriptor.__get__(None, None)
+
+
+def test_plain_collection_must_be_iterable() -> None:
+    """A non-related collection field rejects a scalar JSON value."""
+    doc = MockedDoc(json={**DOC_JSON, "tags": 5})
+
+    with pytest.raises(
+        FieldConversionError, match=r"^MockedDoc\.tags: Collection values"
+    ):
+        _ = doc.tags
+
+
+Stamps = TypeAliasType("Stamps", list[datetime.date])
+
+
+@json_object
+class AliasedDoc(MockedBase):
+    """Resource whose aliases sit inside ``Annotated`` and a union."""
+
+    id: int
+    annotated: Annotated[Stamps, "metadata"]
+    optional: list[Stamps] | None
+
+
+def test_aliases_expand_inside_annotated_and_unions() -> None:
+    """A named alias converts within ``Annotated`` and an ``X | Y`` union."""
+    doc = AliasedDoc(
+        json={
+            "id": 1,
+            "annotated": ["2024-04-01"],
+            "optional": [["2024-04-02"]],
+        }
+    )
+
+    assert doc.annotated == [datetime.date(2024, 4, 1)]
+    assert doc.optional == [[datetime.date(2024, 4, 2)]]
 
 
 def test_single_collection_item_cannot_share_a_raw_key(
@@ -854,6 +972,20 @@ class Team(MockedBase):
     id: int
     lead: MockedUser
     members: list[MockedUser]
+
+
+def test_prefetch_skips_embedded_objects(requests_mock: Any) -> None:
+    """An embedded related object is used as is, not looked up again."""
+    requests_mock.get(
+        "https://mocked.example/teams/",
+        json=[{"id": 1, "lead": {"id": 5, "name": "Eve"}, "members": [2]}],
+    )
+
+    (team,) = Team.filter(prefetch=["lead", "members"])
+
+    assert team.lead.name == "Eve"
+    assert [member.name for member in team.members] == ["Ada"]
+    assert requests_mock.call_count == 1
 
 
 def test_prefetch_refuses_an_unhashable_key_in_a_list_naming_the_field(
