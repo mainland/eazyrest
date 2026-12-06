@@ -6,5 +6,6 @@ Use an API and a decorated model to read a REST resource. Register the API with
 ```{toctree}
 guide
 drf
+reference
 changelog
 ```
