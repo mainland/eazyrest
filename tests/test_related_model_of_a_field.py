@@ -226,9 +226,9 @@ def test_a_wrapped_relation_is_an_item_that_names_a_key_when_read() -> None:
     """A null item and a scalar value are refused as for a relation."""
     thing = Thing(json=FULL)
     with pytest.raises(ValueError, match="no item is null"):
-        thing._from_json([None], _WRAPPED_ITEMS)
+        thing._from_json([None], _WRAPPED_ITEMS, field="many")
     with pytest.raises(TypeError, match="Related collection values"):
-        thing._from_json(5, _WRAPPED_ITEMS)
+        thing._from_json(5, _WRAPPED_ITEMS, field="many")
 
 
 def test_a_wrapped_relation_is_an_item_that_is_never_null_when_written() -> (

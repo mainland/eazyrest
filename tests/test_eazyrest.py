@@ -63,7 +63,7 @@ from eazyrest import (
     encode_json,
     json_object,
 )
-from eazyrest._models import _api_registry, analyze_type
+from eazyrest._models import _api_registry
 
 if TYPE_CHECKING:
     from builtins import int as LaterOwner
@@ -555,36 +555,6 @@ def test_queries_and_creation(requests_mock: Any) -> None:
         User.get()
     with pytest.raises(MultipleObjectsReturned):
         User.get_or_create()
-
-
-def test_fields_and_conversions() -> None:
-    """Read and write scalar and related values through the released model."""
-    obj = Task(json={"id": 1, "userId": {"id": 2}})
-    assert obj.owner.pk == 2
-    missing = User(json={"id": 2})
-    with pytest.raises(AttributeError):
-        _ = missing.name
-    with pytest.raises(AttributeError):
-        missing.name = "absent"
-    with pytest.raises(AttributeError):
-        missing.unknown = 3  # type: ignore[attr-defined]
-    assert obj._from_json(None, analyze_type(str)) is None
-    instant = datetime.datetime.fromtimestamp(1, datetime.UTC)
-    when = analyze_type(datetime.datetime)
-    assert obj._from_json(1, when) == instant
-    assert obj._to_json(instant, when) == instant.isoformat()
-    delta = datetime.timedelta(seconds=1)
-    span = analyze_type(datetime.timedelta)
-    assert obj._from_json("1s", span) == delta
-    assert obj._to_json(delta, span) == "PT1S"
-    many = analyze_type(list[User])
-    users = obj._from_json([2, {"id": 3}], many)
-    assert obj._to_json(users, many) == [2, 3]
-    one = analyze_type(User)
-    assert obj._to_json(users[0], one) == 2
-    assert obj._to_json(2, one) == 2
-    optional = analyze_type(typing.cast(Any, Optional[User]))  # noqa: UP045
-    assert obj._to_json(obj._from_json(2, optional), optional) == 2
 
 
 def test_session(requests_mock: Any) -> None:

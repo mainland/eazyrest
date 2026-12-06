@@ -24,7 +24,6 @@ import types
 import typing
 import uuid
 import weakref
-from collections import deque
 from collections.abc import (
     Callable,
     Collection,
@@ -41,7 +40,6 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cached_property
-from threading import local
 from types import MappingProxyType
 from typing import (
     Annotated,
@@ -527,36 +525,11 @@ def _describe_lookup(model: type, params: Mapping[str, Any]) -> str:
     return f"{model.__name__} matching {', '.join(params)}"
 
 
-class _FieldRead(local):
-    """The model and field whose synchronous conversion is in progress."""
+PrefetchMap = dict[str, Mapping[Any, "JSONObject"]]
+"""Prefetched related objects, by field name and then by canonical key.
 
-    current: tuple[JSONObject, str] | None = None
-
-
-_field_read = _FieldRead()
-
-
-@contextlib.contextmanager
-def _reading_field(obj: JSONObject, field: str) -> Iterator[None]:
-    """Name the field whose related objects a conversion builds.
-
-    A nested read gets its own field and restores this one before returning.
-
-    Args:
-        obj: The object whose field is read.
-        field: Name of the field.
-
-    Yields:
-        Nothing, while ``create_related()`` looks up prefetched objects of the
-        field.
-    """
-    previous = _field_read.current
-    _field_read.current = (obj, field)
-    try:
-        yield
-    finally:
-        _field_read.current = previous
-
+The key is the canonical key itself, the ``int`` or the text that is sent.
+"""
 
 _api_registry: dict[type[JSONObject], API] = {}
 
@@ -866,7 +839,7 @@ _READ_AS: Mapping[Any, type[Any]] = MappingProxyType(
         tuple: tuple,
         set: set,
         frozenset: frozenset,
-        deque: deque,
+        collections.deque: collections.deque,
         Iterable: tuple,
         Collection: tuple,
         Sequence: tuple,
@@ -1095,12 +1068,12 @@ class NewTypeType:
 
 AnalyzedType: TypeAlias = (
     BaseType
+    | NewTypeType
     | RelatedType
     | OptionalType
     | CollectionType
     | MappingType
     | TypedDictType
-    | NewTypeType
     | FixedTupleType
     | NamedTupleType
     | DataclassType
@@ -2348,7 +2321,7 @@ def _check_related_key(value: JSONObject, model_type: type[Any]) -> None:
 
 
 def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
-    """Refuse a model inside a ``TypedDict``, a mapping, a tuple, or the like.
+    """Refuse a model inside a ``TypedDict`` or a mapping.
 
     Reading a related object inside such a value would need its own rules,
     for its API, for reloads, and for prefetch, which a later release may
@@ -2356,8 +2329,7 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
 
     Args:
         analyzed: Analyzed type of a key or value of ``container``.
-        container: The ``TypedDict``, mapping, tuple, ``NamedTuple``, or
-            dataclass, for the message.
+        container: The ``TypedDict`` or mapping type, for the message.
 
     Raises:
         TypeError: If ``analyzed`` holds a related model.
@@ -2371,7 +2343,7 @@ def _check_no_models(analyzed: AnalyzedType, container: Any) -> None:
                 "fixed-length tuple, a NamedTuple, or a dataclass. Annotate "
                 "the model's primary key type instead."
             )
-        case OptionalType(inner) | NewTypeType(_, inner):
+        case OptionalType(inner):
             _check_no_models(inner, container)
         case CollectionType(_, item_type):
             _check_no_models(item_type, container)
@@ -2970,7 +2942,7 @@ def _adopt_hook_results(query: _Query, objects: Iterable[Any]) -> None:
             if value._api_override is query.client:
                 value._api_override = query.api
             stack.extend(value._field_cache.values())
-            stack.extend(value._prefetched.values())
+            stack.extend(value._prefetched_related.values())
         elif isinstance(value, Mapping):
             stack.extend(value.values())
         elif isinstance(
@@ -6920,43 +6892,59 @@ class JSONProperty:
 
         Raises:
             AttributeError: If instance access targets a field missing from the
-                backing JSON.
+                backing JSON, or a write-only field.
         """
         if obj is None:
             return self
 
         if self.write_only:
             raise AttributeError(
-                f"{type(obj).__name__}.{self.field} is write-only"
+                f"{type(obj).__name__}.{self.field} is write-only, so it "
+                "cannot be read"
             )
+
         if self._is_key_of(obj):
             # The object has its key from construction, which the JSON's key
             # names, so reading it needs no load.
             return obj._key_value()
-        with _converting(type(obj), self.field):
-            conversion = self.analyzed_type
+
         # A field that cannot be read, or a relation to a model of another API,
         # is refused whatever the object holds, and before a load, so that it
         # sends no request.
         self._check_relation_apis(type(obj))
-        if (raw := obj._json_having(self.json_field)) is _MISSING:
-            raise _missing_field_error(obj, self.field, self.json_field)
-        else:
-            if self.field not in obj._field_cache:
-                with (
-                    _reading_field(obj, self.field),
-                    _reading(type(obj), self.field, conversion),
-                ):
-                    value = obj._from_json(raw, conversion)
-                    if not self.read_only and not isinstance(
-                        value, (*_UNCHANGEABLE_VALUES, JSONObject)
-                    ):
-                        # Compare encodings so that alternate spellings of
-                        # unchanged values do not cause writes.
-                        encoded = obj._to_json(value, conversion, reading=True)
-                        self._record_snapshot(obj, value, encoded)
-                    obj._field_cache[self.field] = value
+        raw = obj._working_value(self.json_field)
+        if raw is _MISSING:
+            raw = obj._json_having(self.json_field)
+            if raw is _MISSING:
+                raise _missing_field_error(obj, self.field, self.json_field)
+
+        if self.field in obj._field_cache:
             return obj._field_cache[self.field]
+
+        with _reading(type(obj), self.field, self.analyzed_type):
+            value = obj._from_json(raw, self.analyzed_type, field=self.field)
+        # A related object saves its own changes. A read-only value cannot be
+        # sent, so a change made to it in place is not tracked, and it would
+        # otherwise make every later write fail.
+        changeable = not self.read_only and not isinstance(
+            value, (*_UNCHANGEABLE_VALUES, JSONObject)
+        )
+        if changeable:
+            # The caller can change this value in place. Record its encoding,
+            # so that save() can detect the change. Encoding the value rather
+            # than copying the JSON keeps a different spelling of the same
+            # value, such as "Z" for "+00:00", from counting as a change.
+            with _reading(type(obj), self.field, self.analyzed_type):
+                encoded = obj._to_json(value, self.analyzed_type, reading=True)
+
+        # Cache the value only once its encoding is known, so that a field
+        # whose value cannot be encoded fails on every read, rather than
+        # returning a value whose changes save() would miss.
+        obj._field_cache[self.field] = value
+        if changeable:
+            self._record_snapshot(obj, value, encoded)
+
+        return value
 
     def _record_snapshot(
         self, obj: JSONObject, value: Any, encoded: Any
@@ -7015,15 +7003,20 @@ class JSONProperty:
             _check_related_apis(model, relation.related.model_type)
 
     def __set__(self, obj: JSONObject, value: Any) -> None:
-        """Set a field using this object's write mode.
+        """Set a field value using the object's configured write mode.
 
         Args:
             obj: ``JSONObject`` instance being modified.
             value: New Python value to assign.
 
+        A write-only field's value is sent by the next write, as any other
+        assignment is, but it is not kept in the object's JSON, and assigning
+        it does not load the object.
+
         Raises:
-            UsageError: If the field is a relation to a model that is
-                registered on another API than ``obj``'s model.
+            UsageError: If the model has no primary-key field, so its objects
+                are read-only values. Also if the field is a relation to a
+                model that is registered on another API than ``obj``'s model.
             AttributeError: If the backing JSON does not contain this field, or
                 the field is the key of an object that already names a resource
                 and the value names another key. Assigning the same key does
@@ -7032,34 +7025,31 @@ class JSONProperty:
                 field's JSON value, or a primary key that an object takes is
                 not a valid value of the field's type.
         """
-        if self._is_key_of(obj):
-            self._set_key(obj, value)
+        checked = self._check_assignment(obj, value)
+        if checked is None:
             return
-        kept, encoded = self._encode_assigned(obj, value)
-        self._apply_assignment(obj, kept, encoded)
+        self._apply_assignment(obj, *checked)
 
     def _apply_assignment(
-        self, obj: JSONObject, value: Any, new_value: Any
+        self, obj: JSONObject, new_value: Any, kept: Any
     ) -> None:
-        """Compare and write a value whose conversion has succeeded."""
+        """Assign a value that ``_check_assignment()`` returned.
+
+        This is the one place that writes an assignment. ``__set__()`` and the
+        constructor both call it, so that a value is converted once and a
+        keyword writes what an assignment of the same value writes.
+
+        Args:
+            obj: ``JSONObject`` instance that the value is assigned to.
+            new_value: The JSON value to store.
+            kept: The collection of related objects that the field keeps, or
+                ``_MISSING`` if the field reads its value from its JSON.
+        """
         if self.write_only:
             obj._update_json_field(self.json_field, _copy_json(new_value))
             return
-        stored = obj._json_having(self.json_field)
-        if stored is _MISSING:
-            raise AttributeError(
-                f"{type(obj).__name__}.{self.field} has no value in the JSON"
-            )
 
-        # Build the collection that the field keeps before anything is sent or
-        # queued, so that a value it cannot hold, such as an object that has no
-        # hash for a set, writes nothing. A related-object override can
-        # construct a different child from the same key.
-        kept = (
-            self._assigned_related(value)
-            if obj._uses_default_reader()
-            else _MISSING
-        )
+        stored = obj._json_with_field(self.json_field, self.field)
 
         # A pending update is not on the server, even though the working JSON
         # holds it. In eager mode, assigning the same value must send it.
@@ -7087,14 +7077,14 @@ class JSONProperty:
         prefetched = None
         if unchanged and kept is _MISSING:
             kept = self._retain_related_assignment(obj, occurrences, new_value)
-            prefetched = obj._prefetched.get(self.field)
+            prefetched = obj._prefetched_related.get(self.field)
 
         # Drop cached values only now, because the update may read this field.
         # An assignment also replaces any change made in place to the old
         # value.
-        obj._forget_field(self.field)
+        obj._forget_fields([self.field])
         if prefetched is not None:
-            obj._prefetched[self.field] = prefetched
+            obj._prefetched_related[self.field] = prefetched
 
         if install_assigned and kept is not _MISSING:
             # The next read returns the assigned objects with their unsaved
@@ -7146,7 +7136,7 @@ class JSONProperty:
         )
         for child in cached:
             if isinstance(child, model) and _has_key_of(type(child), model):
-                key = _relation_item_key(child.pk, model)
+                key = _relation_item_key(child._key, model)
                 if isinstance(key, (int, str)):
                     if key in repeated:
                         survivors[key, id(child)] += 1
@@ -7161,10 +7151,7 @@ class JSONProperty:
             originals[key].append(item)
 
         items = []
-        with (
-            _reading_field(obj, self.field),
-            _reading(type(obj), self.field, self.analyzed_type),
-        ):
+        with _reading(type(obj), self.field, self.analyzed_type):
             for index, key in enumerate(assigned):
                 raw = originals[key].popleft()
                 if key in repeated:
@@ -7182,11 +7169,90 @@ class JSONProperty:
                 else:
                     child = children[key].popleft() if children[key] else None
                 if child is None:
-                    child = obj._from_json(raw, relation.collection.item_type)
+                    child = obj._from_json(
+                        raw, relation.collection.item_type, field=self.field
+                    )
                 items.append(child)
             return _read_collection(
                 _READ_AS[relation.collection.collection_type], items
             )
+
+    def _check_assignment(
+        self, obj: JSONObject, value: Any, *, check_stored: bool = False
+    ) -> tuple[Any, Any] | None:
+        """Refuse the value that assigning to this field would refuse.
+
+        This is the one place that decides what an assignment refuses, and it
+        checks before anything is read from the server or sent. ``__set__()``
+        assigns what it returns. The constructor calls it for each keyword
+        before it assigns any, so that a keyword that is refused sends nothing,
+        not even the requests of the keywords before it.
+
+        Args:
+            obj: ``JSONObject`` instance that the value would be assigned to.
+            value: Python value to assign.
+            check_stored: Whether to check an already loaded relation carrier
+                before the constructor applies any assignments.
+
+        Returns:
+            ``None`` if there is nothing to assign, because the value names the
+            key that the object already has. Otherwise the JSON value to store
+            and the collection of related objects that the field keeps, which
+            is ``_MISSING`` if the field reads its value from its JSON.
+
+        Raises:
+            UsageError: If the model has no primary-key field, or the field is
+                a relation to a model that is registered on another API than
+                ``obj``'s model.
+            AttributeError: If the field is read-only, or is the key and the
+                value names another key.
+            FieldConversionError: If the value cannot be converted to the
+                field's JSON value, a key is not of the key's type, or
+                ``check_stored`` finds an unsupported stored relation carrier.
+        """
+        _refuse_keyless_assignment(type(obj))
+        if self.write_only:
+            self._check_relation_apis(type(obj))
+            with _converting(type(obj), self.field):
+                return obj._to_written_json(
+                    value, self.analyzed_type
+                ), _MISSING
+        if self._is_key_of(obj):
+            self._set_key(obj, value)
+            return None
+        if self.read_only:
+            raise AttributeError(
+                f"{type(obj).__name__}.{self.field} is read-only"
+            )
+        self._check_relation_apis(type(obj))
+        with _converting(type(obj), self.field):
+            relation = _relation_of(self.analyzed_type)
+            captured: list[Any] | None = None
+            if (
+                relation is not None
+                and relation.collection is not None
+                and isinstance(value, Collection)
+            ):
+                captured = []
+            new_value = obj._to_written_json(
+                value, self.analyzed_type, captured_items=captured
+            )
+            # Build the collection that the field keeps before anything is sent
+            # or queued, so that a value it cannot hold, such as an object that
+            # has no hash for a set, writes nothing.
+            kept = self._assigned_related(
+                value if captured is None else captured
+            )
+        if (
+            check_stored
+            and new_value is not None
+            and relation is not None
+            and relation.collection is not None
+        ):
+            self._stored_assignment_items(
+                obj, obj._working_value(self.json_field), relation
+            )
+        return new_value, kept
 
     def _set_key(self, obj: JSONObject, value: Any) -> None:
         """Check that an assignment to an object's key keeps its key.
@@ -7213,107 +7279,6 @@ class JSONProperty:
             f"{name}.{self.field} cannot be assigned another value. Name "
             f"another object as {name}({self.field}=...)"
         )
-
-    def _encode_assigned(
-        self, obj: JSONObject, value: Any, *, check_stored: bool = False
-    ) -> tuple[Any, Any]:
-        """Encode an assigned value and capture the items that it encodes.
-
-        An iterable of items can differ from one iteration to the next, so the
-        collection that the field keeps holds the items that were encoded.
-
-        Args:
-            obj: The object whose field it is.
-            value: The value that a caller gives to be written.
-            check_stored: Whether to check an already loaded relation carrier
-                before the constructor applies any assignments.
-
-        Returns:
-            The value that the field keeps its related objects from, which is
-            the items that were encoded for a collection of relations, and the
-            encoding.
-        """
-        relation = _relation_of(self.analyzed_type)
-        captured: list[Any] | None = None
-        if (
-            relation is not None
-            and relation.collection is not None
-            and isinstance(value, Collection)
-        ):
-            captured = []
-        encoded = self._encode_value(
-            obj, value, check_stored=check_stored, captured_items=captured
-        )
-        return (value if captured is None else captured), encoded
-
-    def _encode_value(
-        self,
-        obj: JSONObject,
-        value: Any,
-        *,
-        count_depth: bool = True,
-        check_stored: bool = False,
-        captured_items: list[Any] | None = None,
-    ) -> Any:
-        """Check the write policy and encode a value for the field.
-
-        Args:
-            obj: The object whose field it is.
-            value: The value that a caller gives to be written.
-            count_depth: Whether to refuse an encoding deeper than
-                ``_MAX_WRITE_DEPTH``. A caller that compares the encoding with
-                the value that was read counts it only for a change.
-            check_stored: Whether to check an already loaded relation carrier
-                before the constructor applies any assignments.
-            captured_items: Where to keep the items of the outer collection as
-                they are encoded, if requested.
-
-        Returns:
-            The encoding of ``value``, as plain JSON.
-
-        Raises:
-            UsageError: If the model has no primary-key field, so that its
-                objects are read-only values.
-            FieldConversionError: If ``check_stored`` finds an unsupported
-                stored relation carrier, or the value is no key that the model
-                builds, as ``None`` is not.
-        """
-        _refuse_keyless_assignment(type(obj))
-        if self.read_only:
-            raise AttributeError(
-                f"{type(obj).__name__}.{self.field} is read-only"
-            )
-        self._check_relation_apis(type(obj))
-        with _converting(type(obj), self.field):
-            if self._is_key_of(obj):
-                if value is None:
-                    raise ValueError(
-                        "A new object's key cannot be None. Leave "
-                        "the key out to let the server assign it"
-                    )
-                # The key is sent as it is built, under its write key, and kept
-                # under its JSON key for the response merge.
-                return _build_key(type(obj), value)
-            conversion = self.analyzed_type
-            if count_depth:
-                new_value = obj._to_written_json(
-                    value, conversion, captured_items=captured_items
-                )
-            else:
-                new_value = obj._to_reduced_json(
-                    value, conversion, captured_items=captured_items
-                )
-        relation = _relation_of(conversion)
-        if (
-            check_stored
-            and new_value is not None
-            and relation is not None
-            and relation.collection is not None
-        ):
-            self._stored_assignment_items(
-                obj, obj._working_value(self.json_field), relation
-            )
-        return new_value
 
     def _assigned_related(self, value: Any) -> Any:
         """Return the field value that keeps assigned related objects.
@@ -7435,7 +7400,34 @@ class JSONObject:
     """
 
     _api_override: _AnyAPI | None
-    """The API passed to this instance."""
+    """Instance-scoped API override."""
+
+    _write_mode: WriteMode
+    """Whether field assignment is saved eagerly or lazily."""
+
+    _pending_updates: dict[str, Any]
+    """JSON field updates queued for the next ``save()``.
+
+    This is the only place that a pending value is kept. ``_json`` does not
+    hold it, and a field read and ``json`` lay it over ``_json``. It holds the
+    value of a write-only field too, which no read shows.
+    """
+
+    _field_cache: dict[str, Any]
+    """Converted field values cached by Python attribute name."""
+
+    _field_snapshots: dict[str, Any]
+    """Encodings of cached mutable values when they were read.
+
+    A cached value whose encoding differs from its snapshot was changed in
+    place, and ``save()`` sends the change.
+    """
+
+    _field_occurrences: dict[str, dict[int, weakref.ReferenceType[JSONObject]]]
+    """Children at repeated-key positions in each ordered relation snapshot."""
+
+    _prefetched_related: PrefetchMap
+    """Prefetched related objects keyed by field name and primary key."""
 
     _json: Any
     """The JSON that the server sent, or ``None`` before the object loads.
@@ -7444,8 +7436,11 @@ class JSONObject:
     ``json`` see the pending updates laid over it.
     """
 
-    _write_options: Mapping[str, Any] = types.MappingProxyType({})
-    """Request options of the enclosing write blocks."""
+    _json_is_partial: bool
+    """Whether ``_json`` holds only some of the object's fields."""
+
+    _write_options: Mapping[str, Any] = MappingProxyType({})
+    """Request options of the enclosing ``write_options()`` block, if any."""
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Check a class's conversions and the models it inherits fields from.
@@ -7522,8 +7517,11 @@ class JSONObject:
                 inside the payload follow their own copy protocol.
             api: Optional API instance overriding the class-level API. Related
                 objects created from this object use the same override.
-            write_mode: Per-object override of the API's default write mode.
-                Without a registered API, the default is lazy.
+            write_mode: Optional write mode override. When omitted, the
+                instance inherits ``api.default_write_mode`` and otherwise
+                falls back to ``"lazy"`` when no API is bound. ``"lazy"``
+                batches assignments until ``save()``. ``"eager"`` persists each
+                assignment immediately.
             **kwargs: Field values. Without ``json``, they include the primary
                 key, by its field's name or as ``pk``. Every other field value
                 is an assignment, as after construction: it loads the object if
@@ -7531,8 +7529,9 @@ class JSONObject:
                 ``PATCH``. A model without a primary-key field takes none.
 
         Raises:
-            TypeError: If the model has a key field, ``json`` is omitted, and
-                no key is given, or ``None`` is. The message names the key
+            TypeError: If ``json`` is given and is not a mapping of string
+                names. Also if the model has a key field, ``json`` is omitted,
+                and no key is given, or ``None`` is. The message names the key
                 field and points to ``create()``, which makes a new resource.
             FieldConversionError: If the key that is given, or the key in
                 ``json``, is not of the key's type, or ``json`` lacks the key
@@ -7546,6 +7545,7 @@ class JSONObject:
         """
         if json is not None and not isinstance(json, _OwnedJSON):
             _check_names_mapping(json, "json")
+        # A class's api can be assigned after the class is defined.
         _require_decorated(type(self))
         _check_api_attribute(type(self), UsageError)
         self._wire_key = None
@@ -7555,61 +7555,68 @@ class JSONObject:
         if write_mode is None:
             try:
                 write_mode = self.api.default_write_mode
-            except UsageError:
+            except RuntimeError:
                 write_mode = "lazy"
         self._write_mode = validate_write_mode(write_mode)
-        self._prefetched: dict[str, dict[Any, JSONObject]] = {}
-        self._field_cache: dict[str, Any] = {}
-        self._field_snapshots: dict[str, Any] = {}
-        self._field_occurrences: dict[
-            str, dict[int, weakref.ReferenceType[JSONObject]]
-        ] = {}
-        self._pending_updates: dict[str, Any] = {}
-        self._json_is_partial = False
+        self._pending_updates = {}
+        self._field_cache = {}
+        self._field_snapshots = {}
+        self._field_occurrences = {}
+        self._prefetched_related = {}
         if isinstance(json, _OwnedJSON):
-            self._json: Any = dict(json)
+            # The library owns this JSON, such as an item of a collection
+            # response or an embedded object in a parent's JSON. It never
+            # changes nested values in place, so a copy of the top level, which
+            # writes replace, keeps the object from modifying it.
+            self._json = dict(json)
         elif json is not None:
+            # The caller may change its mapping or the values nested in it.
             self._json = _copy_json(dict(json), caller_json=True)
         else:
             self._json = None
-
         if self._json is not None:
             self._json = self._readable_json(self._json)
         elif _pk_property_of(type(self)) is None:
             # An object without a key has no URL, so nothing to load.
             self._json = {}
+        self._json_is_partial = False
 
         # The key comes first, because assigning any other field loads the
         # object from its URL, which the key names.
-        primary = _pk_property_of(type(self))
-        if primary is not None:
-            self._wire_key = self._initial_key(primary, kwargs)
-        keys = {"pk"} if primary is None else {"pk", primary.field}
+        pk_property = _pk_property_of(type(self))
+        if pk_property is not None:
+            self._wire_key = self._initial_key(pk_property, kwargs)
+        # Check every name and convert every value before the first request,
+        # as an assignment converts a value before it loads the object, so that
+        # a keyword that is refused leaves no request behind it. Each value is
+        # converted once, since a one-shot iterable is used up by its
+        # conversion, and the assignments then apply what the checks returned.
         assignments: list[tuple[str, Any, JSONProperty | None, Any]] = []
-        for name in sorted(kwargs, key=lambda name: name not in keys):
+        for name, value in kwargs.items():
             _refuse_unassignable_name(self, name)
-            value = kwargs[name]
-            prop = (
-                primary
+            descriptor = (
+                pk_property
                 if name == "pk"
-                else inspect.getattr_static(type(self), name, None)
+                else getattr(type(self), name, None)
             )
-            if isinstance(prop, JSONProperty):
-                if prop is primary:
-                    prop._set_key(self, value)
-                    continue
-                kept, encoded = prop._encode_assigned(
-                    self, value, check_stored=True
+            if isinstance(descriptor, JSONProperty):
+                assignments.append(
+                    (
+                        name,
+                        value,
+                        descriptor,
+                        descriptor._check_assignment(
+                            self, value, check_stored=True
+                        ),
+                    )
                 )
-                assignments.append((name, kept, prop, encoded))
             else:
                 assignments.append((name, value, None, None))
-
-        for name, value, prop, encoded in assignments:
-            if prop is None:
-                object.__setattr__(self, name, value)
-            else:
-                prop._apply_assignment(self, value, encoded)
+        for name, value, descriptor, checked in assignments:
+            if descriptor is None:
+                setattr(self, name, value)
+            elif checked is not None:
+                descriptor._apply_assignment(self, *checked)
 
     def _initial_key(
         self, prop: JSONProperty, kwargs: Mapping[str, Any]
@@ -7835,6 +7842,45 @@ class JSONObject:
             )
         return key
 
+    def _set_prefetched_related(
+        self,
+        prefetched_related: Mapping[str, Mapping[Any, JSONObject]],
+    ) -> None:
+        """Attach prefetched related-object mappings to this instance.
+
+        Args:
+            prefetched_related: Mapping from each prefetched field name to the
+                related objects loaded for it, keyed by their canonical key,
+                the ``int`` or the text that is sent for it.
+        """
+        # Copy the outer mapping so each parent can drop an entire prefetched
+        # field cache independently while still sharing the related objects.
+        self._prefetched_related = dict(prefetched_related)
+
+    def _forget_fields(self, fields: Iterable[str] | None = None) -> None:
+        """Drop the cached state of fields, so the next read decodes anew.
+
+        A field's cached value, its snapshot and repeated-key positions, and
+        its prefetched related objects go together, since a value that outlives
+        the others would be read stale or saved wrongly.
+
+        Args:
+            fields: Python attribute names of the fields to drop, or ``None``
+                for every field.
+        """
+        if fields is None:
+            self._field_cache.clear()
+            self._field_snapshots.clear()
+            self._field_occurrences.clear()
+            self._prefetched_related.clear()
+            return
+
+        for field in fields:
+            self._field_cache.pop(field, None)
+            self._field_snapshots.pop(field, None)
+            self._field_occurrences.pop(field, None)
+            self._prefetched_related.pop(field, None)
+
     def _check_embedded_key(
         self, arg: dict[str, Any], ty: type[JSONObject], field: str
     ) -> None:
@@ -7872,39 +7918,82 @@ class JSONObject:
                 ),
             )
 
-    def create_related(self, arg: Any, ty: type[T]) -> T:
+    def _create_related(
+        self,
+        arg: Any,
+        ty: type[T],
+        *,
+        field: str | None = None,
+    ) -> T:
         """Create a related object from embedded JSON or a key.
 
         Args:
             arg: Either a JSON mapping for eager object creation, or a primary
                 key value for lazy lookup.
             ty: Related ``JSONObject`` subclass type.
+            field: Optional owning field name for prefetch lookup and for the
+                error that a wrong key raises.
 
         Returns:
             Instance of ``ty``.
+
+        Raises:
+            UsageError: If a class in the MRO of ``ty`` had ``api`` assigned.
+            FieldConversionError: If a key is of another JSON type than the
+                related model's key. It names ``field`` when that is given.
         """
-        # If the argument is a dict, we treat it as JSON
+        # Refuse an assigned ``api`` before the object is built.
+        _check_api_attribute(ty, UsageError)
+        # Pass on the instance override. Without one, the API is the one that
+        # both classes are registered on.
+        api = self._api_override
+        # If the argument is a dict, we treat it as JSON.
         if isinstance(arg, dict):
-            reading = _field_read.current
-            if reading is not None and reading[0] is self:
-                self._check_embedded_key(arg, ty, reading[1])
+            # An embedded object is read as the value of a field.
+            assert field is not None
+            self._check_embedded_key(arg, ty, field)
             return ty(
-                json=_OwnedJSON(arg),
-                api=self._api_override,
-                write_mode=self.write_mode,
+                json=_OwnedJSON(arg), api=api, write_mode=self.write_mode
             )
-        else:
-            key = _build_key(ty, arg)
-            reading = _field_read.current
-            if reading is not None and reading[0] is self:
-                found = self._prefetched.get(reading[1], {}).get(key)
-                if isinstance(found, ty):
-                    return found
-            return ty(
-                pk=key,
-                api=self._api_override,
-                write_mode=self.write_mode,
-            )
+
+        try:
+            with _converting(ty, ty._pk.field):
+                key = _build_key(ty, arg)
+        except FieldConversionError as err:
+            # The server's value is the relation field's, so the error names
+            # that field and not the related model's key.
+            if field is None or err.__cause__ is None:
+                raise
+            raise FieldConversionError(
+                type(self), field, cast(Exception, err.__cause__)
+            ) from err.__cause__
+        if field is not None and field in self._prefetched_related:
+            prefetched = self._prefetched_related[field].get(key)
+            if prefetched is not None:
+                return cast(T, prefetched)
+
+        return ty(pk=key, api=api, write_mode=self.write_mode)
+
+    def _read_at(
+        self,
+        where: str,
+        value: Any,
+        conversion: AnalyzedType,
+        field: str | None,
+    ) -> Any:
+        """Read one item of a structure, naming it in a conversion error.
+
+        Args:
+            where: The item's position or declared key, such as ``[0]``.
+            value: The item's JSON value.
+            conversion: The item's analyzed type.
+            field: Owning field name, as for ``_from_json()``.
+
+        Returns:
+            The item's value.
+        """
+        with _at_key(where):
+            return self._from_json(value, conversion, field=field)
 
     @classmethod
     def _write_at(
@@ -7926,12 +8015,19 @@ class JSONObject:
         with _at_key(where):
             return cls._encode_value(value, conversion)
 
-    def _from_json(self, value: Any, conversion: AnalyzedType) -> Any:
+    def _from_json(
+        self,
+        value: Any,
+        conversion: AnalyzedType,
+        *,
+        field: str | None = None,
+    ) -> Any:
         """Convert a raw JSON value to a typed Python value.
 
         Args:
             value: Value read from JSON payload.
             conversion: Analyzed type metadata that guides conversion.
+            field: Optional owning field name for prefetch lookup.
 
         Returns:
             Converted Python value.
@@ -7939,44 +8035,82 @@ class JSONObject:
         Raises:
             TypeError: If ``conversion`` is a collection type and ``value`` is
                 not iterable or is a string, bytes, or dict, or if
-                ``conversion`` is a mapping type and ``value`` is not a mapping
-                with string keys.
+                ``conversion`` is not a supported analyzed type.
         """
         if value is None:
-            return None
+            return value
+
         found = _class_entry(conversion, _table_of(type(self)))
         if found is not None:
             return _decode_by(found, value)
-        match conversion:
-            case OptionalType(inner_type) | NewTypeType(_, inner_type):
-                return self._from_json(value, inner_type)
 
-            case UnionType():
+        match conversion:
+            case OptionalType(inner_type):
+                return self._from_json(value, inner_type, field=field)
+
+            case NewTypeType(_, inner_type):
+                return self._from_json(value, inner_type, field=field)
+
+            case BaseType(base_type):
+                found = _conversion_of(base_type, _table_of(type(self)))
+                if found is not None:
+                    return _decode_by(found, value)
+                if (literal := _literal_of(base_type)) is not None:
+                    return _literal_member(
+                        literal, value, _table_of(type(self))
+                    )
+
+                # Changing the returned value in place must not change the
+                # object's JSON without recording an update.
                 return _copy_json(value)
 
             case RelatedType(model_type):
-                return self.create_related(value, model_type)
+                return self._create_related(value, model_type, field=field)
+
+            case TypedDictType():
+                keys = conversion.keys
+                _check_mapping(value, conversion)
+                read: dict[str, Any] = {}
+                for key, item in value.items():
+                    if key not in keys:
+                        read[key] = _copy_json(item)
+                        continue
+                    with _at_key(f"[{key!r}]"):
+                        read[key] = self._from_json(
+                            item, keys[key], field=field
+                        )
+                return read
+
+            case MappingType(value_type):
+                _check_mapping(value, conversion)
+                read = {}
+                for key, item in value.items():
+                    # The input chose the key, so the message does not name it.
+                    with _at_key("[key]"):
+                        read[key] = self._from_json(
+                            item, value_type, field=field
+                        )
+                return read
 
             case FixedTupleType(item_types):
                 items = _fixed_items(value, len(item_types), "read")
-                read_items = []
-                for index, (item, item_type) in enumerate(
-                    zip(items, item_types, strict=True)
-                ):
-                    with _at_key(f"[{index}]"):
-                        read_items.append(self._from_json(item, item_type))
-                return tuple(read_items)
+                return tuple(
+                    self._read_at(f"[{index}]", item, item_type, field)
+                    for index, (item, item_type) in enumerate(
+                        zip(items, item_types, strict=True)
+                    )
+                )
 
             case NamedTupleType(named_tuple):
                 positions = conversion.fields
                 items = _fixed_items(value, len(positions), "read")
-                read_fields = []
-                for item, (name, item_type) in zip(
-                    items, positions, strict=True
-                ):
-                    with _at_key(f"[{name!r}]"):
-                        read_fields.append(self._from_json(item, item_type))
-                return _marked_call(named_tuple, *read_fields)
+                read_items = [
+                    self._read_at(f"[{name!r}]", item, item_type, field)
+                    for item, (name, item_type) in zip(
+                        items, positions, strict=True
+                    )
+                ]
+                return _marked_call(named_tuple, *read_items)
 
             case DataclassType(dataclass_type):
                 fields = conversion.fields
@@ -7991,35 +8125,17 @@ class JSONObject:
                         f"{dataclass_type.__name__} has keys that it does not "
                         "declare, which a dataclass cannot keep"
                     )
-                read_data = {}
-                for name, item_type, _ in fields:
-                    if name in value:
-                        with _at_key(f"[{name!r}]"):
-                            read_data[name] = self._from_json(
-                                value[name], item_type
-                            )
-                return _marked_call(dataclass_type, **read_data)
+                read_fields = {
+                    name: self._read_at(
+                        f"[{name!r}]", value[name], item_type, field
+                    )
+                    for name, item_type, _ in fields
+                    if name in value
+                }
+                return _marked_call(dataclass_type, **read_fields)
 
-            case TypedDictType():
-                keys = conversion.keys
-                _check_mapping(value, conversion)
-                read: dict[str, Any] = {}
-                for key, item in value.items():
-                    if key not in keys:
-                        read[key] = _copy_json(item)
-                        continue
-                    with _at_key(f"[{key!r}]"):
-                        read[key] = self._from_json(item, keys[key])
-                return read
-
-            case MappingType(value_type):
-                _check_mapping(value, conversion)
-                read = {}
-                for key, item in value.items():
-                    # The input chose the key, so the message does not name it.
-                    with _at_key("[key]"):
-                        read[key] = self._from_json(item, value_type)
-                return read
+            case UnionType():
+                return _copy_json(value)
 
             case CollectionType(collection_type, item_type):
                 relation = _relation_of(conversion)
@@ -8036,24 +8152,18 @@ class JSONObject:
                 def read_item(item: Any) -> Any:
                     if relation is not None:
                         _require_item_key(item, relation.related.model_type)
-                    return self._from_json(item, item_type)
+                    return self._from_json(item, item_type, field=field)
 
-                kind = _READ_AS[collection_type]
-                items = _each_item(read_item, value)
-                if kind in (set, frozenset):
-                    return _read_collection(kind, items)
-                return kind(items)
+                converted_items = _each_item(read_item, value)
 
-            case BaseType(base_type):
-                found = _conversion_of(base_type, _table_of(type(self)))
-                if found is not None:
-                    return _decode_by(found, value)
-                literal = _literal_of(base_type)
-                if literal is not None:
-                    return _literal_member(
-                        literal, value, _table_of(type(self))
-                    )
-                return _copy_json(value)
+                return _read_collection(
+                    _READ_AS[collection_type], converted_items
+                )
+
+            case _:
+                raise TypeError(
+                    f"Unsupported analyzed type {type(conversion).__name__}"
+                )
 
     @classmethod
     def _to_json(
@@ -8363,11 +8473,24 @@ class JSONObject:
         """Delete this object from the remote API.
 
         Args:
-            request_options: Transport options for the DELETE, such as
-                headers or query parameters.
+            request_options: Optional keyword arguments for the request, such
+                as ``headers={"If-Match": etag}``, as for ``save()``. They
+                cannot set the body or enable response streaming, and are
+                merged over the options of an enclosing ``write_options()``
+                block.
 
         Raises:
-            UsageError: If the model has no primary-key field.
+            UsageError: If the model has no primary-key field, or a class had
+                ``api`` assigned. Also if the model declares no ``class_url``,
+                or no API is registered for it.
+            ValueError: If the object has no URL, because its primary key is
+                empty or a dot segment.
+            TypeError: If ``request_options`` is not a mapping, sets the body,
+                or streams the response, or its ``headers`` or ``hooks`` are
+                not mappings of names to values that can be merged.
+            APIError: If the server returns an HTTP error status.
+            RedirectError: If the server answers the write with a redirect.
+            LimitExceeded: If a request or its JSON exceeds the API's limits.
         """
         _refuse_keyless_request(type(self), "delete")
         options = self._write_request_options(request_options)
@@ -8519,15 +8642,15 @@ class JSONObject:
 
     def _update_json_field(
         self,
-        name: str,
+        json_field: str,
         value: Any,
         *,
         assigned: JSONProperty | None = None,
     ) -> bool:
-        """Queue one field or send it with any pending changes.
+        """Send or queue a JSON field update, as the write mode says.
 
         Args:
-            name: Name of the backing JSON field.
+            json_field: Name of the backing JSON field.
             value: JSON-serializable field value.
             assigned: The relation descriptor if the assignment supplies
                 related objects to keep.
@@ -8536,73 +8659,21 @@ class JSONObject:
             Whether the assigned objects can be kept after the update.
         """
         if self.write_mode == "eager":
-            self._queue_changes(self._changes_in_place(replacing=name))
-            return self._patch_fields(
-                {**self._pending_updates, name: value},
-                assigned=None if assigned is None else (assigned, value),
+            self._queue_changes(self._changes_in_place(replacing=json_field))
+            payload = dict(self._pending_updates)
+            payload[json_field] = value
+            resp = self._request_api().patch(
+                _object_url(self),
+                json=self._to_wire(payload),
                 **self._write_request_options(),
             )
-        self._pending_updates[name] = value
+            candidate = None if assigned is None else (assigned, value)
+            return self._apply_patch_response(
+                resp, payload, assigned=candidate
+            )
+
+        self._queue_update(json_field, value)
         return True
-
-    def _uses_default_reader(self) -> bool:
-        """Return whether field reads use the built-in conversion methods."""
-        return type(self).create_related is JSONObject.create_related
-
-    def _patch_fields(
-        self,
-        changes: dict[str, Any],
-        *,
-        files: Mapping[str, Any] | None = None,
-        assigned: tuple[JSONProperty, Any] | None = None,
-        **options: Any,
-    ) -> bool:
-        """Replace the local state after a successful update.
-
-        Args:
-            changes: JSON fields to send.
-            files: Files to upload with the fields.
-            assigned: Relation descriptor and encoding of an eager assignment
-                whose objects may be kept.
-            **options: Request options of the write.
-
-        Returns:
-            Whether the assigned objects can be kept after the response.
-        """
-        resp = self._request_api().patch(
-            _object_url(self), **self._write_body(changes, files), **options
-        )
-        return self._apply_write_response(resp, changes, assigned=assigned)
-
-    def _apply_write_response(
-        self,
-        resp: requests.Response,
-        changes: Mapping[str, Any],
-        *,
-        assigned: tuple[JSONProperty, Any] | None = None,
-    ) -> bool:
-        """Merge a successful write using the read names of the sent fields.
-
-        Args:
-            resp: Response to the write.
-            changes: JSON fields that the write sent.
-            assigned: Relation descriptor and encoding of an eager assignment
-                whose objects may be kept.
-
-        Returns:
-            Whether the assigned objects can be kept after the response.
-        """
-        readable = self._readable_json(changes)
-        if self._json is None and not readable:
-            result = self._readable_json(self._merged_response(resp, {}, {}))
-            if result:
-                self.update_from_json(result)
-            self._pending_updates.clear()
-            return True
-        result = self._merged_response(resp, self.json, readable)
-        return self._replace_json(
-            result, clear_pending=True, assigned=assigned
-        )
 
     @classmethod
     def _to_wire(cls, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -8655,7 +8726,7 @@ class JSONObject:
         if not files:
             return {"json": wire}
         form = {name: _form_value(name, value) for name, value in wire.items()}
-        key_property: JSONProperty | None = getattr(cls, "_pk", None)
+        key_property = _pk_property_of(cls)
         key_names = (
             frozenset()
             if key_property is None
@@ -8702,16 +8773,30 @@ class JSONObject:
         )
 
     @classmethod
-    def _readable_json(cls, values: Mapping[str, Any]) -> dict[str, Any]:
-        """Return only values that the object may keep after a write."""
-        hidden = {
-            prop.json_field
-            for field in getattr(cls, "_json_fields", ())
-            if (prop := getattr(cls, field)).write_only
-        }
-        return {
-            name: value for name, value in values.items() if name not in hidden
-        }
+    def _readable_json(cls, json: Mapping[str, Any]) -> dict[str, Any]:
+        """Exclude write-only values from stored JSON.
+
+        Args:
+            json: Response or caller-provided object payload.
+
+        Returns:
+            JSON members other than declared write-only fields.
+        """
+        hidden = cls._write_only_keys()
+        return {key: value for key, value in json.items() if key not in hidden}
+
+    def _queue_update(self, json_field: str, value: Any) -> None:
+        """Queue a JSON field update for ``save()``.
+
+        The update is kept only in the pending updates, where a field read and
+        ``json`` find it laid over the server's JSON. The value of a write-only
+        field is queued the same way, and no read shows it.
+
+        Args:
+            json_field: Name of the backing JSON field.
+            value: JSON-serializable field value.
+        """
+        self._pending_updates[json_field] = value
 
     def _changes_in_place(
         self, *, replacing: str | None = None
@@ -8720,6 +8805,9 @@ class JSONObject:
 
         Every changed value is encoded, so a value that cannot be encoded fails
         before anything is queued.
+
+        Every caller has refused an object of a model without a key, which is a
+        read-only value that can never be written, before it asks.
 
         Args:
             replacing: Backing JSON key of the field whose cached value an
@@ -8732,23 +8820,24 @@ class JSONObject:
             FieldConversionError: If a changed value cannot be encoded.
         """
         changed: list[tuple[str, JSONProperty, Any]] = []
-        for field, snapshot in list(self._field_snapshots.items()):
+        for field, snapshot in self._field_snapshots.items():
             descriptor = getattr(type(self), field)
             if descriptor.json_field == replacing:
                 continue
+            current = self._field_cache[field]
             with _converting(type(self), field):
-                _refuse_bare_items(
-                    self._field_cache[field], descriptor.analyzed_type
+                _refuse_bare_items(current, descriptor.analyzed_type)
+                # A set put into a nested sequence in place is a value that a
+                # caller gave to be written, as an assigned one is.
+                encoded = self._to_reduced_json(
+                    current, descriptor.analyzed_type
                 )
-            encoded = descriptor._encode_value(
-                self, self._field_cache[field], count_depth=False
-            )
-            with _converting(type(self), field):
-                # A value that was read and not changed is not written,
-                # however deep it is, so only a change is counted.
-                if not _json_equal(snapshot, encoded):
-                    _check_write_depth(encoded, "")
-                    changed.append((field, descriptor, encoded))
+                # A value that was read and not changed is not written, however
+                # deep it is, so only a change is counted.
+                if _json_equal(encoded, snapshot):
+                    continue
+                _check_write_depth(encoded, "")
+            changed.append((field, descriptor, encoded))
         return changed
 
     def _queue_changes(
@@ -8760,7 +8849,7 @@ class JSONObject:
             changed: The changes that ``_changes_in_place()`` found.
         """
         for field, descriptor, encoded in changed:
-            self._pending_updates[descriptor.json_field] = _copy_json(encoded)
+            self._queue_update(descriptor.json_field, _copy_json(encoded))
             descriptor._record_snapshot(
                 self, self._field_cache[field], encoded
             )
@@ -8776,6 +8865,48 @@ class JSONObject:
             FieldConversionError: If a changed value cannot be encoded.
         """
         self._queue_changes(self._changes_in_place())
+
+    def _apply_patch_response(
+        self,
+        resp: requests.Response,
+        payload: Mapping[str, Any],
+        *,
+        assigned: tuple[JSONProperty, Any] | None = None,
+    ) -> bool:
+        """Update local state after a successful ``PATCH`` or ``PUT`` request.
+
+        Args:
+            resp: Response to the request.
+            payload: JSON fields sent in the request.
+            assigned: Relation descriptor and encoding of an eager assignment
+                whose objects may be kept.
+
+        Returns:
+            Whether the assigned objects can be kept after the response.
+
+        Raises:
+            ResponseShapeError: If the response body does not hold a JSON
+                object. The object's state, including its pending updates, is
+                unchanged.
+        """
+        # The object never keeps a write-only field's value.
+        write_only = self._write_only_keys()
+        sent = {k: v for k, v in payload.items() if k not in write_only}
+        if self._json is None and not sent:
+            # A write-only assignment can install partial JSON without a load.
+            json = self._readable_json(self._merged_response(resp, {}, {}))
+            if json:
+                return self._replace_json(
+                    json, clear_pending=True, partial=True
+                )
+            self._pending_updates.clear()
+            return True
+
+        return self._replace_json(
+            self._merged_response(resp, self.json, sent),
+            clear_pending=True,
+            assigned=assigned,
+        )
 
     def _merged_response(
         self,
@@ -8803,7 +8934,8 @@ class JSONObject:
         # The hook may change what it is given, as an override that sorts a
         # list does, so it gets copies. The object's own JSON and the values
         # that it sent stay as they were, whatever the hook does or raises.
-        merged = dict(
+        merged = cast(
+            "dict[str, Any]",
             _hook_result(
                 type(self),
                 "merge_response",
@@ -8819,7 +8951,7 @@ class JSONObject:
                     },
                 ),
                 resp=resp,
-            )
+            ),
         )
         if type(self)._overrides_hook("merge_response"):
             # An override may keep what it returns and change it during a later
@@ -8855,16 +8987,22 @@ class JSONObject:
 
     def _replace_json(
         self,
-        result: dict[str, Any],
+        json: dict[str, Any],
         *,
         clear_pending: bool = False,
+        partial: bool | None = None,
         assigned: tuple[JSONProperty, Any] | None = None,
     ) -> bool:
-        """Install a complete response after comparing its field inputs.
+        """Replace the server's JSON and keep caches with equivalent input.
+
+        Compare the old and new working JSON so that a surviving pending value
+        still covers the backing JSON. A write response is authoritative over
+        the updates it accepted.
 
         Args:
-            result: The JSON sent by the server or assembled from a response.
+            json: The JSON sent by the server or assembled from a response.
             clear_pending: Whether the write accepted the pending updates.
+            partial: The new partial status, or ``None`` to keep it.
             assigned: Relation descriptor and encoding of an eager assignment
                 whose objects may be kept.
 
@@ -8875,44 +9013,39 @@ class JSONObject:
             ResponseShapeError: If the server's JSON names another key than the
                 object's. The object is unchanged.
         """
-        result = self._readable_json(result)
+        before = self._working_json()
+        json = self._readable_json(json)
         if _pk_property_of(type(self)) is not None:
             key: str = type(self)._pk.json_field
-            if key in result:
-                self._refuse_other_key(result[key])
-        pending = {} if clear_pending else self._pending_updates
-        default_reader = self._uses_default_reader()
+            if key in json:
+                self._refuse_other_key(json[key])
+        after = self._laid_over(json, {} if clear_pending else None)
+
         stale = []
-        for field in self._field_cache.keys() | self._prefetched.keys():
+        for field in (
+            self._field_cache.keys() | self._prefetched_related.keys()
+        ):
             prop: JSONProperty = getattr(type(self), field)
-            old = self._working_value(prop.json_field)
-            new = pending.get(
-                prop.json_field, result.get(prop.json_field, _MISSING)
-            )
-            if not default_reader or not prop._same_cached_input(
-                old, new, prefetched=self._prefetched.get(field)
+            old = before.get(prop.json_field, _MISSING)
+            new = after.get(prop.json_field, _MISSING)
+            if not prop._same_cached_input(
+                old, new, prefetched=self._prefetched_related.get(field)
             ):
                 stale.append(field)
 
         keep_assigned = True
         if assigned is not None:
             prop, encoded = assigned
-            new = result.get(prop.json_field, _MISSING)
+            new = after.get(prop.json_field, _MISSING)
             keep_assigned = prop._same_cached_input(encoded, new)
 
-        self._json = result
+        self._json = json
         if clear_pending:
             self._pending_updates.clear()
-        for field in stale:
-            self._forget_field(field)
+        if partial is not None:
+            self._json_is_partial = partial
+        self._forget_fields(stale)
         return keep_assigned
-
-    def _forget_field(self, field: str) -> None:
-        """Drop a field's cached value, snapshot, and prefetched objects."""
-        self._field_cache.pop(field, None)
-        self._field_snapshots.pop(field, None)
-        self._field_occurrences.pop(field, None)
-        self._prefetched.pop(field, None)
 
     def merge_response(
         self,
@@ -8921,19 +9054,27 @@ class JSONObject:
         sent: Mapping[str, Any],
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Return the state to install after a successful write.
+        """Return this object's JSON after a successful write.
 
-        The body may change any field, but not the primary key. A body that
-        names another key makes the object raise ``ResponseShapeError`` when it
-        records the body.
+        ``save()``, eager field assignments, and ``create()`` call this hook
+        once the server has accepted a write, and the result becomes the
+        object's JSON. The default applies the sent fields to the current JSON,
+        then merges over them the object that the response body holds, if there
+        is a body. A body that omits fields, or no body at all, as with
+        ``204 No Content``, therefore keeps their values. A field that the
+        server computes, such as a modification time, keeps its old value
+        unless the body holds it. The body may change any field, but not the
+        primary key. A body that names another key makes the object raise
+        ``ResponseShapeError`` when it records the body.
 
         For ``create()``, there is no object yet, because the response has not
         named its key, so ``self`` is an object of the class with no key and no
         JSON, which only this call sees. Its ``api`` and its class's hooks may
-        be used. Its ``pk``, its key field, and ``url`` must not be: they raise
-        ``UsageError``. ``create()`` then builds the object that it returns
-        from the result, which must hold the key, or ``create()`` raises
-        ``ResponseShapeError``.
+        be used. Its ``pk``, its key field, ``url``, and ``hash()`` must not
+        be, and nor must ``==`` with another object of its model: they raise
+        ``UsageError``. It equals itself. ``create()`` then builds the object
+        that it returns from the result, which must hold the key, or
+        ``create()`` raises ``ResponseShapeError``.
 
         Each exact dict, list, tuple, deque, set, or frozenset value in
         ``current`` and ``sent`` is copied separately. Nested opaque values
@@ -8944,23 +9085,34 @@ class JSONObject:
         in an override's result raises ``TypeError`` before the object changes,
         as one in ``json=`` does, and a write's updates stay pending.
 
+        Override this hook for an API whose write responses hold something
+        other than the object, such as a status message. Raise before changing
+        any state if the response is unusable. ``save()`` then keeps its
+        pending updates, although the server may have applied them.
+
         Args:
-            resp: The server's response to the PATCH or creation request.
-            current: Copied fields of the object, or an empty mapping for
-                creation.
-            sent: Copied fields sent by the write that the model can retain.
-            **kwargs: Context a later release may pass.
+            resp: Successful response to the write.
+            current: The object's JSON before the write. It is empty for
+                ``create()``.
+            sent: JSON fields that the write sent. For ``create()``, these are
+                only the JSON-backed fields, so that an extra key such as a
+                write-only password is not kept in the object's JSON.
+            **kwargs: Keyword arguments that later releases may pass, which
+                an override must accept.
 
         Returns:
-            The previous fields with sent values applied, followed by any
-            fields in the response. Override this method for other formats.
+            The object's JSON after the write.
+
+        Raises:
+            ResponseShapeError: If the response body is not JSON, or does not
+                hold a JSON object.
+            LimitExceeded: If the response JSON exceeds the depth limit.
         """
-        result = {**current, **sent}
+        json = {**current, **sent}
         if resp.content:
-            result.update(
-                self._object_from_response(self.api.json(resp), resp)
-            )
-        return result
+            json.update(self._object_from_response(self.api.json(resp), resp))
+
+        return json
 
     def save(
         self,
@@ -8969,27 +9121,72 @@ class JSONObject:
         files: Mapping[str, Any] | None = None,
         request_options: Mapping[str, Any] | None = None,
     ) -> None:
-        """Send pending changes in a PATCH, or replace the record with a PUT.
+        """Persist all pending lazy field updates.
+
+        In ``"lazy"`` mode, field assignments are accumulated locally and sent
+        in one ``PATCH`` request when ``save()`` is called. In ``"eager"``
+        mode, assignments are patched immediately. Unless ``full`` or
+        ``files`` is supplied, ``save()`` sends nothing when no updates remain.
+
+        A value read from a field and then changed in place, such as a list
+        appended to, is saved too, in either mode. Such a change is detected
+        only when ``save()`` runs, or when an eager assignment sends a
+        ``PATCH``, so ``json`` does not show it before then.
+
+        After a successful ``PATCH``, ``merge_response()`` determines the
+        object's JSON. By default, the object keeps its JSON, which already
+        includes the saved updates, and the object that the response body
+        holds, if any, is merged over it.
+
+        With ``full=True``, ``save()`` sends a ``PUT`` that holds every
+        writable declared field the object's JSON has, with its changes, as an
+        API that replaces the whole object expects, even if nothing changed.
+        It loads an unloaded or partial object first. Each value is encoded as
+        an assignment would encode it, so a related object is sent as its
+        primary key. Pending write-only fields are sent too.
+
+        With ``files``, the write is a multipart request that uploads them,
+        with the other fields as form fields, even if no field changed. A
+        form field cannot hold ``None``, a mapping, an empty list, or a nested
+        list, so such a value raises ``TypeError`` before anything is sent.
 
         Args:
-            full: Send every present writable field and any pending write-only
-                fields, even when nothing changed. A replacement first loads
-                the detail record if the object's JSON is unloaded or partial.
-            files: Named files to upload alongside the fields. An upload sends
-                a request even when there are no pending field changes.
-            request_options: Transport options for the write. The model
-                supplies the request body and consumes the response.
+            full: Whether to send the whole object with ``PUT`` rather than
+                the changes with ``PATCH``. It loads an unloaded or partial
+                object first.
+            files: Optional files to upload, keyed by field name or by the
+                API's field name, as ``requests`` takes them, such as
+                ``{"image": open("a.png", "rb")}``.
+            request_options: Optional keyword arguments for the request, such
+                as ``headers={"If-Match": etag}``, as ``requests`` takes them.
+                They cannot set the body or enable response streaming. They
+                are merged over the options of an enclosing
+                ``write_options()`` block.
 
         Raises:
             UsageError: If the model has no primary-key field, even when
-                nothing is pending. Also, if ``full`` is true, if a field that
-                the object sends is a relation to a model that is registered on
-                another API than this model. Nothing is sent, and the pending
-                updates stay.
+                nothing is pending, or a class had ``api`` assigned. Also, when
+                there is something to send, if the model declares no
+                ``class_url``, or no API is registered for it. Also, if
+                ``full`` is true, if a field that the object sends is a
+                relation to a model that is registered on another API than this
+                model. Nothing is sent, and the pending updates stay.
+
+            ValueError: If the object has no URL, because its primary key is
+                empty or a dot segment.
             ResponseShapeError: If the response body does not hold a JSON
                 object, as when it is an empty list or a list of several
                 objects, or names another primary key than the object has. The
                 server may have applied the updates, but they remain pending.
+            TypeError: If ``files`` is not a mapping of string names, or
+                ``request_options`` is not a mapping, sets the body, or streams
+                the response, its ``headers`` or ``hooks`` are not mappings of
+                names to values that can be merged, or a field cannot be sent
+                as a form field.
+            APIError: If the server returns an HTTP error status.
+            RedirectError: If the server answers the write with a redirect.
+            LimitExceeded: If a request or its JSON exceeds the API's limits.
+            FieldConversionError: If a field's value cannot be converted.
         """
         _check_files(files)
         _refuse_keyless_request(type(self), "save")
@@ -8997,24 +9194,32 @@ class JSONObject:
         self._queue_in_place_changes()
         if full:
             payload = self._full_payload()
+            body = self._write_body(payload, files)
             resp = self._request_api().put(
-                _object_url(self),
-                **self._write_body(payload, files),
-                **options,
+                _object_url(self), **body, **options
             )
-            self._apply_write_response(resp, payload)
-        elif self._pending_updates or files:
-            self._patch_fields(
-                dict(self._pending_updates), files=files, **options
-            )
+            self._apply_patch_response(resp, payload)
+            return
+        if len(self._pending_updates) == 0 and not files:
+            return
+
+        payload = dict(self._pending_updates)
+        body = self._write_body(payload, files)
+        resp = self._request_api().patch(_object_url(self), **body, **options)
+        self._apply_patch_response(resp, payload)
 
     def _full_payload(self) -> dict[str, Any]:
-        """Encode writable fields of the complete object for a PUT.
+        """Return the whole object's JSON for a ``PUT``, keyed by read key.
+
+        Returns:
+            Each declared field that the object's JSON has, encoded as an
+            assignment encodes it, and each pending write-only field.
 
         Raises:
             UsageError: If a relation field names a model that is registered on
                 another API than this object's model, which is refused before
                 the load.
+            FieldConversionError: If a field's value cannot be converted.
         """
         for field in sorted(getattr(self, "_json_fields", ())):
             descriptor = getattr(type(self), field)
@@ -9028,85 +9233,115 @@ class JSONObject:
                 descriptor._check_relation_apis(type(self))
         if self._json_is_partial:
             self._load_json()
-        current = self.json
-        payload = {}
-        for field in sorted(getattr(type(self), "_json_fields", ())):
-            prop: JSONProperty = getattr(type(self), field)
-            name = prop.json_field
-            if prop.write_only:
-                if name in self._pending_updates:
-                    payload[name] = self._pending_updates[name]
-            elif not prop.read_only and name in current:
-                with _converting(type(self), field):
-                    conversion = prop.analyzed_type
-                with (
-                    _reading_field(self, field),
-                    _reading(type(self), field, conversion),
-                ):
-                    payload[name] = self._to_json(
-                        self._from_json(current[name], conversion),
+        json = self.json
+        payload: dict[str, Any] = {}
+        for field in sorted(getattr(self, "_json_fields", ())):
+            descriptor = getattr(type(self), field)
+            if (
+                descriptor.write_only
+                or descriptor.read_only
+                or descriptor.json_field not in json
+            ):
+                continue
+            if descriptor._is_key_of(self):
+                # The key is sent as it was built, as every write sends it.
+                payload[descriptor.json_field] = self._key
+                continue
+            conversion = descriptor.analyzed_type
+            with _reading(type(self), field, conversion):
+                payload[descriptor.json_field] = self._to_json(
+                    self._from_json(
+                        json[descriptor.json_field],
                         conversion,
-                        reading=True,
-                    )
+                        field=field,
+                    ),
+                    conversion,
+                    reading=True,
+                )
+        write_only = self._write_only_keys()
+        payload.update(
+            (key, value)
+            for key, value in self._pending_updates.items()
+            if key in write_only
+        )
         return payload
 
     def update_from_json(self, json: Mapping[str, Any]) -> None:
-        """Merge a full or partial server payload without making a request.
+        """Merge server-provided JSON into this object without a refetch.
 
-        Incoming members replace pending writes to those fields. A payload may
-        lack the key field, but one that has it must name the object's own key.
-        A relation field whose JSON the payload leaves unchanged keeps its
-        related objects, with their unsaved changes, as a load does. On an
-        unloaded object, reading a missing field loads the full record.
+        This is useful for out-of-band updates such as websocket messages that
+        carry a full or partial object payload. Incoming fields are treated as
+        authoritative server state, so any pending local updates for the same
+        JSON fields are discarded. A payload may lack the key field, but one
+        that has it must name the object's own key. A relation field whose JSON
+        the payload leaves unchanged keeps its related objects, with their
+        unsaved changes, as a load does.
+
+        If this object has not been loaded, the payload becomes its JSON
+        without a request. Reading a field that the payload lacks then loads
+        the full object.
 
         Args:
-            json: Members of this object's server representation. The model
-                takes a deep copy using the same rules as its constructor.
+            json: Full or partial JSON object for this instance. The object
+                keeps a deep copy of the mapping's entries. Other Python values
+                inside the payload follow their own copy protocol.
 
         Raises:
             ResponseShapeError: If the payload has the key field and names
                 another key than the object's, or ``null``, or a key that is
                 not of the key's type, so that the payload does not name this
                 object. It is a ``ValueError``, and nothing is merged.
-            TypeError: If the payload is not a mapping with string keys, or
-                the model has no decorated fields.
+            TypeError: If ``json`` is not a mapping of string names, or this
+                object's class is not decorated with ``@json_object``, so that
+                it has no fields to merge.
         """
         _check_names_mapping(json, "json")
         if not hasattr(type(self), "_json_fields"):
             raise TypeError(
                 f"{type(self).__name__} is not decorated, so it has no "
-                "fields to merge a payload into. Decorate it with @json_object"
+                "fields to merge a payload into. Decorate it with "
+                "@json_object"
             )
         payload = _copy_json(dict(json), caller_json=True)
-        old = self._json
-        backing = {} if old is None else old
-        prop = getattr(type(self), "_pk", None)
-        if prop is not None:
-            name = prop.json_field
-            if old is None:
-                backing[name] = self._key
-            if name in payload:
-                self._refuse_other_key(payload[name])
+        if (
+            _pk_property_of(type(self)) is not None
+            and self._pk_json_field in payload
+        ):
+            self._refuse_other_key(payload[self._pk_json_field])
+        self._merge_json(payload)
 
+    def _merge_json(self, payload: dict[str, Any]) -> None:
+        """Merge authoritative JSON, clearing updates to the named fields.
+
+        A named field keeps its related objects if it has no pending update,
+        its raw input is unchanged, and its cached collection was not edited.
+
+        Args:
+            payload: JSON members to merge.
+        """
+        old = self._json
+        backing = {self._pk_json_field: self._key} if old is None else old
+        readable = self._readable_json(payload)
         stale = []
-        default_reader = self._uses_default_reader()
-        for field in self._field_cache.keys() | self._prefetched.keys():
-            descriptor: JSONProperty = getattr(type(self), field)
-            name = descriptor.json_field
-            if default_reader and name not in payload:
-                continue
-            if default_reader and self._keeps_related_objects(
-                descriptor, backing.get(name, _MISSING), payload[name]
+        for field in self._json_fields:
+            prop: JSONProperty = getattr(type(self), field)
+            name = prop.json_field
+            if name in readable and not self._keeps_related_objects(
+                prop, backing.get(name, _MISSING), readable[name]
             ):
-                continue
-            stale.append(field)
-        self._json = backing | self._readable_json(payload)
+                stale.append(field)
+
+        pending = {
+            name: value
+            for name, value in self._pending_updates.items()
+            if name not in payload
+        }
+        merged = backing | readable
+        self._json = merged
+        self._pending_updates = pending
         if old is None:
             self._json_is_partial = True
-        for field in stale:
-            self._forget_field(field)
-        for name in payload:
-            self._pending_updates.pop(name, None)
+        self._forget_fields(stale)
 
     def _keeps_related_objects(
         self, prop: JSONProperty, old: Any, new: Any
@@ -9124,7 +9359,8 @@ class JSONObject:
         """
         field = prop.field
         if prop.json_field in self._pending_updates or (
-            field not in self._field_cache and field not in self._prefetched
+            field not in self._field_cache
+            and field not in self._prefetched_related
         ):
             return False
         try:
@@ -9133,7 +9369,7 @@ class JSONObject:
         except (NameError, AttributeError, TypeError):
             return False
         if not prop._same_cached_input(
-            old, new, prefetched=self._prefetched.get(field)
+            old, new, prefetched=self._prefetched_related.get(field)
         ):
             return False
 
@@ -9150,13 +9386,15 @@ class JSONObject:
         return _json_equal(encoded, snapshot)
 
     def refresh(self) -> None:
-        """Discard pending changes and reload on the next field read.
+        """Mark this object stale and discard pending local updates.
 
-        The key does not change, so the object keeps its ``url``.
+        The key does not change, so the object keeps its equality, its hash,
+        and its ``url``.
 
         Raises:
             UsageError: If the model has no key field, so that the object has
-                nothing to reload.
+                nothing to reload, or the model declares no ``class_url``.
+
             ValueError: If the object has no URL to reload from, because its
                 primary key is empty or a dot segment. Nothing is discarded
                 then. Before 1.0.0, an object with an empty key was reset
@@ -9169,12 +9407,10 @@ class JSONObject:
         # The key stays, so the object still has its key without its JSON.
         # Discard unsaved local changes
         self._pending_updates.clear()
-        self._field_cache.clear()
-        self._field_snapshots.clear()
-        self._field_occurrences.clear()
-        self._prefetched.clear()
+        self._forget_fields()
         # Clear JSON
         self._json = None
+        self._json_is_partial = False
 
     @classmethod
     def register_api(cls, api: API) -> None:
@@ -9197,7 +9433,7 @@ class JSONObject:
         A model without a key field has the key ``None``. A ``UUID`` key is a
         ``UUID``, and any other key is the ``int`` or ``str`` that is sent.
         """
-        pk_property = _pk_property_of(type(self))
+        pk_property: JSONProperty | None = getattr(type(self), "_pk", None)
         if pk_property is None:
             return None
         return pk_property.__get__(self, type(self))
@@ -9219,12 +9455,14 @@ class JSONObject:
             FieldConversionError: If the value is not of the key's type, as a
                 model object, a mapping, or ``"7"`` for an ``int`` key is not.
         """
-        pk_property = _pk_property_of(type(self))
+        pk_property: JSONProperty | None = getattr(type(self), "_pk", None)
         if pk_property is None:
             raise AttributeError(
                 f"{type(self).__name__} has no primary-key field. Declare "
                 "one, or name it with json_object(pk=...)."
             )
+        # Delegate to the class-installed descriptor instead of shadowing the
+        # class variable on this instance.
         pk_property.__set__(self, value)
 
     def _key_value(self) -> Any:
@@ -9244,7 +9482,8 @@ class JSONObject:
         always forms a single path segment.
 
         Returns:
-            Resource URL, ending in ``/`` unless the API omits it.
+            Relative URL for this object. It ends with ``/`` unless the API's
+            ``trailing_slash`` is ``False``.
 
         Raises:
             ValueError: If the primary key is empty or a dot segment, or the
@@ -9256,26 +9495,31 @@ class JSONObject:
         A subclass that overrides this property must return a ``str``. A
         request that reads it raises ``TypeError`` for any other result.
         """
-        if _pk_property_of(type(self)) is None:
+        if getattr(type(self), "_pk", None) is None:
             raise ValueError(
                 f"{type(self).__name__} has no primary-key field, so it has "
                 "no URL."
             )
-        _check_api_attribute(type(self), UsageError)
         pk = self._key
-        text = str(pk)
-        if pk is None or text in ("", ".", ".."):
+        pk_text = str(pk)
+        if pk is None or pk_text in ("", ".", ".."):
             raise ValueError(
                 f"{type(self).__name__} object has primary key {pk!r}, "
                 "so it has no URL"
             )
-        collection = _class_url_of(type(self)).rstrip("/")
-        url = f"{collection}/{quote(text, safe='')}"
 
+        collection = _class_url_of(type(self)).rstrip("/")
+        url = f"{collection}/{quote(pk_text, safe='')}"
+
+        # An assigned ``api`` is refused, as it is for a request. A model that
+        # has no API is not.
+        _check_api_attribute(type(self), UsageError)
         try:
             trailing_slash = self.api.trailing_slash
-        except UsageError:
+        except RuntimeError:
+            # A model without an API still has a URL, in the default form.
             trailing_slash = True
+
         return url + "/" if trailing_slash else url
 
     @property
@@ -9296,33 +9540,96 @@ class JSONObject:
 
     @property
     def json(self) -> Any:
-        """Return a new mapping with pending assignments over the server JSON.
+        """Return this object's JSON, with its pending updates.
+
+        The server's JSON, loaded if the object has not loaded, with the
+        pending updates laid over it and no write-only field. After
+        ``update_from_json()`` on an object that was not loaded, the server's
+        JSON is the partial payload received so far.
+
+        The mapping is new on each call, so changing it does not change the
+        object. Its values are the object's own, so changing one in place
+        bypasses change tracking, and ``save()`` may send nothing or the wrong
+        fields. Copy it with ``copy.deepcopy()`` before changing a value, and
+        assign fields to change the object.
 
         Returns:
-            A new mapping whose values belong to this object.
+            JSON payload representing this object.
 
         Raises:
-            DoesNotExist: If the response is an empty list.
-            MultipleObjectsReturned: If it has more than one object.
-            TypeError: If the extracted value is not a JSON object.
+            UsageError: If the object has not loaded, and the model has a key
+                field and declares no ``class_url``, or no API is registered
+                for it, so that it cannot load.
         """
         if self._json is None:
             self._load_json()
-        return {
-            **(self._json or {}),
-            **self._readable_json(self._pending_updates),
-        }
 
-    def _working_value(self, name: str) -> Any:
-        """Read one member with a pending value taking precedence."""
-        if name in self._pending_updates:
-            return self._pending_updates[name]
+        return self._working_json()
+
+    def _working_json(self) -> dict[str, Any]:
+        """Return the server's JSON with the pending updates laid over it.
+
+        Returns:
+            A new mapping, without write-only fields, whose values are the
+            object's own. It is empty for an object that has not loaded.
+        """
+        if self._json is None:
+            return {}
+
+        return self._laid_over(self._json, None)
+
+    def _laid_over(
+        self, json: Mapping[str, Any], pending: Mapping[str, Any] | None
+    ) -> dict[str, Any]:
+        """Return JSON with pending updates laid over it.
+
+        Args:
+            json: The server's JSON.
+            pending: The pending updates to lay over it, or ``None`` for this
+                object's own.
+
+        Returns:
+            A new mapping, without write-only fields, whose values are the
+            object's own.
+        """
+        if pending is None:
+            pending = self._pending_updates
+        result = dict(json)
+        if pending:
+            hidden = self._write_only_keys()
+            result.update(
+                (key, value)
+                for key, value in pending.items()
+                if key not in hidden
+            )
+        return result
+
+    def _working_value(self, json_field: str) -> Any:
+        """Return a field's pending value, or else its value in server JSON.
+
+        Unlike ``json``, this does not hide a write-only field.
+
+        Args:
+            json_field: JSON key to look for.
+
+        Returns:
+            The pending value, if there is one, otherwise the server's value.
+            ``_MISSING`` if neither has the field, or the object has not
+            loaded.
+        """
         if self._json is None:
             return _MISSING
-        return self._json.get(name, _MISSING)
+
+        if json_field in self._pending_updates:
+            return self._pending_updates[json_field]
+
+        return self._json.get(json_field, _MISSING)
 
     def _load_json(self) -> None:
-        """Load the detail record, keeping its key and pending writes.
+        """Load the server's JSON for this object, keeping pending updates.
+
+        The pending updates stay where they are, and the working JSON still
+        shows them over the loaded JSON.
 
         Raises:
             ResponseShapeError: If the response does not hold a JSON object, as
@@ -9332,30 +9639,67 @@ class JSONObject:
         # Reloading drops cached values, so queue their in-place changes first.
         self._queue_changes(self._changes_in_place())
         resp = self._request_api().get(_object_url(self))
-        result = self._object_from_response(self.api.json(resp), resp)
-        prop = getattr(type(self), "_pk", None)
-        if prop is not None and prop.json_field not in result:
-            if self._json is not None and prop.json_field in self._json:
-                result[prop.json_field] = self._json[prop.json_field]
+        json = self._object_from_response(self.api.json(resp), resp)
+
+        # Some APIs leave the primary key out of a detail response, because the
+        # URL holds it. Keep the key that the object was loaded by, so that the
+        # object keeps its identity and URL. Its JSON keeps the spelling that
+        # the server gave, as a created object's JSON does, which the built key
+        # may not have, as a UUID in capitals.
+        pk_json_field = getattr(type(self), "_pk_json_field", None)
+        if pk_json_field is not None and pk_json_field not in json:
+            if self._json is not None and pk_json_field in self._json:
+                json[pk_json_field] = self._json[pk_json_field]
             else:
-                result[prop.json_field] = self._key
+                json[pk_json_field] = self._key
+
         # Keep the values of fields that the load left unchanged, such as a
         # related object with unsaved changes of its own.
-        self._replace_json(result)
-        self._json_is_partial = False
+        self._replace_json(json, partial=False)
 
-    def _json_having(self, name: str) -> Any:
-        """Load a partial object once if the requested member is missing."""
+    def _json_having(self, json_field: str) -> Any:
+        """Return a field's working value, loading when it may be missing.
+
+        Args:
+            json_field: JSON key to look for.
+
+        Returns:
+            The field's value in the working JSON, which is ``_MISSING`` if the
+            full object lacks it, or if the object cannot load.
+        """
         if self._json is None:
             self._load_json()
-        value = self._working_value(name)
+
+        value = self._working_value(json_field)
         if (
             value is _MISSING
             and self._json_is_partial
             and _pk_property_of(type(self)) is not None
         ):
+            # The partial payload from update_from_json() does not say whether
+            # the server has this field, so load the full object.
             self._load_json()
-            value = self._working_value(name)
+            value = self._working_value(json_field)
+
+        return value
+
+    def _json_with_field(self, json_field: str, field: str) -> Any:
+        """Return a field's working value after checking that it has one.
+
+        Args:
+            json_field: JSON key to look for.
+            field: Python attribute name used in the error message.
+
+        Returns:
+            The field's value in the working JSON.
+
+        Raises:
+            AttributeError: If the loaded JSON does not contain ``json_field``.
+        """
+        value = self._json_having(json_field)
+        if value is _MISSING:
+            raise _missing_field_error(self, field, json_field)
+
         return value
 
     @classmethod
@@ -10529,7 +10873,7 @@ class JSONObject:
             )
 
     @classmethod
-    def _before_creation(cls, api: Client | None) -> Self:
+    def _before_creation(cls, api: _AnyAPI | None) -> Self:
         """Return the object whose ``merge_response()`` reads a creation.
 
         The hook is a method of an object, and ``create()`` has none until the
@@ -10544,13 +10888,13 @@ class JSONObject:
             An object of ``cls`` with empty JSON, which is never returned.
         """
         obj = object.__new__(cls)
-        obj._api_override = None if api is None else _as_client(api)
+        obj._api_override = api
         obj._write_mode = "lazy"
         obj._pending_updates = {}
         obj._field_cache = {}
         obj._field_snapshots = {}
         obj._field_occurrences = {}
-        obj._prefetched = {}
+        obj._prefetched_related = {}
         obj._json = {}
         obj._json_is_partial = False
         obj._wire_key = _BEFORE_CREATION
@@ -10901,33 +11245,44 @@ class JSONObject:
 
     @classmethod
     def object_json(cls, payload: Any, **kwargs: Any) -> Any:
-        """Extract one object from a decoded response.
+        """Return the JSON object contained in a single-object response.
 
-        Override this hook to unwrap an envelope. The default also accepts a
-        list containing one item. The object keeps a copy of an override's
-        result, as of ``merge_response()``'s, so the hook may keep what it
-        returns and change it for a later response. A model object in an
-        override's result raises ``TypeError`` before the object changes.
+        Subclasses can override this hook when an API wraps single-object
+        responses in an envelope. The default reads a list of one object as
+        that object. A write or a load whose response is an empty list or a
+        list of several objects, which this hook does not unwrap, raises
+        ``ResponseShapeError``, with the response, rather than the errors
+        below. The object keeps a copy of an override's result, as of
+        ``merge_response()``'s, so the hook may keep what it returns and change
+        it for a later response. A model object in an override's result raises
+        ``TypeError`` before the object changes.
 
         Args:
-            payload: Decoded JSON response.
-            **kwargs: Context a later release may pass.
+            payload: Decoded JSON payload returned by the object endpoint.
+            **kwargs: Keyword arguments that later releases may pass, which
+                an override must accept.
 
         Returns:
-            The extracted object.
+            JSON object used to populate a model instance.
 
         Raises:
-            DoesNotExist: If a list contains no items.
-            MultipleObjectsReturned: If a list contains several items.
+            DoesNotExist: If the payload is an empty list.
+            MultipleObjectsReturned: If the payload is a list of more than one
+                item.
         """
         if isinstance(payload, list):
-            if not payload:
-                raise DoesNotExist(f"{cls.__name__} response is an empty list")
+            if len(payload) == 0:
+                raise DoesNotExist(
+                    f"{cls.__name__} response is an empty list, not one object"
+                )
             if len(payload) > 1:
                 raise MultipleObjectsReturned(
-                    f"{cls.__name__} response has {len(payload)} items"
+                    f"{cls.__name__} response is a list of {len(payload)} "
+                    "items, not one object"
                 )
+
             return payload[0]
+
         return payload
 
     def _object_from_response(
@@ -11230,7 +11585,7 @@ class JSONObject:
                 for child in by_key.values():
                     child.set_write_mode(batch[0].write_mode)
                 for parent in batch:
-                    parent._prefetched[prop.field] = by_key
+                    parent._prefetched_related[prop.field] = by_key
             yield from batch
 
     @classmethod

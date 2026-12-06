@@ -48,7 +48,7 @@ def test_missing_field_is_named_after_a_valid_assignment(loaded: bool) -> None:
     note = Note(json={"id": 1}) if loaded else Note(id=1)
     with requests_mock.Mocker() as http:
         http.get(URL, json={"id": 1})
-        with pytest.raises(AttributeError, match=r"Note\.tags"):
+        with pytest.raises(AttributeError, match=r"no attribute 'tags'"):
             note.tags = ["new"]
         assert http.call_count == int(not loaded)
         assert note._pending_updates == {}

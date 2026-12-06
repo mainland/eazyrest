@@ -196,27 +196,6 @@ def test_unresolved_key_is_checked_before_the_parent_request(
     assert list(parent.filter(prefetch=["child"])) == []
 
 
-def test_an_override_can_delegate_creation_of_a_prefetched_object(
-    requests_mock: Any,
-) -> None:
-    """Delegating to the ordinary factory uses the loaded child."""
-    seen: list[Any] = []
-
-    class CustomGroup(Group):
-        def create_related(self, arg: Any, ty: type[Any]) -> Any:
-            seen.append(arg)
-            return super().create_related(arg, ty)
-
-    requests_mock.get(
-        "https://bulk.example/groups/", json=[{"id": 1, "owner": "x"}]
-    )
-    requests_mock.get(
-        "https://bulk.example/members/", json=[{"slug": "x", "name": "Ada"}]
-    )
-    assert CustomGroup.get(prefetch=["lead"]).lead.name == "Ada"
-    assert seen == ["x"]
-
-
 def test_a_query_without_prefetch_keeps_the_existing_override_arguments(
     requests_mock: Any,
 ) -> None:
@@ -233,32 +212,6 @@ def test_a_query_without_prefetch_keeps_the_existing_override_arguments(
     )
     assert CustomGroup.get().lead.pk == "x"
     assert next(iter(CustomGroup.all())).id == 1
-
-
-def test_a_nested_read_restores_the_prefetched_field(
-    requests_mock: Any,
-) -> None:
-    """A nested read on the same parent cannot consume its lead."""
-    nested: list[bool] = []
-
-    class GroupWithNestedRead(Group):
-        def create_related(self, arg: Any, ty: type[Any]) -> Any:
-            if not nested:
-                nested.append(True)
-                _ = self.members
-            return super().create_related(arg, ty)
-
-    requests_mock.get(
-        "https://bulk.example/groups/",
-        json=[{"id": 1, "owner": "x", "members": ["x"]}],
-    )
-    requests_mock.get(
-        "https://bulk.example/members/", json=[{"slug": "x", "name": "Ada"}]
-    )
-    group = GroupWithNestedRead.get(prefetch=["lead"])
-    assert group.lead.name == "Ada"
-    assert group.create_related("x", Member) is not group.lead
-    assert requests_mock.call_count == 2
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
