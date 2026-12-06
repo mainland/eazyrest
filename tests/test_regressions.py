@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import io
 from collections.abc import Callable
 from typing import Any
@@ -12,6 +13,7 @@ from requests_mock import ANY as requests_mock_ANY
 from eazyrest import (
     API,
     Client,
+    FieldConversionError,
     JSONObject,
     RedirectError,
     Response,
@@ -203,6 +205,14 @@ def test_multipart_write_answered_with_a_redirect_is_sent_once(
     assert not created.called
 
 
+def test_create_rejects_colliding_write_names(requests_mock: Any) -> None:
+    """Mapped fields and raw wire names must not overwrite one another."""
+    with pytest.raises(TypeError, match="owner_id"):
+        MockedDoc.create(owner=MockedUser(id=2), owner_id=3)
+
+    assert not requests_mock.called
+
+
 def test_query_rejects_colliding_read_names(requests_mock: Any) -> None:
     """A raw alias must not replace a converted query constraint."""
 
@@ -225,6 +235,34 @@ def test_non_field_queries_encode_model_keys(requests_mock: Any) -> None:
     list(MockedDoc.filter(owner__in=[MockedUser(id=2), MockedUser(id=3)]))
 
     assert query.last_request.qs == {"owner__in": ["2,3"]}
+
+
+def test_redeclared_fields_keep_their_options() -> None:
+    """Narrowing or repeating an annotation preserves its wire policy."""
+
+    @json_object(
+        field_map={"owner": "user"},
+        write_map={"owner": "user_id"},
+        write_only={"password"},
+    )
+    class Parent(MockedBase):
+        id: int
+        owner: MockedUser
+        password: str
+
+    @json_object
+    class Child(Parent):
+        owner: MockedUser
+        password: str
+
+    child = Child(json={"id": 1, "user": 2, "password": "dummy"})
+
+    assert child.owner.pk == 2
+    assert Child.owner.json_field == "user"  # type: ignore[attr-defined]
+    assert Child.owner.write_field == "user_id"  # type: ignore[attr-defined]
+    assert "password" not in child.json
+    with pytest.raises(AttributeError, match="write-only"):
+        _ = child.password
 
 
 @pytest.mark.parametrize("prefetch", [None, "owner"])
@@ -286,6 +324,32 @@ def test_file_aliases_cannot_overwrite_each_other(requests_mock: Any) -> None:
         MockedDoc.create(files={"owner": ("a", b"a"), "owner_id": ("b", b"b")})
 
     assert not requests_mock.called
+
+
+def test_mapped_write_only_field_is_created_under_its_write_key(
+    requests_mock: Any,
+) -> None:
+    """Creation sends a mapped write-only value but never keeps it."""
+
+    @json_object(write_only={"password"}, write_map={"password": "secret"})
+    class Account(MockedBase):
+        class_url = "/accounts/"
+
+        id: int
+        name: str
+        password: str
+
+    post = requests_mock.post(
+        "https://mocked.example/accounts/",
+        json={"id": 1, "name": "Ada", "secret": "echo", "password": "echo"},
+    )
+
+    account = Account.create(name="Ada", password="dummy")
+
+    assert post.last_request.json() == {"name": "Ada", "secret": "dummy"}
+    assert "password" not in account.json
+    with pytest.raises(AttributeError, match="write-only"):
+        _ = account.password
 
 
 class PagedMockedBase(MockedBase):
@@ -460,3 +524,52 @@ def test_non_field_lookup_encodes_a_single_model_key(
     list(MockedDoc.filter(owner__exact=MockedUser(id=2)))
 
     assert query.last_request.qs == {"owner__exact": ["2"]}
+
+
+@json_object
+class Diary(MockedBase):
+    """Resource with two collection fields that can be changed in place."""
+
+    class_url = "/diaries/"
+
+    id: int
+    tags: list[str]
+    days: list[datetime.date]
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_failed_in_place_encoding_queues_nothing(
+    requests_mock: Any, bad_first: bool
+) -> None:
+    """A save that cannot encode one change queues none of them.
+
+    Args:
+        bad_first: Whether the unencodable change is made before the other.
+    """
+    patch = requests_mock.patch(
+        "https://mocked.example/diaries/1/", status_code=204
+    )
+    diary = Diary(json={"id": 1, "tags": ["a"], "days": ["2024-01-01"]})
+    tags, days = diary.tags, diary.days
+
+    def bad() -> None:
+        """Append a datetime, which a date field cannot write."""
+        days.append(datetime.datetime(2024, 1, 2, 3))  # noqa: DTZ001
+
+    if bad_first:
+        bad()
+    tags.append("b")
+    if not bad_first:
+        bad()
+
+    with pytest.raises(FieldConversionError, match=r"Diary\.days"):
+        diary.save()
+
+    assert diary._pending_updates == {}
+    assert not patch.called
+
+    days.pop()
+    diary.save()
+
+    assert patch.last_request.json() == {"tags": ["a", "b"]}
+    assert diary._pending_updates == {}

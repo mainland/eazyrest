@@ -1851,6 +1851,46 @@ def test_assigning_the_key_that_an_object_has_sends_nothing(
     assert user._pending_updates == {}
 
 
+def test_eager_assignment_sends_value_pending_from_in_place_change(
+    requests_mock: Any,
+) -> None:
+    """An eager assignment equal to an unsent in-place change is sent."""
+    api = API("https://example.com/v3/")
+
+    @json_object
+    class Doc(JSONObject):
+        """Model whose second field a partial object lacks."""
+
+        class_url = "/docs/"
+
+        id: int
+        meta: dict[str, int]
+        counts: dict[str, int]
+
+    Doc.register_api(api)
+    requests_mock.get(
+        "https://example.com/v3/docs/1/",
+        json={"id": 1, "meta": {}, "counts": {}},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v3/docs/1/",
+        json={"id": 1, "meta": {"": 0}, "counts": {}},
+    )
+
+    doc = Doc(id=1)
+    doc.update_from_json({"id": 1, "meta": {}})
+    doc.meta[""] = 0
+    doc.set_write_mode("eager")
+    # Reading a field the object lacks loads it and queues the change.
+    assert doc.counts == {}
+    assert not patch.called
+
+    doc.meta = {"": 0}
+
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"meta": {"": 0}}
+
+
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
 @pytest.mark.parametrize(
     ("old", "new"),
@@ -1947,6 +1987,127 @@ def test_assigning_value_changed_in_place_sends_patch(
     assert profile.json["settings"] == {"theme": "dark"}
 
 
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_value_changed_in_place_is_saved(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """A value read and then changed in place is sent by ``save()``.
+
+    Args:
+        write_mode: Write mode of the profile.
+    """
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    payload = {"id": 1, "settings": {"theme": "light"}, "contacts": [{"n": 1}]}
+    profile = Profile(json=payload, write_mode=write_mode)
+
+    profile.settings["theme"] = "dark"
+    profile.contacts[0]["n"] = 2
+
+    # The change is a copy until save() detects it.
+    assert profile.json["settings"] == {"theme": "light"}
+    assert patch.call_count == 0
+    profile.save()
+    profile.save()
+
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {
+        "settings": {"theme": "dark"},
+        "contacts": [{"n": 2}],
+    }
+    assert profile.json["settings"] == {"theme": "dark"}
+    assert payload == {
+        "id": 1,
+        "settings": {"theme": "light"},
+        "contacts": [{"n": 1}],
+    }
+
+
+def test_in_place_change_compares_encodings(requests_mock: Any) -> None:
+    """Another spelling of an unchanged value is not a change."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/timelines/1/", status_code=204
+    )
+    timeline = Timeline(json={"id": 1, "starts_at": ["2026-01-02T03:04:05Z"]})
+    later = datetime.datetime(2026, 2, 1, tzinfo=datetime.UTC)
+
+    assert len(timeline.starts_at) == 1
+    timeline.save()
+    assert patch.call_count == 0
+
+    timeline.starts_at.append(later)
+    timeline.save()
+
+    assert patch.last_request.json() == {
+        "starts_at": ["2026-01-02T03:04:05+00:00", later.isoformat()]
+    }
+
+
+def test_eager_assignment_sends_in_place_changes(
+    requests_mock: Any,
+) -> None:
+    """An eager PATCH includes values changed in place."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    profile = Profile(
+        json={"id": 1, "settings": {}, "contacts": []}, write_mode="eager"
+    )
+
+    profile.contacts.append({"n": 1})
+    profile.settings = {"theme": "dark"}
+
+    assert patch.last_request.json() == {
+        "contacts": [{"n": 1}],
+        "settings": {"theme": "dark"},
+    }
+
+
+def test_assignment_and_refresh_discard_in_place_changes(
+    requests_mock: Any,
+) -> None:
+    """An assignment or a refresh wins over a change made in place."""
+    requests_mock.get(
+        "https://example.com/v1/profiles/1/",
+        json={"id": 1, "settings": {}, "contacts": []},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    profile = Profile(json={"id": 1, "settings": {}, "contacts": []})
+
+    profile.contacts.append({"n": 1})
+    profile.contacts = []
+    profile.settings["theme"] = "dark"
+    profile.refresh()
+    profile.save()
+
+    assert patch.call_count == 0
+    assert profile.contacts == []
+    assert profile.settings == {}
+
+
+def test_reload_keeps_in_place_changes(requests_mock: Any) -> None:
+    """Loading the rest of a partial object keeps changes made in place."""
+    requests_mock.get(
+        "https://example.com/v1/profiles/1/",
+        json={"id": 1, "settings": {}, "contacts": []},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    profile = Profile(id=1)
+    profile.update_from_json({"contacts": []})
+
+    profile.contacts.append({"n": 1})
+    assert profile.settings == {}
+    profile.save()
+
+    assert profile.contacts == [{"n": 1}]
+    assert patch.last_request.json() == {"contacts": [{"n": 1}]}
+
+
 def test_reserved_field_name_is_rejected() -> None:
     """A field must not replace a ``JSONObject`` attribute such as ``url``."""
     with pytest.raises(ValueError, match="field_map"):
@@ -1959,6 +2120,34 @@ def test_reserved_field_name_is_rejected() -> None:
 
             id: int
             url: str
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_field_named_api_is_rejected_before_or_after_registration(
+    registered: bool,
+) -> None:
+    """A field named ``api`` raises ``ValueError`` in either order.
+
+    Args:
+        registered: Whether an API is registered before the class is decorated.
+    """
+
+    class Base(JSONObject):
+        """Base class of the model, with or without an API."""
+
+    if registered:
+        Base.register_api(API("https://api.example.com/"))
+
+    with pytest.raises(ValueError, match="field_map"):
+
+        @json_object
+        class Service(Base):
+            """Model with a field that would replace ``JSONObject.api``."""
+
+            class_url = "/services/"
+
+            id: int
+            api: str  # type: ignore[assignment, misc]
 
 
 def test_reserved_json_key_can_be_mapped_to_another_attribute() -> None:
@@ -3866,6 +4055,99 @@ def test_get_or_create_sends_reserved_names(requests_mock: Any) -> None:
         "title": ["a"],
     }
     assert post.last_request.json() == {"api": "v2", "title": "a"}
+
+
+@json_object(write_map={"owner": "owner_id"})
+class Chore(ModelBase):
+    """Model whose relation is read nested and written as a primary key."""
+
+    class_url = "/chores/"
+
+    id: int
+    title: str
+    owner: User
+
+
+CHORE_JSON = {"id": 1, "title": "t", "owner": {"id": 2, "name": "Ada"}}
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+@pytest.mark.parametrize("respond", [True, False])
+def test_write_map_sends_a_field_under_its_write_key(
+    requests_mock: Any, write_mode: WriteMode, respond: bool
+) -> None:
+    """A mapped field is read from its key and written under another.
+
+    Args:
+        write_mode: Write mode of the chore.
+        respond: Whether the server answers with the object or no content.
+    """
+    if respond:
+        patch = requests_mock.patch(
+            "https://example.com/v1/chores/1/",
+            json={**CHORE_JSON, "owner": {"id": 3, "name": "Bob"}},
+        )
+    else:
+        patch = requests_mock.patch(
+            "https://example.com/v1/chores/1/", status_code=204
+        )
+    chore = Chore(json=CHORE_JSON, write_mode=write_mode)
+    assert chore.owner.name == "Ada"
+    bob = User(id=3)
+
+    chore.owner = bob
+    chore.save()
+
+    assert patch.last_request.json() == {"owner_id": 3}
+    assert "owner_id" not in chore.json
+    if respond:
+        assert chore.json["owner"] == {"id": 3, "name": "Bob"}
+        assert chore.owner.name == "Bob"
+    else:
+        assert chore.json["owner"] == 3
+        assert chore.owner is bob
+    assert requests_mock.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"write_map": {"nope": "x"}}, "maps \\['nope'\\]"),
+        ({"write_map": {"name": "title"}}, "both written under"),
+    ],
+)
+def test_write_map_must_name_fields_and_distinct_keys(
+    options: dict[str, Any], match: str
+) -> None:
+    """``write_map`` names fields, and no two fields share a write key.
+
+    Args:
+        options: Options for ``json_object()``.
+        match: Pattern that the ``ValueError`` message should match.
+    """
+    with pytest.raises(ValueError, match=match):
+
+        @json_object(**options)
+        class Broken(ModelBase):
+            id: int
+            name: str
+            title: str
+
+
+def test_full_save_puts_every_field(requests_mock: Any) -> None:
+    """``save(full=True)`` sends the whole object, encoded for writing."""
+    put = requests_mock.put(
+        "https://example.com/v1/chores/1/",
+        json={**CHORE_JSON, "title": "new"},
+    )
+    chore = Chore(json=CHORE_JSON)
+
+    chore.title = "new"
+    chore.save(full=True)
+
+    assert put.last_request.json() == {"id": 1, "title": "new", "owner_id": 2}
+    assert chore.title == "new"
+    assert chore._pending_updates == {}
 
 
 @json_object(write_map={"owner": "owner_id"})
