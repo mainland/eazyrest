@@ -2,8 +2,8 @@
 
 A conversion describes one Python type's JSON form: how to read the type
 from JSON, how to write it, and its JSON schema. The default table holds
-eazyrest's conversions for dates, datetimes, times, timedeltas, decimals,
-UUIDs, and enums. JSON scalars need none.
+eazyrest's conversions for ``datetime``, ``date``, ``time``, ``timedelta``,
+``UUID``, ``Decimal``, and enums. JSON scalars need none.
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ else:
     _typing_extensions = _typing_extensions_module
 
 _ONE_MINUTE = datetime.timedelta(minutes=1)
+"""The unit of an ISO 8601 UTC offset."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -78,7 +79,8 @@ class Conversion:
     instances of the type that the entry is keyed by, so a plain
     ``datetime`` read from a field declared as a subclass of ``datetime``
     writes back. Any other value, such as a string assigned to a
-    ``datetime`` field, is written as it is."""
+    ``datetime`` field, is written as it is. The result, like a value written
+    as it is, must be JSON, or the write raises ``FieldConversionError``."""
 
     schema: (
         Mapping[str, Any]
@@ -388,7 +390,8 @@ _UUID_TEXT = re.compile(
 
 These are the hyphenated, compact, braced, and URN forms. ``uuid.UUID`` reads
 more, such as a ``0x`` prefix, a sign, an underscore, hyphens anywhere,
-surrounding whitespace, and digits that are not ASCII.
+surrounding whitespace, and digits that are not ASCII, so a key or a field of
+another spelling is refused rather than read as the UUID that its digits name.
 """
 
 
@@ -938,30 +941,15 @@ def _schema_of_entry(entry: Conversion, ty: Any, mode: str) -> dict[str, Any]:
 
 DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
     {
-        enum.Enum: Conversion(
-            decode=_decode_enum_value,
-            encode=_encode_enum,
-            schema=_enum_schema,
-        ),
-        decimal.Decimal: Conversion(
-            decode=lambda value, _: _decode_decimal(value),
-            encode=lambda value, _: _encode_decimal(value),
-            schema=_decimal_schema,
-        ),
-        datetime.time: Conversion(
-            decode=lambda value, _: _decode_time(value),
-            encode=lambda value, _: _encode_time(value),
-            schema=_string("time"),
+        datetime.datetime: Conversion(
+            decode=lambda value, _: parse_datetime(value),
+            encode=lambda value, _: _encode_datetime(value),
+            schema=_string_or_number("date-time"),
         ),
         datetime.date: Conversion(
             decode=lambda value, _: _decode_date(value),
             encode=lambda value, _: _encode_date(value),
             schema=_string("date"),
-        ),
-        datetime.datetime: Conversion(
-            decode=lambda value, _: parse_datetime(value),
-            encode=lambda value, _: _encode_datetime(value),
-            schema=_string_or_number("date-time"),
         ),
         uuid.UUID: Conversion(
             decode=lambda value, _: _decode_uuid(value),
@@ -972,6 +960,21 @@ DEFAULT_CONVERSIONS: Mapping[type[Any], Conversion] = MappingProxyType(
             decode=lambda value, _: parse_duration(value),
             encode=lambda value, _: isodate.duration_isoformat(value),
             schema=_string_or_number("duration"),
+        ),
+        datetime.time: Conversion(
+            decode=lambda value, _: _decode_time(value),
+            encode=lambda value, _: _encode_time(value),
+            schema=_string("time"),
+        ),
+        decimal.Decimal: Conversion(
+            decode=lambda value, _: _decode_decimal(value),
+            encode=lambda value, _: _encode_decimal(value),
+            schema=_decimal_schema,
+        ),
+        enum.Enum: Conversion(
+            decode=_decode_enum_value,
+            encode=_encode_enum,
+            schema=_enum_schema,
         ),
     }
 )
