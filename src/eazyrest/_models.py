@@ -642,7 +642,15 @@ class _Query:
         return cls(given, base).with_options(options)
 
     def with_options(self, options: Mapping[str, Any] | None) -> _Query:
-        """Scope this query's requests after checking its arguments."""
+        """Scope this query's requests while keeping the API its objects use.
+
+        Args:
+            options: Request options to capture for the query.
+
+        Returns:
+            The query with its scoped client, or this query if no options were
+            provided.
+        """
         if not options:
             return self
         return dataclasses.replace(self, client=self.client._scoped(options))
