@@ -299,14 +299,6 @@ def test_a_key_of_a_str_or_int_subclass_is_refused_with_its_remedy(
         _declare_key(key_type)
 
 
-@pytest.mark.parametrize(
-    "key_type", [NewType("Handle", str), NewType("Number", int)]
-)
-def test_a_new_type_of_str_or_int_is_a_key(key_type: Any) -> None:
-    """A NewType is the way to a distinct key type without a conversion."""
-    _declare_key(key_type)
-
-
 @pytest.mark.parametrize("field_type", [Slug, Code, list[Slug], Slug | None])
 def test_a_field_of_a_str_or_int_subclass_is_refused_with_its_remedy(
     field_type: Any,
@@ -321,6 +313,14 @@ def test_a_field_of_a_str_or_int_subclass_is_refused_with_its_remedy(
         TypeError, match=r"Thing\.value.*register a Conversion"
     ):
         json_object(type("Thing", (KeyBase,), namespace))
+
+
+@pytest.mark.parametrize(
+    "key_type", [NewType("Handle", str), NewType("Number", int)]
+)
+def test_a_new_type_of_str_or_int_is_a_key(key_type: Any) -> None:
+    """A NewType is the way to a distinct key type without a conversion."""
+    _declare_key(key_type)
 
 
 @dataclasses.dataclass(frozen=True)

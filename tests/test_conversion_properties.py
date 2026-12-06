@@ -3,9 +3,9 @@
 Each property generates an annotation tree: leaves that eazyrest converts, or
 JSON scalars, inside optionals, lists, tuples, sets, mappings, and
 TypedDicts, nested a few levels. It then checks a promise that every path
-that reads or writes JSON keeps: writes are JSON that reads back as the value,
-changes made in place are saved, written values match the schema, and errors
-never quote the input.
+that reads or writes JSON keeps: writes are JSON that reads back as the
+value, changes made in place are saved, queries send what writes send,
+written values match the schema, and errors never quote the input.
 
 The properties use only public API, so they hold across changes to how
 conversion is implemented.

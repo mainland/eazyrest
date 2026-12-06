@@ -1,11 +1,15 @@
 """A refused assignment to an unloaded object sends no request."""
 
+from __future__ import annotations
+
 from typing import Any
 
 import pytest
 import requests_mock
 
-from eazyrest import FieldConversionError, JSONObject, json_object
+from eazyrest import API, FieldConversionError, JSONObject, json_object
+
+api = API("https://refused.example/")
 
 
 @json_object
@@ -25,6 +29,9 @@ class Page(JSONObject):
     author: Person
     editors: list[Person]
 
+
+Person.register_api(api)
+Page.register_api(api)
 
 REFUSED = [
     ("author", "8"),

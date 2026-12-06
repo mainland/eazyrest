@@ -42,7 +42,6 @@ class Mixed(JSONObject):
 
 Mixed.register_api(api)
 
-
 # Items given, and the JSON that a set field writes for them.
 WRITTEN: list[tuple[list[Any], list[Any]]] = [
     ([], []),
@@ -57,7 +56,6 @@ WRITTEN: list[tuple[list[Any], list[Any]]] = [
     ([{"v": 1}, {"v": 1.5}, {"v": 1.0}], [{"v": 1.5}, {"v": 1}]),
     ([[True], [1], [1.0]], [[1], [True]]),
 ]
-
 
 # Items given, and the text that a query sends for each.
 QUERIED: list[tuple[list[Any], list[str]]] = [

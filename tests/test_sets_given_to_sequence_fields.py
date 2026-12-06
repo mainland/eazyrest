@@ -1,6 +1,10 @@
 """A set is refused wherever it would be written as a sequence of any items.
 
-An assignment in either write mode preserves sequence order.
+A set has no order. The order in which it iterates strings depends on the
+process and on how the set was built, so a sequence written from a set would
+differ from one run to the next, and a save could send a change for an equal
+set. A set field writes its items sorted, a query sends a set sorted, and a
+list or a tuple keeps its order.
 """
 
 from __future__ import annotations
@@ -32,7 +36,7 @@ Base.register_api(API(BASE))
 
 @json_object
 class Labeled(Base):
-    """A model with sequences of plain values and a fixed-length tuple."""
+    """A model with sequences of plain values, a fixed tuple, and a set."""
 
     class_url = "/labeled/"
     id: int
@@ -41,6 +45,7 @@ class Labeled(Base):
     queue: deque[str]
     pair: tuple[int, int]
     grid: list[list[str]]
+    labelset: set[str]
 
 
 def loaded(mode: str = "lazy") -> Labeled:
@@ -53,6 +58,7 @@ def loaded(mode: str = "lazy") -> Labeled:
             "queue": ["x"],
             "pair": [1, 2],
             "grid": [["x"]],
+            "labelset": ["x"],
         },
         write_mode=mode,  # type: ignore[arg-type]
     )
@@ -66,6 +72,11 @@ def assign(field: str, value: Any, mode: str) -> None:
 WRITES: dict[str, Callable[[str, Any], Any]] = {
     "assignment": lambda f, v: assign(f, v, "lazy"),
     "eager assignment": lambda f, v: assign(f, v, "eager"),
+    "create": lambda f, v: Labeled.create(**{f: v}),
+    "get_or_create lookup": lambda f, v: Labeled.get_or_create(**{f: v}),
+    "get_or_create defaults": lambda f, v: Labeled.get_or_create(
+        id=1, defaults={f: v}
+    ),
 }
 WORDS = ["labels", "queue"]
 SETS: dict[str, Callable[[], Any]] = {
@@ -123,37 +134,6 @@ def test_a_set_inside_a_nested_sequence_is_refused_before_a_request(
     refused(write, "grid", [make()])
 
 
-@pytest.mark.parametrize("field", ["labels", "codes", "queue", "grid"])
-def test_a_refused_set_leaves_nothing_for_save_to_send(field: str) -> None:
-    """The refused assignment changes no field, so a save sends nothing."""
-    obj = loaded()
-    value: Any = {"b", "a"} if field != "codes" else {2, 1}
-    if field == "grid":
-        value = [value]
-    before = dict(obj.json)
-    with requests_mock.Mocker() as mocker:
-        mocker.register_uri(requests_mock.ANY, requests_mock.ANY, json={})
-        with pytest.raises(FieldConversionError):
-            setattr(obj, field, value)
-        obj.save()
-        assert mocker.call_count == 0
-    assert obj.json == before
-
-
-def test_a_list_and_a_tuple_for_a_sequence_keep_their_order() -> None:
-    """Only a set has no order to keep."""
-    obj = loaded()
-    for value in (["b", "a"], ("b", "a")):
-        obj.labels = value  # type: ignore[assignment]
-        assert obj.json["labels"] == ["b", "a"]
-        obj.queue = value  # type: ignore[assignment]
-        assert obj.json["queue"] == ["b", "a"]
-    obj.codes = (3, 1, 2)
-    assert obj.json["codes"] == [3, 1, 2]
-    obj.grid = [["b", "a"], ["c"]]
-    assert obj.json["grid"] == [["b", "a"], ["c"]]
-
-
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
 def test_a_set_put_into_a_nested_sequence_in_place_is_refused_by_save(
     mode: str,
@@ -170,24 +150,48 @@ def test_a_set_put_into_a_nested_sequence_in_place_is_refused_by_save(
         assert mocker.call_count == 0
 
 
+@pytest.mark.parametrize("field", ["labels", "codes", "queue", "grid"])
+def test_a_refused_set_leaves_nothing_for_save_to_send(field: str) -> None:
+    """The refused assignment changes no field, so a save sends nothing."""
+    obj = loaded()
+    value: Any = {"b", "a"} if field != "codes" else {2, 1}
+    if field == "grid":
+        value = [value]
+    before = obj.json
+    with requests_mock.Mocker() as mocker:
+        mocker.register_uri(requests_mock.ANY, requests_mock.ANY, json={})
+        with pytest.raises(FieldConversionError):
+            setattr(obj, field, value)
+        obj.save()
+        assert mocker.call_count == 0
+    assert obj.json == before
+
+
 def test_a_set_for_a_fixed_length_tuple_is_refused() -> None:
     """A fixed-length tuple keeps its own message."""
     with pytest.raises(FieldConversionError, match="Fixed-length"):
         loaded().pair = {1, 2}  # type: ignore[assignment]
 
 
-@pytest.mark.parametrize("make", SETS.values(), ids=SETS)
-def test_encode_json_refuses_a_set_for_a_sequence_annotation(
-    make: Callable[[], Any],
-) -> None:
-    """The function refuses what an assignment refuses."""
-    with pytest.raises(TypeError, match="no order"):
-        encode_json(make(), list[str])
+def test_a_list_and_a_tuple_for_a_sequence_keep_their_order() -> None:
+    """Only a set has no order to keep."""
+    obj = loaded()
+    for value in (["b", "a"], ("b", "a")):
+        obj.labels = value  # type: ignore[assignment]
+        assert obj.json["labels"] == ["b", "a"]
+        obj.queue = value  # type: ignore[assignment]
+        assert obj.json["queue"] == ["b", "a"]
+    obj.codes = (3, 1, 2)
+    assert obj.json["codes"] == [3, 1, 2]
+    obj.grid = [["b", "a"], ["c"]]
+    assert obj.json["grid"] == [["b", "a"], ["c"]]
 
 
-def test_encode_json_sorts_a_set_for_a_set_annotation() -> None:
-    """A set annotation writes the items sorted."""
-    assert encode_json({"d", "b", "a"}, set[str]) == ["a", "b", "d"]
+def test_a_set_field_writes_its_items_sorted() -> None:
+    """A field declared as a set takes a set and sorts it."""
+    obj = loaded()
+    obj.labelset = {"b", "d", "a", "c"}
+    assert obj.json["labelset"] == ["a", "b", "c", "d"]
 
 
 def test_a_query_sends_a_set_for_a_sequence_field_sorted() -> None:
@@ -208,3 +212,17 @@ def test_a_query_of_a_set_in_a_nested_sequence_keeps_its_own_error() -> None:
             list(Labeled.filter(grid=[{"b", "a"}]))
         assert type(info.value) is ValueError
         assert mocker.call_count == 0
+
+
+@pytest.mark.parametrize("make", SETS.values(), ids=SETS)
+def test_encode_json_refuses_a_set_for_a_sequence_annotation(
+    make: Callable[[], Any],
+) -> None:
+    """The function refuses what an assignment refuses."""
+    with pytest.raises(TypeError, match="no order"):
+        encode_json(make(), list[str])
+
+
+def test_encode_json_sorts_a_set_for_a_set_annotation() -> None:
+    """A set annotation writes the items sorted."""
+    assert encode_json({"d", "b", "a"}, set[str]) == ["a", "b", "d"]

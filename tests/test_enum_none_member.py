@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 import pytest
 
-from eazyrest import JSONObject, json_object
+from eazyrest import Conversion, JSONObject, json_object
 
 
 class Status(enum.Enum):
@@ -43,8 +43,9 @@ def declare(annotation: Any, **namespace: Any) -> Any:
         Status,
         Status | None,
         list[Status],
+        dict[str, Status],
     ],
-    ids=["plain", "optional", "list"],
+    ids=["plain", "optional", "list", "mapping"],
 )
 def test_the_member_is_refused_naming_the_field_and_the_member(
     annotation: Any,
@@ -65,6 +66,7 @@ def test_the_member_is_refused_naming_the_field_and_the_member(
         Literal["closed", Status.UNKNOWN],
         Literal[Status.UNKNOWN] | None,
         list[Literal[Status.UNKNOWN]],
+        dict[str, Literal[Status.UNKNOWN]],
     ],
     ids=[
         "plain",
@@ -72,6 +74,7 @@ def test_the_member_is_refused_naming_the_field_and_the_member(
         "with-a-string",
         "optional",
         "list",
+        "mapping",
     ],
 )
 def test_a_literal_holding_the_member_is_refused_naming_it(
@@ -99,3 +102,46 @@ def test_a_literal_may_hold_none() -> None:
     """``Literal[None]`` is not an enum member and reads ``None``."""
     ticket = declare(Literal["open"] | None)(json={"id": 1, "status": None})
     assert ticket.status is None
+
+
+@pytest.mark.parametrize(
+    "annotation", [Status, Literal[Status.UNKNOWN]], ids=["enum", "literal"]
+)
+def test_an_enum_with_a_conversion_of_its_own_is_not_checked(
+    annotation: Any,
+) -> None:
+    """A conversion of the enum decides how it reads, so it is not refused."""
+    declare(
+        annotation,
+        conversions={
+            Status: Conversion(
+                decode=lambda value, cls: cls.OPEN,
+                encode=lambda value, cls: "open",
+            )
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        Status,
+        Literal[Status.UNKNOWN],
+        Literal[Status.UNKNOWN, Status.OPEN] | None,
+        list[Literal[Status.UNKNOWN]],
+    ],
+    ids=["enum", "literal", "optional-literal", "list-of-literals"],
+)
+def test_an_entry_of_its_own_that_writes_none_is_not_checked(
+    annotation: Any,
+) -> None:
+    """The entry decides, as for the enum, so a ``Literal`` is admitted too."""
+    declare(
+        annotation,
+        conversions={
+            Status: Conversion(
+                decode=lambda value, cls: cls.OPEN,
+                encode=lambda value, cls: None,
+            )
+        },
+    )

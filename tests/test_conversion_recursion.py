@@ -163,6 +163,10 @@ ROWS = {
         "chain",
         {"mood": "other"},
     ),
+    "Literal decode in a TypedDict that holds itself": (
+        "chain",
+        {"pick": "other"},
+    ),
     "decode of a converted class in a TypedDict that holds itself": (
         "chain",
         {"held": {}},

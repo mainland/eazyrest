@@ -27,12 +27,12 @@ from typing import (
     NamedTuple,
     NewType,
     Protocol,
-    TypedDict,
 )
 
 import jsonschema
 import pytest
 import requests_mock
+from typing_extensions import TypedDict
 
 from eazyrest import (
     API,
@@ -88,6 +88,12 @@ Address = NewType("Address", ipaddress.IPv4Address)
 Cents = NewType("Cents", int)
 
 
+class Hosts(TypedDict):
+    """Mapping that holds an address."""
+
+    primary: ipaddress.IPv4Address
+
+
 class TableBase(JSONObject):
     """Base model whose table converts IPv4 addresses."""
 
@@ -108,6 +114,7 @@ class Host(TableBase):
     id: int
     address: ipaddress.IPv4Address
     allowed: list[ipaddress.IPv4Address]
+    hosts: Hosts
     by_name: dict[str, ipaddress.IPv4Address]
     alias: Address
     when: datetime.datetime
@@ -142,6 +149,7 @@ HOST_JSON: dict[str, Any] = {
     "id": 1,
     "address": "10.0.0.1",
     "allowed": ["10.0.0.2"],
+    "hosts": {"primary": "10.0.0.3", "server": 1},
     "by_name": {"a": "10.0.0.4"},
     "alias": "10.0.0.5",
     "when": "2026-01-02T03:04:05Z",
@@ -158,6 +166,10 @@ def test_table_entries_convert_wherever_their_type_appears() -> None:
 
     assert host.address == ipaddress.IPv4Address("10.0.0.1")
     assert host.allowed == [ipaddress.IPv4Address("10.0.0.2")]
+    assert host.hosts == {
+        "primary": ipaddress.IPv4Address("10.0.0.3"),
+        "server": 1,
+    }
     assert host.by_name == {"a": ipaddress.IPv4Address("10.0.0.4")}
 
     host.allowed = [ipaddress.IPv4Address("10.0.0.6")]
@@ -843,11 +855,7 @@ class Owned:
 
 
 Price = NewType("Price", Money)
-
-
 Fee = NewType("Fee", Money)
-
-
 Stamps = NewType("Stamps", list[datetime.datetime])
 
 
@@ -894,6 +902,9 @@ class ClassBase(JSONObject):
             encode=lambda value, cls: value.host.id,
         ),
     }
+
+
+ClassBase.register_api(API("https://classes.example.com/"))
 
 
 @json_object
@@ -1071,12 +1082,81 @@ def test_writes_that_are_not_json_raise_when_assigned() -> None:
     }
 
 
+class Shade(enum.Enum):
+    """Enum whose members a ``Literal`` names."""
+
+    DARK = "dark"
+    LIGHT = "light"
+
+
+class NamedBase(JSONObject):
+    """Base whose table writes ``Shade`` members by name."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Shade: Conversion(
+            decode=lambda value, cls: cls[value],
+            encode=lambda value, cls: value.name,
+        )
+    }
+
+
+NamedBase.register_api(API("https://named.example.com/"))
+
+
+@json_object
+class Shaded(TableBase):
+    """Model with ``Literal`` fields of enum members."""
+
+    class_url = "/shaded/"
+
+    id: int
+    shade: Literal[Shade.DARK, "none"]
+    level: Literal[Level.LOW]
+
+
+@json_object
+class Named(NamedBase):
+    """Model whose ``Literal`` members encode by name."""
+
+    class_url = "/named/"
+
+    id: int
+    shade: Literal[Shade.DARK]
+
+
+def test_literals_read_and_write_their_enum_members() -> None:
+    """A ``Literal``'s enum member reads from, and writes, its JSON value.
+
+    The member's JSON value is its conversion's, from the model's table.
+    Another value reads as it is, and ``true`` is not the member whose
+    value is 1.
+    """
+    shaded = Shaded(json={"id": 1, "shade": "dark", "level": 1})
+    named = Named(json={"id": 1, "shade": "DARK"})
+
+    assert shaded.shade is Shade.DARK
+    assert shaded.level is Level.LOW
+    assert named.shade is Shade.DARK
+    unchecked: Any = Shaded(json={"id": 1, "shade": "none", "level": True})
+    assert unchecked.level is True
+    shaded.shade = Shade.DARK
+    named.shade = Shade.DARK
+    assert shaded.json["shade"] == "dark"
+    assert named.json["shade"] == "DARK"
+    assert Shaded.json_schema()["properties"]["shade"] == {
+        "enum": ["dark", "none"]
+    }
+    assert Named.json_schema()["properties"]["shade"] == {"enum": ["DARK"]}
+
+
 def test_collection_errors_name_the_item() -> None:
     """A failure in a collection's item names its position."""
     host = Host(json={**HOST_JSON, "allowed": ["10.0.0.1", "bad"]})
 
     with pytest.raises(FieldConversionError, match=r"^Host\.allowed: \[1\]: "):
         _ = host.allowed
+    with pytest.raises(FieldConversionError, match=r"^Host\.allowed: \[0\]: "):
+        host.allowed = [WHEN]  # type: ignore[list-item]
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
@@ -1130,6 +1210,112 @@ def test_sets_write_their_items_in_order() -> None:
     ]
     # A list keeps its own order.
     assert encode_json([10, 9, 1], list[int]) == [10, 9, 1]
+
+
+def test_an_equal_set_is_not_a_change() -> None:
+    """Replacing a set with an equal one built in another order saves nothing.
+
+    The values are a ``Hypothesis`` example whose equal sets iterate in
+    different orders.
+    """
+    days = [
+        datetime.timedelta(0),
+        datetime.timedelta(days=1, seconds=11102, microseconds=3879),
+        datetime.timedelta(days=14),
+    ]
+    first, second = frozenset(days), frozenset(reversed(days))
+    assert first == second
+    assert list(first) != list(second)
+
+    @json_object
+    class Schedule(TableBase):
+        class_url = "/schedules/"
+
+        id: int
+        gaps: frozenset[datetime.timedelta]
+
+    schedule = Schedule(json={"id": 1, "gaps": ["P14D", "P0D"]})
+    schedule.gaps = first
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(
+            "https://table.example.com/schedules/1/", status_code=204
+        )
+        schedule.save()
+        assert patch.last_request.json() == {
+            "gaps": ["P0D", "P14D", "P1DT3H5M2.003879S"]
+        }
+        schedule.gaps = second
+        schedule.save()
+
+    assert patch.call_count == 1
+
+
+def test_set_query_parameters_are_sent_in_order() -> None:
+    """A set passed as a query parameter sends its items in order."""
+
+    @json_object
+    class Tagged(TableBase):
+        class_url = "/tagged/"
+
+        id: int
+        tags: set[str]
+
+    with requests_mock.Mocker() as mock:
+        mock.get("https://table.example.com/tagged/", json=[])
+        list(Tagged.filter(tags={"c", "a", "b"}))
+
+        assert mock.last_request.query == "tags=a&tags=b&tags=c"
+
+
+Ends = NewType("Ends", tuple)  # type: ignore[type-arg]
+Ids = NewType("Ids", list[int])
+
+ENDS = Conversion(
+    decode=lambda value, cls: tuple(int(part) for part in value.split(",")),
+    encode=lambda value, cls: ",".join(str(part) for part in value),
+    schema={"type": "string"},
+)
+
+
+class EndsBase(JSONObject):
+    """Base whose table converts a ``NewType`` of ``tuple``."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {Ends: ENDS}
+
+
+EndsBase.register_api(API("https://ends.example.com/"))
+
+
+@json_object
+class Segment(EndsBase):
+    """Model with ``NewType`` fields over collections."""
+
+    class_url = "/segments/"
+
+    id: int
+    ends: Ends
+    more: list[Ends | None]
+    ids: Ids
+
+
+def test_a_new_type_of_a_collection_converts_by_its_own_entry() -> None:
+    """A ``NewType`` of a tuple converts by its entry, wherever it appears."""
+    segment = Segment(
+        json={"id": 1, "ends": "1,2", "more": ["3,4", None], "ids": [5, 6]}
+    )
+
+    assert segment.ends == (1, 2)
+    assert segment.more == [(3, 4), None]
+    assert encode_json(Ends((7, 8)), Ends, model=Segment) == "7,8"
+    assert encode_json(
+        [Ends((7, 8)), None], list[Ends | None], model=Segment
+    ) == ["7,8", None]
+    for mode in ("read", "write"):
+        properties = Segment.json_schema(mode)["properties"]
+        assert properties["ends"] == {"type": "string"}
+        assert properties["more"]["items"] == {
+            "anyOf": [{"type": "string"}, {"type": "null"}]
+        }
 
 
 QuotedStamps = NewType("QuotedStamps", list["datetime.datetime"])
@@ -1187,6 +1373,28 @@ def test_a_new_type_may_hold_strings_that_name_nothing() -> None:
     assert described.choice == "a"
 
 
+def test_a_new_type_of_a_collection_without_an_entry_is_its_supertype() -> (
+    None
+):
+    """Without an entry, a ``NewType`` of a list converts and queries as one.
+
+    A single query value is one item of the list, as for a list field.
+    """
+    segment = Segment(json={"id": 1, "ends": "1,2", "more": [], "ids": [5]})
+
+    assert segment.ids == [5]
+    assert Segment.json_schema()["properties"]["ids"] == {
+        "type": "array",
+        "items": {"type": "integer"},
+    }
+    with requests_mock.Mocker() as mock:
+        mock.get("https://ends.example.com/segments/", json=[])
+        list(Segment.filter(ids=5))
+        assert mock.last_request.qs == {"ids": ["5"]}
+        list(Segment.filter(ids=Ids([5, 6])))
+        assert mock.last_request.qs == {"ids": ["5", "6"]}
+
+
 class _Count(TypedDict):
     """``TypedDict`` keyed through a chain of ``NewType``s."""
 
@@ -1239,97 +1447,38 @@ def test_a_new_type_of_a_typed_dict_converts_by_its_entry() -> None:
     assert patch.last_request.json() == {"count": "5"}
 
 
-ClassBase.register_api(API("https://classes.example.com/"))
+def test_enum_members_are_not_read_across_booleans_and_numbers() -> None:
+    """JSON true is not the member whose value is 1, nor 1 the member true.
 
-
-Ends = NewType("Ends", tuple)  # type: ignore[type-arg]
-Ids = NewType("Ids", list[int])
-
-ENDS = Conversion(
-    decode=lambda value, cls: tuple(int(part) for part in value.split(",")),
-    encode=lambda value, cls: ",".join(str(part) for part in value),
-    schema={"type": "string"},
-)
-
-
-class EndsBase(JSONObject):
-    """Base whose table converts a ``NewType`` of ``tuple``."""
-
-    conversions: ClassVar[Mapping[Any, Conversion]] = {Ends: ENDS}
-
-
-EndsBase.register_api(API("https://ends.example.com/"))
-
-
-@json_object
-class Segment(EndsBase):
-    """Model with ``NewType`` fields over collections."""
-
-    class_url = "/segments/"
-
-    id: int
-    ends: Ends
-    more: list[Ends | None]
-    ids: Ids
-
-
-def test_a_new_type_of_a_collection_converts_by_its_own_entry() -> None:
-    """A ``NewType`` of a tuple converts by its entry, wherever it appears."""
-    segment = Segment(
-        json={"id": 1, "ends": "1,2", "more": ["3,4", None], "ids": [5, 6]}
-    )
-
-    assert segment.ends == (1, 2)
-    assert segment.more == [(3, 4), None]
-    assert encode_json(Ends((7, 8)), Ends, model=Segment) == "7,8"
-    assert encode_json(
-        [Ends((7, 8)), None], list[Ends | None], model=Segment
-    ) == ["7,8", None]
-    for mode in ("read", "write"):
-        properties = Segment.json_schema(mode)["properties"]
-        assert properties["ends"] == {"type": "string"}
-        assert properties["more"]["items"] == {
-            "anyOf": [{"type": "string"}, {"type": "null"}]
-        }
-
-
-def test_set_query_parameters_are_sent_in_order() -> None:
-    """A set passed as a query parameter sends its items in order."""
-
-    @json_object
-    class Tagged(TableBase):
-        class_url = "/tagged/"
-
-        id: int
-        tags: set[str]
-
-    with requests_mock.Mocker() as mock:
-        mock.get("https://table.example.com/tagged/", json=[])
-        list(Tagged.filter(tags={"c", "a", "b"}))
-
-        assert mock.last_request.query == "tags=a&tags=b&tags=c"
-
-
-def test_a_new_type_of_a_collection_without_an_entry_is_its_supertype() -> (
-    None
-):
-    """Without an entry, a ``NewType`` of a list converts and queries as one.
-
-    A single query value is one item of the list, as for a list field.
+    Python finds them equal, but the schema, which lists the members'
+    values, does not.
     """
-    segment = Segment(json={"id": 1, "ends": "1,2", "more": [], "ids": [5]})
 
-    assert segment.ids == [5]
-    assert Segment.json_schema()["properties"]["ids"] == {
-        "type": "array",
-        "items": {"type": "integer"},
-    }
-    with requests_mock.Mocker() as mock:
-        mock.get("https://ends.example.com/segments/", json=[])
-        list(Segment.filter(ids=5))
-        assert mock.last_request.qs == {"ids": ["5"]}
-        list(Segment.filter(ids=Ids([5, 6])))
-        assert mock.last_request.qs == {"ids": ["5", "6"]}
+    class Level(enum.IntEnum):
+        LOW = 1
+
+    class Flag(enum.Enum):
+        ON = True
+
+    for cls, value in ((Level, True), (Flag, 1)):
+        model: Any = json_object(
+            type(
+                "Holder",
+                (JSONObject,),
+                {"__annotations__": {"id": int, "v": cls}},
+            )
+        )
+        with pytest.raises(FieldConversionError, match="not a valid"):
+            _ = model(json={"id": 1, "v": value}).v
+
+    level: Any = json_object(
+        type(
+            "Holder",
+            (JSONObject,),
+            {"__annotations__": {"id": int, "v": Level}},
+        )
+    )
+    assert level(json={"id": 1, "v": 1}).v is Level.LOW
 
 
 @pytest.mark.parametrize(

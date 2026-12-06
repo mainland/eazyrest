@@ -58,7 +58,7 @@ def test_a_list_of_one_origin_is_accepted() -> None:
     api.redirect_origins = [ORIGIN]
     with requests_mock.Mocker() as mocker:
         mocker.get("https://api.example.com/items/", json={"id": 1})
-        assert api.get("/items/").json() == {"id": 1}
+        assert api.json(api.get("/items/")) == {"id": 1}
 
 
 @pytest.mark.parametrize(

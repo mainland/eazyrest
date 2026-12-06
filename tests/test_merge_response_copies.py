@@ -139,8 +139,6 @@ class Team(JSONObject):
             current["members"][0]["name"] = resp.headers["Member-Name"]
             if isinstance(current["members"], deque):
                 current["members"].append(9)
-        if "Refuse" in resp.headers:
-            raise ValueError("refused response")
         return super().merge_response(resp, current, sent, **kwargs)
 
 
@@ -179,6 +177,44 @@ def test_a_hook_can_edit_an_embedded_member(
     assert [member.pk for member in obj.members] == expected_keys
 
 
+@pytest.mark.parametrize("carrier", [list, tuple, deque])
+def test_a_refused_hook_result_preserves_members_for_the_next_put(
+    carrier: Callable[[list[Any]], Any],
+) -> None:
+    """Refusal leaves the backing JSON and the decoded field in agreement."""
+    obj = Team(
+        json={
+            "id": 1,
+            "name": "old",
+            "members": carrier([{"id": 7, "name": "before"}, 8]),
+        }
+    )
+    original = obj.members
+    obj.name = "new"
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(
+            BASE + "teams/1/",
+            json={"id": 2},
+            headers={"Member-Name": "after"},
+        )
+        with pytest.raises(
+            ResponseShapeError, match="primary key does not match"
+        ):
+            obj.save()
+
+        assert obj.json["members"] == carrier([{"id": 7, "name": "before"}, 8])
+        assert obj.members is original
+        assert obj.members[0].name == "before"
+
+        put = mocker.put(BASE + "teams/1/", status_code=204)
+        obj.save(full=True)
+        assert put.last_request.json() == {
+            "id": 1,
+            "name": "new",
+            "members": [7, 8],
+        }
+
+
 @pytest.mark.parametrize("carrier", [tuple, deque])
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
 def test_deep_relation_carrier_survives_accepted_patch_and_retry(
@@ -189,7 +225,6 @@ def test_deep_relation_carrier_survives_accepted_patch_and_retry(
     for _ in range(700):
         data = [data]
     obj = Team(json={"id": 1, "name": "old", "members": []}, write_mode=mode)
-    assert obj._json is not None
     obj._json["members"] = carrier([{"id": 7, "name": "member", "data": data}])
     with requests_mock.Mocker() as mocker:
         patch = mocker.patch(BASE + "teams/1/", status_code=204)
@@ -237,98 +272,6 @@ def test_carrier_copy_preserves_sharing_cycles_and_deque_limits() -> None:
     member.root = native
     copied_frozen = _copy_json(native, collection_root=True)
     assert type(next(iter(copied_frozen)).root) is frozenset
-
-
-def test_full_save_retries_the_pending_change_after_a_hook_refusal() -> None:
-    """A refused PUT leaves the fields and pending edit ready for a retry."""
-    obj = note()
-    obj.title = "boom"
-    with requests_mock.Mocker() as mocker:
-        put = mocker.put(BASE + "notes/1/", status_code=204)
-        with pytest.raises(RuntimeError):
-            obj.save(full=True)
-        assert obj._pending_updates == {"title": "boom"}
-        assert obj.words == ["b", "a"]
-        obj.title = "retry"
-        obj.save(full=True)
-        assert put.call_count == 2
-        assert put.last_request.json() == {
-            "id": 1,
-            "title": "retry",
-            "words": ["b", "a"],
-        }
-        assert obj.words == ["a", "b"]
-
-
-@pytest.mark.parametrize("carrier", [list, tuple, deque])
-def test_a_refused_response_preserves_members_for_the_next_put(
-    carrier: Callable[[list[Any]], Any],
-) -> None:
-    """The retry encodes the original members after the hook refuses."""
-    obj = Team(
-        json={
-            "id": 1,
-            "name": "old",
-            "members": carrier([{"id": 7, "name": "before"}, 8]),
-        }
-    )
-    members = obj.members
-    obj.name = "new"
-    with requests_mock.Mocker() as mocker:
-        mocker.patch(
-            BASE + "teams/1/",
-            json={},
-            headers={"Member-Name": "after", "Refuse": "yes"},
-        )
-        with pytest.raises(ValueError, match="refused response"):
-            obj.save()
-        assert obj.members is members
-        assert obj.members[0].name == "before"
-        put = mocker.put(BASE + "teams/1/", status_code=204)
-        obj.save(full=True)
-        assert put.last_request.json() == {
-            "id": 1,
-            "name": "new",
-            "members": [7, 8],
-        }
-
-
-@pytest.mark.parametrize("carrier", [list, tuple, deque])
-def test_a_refused_hook_result_preserves_members_for_the_next_put(
-    carrier: Callable[[list[Any]], Any],
-) -> None:
-    """Refusal leaves the backing JSON and the decoded field in agreement."""
-    obj = Team(
-        json={
-            "id": 1,
-            "name": "old",
-            "members": carrier([{"id": 7, "name": "before"}, 8]),
-        }
-    )
-    original = obj.members
-    obj.name = "new"
-    with requests_mock.Mocker() as mocker:
-        mocker.patch(
-            BASE + "teams/1/",
-            json={"id": 2},
-            headers={"Member-Name": "after"},
-        )
-        with pytest.raises(
-            ResponseShapeError, match="primary key does not match"
-        ):
-            obj.save()
-
-        assert obj.json["members"] == carrier([{"id": 7, "name": "before"}, 8])
-        assert obj.members is original
-        assert obj.members[0].name == "before"
-
-        put = mocker.put(BASE + "teams/1/", status_code=204)
-        obj.save(full=True)
-        assert put.last_request.json() == {
-            "id": 1,
-            "name": "new",
-            "members": [7, 8],
-        }
 
 
 BUFFER_URL = BASE + "records/1/"

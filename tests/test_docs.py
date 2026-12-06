@@ -10,11 +10,18 @@ from typing import Any
 
 import pytest
 
-from eazyrest import API, APIError, DoesNotExist, JSONObject, json_object
+from eazyrest import (
+    API,
+    APIError,
+    DoesNotExist,
+    JSONObject,
+    json_object,
+)
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 GUIDE = DOCS / "guide.md"
 DRF = DOCS / "drf.md"
+
 _PYTHON_BLOCK_RE = re.compile(
     r"^```python\n(.*?)^```$", re.MULTILINE | re.DOTALL
 )
@@ -84,6 +91,165 @@ def test_timestamp_example_encodes_datetimes_as_timestamps() -> None:
     assert event.note == "a"
 
 
+def test_enum_fallback_example_maps_unknown_values() -> None:
+    """The ``_missing_()`` example maps values the enum lacks."""
+    example = run_guide_example("def _missing_")
+    status = example["TicketStatus"]
+
+    assert status("open") is status.OPEN
+    assert status("archived") is status.UNKNOWN
+
+
+def test_typed_property_example_keeps_the_service_key() -> None:
+    """A region keyed by its text exposes the enum as a property."""
+    region_type: Any = run_guide_example("class Region")["Region"]
+    south = region_type(json={"id": "south", "label": "S"})
+
+    assert south.pk == "south"
+    assert south.url == "/regions/south/"
+    assert south.code.value == "south"
+    assert south != region_type(json={"id": "north", "label": "N"})
+
+
+def test_related_key_property_example_builds_the_related_object() -> None:
+    """A profile keyed by its user's key reads the user as a property."""
+
+    @json_object
+    class User(JSONObject):
+        class_url = "/users/"
+
+        id: int
+        name: str
+
+    profile_type: Any = run_guide_example(
+        "class Profile(JSONObject)",
+        User=User,
+        JSONObject=JSONObject,
+        json_object=json_object,
+    )["Profile"]
+    profile = profile_type(json={"user": 2, "bio": "b"})
+
+    assert profile.pk == 2
+    assert profile.url == "/profiles/2/"
+    assert profile.user == User(id=2)
+
+
+def test_drf_bulk_example_uses_the_query_api(requests_mock: Any) -> None:
+    """The DRF bulk lookup loads users through the API it is given."""
+
+    class DRFObject(JSONObject):
+        """Base model registered with an API other than the override."""
+
+    DRFObject.register_api(API("https://registered.example.com/"))
+    example = run_guide_example(
+        "cls.filter(id__in=sorted(pks)",
+        doc=DRF,
+        json_object=json_object,
+        DRFObject=DRFObject,
+    )
+    override = API("https://override.example.com/")
+    lookup = requests_mock.get(
+        "https://override.example.com/users/", json=[{"id": 2, "name": "Ada"}]
+    )
+
+    users = example["User"].bulk_get_by_pks({2}, api=override)
+
+    assert lookup.last_request.qs == {"id__in": ["2"]}
+    assert users[2].name == "Ada"
+    assert users[2].api is override
+
+
+README = DOCS.parent / "README.md"
+QUICKSTART = DOCS / "quickstart.md"
+
+_DEMO = "https://jsonplaceholder.typicode.com"
+_DEMO_USER = {
+    "id": 1,
+    "name": "Leanne Graham",
+    "username": "Bret",
+    "email": "leanne@example.com",
+    "address": {},
+    "phone": "1-770-736-8031",
+    "website": "example.com",
+    "company": {},
+}
+_DEMO_TODOS = [
+    {"userId": 1, "id": 1, "title": "delectus aut autem", "completed": False},
+    {"userId": 1, "id": 2, "title": "quis ut est", "completed": False},
+]
+
+
+def _mock_demo_api(requests_mock: Any) -> Any:
+    """Serve the JSONPlaceholder requests that the examples send.
+
+    Args:
+        requests_mock: The ``requests_mock`` fixture.
+
+    Returns:
+        The mocked ``PATCH`` endpoint of the first todo.
+    """
+    requests_mock.get(f"{_DEMO}/todos/1/", json=_DEMO_TODOS[0])
+    requests_mock.get(f"{_DEMO}/users/1/", json=_DEMO_USER)
+    requests_mock.get(f"{_DEMO}/todos/?userId=1", json=_DEMO_TODOS)
+    return requests_mock.patch(
+        f"{_DEMO}/todos/1/", json={**_DEMO_TODOS[0], "completed": True}
+    )
+
+
+@pytest.mark.parametrize(
+    ("doc", "marker"),
+    [(README, "with API("), (QUICKSTART, "with API(")],
+)
+def test_front_page_examples_run(
+    requests_mock: Any,
+    capsys: pytest.CaptureFixture[str],
+    doc: Path,
+    marker: str,
+) -> None:
+    """The README and quickstart examples run against the demo API's shape.
+
+    Args:
+        doc: Document that holds the example.
+        marker: Text that identifies the example's block.
+    """
+    patch = _mock_demo_api(requests_mock)
+
+    run_guide_example(marker, doc=doc)
+
+    output = capsys.readouterr().out.splitlines()
+    assert output[0].startswith("delectus aut autem")
+    assert "Leanne Graham" in output[1]
+    assert "2" in output
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"completed": True}
+
+
+def test_merge_response_example_ignores_status_bodies(
+    requests_mock: Any,
+) -> None:
+    """The ``merge_response()`` example keeps the sent fields."""
+    example = run_guide_example("class StatusObject")
+    base: type[JSONObject] = example["StatusObject"]
+
+    @json_object
+    class Ticket(base):  # type: ignore[valid-type,misc]
+        class_url = "/tickets/"
+
+        id: int
+        title: str
+
+    Ticket.register_api(API("https://api.example.com/"))
+    requests_mock.patch(
+        "https://api.example.com/tickets/1/", json={"status": "ok"}
+    )
+    ticket = Ticket(json={"id": 1, "title": "old"})
+
+    ticket.title = "new"
+    ticket.save()
+
+    assert ticket.json == {"id": 1, "title": "new"}
+
+
 @pytest.mark.parametrize(
     ("status", "body", "kind"),
     [
@@ -126,6 +292,28 @@ def test_drf_error_example_keeps_eazyrest_exceptions(
         assert info.value.field_errors == body
 
 
+def test_fields_never_sent_reports_only_fields_that_no_object_has() -> None:
+    """The drift recipe reports a field only when every object lacks it."""
+    fields_never_sent = run_guide_example("def fields_never_sent")[
+        "fields_never_sent"
+    ]
+
+    @json_object
+    class Machine(JSONObject):
+        class_url = "/machines/"
+
+        id: int
+        state: str
+        deployed: bool
+
+    objects = [
+        Machine(json={"id": 1, "state": "ready"}),
+        Machine(json={"id": 2}),
+    ]
+
+    assert fields_never_sent(Machine, objects) == {"deployed"}
+
+
 def test_reservation_example_converts_typed_dict_keys(
     requests_mock: Any,
 ) -> None:
@@ -153,31 +341,6 @@ def test_reservation_example_converts_typed_dict_keys(
     }
 
 
-def test_drf_bulk_example_uses_the_query_api(requests_mock: Any) -> None:
-    """The DRF bulk lookup loads users through the API it is given."""
-
-    class DRFObject(JSONObject):
-        """Base model registered with an API other than the override."""
-
-    DRFObject.register_api(API("https://registered.example.com/"))
-    example = run_guide_example(
-        "cls.filter(id__in=sorted(pks)",
-        doc=DRF,
-        json_object=json_object,
-        DRFObject=DRFObject,
-    )
-    override = API("https://override.example.com/")
-    lookup = requests_mock.get(
-        "https://override.example.com/users/", json=[{"id": 2, "name": "Ada"}]
-    )
-
-    users = example["User"].bulk_get_by_pks({2}, api=override)
-
-    assert lookup.last_request.qs == {"id__in": ["2"]}
-    assert users[2].name == "Ada"
-    assert users[2].api is override
-
-
 def test_request_body_example_encodes_its_body(requests_mock: Any) -> None:
     """The guide's request body example sends the encoded body."""
     requests_mock.post("https://api.example.com/reservations/1/extend/")
@@ -187,59 +350,3 @@ def test_request_body_example_encodes_its_body(requests_mock: Any) -> None:
 
     assert example["body"] == {"duration": "PT2H"}
     assert requests_mock.last_request.json() == {"duration": "PT2H"}
-
-
-def test_fields_never_sent_reports_only_fields_that_no_object_has() -> None:
-    """The drift recipe reports a field only when every object lacks it."""
-    fields_never_sent = run_guide_example("def fields_never_sent")[
-        "fields_never_sent"
-    ]
-
-    @json_object
-    class Machine(JSONObject):
-        class_url = "/machines/"
-
-        id: int
-        state: str
-        deployed: bool
-
-    objects = [
-        Machine(json={"id": 1, "state": "ready"}),
-        Machine(json={"id": 2}),
-    ]
-
-    assert fields_never_sent(Machine, objects) == {"deployed"}
-
-
-def test_typed_property_example_keeps_the_service_key() -> None:
-    """A region keyed by its text exposes the enum as a property."""
-    region_type: Any = run_guide_example("class Region")["Region"]
-    south = region_type(json={"id": "south", "label": "S"})
-
-    assert south.pk == "south"
-    assert south.url == "/regions/south/"
-    assert south.code.value == "south"
-    assert south != region_type(json={"id": "north", "label": "N"})
-
-
-def test_related_key_property_example_builds_the_related_object() -> None:
-    """A profile keyed by its user's key reads the user as a property."""
-
-    @json_object
-    class User(JSONObject):
-        class_url = "/users/"
-
-        id: int
-        name: str
-
-    profile_type: Any = run_guide_example(
-        "class Profile(JSONObject)",
-        User=User,
-        JSONObject=JSONObject,
-        json_object=json_object,
-    )["Profile"]
-    profile = profile_type(json={"user": 2, "bio": "b"})
-
-    assert profile.pk == 2
-    assert profile.url == "/profiles/2/"
-    assert profile.user.pk == 2

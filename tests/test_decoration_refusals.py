@@ -110,20 +110,6 @@ def test_decorating_a_class_again_is_taken() -> None:
     assert json_object(Thing) is Thing
 
 
-def test_model_configuration_takes_keywords() -> None:
-    """A positional payload or decorator option raises at the call."""
-
-    class Thing(JSONObject):
-        id: int
-
-    with pytest.raises(TypeError):
-        json_object(Thing, "id")  # type: ignore[call-overload]
-    model = json_object(Thing, pk="id")
-    with pytest.raises(TypeError):
-        model({"id": 1})  # type: ignore[call-arg]
-    assert model(json={"id": 1}).id == 1
-
-
 def test_refusing_a_default_preserves_the_declaration() -> None:
     """The same class can be retried after the caller removes its default."""
 

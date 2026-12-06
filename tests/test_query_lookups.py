@@ -142,6 +142,8 @@ def test_a_value_lookup_on_a_relation_builds_the_key(
 
     assert first == {name: ["4"]}
     assert second == {name: ["5"]}
+    with pytest.raises(FieldConversionError, match=r"Task\.owner"):
+        _sent(requests_mock, **{name: "5"})
 
 
 @pytest.mark.parametrize("name", ["status__exact", "due__lt", "flag__in"])
@@ -225,7 +227,9 @@ def _filter(requests_mock: Any, *, api: Any = None, **params: Any) -> Any:
             {"status__in": [Status.OPEN, Status.DONE]},
             {"status__in": ["open,done"]},
         ),
+        ({"owner__in": [Owner(id=3), 4]}, {"owner__in": ["3,4"]}),
         ({"other__in": ("a", "b")}, {"other__in": ["a,b"]}),
+        ({"owner__id__in": [3, 4]}, {"owner__id__in": ["3,4"]}),
         ({"id__range": (1, 9)}, {"id__range": ["1,9"]}),
         ({"flag__in": [True, False]}, {"flag__in": ["true,false"]}),
     ],
@@ -255,6 +259,7 @@ def test_a_range_lookup_encodes_its_bounds_as_its_field_does(
     "params",
     [
         {"id__in": [1, 2]},
+        {"owner__in": [Owner(id=3), 4]},
         {"other__in": ["a", "b"]},
     ],
 )
@@ -263,7 +268,7 @@ def test_the_repeat_style_sends_the_parameter_repeated(
 ) -> None:
     """With ``"repeat"``, each value is a parameter of its own."""
     name = next(iter(params))
-    values = [str(v) for v in params[name]]
+    values = ["3" if isinstance(v, Owner) else str(v) for v in params[name]]
 
     sent = _filter(
         requests_mock, api=RepeatAPI("https://lookups.example/"), **params
@@ -420,6 +425,22 @@ def test_get_sends_a_lookup_of_several_values_joined(
 
     query = urlparse(requests_mock.last_request.url).query
     assert parse_qs(query) == {"id__in": ["1,2"]}
+
+
+def test_get_or_create_joins_a_lookup_and_does_not_create_with_it(
+    requests_mock: Any,
+) -> None:
+    """The lookup is sent joined, and the creation payload omits it."""
+    requests_mock.get("https://lookups.example/tasks/", json=[])
+    created = requests_mock.post(
+        "https://lookups.example/tasks/", json={"id": 1, "type": "x"}
+    )
+
+    Task.get_or_create(type_="x", id__in=iter([1, 2]))
+
+    query = urlparse(requests_mock.request_history[0].url).query
+    assert parse_qs(query) == {"type": ["x"], "id__in": ["1,2"]}
+    assert created.last_request.json() == {"type": "x"}
 
 
 class Point(NamedTuple):
@@ -699,22 +720,6 @@ def test_a_lookup_that_compares_no_value_of_its_field_takes_an_iterable(
     }
 
 
-def test_get_or_create_joins_a_lookup_and_does_not_create_with_it(
-    requests_mock: Any,
-) -> None:
-    """The lookup is sent joined, and the creation payload omits it."""
-    requests_mock.get("https://lookups.example/tasks/", json=[])
-    created = requests_mock.post(
-        "https://lookups.example/tasks/", json={"id": 1, "type": "x"}
-    )
-
-    Task.get_or_create(type_="x", id__in=iter([1, 2]))
-
-    query = urlparse(requests_mock.request_history[0].url).query
-    assert parse_qs(query) == {"type": ["x"], "id__in": ["1,2"]}
-    assert created.last_request.json() == {"type": "x"}
-
-
 @pytest.mark.parametrize("suffix", ["in", "range"])
 def test_get_or_create_refuses_a_value_that_a_list_lookup_cannot_take(
     suffix: str, requests_mock: Any
@@ -845,21 +850,6 @@ def test_create_refuses_a_model_that_can_be_iterated_as_a_collection(
     assert requests_mock.call_count == 0
 
 
-@pytest.mark.parametrize("matches", [False, True], ids=["none", "match"])
-def test_get_or_create_refuses_a_model_that_can_be_iterated_as_a_collection(
-    matches: bool, requests_mock: Any
-) -> None:
-    """The refusal comes before any request, whatever the server holds."""
-    found = [{"id": 1, "crowd": 5, "crowds": [5]}] if matches else []
-    requests_mock.get("https://lookups.example/rosters/", json=found)
-    requests_mock.post("https://lookups.example/rosters/", json={"id": 1})
-
-    with pytest.raises(FieldConversionError):
-        Roster.get_or_create(crowds=Crowd(id=5))
-
-    assert requests_mock.call_count == 0
-
-
 def test_assigning_a_model_that_can_be_iterated_to_a_collection_is_refused(
     requests_mock: Any,
 ) -> None:
@@ -871,6 +861,21 @@ def test_assigning_a_model_that_can_be_iterated_to_a_collection_is_refused(
     ):
         roster.crowds = Crowd(id=5)  # type: ignore[assignment]
     roster.save()
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("matches", [False, True], ids=["none", "match"])
+def test_get_or_create_refuses_a_model_that_can_be_iterated_as_a_collection(
+    matches: bool, requests_mock: Any
+) -> None:
+    """The refusal comes before any request, whatever the server holds."""
+    found = [{"id": 1, "crowd": 5, "crowds": [5]}] if matches else []
+    requests_mock.get("https://lookups.example/rosters/", json=found)
+    requests_mock.post("https://lookups.example/rosters/", json={"id": 1})
+
+    with pytest.raises(FieldConversionError):
+        Roster.get_or_create(crowds=Crowd(id=5))
 
     assert requests_mock.call_count == 0
 

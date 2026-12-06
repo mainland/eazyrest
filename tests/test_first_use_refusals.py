@@ -67,11 +67,41 @@ def _model(hint: Any) -> Any:
     return model
 
 
+def _filter(model: Any) -> Any:
+    return list(model.filter(value=1))
+
+
+def _get(model: Any) -> Any:
+    return model.get(value=1)
+
+
+def _get_page(model: Any) -> Any:
+    return model.get_page(value=1)
+
+
+def _get_or_create(model: Any) -> Any:
+    return model.get_or_create(value=1)
+
+
+def _get_or_create_of_a_generator(model: Any) -> Any:
+    return model.get_or_create(value=(item for item in [1, 2]))
+
+
+def _prefetch(model: Any) -> Any:
+    return list(model.filter(prefetch="value"))
+
+
 def _save_in_full(model: Any) -> Any:
     model(json={"id": 1, "value": {"inner": 1}}).save(full=True)
 
 
 _ENTRY_POINTS: dict[str, Callable[[Any], Any]] = {
+    "filter": _filter,
+    "get": _get,
+    "get_page": _get_page,
+    "get_or_create": _get_or_create,
+    "get_or_create_of_a_generator": _get_or_create_of_a_generator,
+    "prefetch": _prefetch,
     "save_in_full": _save_in_full,
 }
 

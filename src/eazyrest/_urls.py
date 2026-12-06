@@ -1,4 +1,10 @@
-"""Read the parts of request URLs as requests prepares them."""
+"""The one reading of a URL, and the one rule for what a message shows of it.
+
+Every URL that eazyrest parses is parsed here, as requests prepares it, and
+every message, ``repr()``, and exception argument that names a URL builds the
+name here, by where the URL came from. No other module parses a URL or decides
+what is shown of one.
+"""
 
 from __future__ import annotations
 
@@ -17,7 +23,9 @@ import requests
 from requests.utils import requote_uri
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+
 _Origin = tuple[str, str, int]
+"""The scheme, host, and port of an HTTP or HTTPS URL."""
 
 
 def _port_of(prepared: SplitResult, sent: str) -> int | None:

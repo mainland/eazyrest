@@ -1,16 +1,27 @@
-"""Regression tests for model API resolution."""
+"""Regression tests for fixed defects."""
 
 from __future__ import annotations
 
-from typing import Any
+import datetime
+import io
+from collections.abc import Callable
+from typing import Annotated, Any
 
 import pytest
+import requests
+from requests_mock import ANY as requests_mock_ANY
+from typing_extensions import TypeAliasType
 
 from eazyrest import (
     API,
+    APIError,
     Client,
+    FieldConversionError,
     JSONObject,
+    LimitExceeded,
+    RedirectError,
     Response,
+    ResponseShapeError,
     UsageError,
     follow_next_links,
     json_object,
@@ -63,6 +74,218 @@ class MockedDoc(MockedBase):
     password: str
 
 
+DOC_URL = "https://mocked.example/docs/1/"
+DOC_JSON = {
+    "id": 1,
+    "title": "old",
+    "body": "keep",
+    "tags": ["a"],
+    "owner": 2,
+}
+
+
+@pytest.mark.parametrize("source", ["push", "create", "write-only"])
+def test_full_save_completes_partial_state(
+    requests_mock: Any, source: str
+) -> None:
+    """Replacement writes load fields unknown to a partial object.
+
+    Args:
+        source: Operation that established the partial state.
+    """
+    detail = requests_mock.get(
+        DOC_URL,
+        json={**DOC_JSON, "title": "new" if source == "create" else "old"},
+    )
+    put = requests_mock.put(DOC_URL, status_code=204)
+    if source == "create":
+        requests_mock.post("https://mocked.example/docs/", json={"id": 1})
+        doc = MockedDoc.create(title="new")
+    else:
+        doc = MockedDoc(id=1)
+        if source == "push":
+            doc.update_from_json({"title": "old"})
+            doc.title = "new"
+        else:
+            requests_mock.patch(DOC_URL, json={"id": 1})
+            doc.password = "dummy"
+            doc.save()
+
+    doc.save(full=True)
+
+    assert detail.call_count == 1
+    assert put.last_request.json() == {
+        "id": 1,
+        "title": "old" if source == "write-only" else "new",
+        "body": "keep",
+        "tags": ["a"],
+        "owner_id": 2,
+    }
+    assert doc._pending_updates == {}
+
+
+@pytest.mark.parametrize("operation", ["create", "save", "full", "delete"])
+@pytest.mark.parametrize("status", [300, 307, 308])
+def test_model_writes_reject_unconfirmed_redirects(
+    requests_mock: Any, operation: str, status: int
+) -> None:
+    """An unfollowed response cannot acknowledge a model write.
+
+    Args:
+        operation: Model write to perform.
+        status: Non-success final status.
+    """
+    method = {
+        "create": "POST",
+        "save": "PATCH",
+        "full": "PUT",
+        "delete": "DELETE",
+    }[operation]
+    url = "https://mocked.example/docs/" if operation == "create" else DOC_URL
+    requests_mock.register_uri(
+        method, url, status_code=status, headers={"Location": "/elsewhere/"}
+    )
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+    options = {"allow_redirects": False}
+
+    def write() -> None:
+        """Perform the requested operation."""
+        if operation == "create":
+            MockedDoc.create(title="new", request_options=options)
+        elif operation == "delete":
+            doc.delete(request_options=options)
+        else:
+            doc.save(full=operation == "full", request_options=options)
+
+    with pytest.raises(RedirectError):
+        write()
+
+    assert doc._pending_updates == {"title": "new"}
+    assert requests_mock.call_count == 1
+
+
+@pytest.mark.parametrize("operation", ["create", "save", "delete"])
+def test_model_writes_refuse_streaming(
+    requests_mock: Any, operation: str
+) -> None:
+    """Model operations consume responses themselves and must keep limits.
+
+    Args:
+        operation: Model write to perform.
+    """
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+
+    def write() -> None:
+        """Perform the requested operation."""
+        if operation == "create":
+            MockedDoc.create(title="new", request_options={"stream": True})
+        elif operation == "delete":
+            doc.delete(request_options={"stream": True})
+        else:
+            doc.save(request_options={"stream": True})
+
+    with pytest.raises(TypeError, match="stream"):
+        write()
+
+    assert not requests_mock.called
+    assert doc._pending_updates == {"title": "new"}
+
+
+def test_empty_multipart_list_is_rejected_before_sending(
+    requests_mock: Any,
+) -> None:
+    """An empty list cannot silently disappear from a multipart update."""
+    doc = MockedDoc(json=DOC_JSON)
+    doc.tags = []
+
+    with pytest.raises(TypeError, match="tags"):
+        doc.save(files={"image": ("dummy.txt", b"dummy")})
+
+    assert not requests_mock.called
+    assert doc._pending_updates == {"tags": []}
+
+
+@pytest.mark.parametrize("status", [301, 303, 308])
+@pytest.mark.parametrize(
+    "operation", ["create", "save", "full_save", "delete"]
+)
+def test_model_write_answered_with_a_redirect_raises_without_resending(
+    requests_mock: Any, operation: str, status: int
+) -> None:
+    """A model write never follows a redirect, even if asked to.
+
+    Args:
+        operation: The model write to send.
+        status: Redirect status code that the server returns.
+    """
+    method = {
+        "create": "POST",
+        "save": "PATCH",
+        "full_save": "PUT",
+        "delete": "DELETE",
+    }[operation]
+    url = "https://mocked.example/docs/" + (
+        "" if operation == "create" else "1/"
+    )
+    requests_mock.register_uri(
+        method, url, status_code=status, headers={"Location": "/moved/"}
+    )
+    moved = requests_mock.register_uri(
+        requests_mock_ANY, "https://mocked.example/moved/", json=DOC_JSON
+    )
+    options = {"allow_redirects": True}
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+    writes: dict[str, Callable[[], object]] = {
+        "create": lambda: MockedDoc.create(
+            title="new", request_options=options
+        ),
+        "save": lambda: doc.save(request_options=options),
+        "full_save": lambda: doc.save(full=True, request_options=options),
+        "delete": lambda: doc.delete(request_options=options),
+    }
+
+    with pytest.raises(RedirectError, match=f"{method} {url} was answered"):
+        writes[operation]()
+
+    assert requests_mock.call_count == 1
+    assert not moved.called
+
+
+@pytest.mark.parametrize("status", [307, 308])
+def test_multipart_write_answered_with_a_redirect_is_sent_once(
+    requests_mock: Any, status: int
+) -> None:
+    """A redirect does not make a multipart write resend its upload."""
+    requests_mock.post(
+        "https://mocked.example/docs/",
+        status_code=status,
+        headers={"Location": "/created/"},
+    )
+    created = requests_mock.post(
+        "https://mocked.example/created/", json={"id": 1}
+    )
+    upload = io.BytesIO(b"skipHELLO")
+    upload.seek(4)
+
+    with pytest.raises(RedirectError, match=f"status {status}"):
+        MockedDoc.create(title="new", files={"image": ("test.txt", upload)})
+
+    (sent,) = requests_mock.request_history
+    assert b"HELLO" in sent.body
+    assert not created.called
+
+
+def test_create_rejects_colliding_write_names(requests_mock: Any) -> None:
+    """Mapped fields and raw wire names must not overwrite one another."""
+    with pytest.raises(TypeError, match="owner_id"):
+        MockedDoc.create(owner=MockedUser(id=2), owner_id=3)
+
+    assert not requests_mock.called
+
+
 def test_query_rejects_colliding_read_names(requests_mock: Any) -> None:
     """A raw alias must not replace a converted query constraint."""
 
@@ -87,48 +310,306 @@ def test_non_field_queries_encode_model_keys(requests_mock: Any) -> None:
     assert query.last_request.qs == {"owner__in": ["2,3"]}
 
 
-def test_api_descriptor_resolves_without_an_owner_class() -> None:
-    """The descriptor falls back to the instance's class, or refuses."""
+def test_redeclared_fields_keep_their_options() -> None:
+    """Narrowing or repeating an annotation preserves its wire policy."""
 
-    class Model(JSONObject):
-        pass
+    @json_object(
+        field_map={"owner": "user"},
+        write_map={"owner": "user_id"},
+        write_only={"password"},
+    )
+    class Parent(MockedBase):
+        id: int
+        owner: MockedUser
+        password: str
 
-    Model.register_api(API("https://example.com/"))
-    descriptor = vars(JSONObject)["api"]
-    obj = Model(json={})
+    @json_object
+    class Child(Parent):
+        owner: MockedUser
+        password: str
 
-    assert descriptor.__get__(obj, None) is Model.api
-    with pytest.raises(UsageError, match="owner class"):
-        descriptor.__get__(None, None)
+    child = Child(json={"id": 1, "user": 2, "password": "dummy"})
+
+    assert child.owner.pk == 2
+    assert Child.owner.json_field == "user"  # type: ignore[attr-defined]
+    assert Child.owner.write_field == "user_id"  # type: ignore[attr-defined]
+    assert "password" not in child.json
+    with pytest.raises(AttributeError, match="write-only"):
+        _ = child.password
 
 
-def test_single_collection_item_cannot_share_a_raw_key(
+def test_redeclared_field_can_explicitly_replace_its_policy() -> None:
+    """An explicit set or mapping overrides a redeclared field's policy."""
+
+    @json_object(write_only=set(), write_map={"owner": "owner"})
+    class Child(MockedDoc):
+        password: str
+        owner: MockedUser
+
+    child = Child(json={**DOC_JSON, "password": "dummy"})
+
+    assert child.password == "dummy"
+    assert Child.owner.write_field == "owner"  # type: ignore[attr-defined]
+
+
+def test_read_only_fields_are_omitted_from_full_updates(
     requests_mock: Any,
 ) -> None:
-    """A one-item collection query and a raw key cannot both send ``t``."""
+    """File URLs and computed values remain readable without being resent."""
 
-    @json_object(field_map={"tags": "t"})
+    @json_object(read_only={"image", "id"})
+    class Image(MockedBase):
+        class_url = "/images/"
+
+        id: int
+        title: str
+        image: str
+
+    payload = {"id": 1, "title": "old", "image": "/media/file.txt"}
+    requests_mock.get("https://mocked.example/images/1/", json=payload)
+    put = requests_mock.put(
+        "https://mocked.example/images/1/", status_code=204
+    )
+    image = Image(id=1)
+
+    image.save(full=True)
+
+    assert put.last_request.json() == {"title": "old"}
+    assert image.image == "/media/file.txt"
+    with pytest.raises(AttributeError, match="read-only"):
+        image.image = "/media/other.txt"
+    with pytest.raises(AttributeError, match="read-only"):
+        Image.create(image="/media/other.txt")
+
+    requests_mock.patch("https://mocked.example/images/1/", status_code=204)
+    image.save(files={"image": ("new.txt", b"upload")})
+    assert b"upload" in requests_mock.last_request.body
+
+
+def test_read_only_value_changed_in_place_is_not_sent(
+    requests_mock: Any,
+) -> None:
+    """A read-only value changed in place does not block later writes.
+
+    It used to be queued, and then every ``save()`` raised
+    ``AttributeError``, whatever else it sent.
+    """
+
+    @json_object(read_only={"tags"})
     class Tagged(MockedBase):
         class_url = "/tagged/"
 
         id: int
+        title: str
         tags: list[str]
 
-    with pytest.raises(ValueError, match=r"tags and t .* send t"):
-        Tagged.filter(tags="a", t="b")
+    patch = requests_mock.patch(
+        "https://mocked.example/tagged/1/", status_code=204
+    )
+    tagged = Tagged(json={"id": 1, "title": "old", "tags": ["a"]})
+
+    tagged.tags.append("b")
+    tagged.save()
+    tagged.title = "new"
+    tagged.save()
+
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"title": "new"}
+
+
+@pytest.mark.parametrize(
+    "source", ["constructor", "push", "load", "create", "save"]
+)
+def test_write_only_values_never_enter_json(
+    requests_mock: Any, source: str
+) -> None:
+    """Both response and caller JSON exclude declared write-only values.
+
+    Args:
+        source: Source of JSON containing a write-only member.
+    """
+    payload = {**DOC_JSON, "password": "dummy"}
+    if source == "constructor":
+        doc = MockedDoc(json=payload)
+    elif source == "create":
+        requests_mock.post("https://mocked.example/docs/", json=payload)
+        doc = MockedDoc.create(title="old", password="dummy")
+    elif source == "load":
+        requests_mock.get(DOC_URL, json=payload)
+        doc = MockedDoc(id=1)
+    else:
+        doc = MockedDoc(json=DOC_JSON)
+        if source == "push":
+            doc.update_from_json(payload)
+        else:
+            requests_mock.patch(DOC_URL, json=payload)
+            doc.title = "new"
+            doc.save()
+
+    assert "password" not in doc.json
+    assert "password" in payload
+
+
+@pytest.mark.parametrize(
+    "body", ["NaN", "Infinity", "-Infinity", "1e999", "9" * 5000]
+)
+def test_unrepresentable_json_keeps_the_error_boundary(
+    requests_mock: Any, body: str
+) -> None:
+    """Invalid numeric responses use the public response/status errors.
+
+    Args:
+        body: Number that cannot be decoded as supported JSON.
+    """
+    requests_mock.get(DOC_URL, text='{"id":1,"tags":[' + body + "]}")
+    with pytest.raises(ResponseShapeError):
+        _ = MockedDoc(id=1).tags
+
+    requests_mock.get(DOC_URL, status_code=400, text='{"error":' + body + "}")
+    with pytest.raises(APIError) as info:
+        MockedDoc.api.get(DOC_URL)
+    assert info.value.data is None
+
+
+@pytest.mark.parametrize("prefetch", [None, "owner"])
+@pytest.mark.parametrize("item", [1, "ab", [["id", 1]]])
+def test_collection_items_must_be_objects(
+    requests_mock: Any, prefetch: str | None, item: Any
+) -> None:
+    """A collection cannot coerce a scalar or pairs into a resource.
+
+    Args:
+        prefetch: Whether to prefetch a related field.
+        item: Malformed collection member.
+    """
+    requests_mock.get("https://mocked.example/docs/", json=[item])
+
+    with pytest.raises(ResponseShapeError):
+        list(MockedDoc.filter(prefetch=prefetch))
+
+
+def test_prefetch_refuses_an_unhashable_key_naming_the_field(
+    requests_mock: Any,
+) -> None:
+    """A key that cannot be built is refused as any other is."""
+    requests_mock.get(
+        "https://mocked.example/docs/", json=[{"id": 1, "owner": [2]}]
+    )
+
+    with pytest.raises(FieldConversionError, match=r"MockedDoc\.owner"):
+        list(MockedDoc.filter(prefetch="owner"))
+
+
+def test_error_body_depth_limit_is_not_silently_lost(
+    requests_mock: Any,
+) -> None:
+    """HTTP error parsing preserves an explicit depth-limit violation."""
+    api = API("https://mocked.example/")
+    api.max_json_depth = 1
+    requests_mock.get(DOC_URL, status_code=400, json={"field": ["bad"]})
+
+    with pytest.raises(LimitExceeded, match="max_json_depth"):
+        api.get(DOC_URL)
+
+
+@pytest.mark.parametrize(
+    "value", ["20260401", "2026-W14-3", "2026-04-01T00:00:00"]
+)
+def test_date_strings_use_the_same_format_on_every_python(value: str) -> None:
+    """Basic and week dates cannot depend on the interpreter's parser."""
+
+    @json_object
+    class Dated(MockedBase):
+        id: int
+        date: datetime.date
+
+    dated = Dated(json={"id": 1, "date": value})
+
+    with pytest.raises(FieldConversionError):
+        _ = dated.date
+
+
+def test_mapped_write_only_field_stays_out_of_full_save_state(
+    requests_mock: Any,
+) -> None:
+    """Full and eager writes keep a write-only value only until it is sent."""
+
+    @json_object(write_only={"password"}, write_map={"password": "secret"})
+    class Account(MockedBase):
+        class_url = "/accounts/"
+
+        id: int
+        name: str
+        password: str
+
+    url = "https://mocked.example/accounts/1/"
+    put = requests_mock.put(url, json={"id": 1, "password": "echo"})
+    account = Account(json={"id": 1, "name": "Ada"})
+    account.password = "dummy"
+
+    account.save(full=True)
+
+    assert put.last_request.json() == {
+        "id": 1,
+        "name": "Ada",
+        "secret": "dummy",
+    }
+    assert "password" not in account.json
+    assert account._pending_updates == {}
+
+    patch = requests_mock.patch(url, status_code=204)
+    account.set_write_mode("eager")
+    account.password = "next"
+
+    assert patch.last_request.json() == {"secret": "next"}
+    assert "password" not in account.json
+
+
+def test_file_aliases_cannot_overwrite_each_other(requests_mock: Any) -> None:
+    """File names are checked after write mappings have been applied."""
+    with pytest.raises(TypeError, match="owner_id"):
+        MockedDoc.create(files={"owner": ("a", b"a"), "owner_id": ("b", b"b")})
 
     assert not requests_mock.called
 
 
-def test_non_field_lookup_encodes_a_single_model_key(
+def test_public_json_helper_keeps_limits_in_response_hooks(
     requests_mock: Any,
 ) -> None:
-    """A model instance as a lookup value is sent as its primary key."""
-    query = requests_mock.get("https://mocked.example/docs/", json=[])
+    """Custom response decoders can use the same policy as model reads."""
+    api = API("https://mocked.example/")
+    api.max_json_depth = 1
+    requests_mock.get(DOC_URL, json={"field": ["nested"]})
+    response = api.get(DOC_URL)
 
-    list(MockedDoc.filter(owner__exact=MockedUser(id=2)))
+    with pytest.raises(LimitExceeded, match="max_json_depth"):
+        api.json(response)
 
-    assert query.last_request.qs == {"owner__exact": ["2"]}
+
+def test_mapped_write_only_field_is_created_under_its_write_key(
+    requests_mock: Any,
+) -> None:
+    """Creation sends a mapped write-only value but never keeps it."""
+
+    @json_object(write_only={"password"}, write_map={"password": "secret"})
+    class Account(MockedBase):
+        class_url = "/accounts/"
+
+        id: int
+        name: str
+        password: str
+
+    post = requests_mock.post(
+        "https://mocked.example/accounts/",
+        json={"id": 1, "name": "Ada", "secret": "echo", "password": "echo"},
+    )
+
+    account = Account.create(name="Ada", password="dummy")
+
+    assert post.last_request.json() == {"name": "Ada", "secret": "dummy"}
+    assert "password" not in account.json
+    with pytest.raises(AttributeError, match="write-only"):
+        _ = account.password
 
 
 class PagedMockedBase(MockedBase):
@@ -194,3 +675,419 @@ def test_count_survives_hooks_cross_page_prefetch_and_api(
     assert {r.hostname for r in requests_mock.request_history} == {
         "tenant.example"
     }
+
+
+def test_request_hooks_run_for_model_writes(requests_mock: Any) -> None:
+    """A write's own response hooks run, and the redirect guard still runs."""
+    seen: list[tuple[str, int]] = []
+
+    def record(resp: requests.Response, **kwargs: Any) -> None:
+        seen.append((resp.request.method or "", resp.status_code))
+
+    requests_mock.post("https://mocked.example/docs/", json={"id": 1})
+    doc = MockedDoc.create(
+        title="new", request_options={"hooks": {"response": [record]}}
+    )
+    requests_mock.patch(
+        DOC_URL, status_code=307, headers={"Location": "https://evil.example/"}
+    )
+    doc.title = "next"
+
+    with pytest.raises(RedirectError):
+        doc.save(request_options={"hooks": {"response": record}})
+
+    assert seen == [("POST", 200), ("PATCH", 307)]
+    assert doc._pending_updates == {"title": "next"}
+    assert requests_mock.call_count == 2
+
+
+@pytest.mark.parametrize("location", ["/n\x85x", "http://[bad/", "//[::1"])
+def test_write_refuses_an_unparsable_location_that_it_does_not_follow(
+    requests_mock: Any, location: str
+) -> None:
+    """A ``Location`` that cannot be parsed raises the write's error.
+
+    Args:
+        location: The redirect's ``Location`` header.
+    """
+    requests_mock.post(
+        "https://mocked.example/docs/",
+        status_code=302,
+        headers={"Location": location},
+    )
+
+    with pytest.raises(RedirectError, match="answered with status 302"):
+        MockedDoc.create(title="new")
+
+
+@pytest.mark.parametrize(
+    ("location", "setup"),
+    [
+        ("http://127.0.0.1:99999/x", "authorization"),
+        ("http://127.0.0.1:abc/x", "authorization"),
+        ("http://localhost:99999/x", "no_proxy"),
+        ("http://localhost:abc/x", "no_proxy"),
+    ],
+)
+def test_write_refuses_an_unreadable_port_that_it_does_not_follow(
+    redirect_server: Callable[[str], str],
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    setup: str,
+) -> None:
+    """Requests cannot prepare the next request, so the write is refused.
+
+    Args:
+        location: The redirect's ``Location`` header.
+        setup: ``authorization`` for a session that sends credentials, or
+            ``no_proxy`` for an environment that lists hosts to reach directly.
+    """
+    api = API(redirect_server(location))
+    if setup == "authorization":
+        api.session.headers["Authorization"] = "Token dummy"
+    else:
+        monkeypatch.setenv("NO_PROXY", "example.invalid")
+
+    with pytest.raises(RedirectError, match="answered with status 302"):
+        MockedDoc.create(title="new", api=api)
+
+
+def test_unfollowed_redirects_allow_a_completed_write(
+    requests_mock: Any,
+) -> None:
+    """With ``allow_redirects=False``, a 2xx write is still acknowledged."""
+    patch = requests_mock.patch(DOC_URL, status_code=204)
+    doc = MockedDoc(json=DOC_JSON)
+    doc.title = "new"
+
+    doc.save(request_options={"allow_redirects": False})
+
+    assert patch.last_request.json() == {"title": "new"}
+    assert doc._pending_updates == {}
+
+
+@json_object
+class CountingUser(MockedBase):
+    """Related resource whose bulk lookup omits one key."""
+
+    class_url = "/counting-users/"
+
+    id: int
+    name: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, CountingUser]:
+        """Return loaded users for every key except 99.
+
+        Args:
+            pks: Keys to load.
+            api: Query API override.
+
+        Returns:
+            Users keyed by their primary keys.
+        """
+        return {
+            pk: cls(json={"id": pk, "name": "Ada"}, api=api)
+            for pk in pks
+            if pk != 99
+        }
+
+
+@json_object(pk="user")
+class Profile(MockedBase):
+    """Resource keyed by the key of the user whose profile it is."""
+
+    class_url = "/profiles/"
+
+    user: int
+    bio: str
+
+    @classmethod
+    def bulk_get_by_pks(
+        cls, pks: set[Any], *, api: Client | None = None, **kwargs: Any
+    ) -> dict[Any, Profile]:
+        """Return loaded profiles for the requested keys.
+
+        Args:
+            pks: Keys to load.
+            api: Query API override.
+
+        Returns:
+            Profiles keyed by their primary keys.
+        """
+        return {pk: cls(json={"user": pk, "bio": "b"}, api=api) for pk in pks}
+
+
+@json_object
+class Post(MockedBase):
+    """Resource relating to a profile and to a user."""
+
+    class_url = "/posts/"
+
+    id: int
+    profile: Profile
+    author: CountingUser
+
+
+def test_prefetch_matches_keys_and_loads_misses(
+    requests_mock: Any,
+) -> None:
+    """Prefetched objects are found by their keys, and missing keys load."""
+    requests_mock.get(
+        "https://mocked.example/posts/",
+        json=[{"id": 1, "profile": 3, "author": 99}],
+    )
+    missing = requests_mock.get(
+        "https://mocked.example/counting-users/99/",
+        json={"id": 99, "name": "Zed"},
+    )
+
+    (post,) = Post.filter(prefetch=["profile", "author"])
+
+    assert post.profile.bio == "b"
+    assert not missing.called
+    assert post.author.name == "Zed"
+    assert missing.call_count == 1
+
+
+def test_api_descriptor_resolves_without_an_owner_class() -> None:
+    """The descriptor falls back to the instance's class, or refuses."""
+    descriptor = vars(JSONObject)["api"]
+    doc = MockedDoc(json=DOC_JSON)
+
+    assert descriptor.__get__(doc, None) is MockedBase.api
+    with pytest.raises(UsageError, match="owner class"):
+        descriptor.__get__(None, None)
+
+
+def test_plain_collection_must_be_iterable() -> None:
+    """A non-related collection field rejects a scalar JSON value."""
+    doc = MockedDoc(json={**DOC_JSON, "tags": 5})
+
+    with pytest.raises(
+        FieldConversionError, match=r"^MockedDoc\.tags: Collection values"
+    ):
+        _ = doc.tags
+
+
+Stamps = TypeAliasType("Stamps", list[datetime.date])
+
+
+@json_object
+class AliasedDoc(MockedBase):
+    """Resource whose aliases sit inside ``Annotated`` and a union."""
+
+    id: int
+    annotated: Annotated[Stamps, "metadata"]
+    optional: list[Stamps] | None
+
+
+def test_aliases_expand_inside_annotated_and_unions() -> None:
+    """A named alias converts within ``Annotated`` and an ``X | Y`` union."""
+    doc = AliasedDoc(
+        json={
+            "id": 1,
+            "annotated": ["2024-04-01"],
+            "optional": [["2024-04-02"]],
+        }
+    )
+
+    assert doc.annotated == [datetime.date(2024, 4, 1)]
+    assert doc.optional == [[datetime.date(2024, 4, 2)]]
+
+
+def test_single_collection_item_cannot_share_a_raw_key(
+    requests_mock: Any,
+) -> None:
+    """A one-item collection query and a raw key cannot both send ``t``."""
+
+    @json_object(field_map={"tags": "t"})
+    class Tagged(MockedBase):
+        class_url = "/tagged/"
+
+        id: int
+        tags: list[str]
+
+    with pytest.raises(ValueError, match=r"tags and t .* send t"):
+        Tagged.filter(tags="a", t="b")
+
+    assert not requests_mock.called
+
+
+def test_non_field_lookup_encodes_a_single_model_key(
+    requests_mock: Any,
+) -> None:
+    """A model instance as a lookup value is sent as its primary key."""
+    query = requests_mock.get("https://mocked.example/docs/", json=[])
+
+    list(MockedDoc.filter(owner__exact=MockedUser(id=2)))
+
+    assert query.last_request.qs == {"owner__exact": ["2"]}
+
+
+def test_redirect_guard_runs_without_session_response_hooks(
+    requests_mock: Any,
+) -> None:
+    """A session whose hooks lack a response entry is still guarded."""
+    api = API("https://mocked.example/")
+    del api.session.hooks["response"]
+    requests_mock.get(
+        "https://mocked.example/a",
+        status_code=302,
+        headers={"Location": "https://evil.example/"},
+    )
+
+    with pytest.raises(RedirectError):
+        api.get("/a")
+
+    assert requests_mock.call_count == 1
+
+
+def test_write_only_save_with_empty_body_leaves_object_unloaded(
+    requests_mock: Any,
+) -> None:
+    """Saving only a secret needs no load, and a later read loads."""
+    patch = requests_mock.patch(DOC_URL, status_code=204)
+    detail = requests_mock.get(DOC_URL, json=DOC_JSON)
+    doc = MockedDoc(id=1)
+    doc.password = "dummy"
+
+    doc.save()
+
+    assert patch.last_request.json() == {"password": "dummy"}
+    assert not detail.called
+    assert doc.title == "old"
+    assert detail.call_count == 1
+    assert "password" not in doc.json
+
+
+@json_object
+class Team(MockedBase):
+    """Resource with a to-one and a to-many prefetchable relation."""
+
+    class_url = "/teams/"
+
+    id: int
+    lead: MockedUser
+    members: list[MockedUser]
+
+
+def test_prefetch_skips_embedded_objects(requests_mock: Any) -> None:
+    """An embedded related object is used as is, not looked up again."""
+    requests_mock.get(
+        "https://mocked.example/teams/",
+        json=[{"id": 1, "lead": {"id": 5, "name": "Eve"}, "members": [2]}],
+    )
+
+    (team,) = Team.filter(prefetch=["lead", "members"])
+
+    assert team.lead.name == "Eve"
+    assert [member.name for member in team.members] == ["Ada"]
+    assert requests_mock.call_count == 1
+
+
+def test_prefetch_refuses_an_unhashable_key_in_a_list_naming_the_field(
+    requests_mock: Any,
+) -> None:
+    """A key that cannot be built inside a related list names the field."""
+    requests_mock.get(
+        "https://mocked.example/teams/",
+        json=[{"id": 1, "lead": 2, "members": [[2]]}],
+    )
+
+    with pytest.raises(FieldConversionError, match=r"Team\.members"):
+        list(Team.filter(prefetch="members"))
+
+
+@json_object
+class Diary(MockedBase):
+    """Resource with two collection fields that can be changed in place."""
+
+    class_url = "/diaries/"
+
+    id: int
+    tags: list[str]
+    days: list[datetime.date]
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_failed_in_place_encoding_queues_nothing(
+    requests_mock: Any, bad_first: bool
+) -> None:
+    """A save that cannot encode one change queues none of them.
+
+    Args:
+        bad_first: Whether the unencodable change is made before the other.
+    """
+    patch = requests_mock.patch(
+        "https://mocked.example/diaries/1/", status_code=204
+    )
+    diary = Diary(json={"id": 1, "tags": ["a"], "days": ["2024-01-01"]})
+    tags, days = diary.tags, diary.days
+
+    def bad() -> None:
+        """Append a datetime, which a date field cannot write."""
+        days.append(datetime.datetime(2024, 1, 2, 3))  # noqa: DTZ001
+
+    if bad_first:
+        bad()
+    tags.append("b")
+    if not bad_first:
+        bad()
+
+    with pytest.raises(FieldConversionError, match=r"Diary\.days"):
+        diary.save()
+
+    assert diary._pending_updates == {}
+    assert not patch.called
+
+    days.pop()
+    diary.save()
+
+    assert patch.last_request.json() == {"tags": ["a", "b"]}
+    assert diary._pending_updates == {}
+
+
+@pytest.mark.parametrize("method", ["filter", "all", "get", "get_page"])
+@pytest.mark.parametrize(
+    "make", [lambda: ["owner", "owner"], lambda: ("owner", "owner")]
+)
+def test_prefetch_refuses_a_field_named_twice(
+    method: str, make: Any, requests_mock: Any
+) -> None:
+    """A field is bulk-loaded once, so naming it twice is refused."""
+    requests_mock.get("https://mocked.example/docs/", json=[])
+    query = getattr(MockedDoc, method)
+    kwargs = {} if method == "all" else {"id": 1} if method == "get" else {}
+
+    with pytest.raises(ValueError, match=r"owner.*twice"):
+        list(query(prefetch=make(), **kwargs))
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+@pytest.mark.parametrize("named", [False, True])
+def test_update_from_json_discards_only_named_write_only_changes(
+    requests_mock: Any, loaded: bool, named: bool
+) -> None:
+    """An authoritative field name clears its queued write and stays hidden."""
+    doc = MockedDoc(json=DOC_JSON) if loaded else MockedDoc(id=1)
+    doc.password = "dummy-local"
+    patch = requests_mock.patch(DOC_URL, status_code=204)
+    payload = {"title": "server"}
+    if named:
+        payload["password"] = "dummy-server"
+
+    doc.update_from_json(payload)
+    doc.save()
+
+    assert doc.title == "server"
+    assert "password" not in doc.json
+    if named:
+        assert requests_mock.call_count == 0
+    else:
+        assert requests_mock.call_count == 1
+        assert patch.last_request.json() == {"password": "dummy-local"}

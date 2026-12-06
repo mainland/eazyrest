@@ -99,8 +99,10 @@ def _failed_status() -> object:
 LISTING = f"[{TEXT}]"
 # Each entry point, with the JSON that it reads and what it returns.
 ENTRY_POINTS: dict[str, tuple[str, Callable[[], object]]] = {
+    "json": (TEXT, lambda: api.json(api.get("/cities/1/"))["name"]),
     "load": (TEXT, lambda: City(id=1).name),
     "filter": (LISTING, lambda: next(iter(City.filter())).name),
+    "get_page": (LISTING, lambda: City.get_page().items[0].name),
     "write": (TEXT, lambda: City.create(name="x").name),
     "failed status": (TEXT, _failed_status),
 }

@@ -1,12 +1,21 @@
 """Stateful property tests of an object's local state against a server.
 
-A rule-based state machine applies random sequences of assignments, in-place
-changes, saves, refreshes, pushed updates, and write-mode changes to one
-object, which it loads or creates, and changes the values that the caller
-passed to ``create()``. A fake server records every write, and a model of the
-server, of the object's stored JSON, and of the values that reads return
-predicts the outcome of each step. A detail load keeps an edited related
-object when its stored representation stays the same.
+A rule-based state machine applies random sequences of assignments, refused key
+changes, in-place changes, saves, full saves, failed and unconfirmed writes,
+refreshes, pushed updates, and write-mode changes to one object, which it
+loads, creates, or makes partial, and changes the values that the caller passed
+to ``create()``. A write that would send a value it cannot encode fails before
+sending anything. A related object with unsaved changes survives a load that
+leaves its JSON as it was. A save with a file sends the changes as form fields,
+which the fake server parses as Django REST Framework would.
+
+A fake server records every write, and a model of the server, of the object's
+stored JSON, and of the values that reads return predicts the outcome of each
+step.
+
+The model has the field kinds that a Django REST Framework client meets: a
+related object read nested and written by key with ``write_map``, and a
+write-only field that the server accepts but never returns.
 """
 
 from __future__ import annotations
@@ -35,9 +44,12 @@ from hypothesis.stateful import (
 
 from eazyrest import (
     API,
+    APIError,
     Conversion,
     FieldConversionError,
     JSONObject,
+    RedirectError,
+    ResponseShapeError,
     WriteMode,
     json_object,
 )
@@ -47,9 +59,11 @@ class StateBase(JSONObject):
     """Base object for the state machine's model."""
 
 
-StateBase.register_api(API("https://state.example.com/"))
+BASE = "https://state.example.com"
+StateBase.register_api(API(f"{BASE}/"))
 
-URL = "https://state.example.com/docs/1/"
+DOC_URL = re.compile(r"https://state\.example\.com/docs/(\d+)/(\?.*)?$")
+"""URL of a server object, whose key the fake server checks."""
 
 
 @json_object
@@ -68,22 +82,25 @@ OWNER_NAMES = {1: "one", 2: "two", 3: "three"}
 """The name of each related object, which the server never changes."""
 
 
-@json_object(write_map={"owner": "owner_id"}, write_only={"secret"})
+@json_object(write_only={"secret"}, write_map={"owner": "owner_id"})
 class Doc(StateBase):
-    """Model with scalar, list, and dict fields."""
+    """Model with scalar, list, dict, related, and write-only fields."""
 
     class_url = "/docs/"
 
     id: int
     title: str
     count: int
-    secret: str
     tags: list[str]
     meta: dict[str, int]
     # A bare dict is not converted, so its value is passed through as it is.
-    days: list[datetime.date]
-    owner: Owner
     extra: dict  # type: ignore[type-arg]
+    # Converted, so a value can fail to encode.
+    days: list[datetime.date]
+    # Read as {"id": 1} and written as owner_id=1.
+    owner: Owner
+    # Accepted in writes but never returned.
+    secret: str
     # Converted by the model's own table.
     hosts: list[ipaddress.IPv4Address]
 
@@ -96,19 +113,15 @@ class Doc(StateBase):
 
 
 FIELDS = ("title", "count", "tags", "meta", "extra", "days", "hosts")
-"""Fields that the machine reads and writes."""
+"""Plain fields that the machine reads and writes."""
+
+DECLARED = (*FIELDS, "owner")
+"""Every field that the server returns, other than the key."""
 
 WORDS = st.text(alphabet="abc", max_size=3)
+OWNERS = st.integers(min_value=1, max_value=3)
 KEYS = st.integers(min_value=1, max_value=4)
 VALUES = {
-    "days": st.lists(
-        st.dates(datetime.date(2024, 1, 1), datetime.date(2024, 1, 9)).map(
-            datetime.date.isoformat
-        ),
-        max_size=2,
-    ),
-    "hosts": st.lists(st.ip_addresses(v=4).map(str), max_size=2),
-    "owner": st.integers(min_value=1, max_value=3),
     "title": WORDS,
     "count": st.integers(min_value=-3, max_value=3),
     "tags": st.lists(WORDS, max_size=3),
@@ -116,8 +129,16 @@ VALUES = {
     "extra": st.dictionaries(
         WORDS, st.lists(st.integers(0, 3), max_size=2), max_size=2
     ),
+    "days": st.lists(
+        st.dates(datetime.date(2024, 1, 1), datetime.date(2024, 1, 9)).map(
+            datetime.date.isoformat
+        ),
+        max_size=2,
+    ),
+    "hosts": st.lists(st.ip_addresses(v=4).map(str), max_size=2),
+    "owner": OWNERS,
 }
-
+"""JSON values of each field, which the model holds."""
 
 BAD_VALUES: dict[str, Any] = {
     "tags": 5,
@@ -142,6 +163,24 @@ def python_value(field: str, value: Any) -> Any:
     if field == "hosts":
         return [ipaddress.IPv4Address(host) for host in value]
     return copy.deepcopy(value)
+
+
+def working_json(obj: JSONObject) -> dict[str, Any] | None:
+    """Return the JSON of an object that has loaded, with its pending updates.
+
+    The object is not loaded to answer. A field that an update has queued is in
+    the working JSON, so reading it does not load the object.
+
+    Args:
+        obj: Object to read.
+
+    Returns:
+        The server's JSON with the pending updates laid over it, and no
+        write-only field, or ``None`` if the object has not loaded.
+    """
+    if vars(obj).get("_json") is None:
+        return None
+    return obj._working_json()
 
 
 FORM_INTEGERS = frozenset({"id", "count", "owner_id"})
@@ -197,48 +236,119 @@ def sent_fields(request: Any) -> tuple[dict[str, Any], dict[str, bytes]]:
     return fields, files
 
 
+FAILURES: dict[str, type[Exception]] = {
+    "error": APIError,
+    "redirect": RedirectError,
+    "shape": ResponseShapeError,
+}
+"""How a write fails, and the exception that it raises."""
+
+REDIRECT_STATUSES = [300, 301, 302, 303, 307, 308]
+"""Statuses of a redirect that answers a write."""
+
+
 class ObjectStateMachine(RuleBasedStateMachine):
     """Compare one object's behavior with a model of its state.
 
-    ``server`` is the model of the fake server's JSON. ``stored`` is the
-    object's JSON as the model expects it, and ``expected`` holds the values
-    that reads should return, which differ from ``stored`` for a value changed
-    in place that has not been detected yet. ``pending`` names the fields
-    assigned but not saved, and ``in_place`` the fields changed in place but
-    not detected.
+    ``server`` is the model of the fake server's JSON, with the owner as its
+    key, and ``server_secret`` the write-only value that the server last
+    accepted. ``stored`` is the object's JSON as the model expects it, with
+    the owner as its key, and ``expected`` holds the values that reads should
+    return, which differ from ``stored`` for a value changed in place that has
+    not been detected yet. ``pending`` names the fields assigned but not saved,
+    ``pending_secret`` is the write-only value assigned but not saved, and
+    ``in_place`` names the fields changed in place but not detected.
+
+    The object's key is 1 throughout, because a key cannot change. The fake
+    server answers only at that key.
+
+    A subclass can model a subclass of ``Doc`` with more fields by setting
+    the class attributes, adding rules for the new fields, and extending
+    ``python_value()``.
     """
 
     MODEL: ClassVar[type[Doc]] = Doc
+    """Model of the object, ``Doc`` or a decorated subclass of it."""
+
     FIELDS: ClassVar[tuple[str, ...]] = FIELDS
+    """Fields that the server returns, other than the key and the owner."""
+
+    DECLARED: ClassVar[tuple[str, ...]] = DECLARED
+    """Every field that the server returns, other than the key."""
+
     VALUES: ClassVar[dict[str, st.SearchStrategy[Any]]] = VALUES
+    """JSON values of each field in ``DECLARED``."""
+
+    OWNED: ClassVar[tuple[str, ...]] = (
+        "title",
+        "count",
+        "tags",
+        "meta",
+        "extra",
+    )
+    """Fields whose JSON values a caller passes to ``create()`` as they are."""
+
+    def python_value(self, field: str, value: Any) -> Any:
+        """Return the Python value whose JSON is a field's JSON value.
+
+        Args:
+            field: Name of the field.
+            value: JSON value of the field.
+
+        Returns:
+            The value, as reading the field returns it.
+        """
+        return python_value(field, value)
 
     def __init__(self) -> None:
         """Start the fake server."""
         super().__init__()
         self.mocker = requests_mock.Mocker()
         self.mocker.start()
-        self.mocker.get(OWNER_URL, text=self.handle_owner)
-        self.dirty_owner: Owner | None = None
-        self.dirty_name: str | None = None
-        self.mocker.get(URL, text=self.handle_get)
-        self.mocker.patch(URL, text=self.handle_patch)
-        self.mocker.put(URL, text=self.handle_put)
+        self.mocker.get(DOC_URL, text=self.handle_get)
+        self.mocker.patch(DOC_URL, text=self.handle_patch)
+        self.mocker.put(DOC_URL, text=self.handle_put)
+        self.mocker.post(f"{BASE}/docs/", text=self.handle_post)
+        self.mocker.register_uri(
+            requests_mock.ANY, OWNER_URL, text=self.handle_owner
+        )
+        self.mocker.register_uri(
+            requests_mock.ANY,
+            re.compile(r"https://evil\.example/"),
+            text=self.handle_foreign,
+        )
+        # The status of a redirect that fails a write, and whether its
+        # Location is the object's own URL ("same") or another origin.
+        self.redirect: tuple[int, str] = (307, "same")
+        # The key of the fake server's object.
+        self.server_id = 1
+        # The content of each file that a write uploaded, by form name.
         self.uploads: dict[str, bytes] = {}
-        self.fake_secret: str | None = None
+        # A related object whose name was changed but not saved, and the name.
+        self.dirty_owner: Owner | None = None
+        self.dirty_name = ""
         self.response_mode = "full"
+        # How the next write fails, or None for a successful write.
+        self.failure: str | None = None
+        # Messages describing requests that the server should never receive.
+        self.violations: list[str] = []
+        self.fake: dict[str, Any] = {}
+        # What the server answers to create(), "full" or "key".
+        self.create_body = "full"
+        self.fake_secret: str | None = None
 
     def teardown(self) -> None:
         """Stop the fake server."""
         self.mocker.stop()
 
     def representation(self, fields: dict[str, Any]) -> dict[str, Any]:
-        """Embed each related object in a server response.
+        """Return fields of the server's object as the server reads them.
 
         Args:
-            fields: Stored fields, with the owner represented by its key.
+            fields: Fields of the server's object, with the owner as its key.
 
         Returns:
-            A copy with the owner's key and name when it is present.
+            The fields, with the owner nested as DRF nests a related object.
         """
         result = dict(fields)
         if "owner" in result:
@@ -246,156 +356,317 @@ class ObjectStateMachine(RuleBasedStateMachine):
             result["owner"] = {"id": key, "name": OWNER_NAMES[key]}
         return result
 
-    def handle_owner(self, request: Any, context: Any) -> str:
-        """Return the related object for a detail GET.
+    def handle_foreign(self, request: Any, context: Any) -> str:
+        """Record a request to another origin, which must never be sent.
 
         Args:
-            request: Mock request for the owner's URL.
-            context: Mock response context.
+            request: Request that the mock received.
+            context: Mock response context, whose status code becomes 500.
 
         Returns:
-            The owner's key and name as JSON text.
+            An empty body.
+        """
+        self.violations.append(f"{request.method} sent to {request.url}")
+        context.status_code = 500
+        return ""
+
+    def handle_owner(self, request: Any, context: Any) -> str:
+        """Return a related object, and refuse any write to one.
+
+        The parent's writes send only the related object's key, and the
+        machine never saves a related object, so no write reaches one.
+
+        Args:
+            request: Request that the mock received.
+            context: Mock response context, whose status code becomes 405
+                for a write.
+
+        Returns:
+            JSON text of the related object, or an error for a write.
         """
         match = OWNER_URL.match(request.url)
         assert match is not None
+        if request.method != "GET":
+            self.violations.append(f"{request.method} sent to {request.url}")
+            context.status_code = 405
+            return json.dumps({"detail": "Method not allowed."})
         key = int(match.group(1))
         return json.dumps({"id": key, "name": OWNER_NAMES[key]})
+
+    def accept(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Check a write's keys and return its fields as the server keeps them.
+
+        A write must send the owner under its write key and never under its
+        read key. The write-only value is kept apart from the object.
+
+        Args:
+            body: JSON body of a write.
+
+        Returns:
+            The fields that the write sets, with the owner as its key and
+            without the write-only value.
+        """
+        body = dict(body)
+        if "owner" in body:
+            self.violations.append(f"owner sent under its read key: {body}")
+        if "owner_id" in body:
+            body["owner"] = body.pop("owner_id")
+        if "secret" in body:
+            self.fake_secret = body.pop("secret")
+        return body
+
+    def misaddressed(self, request: Any, context: Any) -> str | None:
+        """Refuse a request that names a key other than the object's.
+
+        Args:
+            request: Request that the mock received.
+            context: Mock response context, whose status code becomes 404
+                for a request to another key.
+
+        Returns:
+            The response text of a 404, or ``None`` if the request names the
+            server object's current key.
+        """
+        match = DOC_URL.match(request.url)
+        assert match is not None
+        if int(match.group(1)) == self.server_id:
+            return None
+        self.violations.append(f"{request.method} sent to {request.url}")
+        context.status_code = 404
+        return json.dumps({"detail": "Not found."})
 
     def handle_get(self, request: Any, context: Any) -> str:
         """Return the fake server's object.
 
         Args:
-            request: Request that the mock received, which is ignored.
-            context: Mock response context, which is left unchanged.
+            request: Request that the mock received.
+            context: Mock response context, set only for a 404.
 
         Returns:
-            JSON text of the fake server's object, with ``id`` 1.
+            JSON text of the fake server's object, with its key.
         """
-        return json.dumps({"id": 1, **self.representation(self.fake)})
+        refused = self.misaddressed(request, context)
+        if refused is not None:
+            return refused
+        return json.dumps(
+            {"id": self.server_id, **self.representation(self.fake)}
+        )
 
-    def handle_patch(self, request: Any, context: Any) -> str:
-        """Apply a PATCH and answer it as ``response_mode`` says.
+    def fail(self, request: Any, context: Any) -> str | None:
+        """Answer a write that ``failure`` says fails before it is applied.
+
+        A redirect names the object's own URL, with ``?moved=1``, or another
+        origin, as ``redirect`` says. The save does not follow it.
 
         Args:
-            request: Request that the mock received, whose JSON or multipart
-                body holds the changed fields.
+            request: Request that the mock received.
+            context: Mock response context, whose status code and headers are
+                set for the failure.
+
+        Returns:
+            The response text for an HTTP error or a redirect, or ``None`` if
+            the write is to be applied.
+        """
+        if self.failure == "error":
+            context.status_code = 500
+            return json.dumps({"detail": "Server error"})
+        if self.failure == "redirect":
+            status, target = self.redirect
+            context.status_code = status
+            context.headers["Location"] = (
+                f"{BASE}/docs/{self.server_id}/?moved=1"
+                if target == "same"
+                else "https://evil.example/docs/1/"
+            )
+            return ""
+        return None
+
+    def answer(self, request: Any, body: dict[str, Any], context: Any) -> str:
+        """Answer an applied write as ``failure`` and ``response_mode`` say.
+
+        Args:
+            request: Request that the mock received.
+            body: Fields that the write set, as ``accept()`` returns them.
             context: Mock response context. Its status code becomes 204 when
                 ``response_mode`` is ``"empty"``.
 
         Returns:
-            The empty string when ``response_mode`` is ``"empty"``, the JSON
-            text of the request body when it is ``"partial"``, and otherwise
+            A JSON array when ``failure`` is ``"shape"``, the empty string when
+            ``response_mode`` is ``"empty"``, the JSON text of the fields that
+            the write set when it is ``"partial"``, the request's own body,
+            write-only value included, when it is ``"echo"``, and otherwise
             the JSON text of the whole updated object.
         """
-        body, files = sent_fields(request)
-        self.uploads.update(files)
-        assert "owner" not in body
-        if "owner_id" in body:
-            body["owner"] = body.pop("owner_id")
-        if "secret" in body:
-            self.fake_secret = body.pop("secret")
-        self.fake.update(body)
+        if self.failure == "shape":
+            return "[1]"
         if self.response_mode == "empty":
             context.status_code = 204
             return ""
         if self.response_mode == "partial":
-            return json.dumps(body)
-        return json.dumps({"id": 1, **self.representation(self.fake)})
+            return json.dumps(self.representation(body))
+        if self.response_mode == "echo":
+            return json.dumps(sent_fields(request)[0])
+        return json.dumps(
+            {"id": self.server_id, **self.representation(self.fake)}
+        )
+
+    def handle_patch(self, request: Any, context: Any) -> str:
+        """Apply a PATCH and answer it.
+
+        A body that holds the key is a violation, because a write never sends
+        one. A multipart body's form fields are applied as a JSON body's
+        members are, and its files are recorded in ``uploads``.
+
+        Args:
+            request: Request that the mock received, whose JSON or multipart
+                body holds the changed fields.
+            context: Mock response context, which ``fail()`` and ``answer()``
+                set.
+
+        Returns:
+            The response text that ``misaddressed()``, ``fail()``, or
+            ``answer()`` returns.
+        """
+        refused = self.misaddressed(request, context)
+        if refused is not None:
+            return refused
+        failed = self.fail(request, context)
+        if failed is not None:
+            return failed
+        fields, files = sent_fields(request)
+        self.uploads.update(files)
+        body = self.accept(fields)
+        if "id" in body:
+            self.violations.append(f"key sent by a PATCH: {body}")
+        self.fake.update(body)
+        return self.answer(request, body, context)
 
     def handle_put(self, request: Any, context: Any) -> str:
-        """Replace the server record with the submitted fields."""
-        body = request.json()
-        assert body.pop("id") == 1
-        assert "owner" not in body
-        body["owner"] = body.pop("owner_id")
-        if "secret" in body:
-            self.fake_secret = body.pop("secret")
-        self.fake.clear()
-        self.fake.update(body)
-        if self.response_mode == "empty":
-            context.status_code = 204
-            return ""
-        if self.response_mode == "partial":
-            return json.dumps(body)
-        return json.dumps({"id": 1, **self.representation(body)})
+        """Replace the whole object with a PUT and answer it.
+
+        A field that the body lacks is removed, as an API that replaces the
+        whole object on ``PUT`` would clear it, and the body's key moves the
+        object to that key.
+
+        Args:
+            request: Request that the mock received, whose JSON body holds the
+                whole object.
+            context: Mock response context, which ``fail()`` and ``answer()``
+                set.
+
+        Returns:
+            The response text that ``misaddressed()``, ``fail()``, or
+            ``answer()`` returns.
+        """
+        refused = self.misaddressed(request, context)
+        if refused is not None:
+            return refused
+        failed = self.fail(request, context)
+        if failed is not None:
+            return failed
+        body = self.accept(request.json())
+        self.server_id = body.pop("id", self.server_id)
+        self.fake = body
+        return self.answer(request, {"id": self.server_id, **body}, context)
+
+    def handle_post(self, request: Any, context: Any) -> str:
+        """Answer the creation of the server's object.
+
+        Args:
+            request: Request that the mock received, whose JSON body holds the
+                created fields.
+            context: Mock response context, whose status code becomes 201.
+
+        Returns:
+            JSON text of the whole object when ``create_body`` is ``"full"``,
+            and otherwise of its key only.
+        """
+        body = self.accept(request.json())
+        self.server_id = body.pop("id")
+        if body != self.fake:
+            self.violations.append(f"create() sent {request.json()}")
+        context.status_code = 201
+        if self.create_body == "full":
+            return json.dumps(
+                {"id": self.server_id, **self.representation(self.fake)}
+            )
+        return json.dumps({"id": self.server_id})
 
     @initialize(
         data=st.data(),
         how=st.sampled_from(["load", "create-full", "create-key", "pushed"]),
+        secret=st.none() | WORDS,
     )
-    def create_object(self, data: st.DataObject, how: str) -> None:
-        """Make an object for a server object, by loading or creating it.
+    def create_object(
+        self, data: st.DataObject, how: str, secret: str | None
+    ) -> None:
+        """Make an object for a server object.
 
         Args:
-            data: Hypothesis data object that draws each field's initial value.
-            how: Start unloaded, create with a full or key-only POST response,
-                or receive a pushed subset of the server fields.
+            data: Hypothesis data object that draws each field's initial value
+                and, for ``"pushed"``, the fields pushed.
+            how: ``"load"`` for an unloaded object, ``"create-full"`` or
+                ``"create-key"`` for one that ``create()`` makes, with a
+                response holding the whole object or only its key, or
+                ``"pushed"`` for an unloaded object whose JSON is a pushed
+                subset of the server's fields, so that it is partial.
+            secret: Write-only value to pass to ``create()``, if any.
         """
-        self.server_secret: str | None = None
-        self.pending_secret: str | None = None
-        self.fake: dict[str, Any] = {
-            field: data.draw(self.VALUES[field])
-            for field in (*self.FIELDS, "owner")
+        self.fake = {
+            field: data.draw(self.VALUES[field]) for field in self.DECLARED
         }
         self.server: dict[str, Any] = copy.deepcopy(self.fake)
         self.stored: dict[str, Any] = copy.deepcopy(self.fake)
         self.expected: dict[str, Any] = copy.deepcopy(self.fake)
+        self.server_secret: str | None = None
         self.pending: set[str] = set()
+        self.pending_secret: str | None = None
         self.in_place: set[str] = set()
         self.cached: set[str] = set()
+        # Whether the cached days hold a value changed in place that cannot
+        # be encoded, so that every write fails before sending anything.
         self.poisoned = False
+        # The values passed to create(), which the caller still holds.
         self.caller: dict[str, Any] = {}
         if how == "load":
             self.obj = self.MODEL(id=1)
             return
-
         if how == "pushed":
             self.obj = self.MODEL(id=1)
-            fields = data.draw(
-                st.sets(st.sampled_from((*self.FIELDS, "owner")))
+            fields = data.draw(st.sets(st.sampled_from(self.DECLARED)))
+            pushed = self.representation(
+                {name: copy.deepcopy(self.fake[name]) for name in fields}
             )
-            payload = self.representation({k: self.fake[k] for k in fields})
-            if "owner" in payload and data.draw(st.booleans()):
-                payload["owner"] = self.fake["owner"]
-            self.obj.update_from_json(payload)
+            # As for a later push, a related object may be named by its key.
+            if "owner" in pushed and data.draw(st.booleans()):
+                pushed["owner"] = self.fake["owner"]
+            self.obj.update_from_json(pushed)
             return
-        self.caller = copy.deepcopy(self.fake)
-        self.create_body = how
-        self.server_secret = "initial"
-        self.mocker.post(
-            "https://state.example.com/docs/", text=self.handle_post
-        )
-        creation_fields = dict(self.caller)
-        creation_fields["days"] = python_value("days", self.caller["days"])
-        creation_fields["owner"] = Owner(id=self.caller["owner"])
-        self.obj = self.MODEL.create(
-            id=1, secret=self.server_secret, **creation_fields
-        )
 
-    def handle_post(self, request: Any, context: Any) -> str:
-        """Store the fields sent at creation and return the chosen response.
-
-        Args:
-            request: Mock request holding the JSON sent to the server.
-            context: Mock response context whose status becomes 201.
-
-        Returns:
-            The whole object or its key as JSON text.
-        """
-        body = request.json()
-        assert "owner" not in body
-        if "owner_id" in body:
-            body["owner"] = body.pop("owner_id")
-        assert body.pop("id") == 1
-        self.fake_secret = body.pop("secret")
-        self.fake = body
-        context.status_code = 201
-        if self.create_body == "create-full":
-            return json.dumps({"id": 1, **self.representation(self.fake)})
-        return json.dumps({"id": 1})
+        self.create_body = "full" if how == "create-full" else "key"
+        # The caller passes the fields that need no conversion as the JSON
+        # values themselves, so that changing them afterwards would change
+        # the object's JSON if create() kept them.
+        self.caller = {
+            field: copy.deepcopy(self.fake[field]) for field in self.OWNED
+        }
+        converted = {
+            field: self.python_value(field, copy.deepcopy(self.fake[field]))
+            for field in self.FIELDS
+            if field not in self.OWNED
+        }
+        extra: dict[str, Any] = {"owner": Owner(id=self.fake["owner"])}
+        if secret is not None:
+            extra["secret"] = secret
+            self.server_secret = secret
+        self.obj = self.MODEL.create(id=1, **self.caller, **converted, **extra)
 
     def detect_in_place_changes(self) -> None:
-        """Model the detection of in-place changes as pending updates."""
+        """Model the detection of in-place changes as pending updates.
+
+        A change that leaves the value as it was, such as setting a key to
+        the value that it already has, is no change.
+        """
         for field in self.in_place:
             if self.expected[field] != self.stored[field]:
                 self.stored[field] = copy.deepcopy(self.expected[field])
@@ -403,15 +674,110 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.in_place.clear()
 
     def detect_before_load(self, field: str) -> None:
-        """Queue in-place edits before a missing field triggers a load.
+        """Model the detection of in-place changes before a possible load.
+
+        An object loads when its JSON is unloaded, or when it is partial and
+        lacks the field that a step uses. A load queues the values changed in
+        place as pending updates before it replaces the JSON. The model does
+        not follow an object whose cached days cannot be encoded.
 
         Args:
             field: Name of the field that the step reads or assigns.
         """
-        if vars(self.obj)["_json"] is None or (
-            vars(self.obj)["_json_is_partial"] and field not in self.obj.json
-        ):
+        if self.poisoned:
+            return
+
+        state = working_json(self.obj)
+        partial = vars(self.obj).get("_json_is_partial", False)
+        if state is None or (partial and field not in state):
             self.detect_in_place_changes()
+
+    def send_pending(self) -> None:
+        """Model a PATCH of every pending update."""
+        self.server.update(
+            {name: copy.deepcopy(self.stored[name]) for name in self.pending}
+        )
+        if self.pending_secret is not None:
+            self.server_secret = self.pending_secret
+
+    def send_full(self) -> None:
+        """Model a PUT of the whole object with its pending updates."""
+        self.server = {
+            name: copy.deepcopy(self.stored[name]) for name in self.DECLARED
+        }
+        if self.pending_secret is not None:
+            self.server_secret = self.pending_secret
+
+    def assign_value(self, field: str, value: Any, unchanged: bool) -> None:
+        """Model an assignment in the current write mode.
+
+        Args:
+            field: Name of the field assigned.
+            value: JSON value of the assignment, as ``stored`` holds it.
+            unchanged: Whether the object sees no change, and so sends
+                nothing.
+        """
+        self.cached.discard(field)
+        self.in_place.discard(field)
+        self.expected[field] = copy.deepcopy(value)
+        if unchanged:
+            return
+
+        self.stored[field] = copy.deepcopy(value)
+        self.pending.add(field)
+        if self.obj.write_mode == "lazy":
+            return
+
+        # An eager assignment sends earlier changes with its own.
+        self.detect_in_place_changes()
+        self.send_pending()
+        self.pending.clear()
+        self.pending_secret = None
+
+    def refused(self, step: Callable[[], object]) -> None:
+        """Check that a step fails on the poisoned days and sends nothing.
+
+        The write includes the in-place change to days, which cannot be
+        encoded. The refusal leaves every change as it was.
+
+        Args:
+            step: Step that would send a write.
+        """
+        before = len(self.mocker.request_history)
+        with pytest.raises(FieldConversionError, match=r"Doc\.days"):
+            step()
+        assert len(self.mocker.request_history) == before
+
+    def same_assignment(self, field: str, same: bool) -> bool:
+        """Return whether an assignment leaves the object's JSON as it is.
+
+        A pending update is in the JSON but not on the server. In eager mode,
+        assigning the value that such an update holds still sends it, so the
+        assignment is unchanged only when no update to the field is pending. In
+        lazy mode, an assignment of the stored value is no change.
+
+        Args:
+            field: Name of the field assigned.
+            same: Whether the assigned value equals the stored one.
+
+        Returns:
+            Whether the object sees no change, and so sends nothing.
+        """
+        return same and not (
+            self.obj.write_mode == "eager" and field in self.pending
+        )
+
+    def sends(self, unchanged: bool = False) -> bool:
+        """Return whether an assignment sends a write at once.
+
+        Args:
+            unchanged: Whether the assignment leaves the object's JSON as it
+                is, so that it sends nothing.
+
+        Returns:
+            Whether the object is in eager mode and the assignment changes it.
+        """
+        return self.obj.write_mode == "eager" and not unchanged
 
     @rule(field=st.sampled_from(FIELDS))
     def read(self, field: str) -> None:
@@ -423,7 +789,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.detect_before_load(field)
         value = getattr(self.obj, field)
         if not (field == "days" and self.poisoned):
-            assert value == python_value(field, self.expected[field])
+            assert value == self.python_value(field, self.expected[field])
         self.cached.add(field)
 
     @rule()
@@ -448,9 +814,12 @@ class ObjectStateMachine(RuleBasedStateMachine):
 
     @precondition(
         lambda self: (
-            self.obj._json is not None
-            and self.obj._json_is_partial
-            and any(field not in self.obj.json for field in self.FIELDS)
+            not self.poisoned
+            and vars(self.obj).get("_json_is_partial", False)
+            and any(
+                field not in (working_json(self.obj) or {})
+                for field in self.FIELDS
+            )
         )
     )
     @rule(name=st.none() | WORDS)
@@ -465,7 +834,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
             name: New name to give the related object before the load, or
                 ``None`` to leave it unchanged.
         """
-        state = self.obj.json
+        state = working_json(self.obj)
+        assert state is not None
         field = next(field for field in self.FIELDS if field not in state)
         owner = None
         if "owner" in state:
@@ -479,7 +849,8 @@ class ObjectStateMachine(RuleBasedStateMachine):
         if owner is None:
             return
         kept = self.obj._field_cache.get("owner") is owner
-        after = self.obj.json
+        after = working_json(self.obj)
+        assert after is not None
         assert kept == (after.get("owner") == owner_json)
 
     @invariant()
@@ -502,63 +873,67 @@ class ObjectStateMachine(RuleBasedStateMachine):
         """
         value = data.draw(self.VALUES[field])
         self.detect_before_load(field)
-        unchanged = value == self.stored[field] and not (
-            self.obj.write_mode == "eager" and field in self.pending
-        )
-        if (
-            self.poisoned
-            and field != "days"
-            and (self.obj.write_mode == "eager" and not unchanged)
-        ):
+        unchanged = self.same_assignment(field, value == self.stored[field])
+        if self.poisoned and field != "days" and self.sends(unchanged):
             self.refused(
-                lambda: setattr(self.obj, field, python_value(field, value))
+                lambda: setattr(
+                    self.obj, field, self.python_value(field, value)
+                )
             )
             return
-        setattr(self.obj, field, python_value(field, value))
+
+        setattr(self.obj, field, self.python_value(field, value))
+        self.assign_value(field, value, unchanged)
+        # The assigned value replaces the one changed in place.
         if field == "days":
             self.poisoned = False
-        self.cached.discard(field)
-        self.in_place.discard(field)
-        self.expected[field] = copy.deepcopy(value)
-        if unchanged:
-            return
 
-        if self.obj.write_mode == "lazy":
-            self.stored[field] = copy.deepcopy(value)
-            self.pending.add(field)
-            return
+    @rule(owner=OWNERS)
+    def assign_owner(self, owner: int) -> None:
+        """Assign a related object, which a write sends by its key.
 
-        # An eager assignment sends earlier changes with its own.
-        self.detect_in_place_changes()
-        self.stored[field] = copy.deepcopy(value)
-        self.pending.add(field)
-        if self.pending_secret is not None:
-            self.server_secret = self.pending_secret
-        self.server.update(
-            {name: copy.deepcopy(self.stored[name]) for name in self.pending}
+        As for any field, an assignment that leaves the object's JSON unchanged
+        sends nothing. A load or a response holds the related object nested,
+        and an assignment compares it by the key that it holds, so assigning
+        the same key is unchanged. An object that has not loaded, or that lacks
+        the owner, loads to compare, so the assignment is compared with the
+        owner that the load brings, which ``stored`` holds.
+
+        Args:
+            owner: Key of the related object to assign.
+        """
+        self.detect_before_load("owner")
+        unchanged = self.same_assignment(
+            "owner", self.stored["owner"] == owner
         )
-        self.pending.clear()
-        self.pending_secret = None
+        if self.poisoned and self.sends(unchanged):
+            self.refused(lambda: setattr(self.obj, "owner", Owner(id=owner)))
+            return
+
+        self.obj.owner = Owner(id=owner)
+        self.assign_value("owner", owner, unchanged)
 
     @rule(secret=WORDS)
     def assign_secret(self, secret: str) -> None:
-        """A write-only assignment reaches the server on the next write."""
-        if self.obj.write_mode == "eager" and self.poisoned:
+        """Assign a write-only field, which the object sends but never keeps.
+
+        Args:
+            secret: Value to assign.
+        """
+        if self.poisoned and self.sends():
             self.refused(lambda: setattr(self.obj, "secret", secret))
             return
+
         self.obj.secret = secret
+        if self.obj.write_mode == "lazy":
+            self.pending_secret = secret
+            return
+
+        self.detect_in_place_changes()
         self.pending_secret = secret
-        if self.obj.write_mode == "eager":
-            self.detect_in_place_changes()
-            self.server.update(
-                {
-                    name: copy.deepcopy(self.stored[name])
-                    for name in self.pending
-                }
-            )
-            self.pending.clear()
-            self.server_secret = secret
-            self.pending_secret = None
+        self.send_pending()
+        self.pending.clear()
+        self.pending_secret = None
 
     @rule(key=KEYS)
     def change_key(self, key: int) -> None:
@@ -660,21 +1035,9 @@ class ObjectStateMachine(RuleBasedStateMachine):
 
         self.obj.save(files=upload)
         assert self.uploads.pop("upload") == content
-        self.record_saved_fields()
-
-    def refused(self, step: Callable[[], object]) -> None:
-        """Check that a step fails on the poisoned days and sends nothing.
-
-        The write includes the in-place change to days, which cannot be
-        encoded. The refusal leaves every change as it was.
-
-        Args:
-            step: Step that would send a write.
-        """
-        before = len(self.mocker.request_history)
-        with pytest.raises(FieldConversionError, match=r"Doc\.days"):
-            step()
-        assert len(self.mocker.request_history) == before
+        self.send_pending()
+        self.pending.clear()
+        self.pending_secret = None
 
     @rule(field=st.sampled_from(sorted(BAD_VALUES)))
     def assign_bad(self, field: str) -> None:
@@ -725,37 +1088,105 @@ class ObjectStateMachine(RuleBasedStateMachine):
         if self.poisoned:
             self.refused(self.obj.save)
             return
+
         self.obj.save()
         self.detect_in_place_changes()
-        self.record_saved_fields()
-
-    def record_saved_fields(self) -> None:
-        """Apply a successful partial write to the expected server state."""
-        if self.pending_secret is not None:
-            self.server_secret = self.pending_secret
-        self.server.update(
-            {name: copy.deepcopy(self.stored[name]) for name in self.pending}
-        )
+        self.send_pending()
         self.pending.clear()
         self.pending_secret = None
 
     @rule()
     def save_full(self) -> None:
-        """Replace the whole server record, retaining every pending edit."""
+        """A full save replaces the server's object with the whole object.
+
+        The object may be unloaded or partial, so the save must load it first
+        and keep its pending changes, or the server loses the fields that the
+        object did not know.
+        """
         if self.poisoned:
             self.refused(lambda: self.obj.save(full=True))
             return
+
         self.obj.save(full=True)
         self.detect_in_place_changes()
-        self.server = copy.deepcopy(self.stored)
-        if self.pending_secret is not None:
-            self.server_secret = self.pending_secret
+        self.send_full()
         self.pending.clear()
         self.pending_secret = None
 
+    @rule(data=st.data(), full=st.booleans())
+    def save_fails(self, data: st.DataObject, full: bool) -> None:
+        """A failed or unconfirmed save keeps every change pending.
+
+        An HTTP error and a redirect leave the server unchanged. A save never
+        follows a redirect, whatever its status and target, and raises
+        ``RedirectError`` with no further request, also when it passes
+        ``allow_redirects=True``. A response that is not a JSON object follows
+        an applied write, but the object cannot confirm it, so the changes stay
+        pending too.
+
+        Args:
+            data: Hypothesis data object that draws how the write fails:
+                ``"error"`` for an HTTP error, ``"redirect"`` for a redirect,
+                with its status, its target, and whether the save passes
+                ``allow_redirects=True``, or ``"shape"`` for a response body
+                that is not a JSON object.
+            full: Whether to save with ``full=True``.
+        """
+        failure = data.draw(st.sampled_from(sorted(FAILURES)))
+        options: dict[str, Any] = {}
+        if failure == "redirect":
+            status = data.draw(st.sampled_from(REDIRECT_STATUSES))
+            target = data.draw(st.sampled_from(["same", "other"]))
+            self.redirect = (status, target)
+            if data.draw(st.booleans()):
+                options["allow_redirects"] = True
+        before = len(self.mocker.request_history)
+        if self.poisoned:
+            self.refused(
+                lambda: self.obj.save(full=full, request_options=options)
+            )
+            return
+
+        self.failure = failure
+        try:
+            self.obj.save(full=full, request_options=options)
+        except FAILURES[failure]:
+            raised = True
+        else:
+            raised = False
+        finally:
+            self.failure = None
+
+        # A save with nothing pending sends nothing, and so cannot fail. A
+        # full save of an unloaded or partial object loads it first.
+        requests = self.mocker.request_history[before:]
+        writes = [
+            index
+            for index, request in enumerate(requests)
+            if request.method in ("PATCH", "PUT")
+        ]
+        if not writes:
+            assert not raised
+            self.detect_in_place_changes()
+            return
+        if full:
+            assert requests[writes[0]].method == "PUT"
+        # A failed write is the save's last request.
+        assert raised
+        assert len(requests) == writes[0] + 1
+
+        # The save detects in-place changes before it sends anything.
+        self.detect_in_place_changes()
+        if failure != "shape":
+            return
+        if full:
+            self.send_full()
+        else:
+            self.send_pending()
+
     @rule()
     def refresh(self) -> None:
-        """Refresh discards every unsaved change."""
+        """Refresh discards every unsaved change, encodable or not."""
         self.obj.refresh()
         self.stored = copy.deepcopy(self.server)
         self.expected = copy.deepcopy(self.server)
@@ -765,12 +1196,17 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.cached.clear()
         self.poisoned = False
 
-    @rule(data=st.data(), field=st.sampled_from((*FIELDS, "owner")))
+    @rule(data=st.data(), field=st.sampled_from(DECLARED))
     def push(self, data: st.DataObject, field: str) -> None:
         """A pushed server update overrides local changes to its field.
 
+        A push may name the related object by its key, which a later load
+        replaces with the nested object, as a server's messages may differ
+        from its responses.
+
         Args:
-            data: Hypothesis data object that draws the server's new value.
+            data: Hypothesis data object that draws the server's new value
+                and whether a related object is pushed as its key.
             field: Name of the field that the server updates.
         """
         value = data.draw(self.VALUES[field])
@@ -785,6 +1221,7 @@ class ObjectStateMachine(RuleBasedStateMachine):
         self.pending.discard(field)
         self.in_place.discard(field)
         self.cached.discard(field)
+        # The pushed value replaces the one changed in place.
         if field == "days":
             self.poisoned = False
 
@@ -798,23 +1235,26 @@ class ObjectStateMachine(RuleBasedStateMachine):
         """
         self.obj.set_write_mode(mode)
 
-    @rule(mode=st.sampled_from(["full", "partial", "empty"]))
+    @rule(mode=st.sampled_from(["full", "partial", "echo", "empty"]))
     def set_response_mode(self, mode: str) -> None:
-        """Change how the server answers a PATCH.
+        """Change how the server answers a write.
 
         Args:
             mode: How the server answers, ``"full"`` with the whole object,
-                ``"partial"`` with the changed fields, or ``"empty"`` with no
-                content.
+                ``"partial"`` with the fields that the write set, ``"echo"``
+                with the request's body, which holds any write-only value, or
+                ``"empty"`` with no content.
         """
         self.response_mode = mode
 
     @invariant()
     def server_matches_model(self) -> None:
         """The fake server holds what the model says it holds."""
-        if hasattr(self, "fake"):
+        assert not self.violations
+        if hasattr(self, "server"):
             assert self.fake == self.server
             assert self.fake_secret == self.server_secret
+            assert self.server_id == 1
 
     @invariant()
     def key_matches_model(self) -> None:
@@ -828,10 +1268,18 @@ class ObjectStateMachine(RuleBasedStateMachine):
 
     @invariant()
     def json_matches_model(self) -> None:
-        """Known fields agree with the model of stored and pending JSON."""
-        if not hasattr(self, "obj") or vars(self.obj)["_json"] is None:
+        """The object's working JSON agrees with the model and hides secrets.
+
+        The working JSON is the server's JSON with the pending updates laid
+        over it. It is read without loading the object, so a partial object may
+        lack fields. A related object may be nested or a key, so only the plain
+        fields are compared.
+        """
+        if not hasattr(self, "obj"):
             return
-        state = self.obj.json
+        state = working_json(self.obj)
+        if state is None:
+            return
         assert "secret" not in state
         for field in self.FIELDS:
             if field in state:
@@ -861,6 +1309,32 @@ class FixedData:
         return self.values.pop(0)
 
 
+def test_unloaded_object_assigned_its_owner_sends_nothing() -> None:
+    """A write that changes nothing keeps a pending write-only value pending.
+
+    Assigning the owner that the server holds loads the unloaded object, finds
+    the owner unchanged, and sends nothing, so the secret stays pending.
+    """
+    machine = ObjectStateMachine()
+    try:
+        # The draws are the server's fields, in the order of ``DECLARED``.
+        machine.create_object(
+            FixedData("", 0, [], {}, {}, [], [], 1), how="load", secret=None
+        )
+        machine.assign_secret("")
+        machine.set_write_mode("eager")
+        machine.assign_owner(1)
+        machine.server_matches_model()
+        machine.json_matches_model()
+        assert machine.pending_secret == ""
+        assert not any(
+            request.method != "GET"
+            for request in machine.mocker.request_history
+        )
+    finally:
+        machine.teardown()
+
+
 def test_invalid_assignment_keeps_an_in_place_change_unqueued() -> None:
     """A refused assignment to a missing field leaves a partial cache alone."""
     machine = ObjectStateMachine()
@@ -868,6 +1342,7 @@ def test_invalid_assignment_keeps_an_in_place_change_unqueued() -> None:
         machine.create_object(
             FixedData("", 0, [], {}, {}, [], [], 1, {"meta"}),
             how="pushed",
+            secret=None,
         )
         machine.read("meta")
         machine.set_meta("", 0)

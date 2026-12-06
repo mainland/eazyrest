@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import datetime
-from typing import NamedTuple, NewType
+import enum
+from typing import Any, NamedTuple, NewType
 
 import pytest
 import requests_mock
@@ -56,19 +57,17 @@ def post() -> Post:
     return Post(json={"id": 1, "tags": ["a"], "first": "a", "tagset": ["a"]})
 
 
-def test_a_newtype_of_a_model_reads_and_takes_an_assigned_object() -> None:
+def test_a_newtype_of_a_model_reads_and_keeps_an_assigned_object() -> None:
     """A ``NewType`` of a model, or of a collection of models, is its type."""
     obj = post()
-    assert isinstance(obj.first, Tag)
-    assert obj.first.pk == "a"
-    assert [tag.pk for tag in obj.tags] == ["a"]
-    assert obj.tagset is not None
-    assert {tag.pk for tag in obj.tagset} == {"a"}
+    assert obj.first == Tag(slug="a")
+    assert obj.tags == [Tag(slug="a")]
+    assert obj.tagset == {Tag(slug="a")}
     tag = Tag(slug="b")
     obj.tags = Tags([tag])
     obj.first = OneTag(tag)
-    assert [item.pk for item in obj.tags] == ["b"]
-    assert obj.first.pk == "b"
+    assert obj.tags[0] is tag
+    assert obj.first is tag
 
 
 @pytest.mark.parametrize("field", ["tags", "tagset"])
@@ -86,14 +85,6 @@ def test_a_bare_key_added_in_place_to_a_newtype_collection_is_refused(
         obj.save()
 
 
-def test_a_merge_keeps_the_objects_of_a_newtype_collection() -> None:
-    """The alias does not hide the relation from a merge."""
-    obj = post()
-    tag = obj.tags[0]
-    obj.update_from_json({"tags": ["a"]})
-    assert obj.tags[0] is tag
-
-
 def test_a_newtype_of_a_model_is_prefetched_in_one_request() -> None:
     """Each alias is a relation that a prefetch can load."""
     with requests_mock.Mocker() as mocker:
@@ -104,6 +95,14 @@ def test_a_newtype_of_a_model_is_prefetched_in_one_request() -> None:
         (obj,) = Post.filter(prefetch=["tags", "first", "tagset"])
     assert mocker.call_count == 1
     assert obj.first.json == {"slug": "a"}
+
+
+def test_a_merge_keeps_the_objects_of_a_newtype_collection() -> None:
+    """The alias does not hide the relation from a merge."""
+    obj = post()
+    tag = obj.tags[0]
+    obj.update_from_json({"tags": ["a"]})
+    assert obj.tags[0] is tag
 
 
 class Point(NamedTuple):
@@ -131,3 +130,49 @@ def test_a_named_tuple_that_inherits_its_fields_is_admitted() -> None:
     value = Holder(json={"id": 1, "value": [1, "2024-01-02"]}).value
     assert value == Moved(1, datetime.date(2024, 1, 2))
     assert type(value) is Moved
+
+
+class Strict(enum.Enum):
+    """An enum whose ``_missing_()`` has a message of its own."""
+
+    A = "a"
+
+    @classmethod
+    def _missing_(cls, value: object) -> Any:
+        raise ValueError("no such status in the catalog")
+
+
+def test_an_enums_own_value_error_keeps_its_message() -> None:
+    """Only the message that Python writes, which quotes the value, goes."""
+
+    @json_object
+    class Holder(JSONObject):
+        """A model with a field of the enum."""
+
+        class_url = "/holders/"
+        id: int
+        value: Strict
+
+    with pytest.raises(FieldConversionError) as caught:
+        _ = Holder(json={"id": 1, "value": "zzz"}).value
+    assert str(caught.value).endswith("no such status in the catalog")
+    assert "zzz" not in str(caught.value)
+
+
+@pytest.mark.parametrize("text", ["09:30+24:00", "09:30+23:60", "09:30-24:00"])
+def test_a_time_with_an_offset_out_of_range_has_eazyrests_message(
+    text: str,
+) -> None:
+    """Python's own message for the offset is not the one that is raised."""
+
+    @json_object
+    class Holder(JSONObject):
+        """A model with a time."""
+
+        class_url = "/holders/"
+        id: int
+        value: datetime.time
+
+    with pytest.raises(FieldConversionError) as caught:
+        _ = Holder(json={"id": 1, "value": text}).value
+    assert str(caught.value).endswith("Time has a UTC offset out of range")

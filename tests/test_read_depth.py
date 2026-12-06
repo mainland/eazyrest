@@ -16,7 +16,7 @@ import pytest
 import requests_mock
 from typing_extensions import TypedDict
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import API, FieldConversionError, JSONObject, json_object
 
 BASE = "https://read-depth.example/"
 api = API(BASE)
@@ -205,6 +205,23 @@ def test_json_that_holds_itself_is_copied_once() -> None:
     for _ in range(601):
         loop = loop[0]
     assert loop is copied["anything"]
+
+
+@pytest.mark.parametrize("depth", [3, 300])
+@pytest.mark.parametrize("field", ["rows", "typed", "box"])
+def test_a_query_refuses_a_structured_value_at_any_depth_alike(
+    field: str, depth: int
+) -> None:
+    """A query's value is no body, so its depth is not counted."""
+    inner = nested(depth)
+    value: dict[str, Any] = {
+        "rows": [inner],
+        "typed": {"inner": inner},
+        "box": Box(inner),
+    }
+    with pytest.raises(ValueError, match="cannot be sent") as caught:
+        list(Wide.filter(params={field: value[field]}))
+    assert not isinstance(caught.value, FieldConversionError)
 
 
 def test_an_assignment_of_a_deep_value_needs_little_stack() -> None:

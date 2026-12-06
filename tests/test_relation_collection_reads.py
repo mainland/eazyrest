@@ -65,6 +65,8 @@ READS: dict[str, Any] = {
     "a null item": lambda a: Member._encode_value([None], a),
     "a list of models": lambda a: Member._encode_value([Member(id=5)], a),
     "a number read as a collection": lambda a: Member(id=1)._from_json(5, a),
+    "an item without a key": lambda a: Member(id=1)._from_json([{"x": 1}], a),
+    "keys": lambda a: Member(id=1)._from_json([{"id": 7}], a),
 }
 
 

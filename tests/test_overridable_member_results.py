@@ -234,6 +234,13 @@ def read_a_field(wrong: Any) -> Any:
     return obj.name
 
 
+def refresh(wrong: Any) -> None:
+    """Refresh an object."""
+    obj = loaded()
+    choose(wrong)
+    obj.refresh()
+
+
 def delete(wrong: Any) -> None:
     """Delete an object."""
     obj = loaded()
@@ -274,6 +281,7 @@ def assign_eagerly(wrong: Any) -> None:
 # point of the library.
 URL_USES: dict[str, Callable[[Any], Any]] = {
     "a field read": read_a_field,
+    "refresh": refresh,
     "delete": delete,
     "absolute_url": absolute_url,
     "save": save,

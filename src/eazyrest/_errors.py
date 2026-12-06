@@ -14,39 +14,10 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import requests
 
 from ._protocols import Response
-from ._urls import Source, _asked_text, _Origin
+from ._urls import Source, _asked_text, _Origin, _request_name
 
 if TYPE_CHECKING:
     from .api import _Budget
-
-_request_budget: contextvars.ContextVar[_Budget | None] = (
-    contextvars.ContextVar("_request_budget", default=None)
-)
-
-
-@dataclass(frozen=True)
-class _PageLimit:
-    """The origins that the redirects of one page request may reach."""
-
-    origins: Collection[_Origin]
-    """The origins that a redirect of that request may reach."""
-    refusal: Callable[[], Exception]
-    """Return the error to raise for a redirect outside ``origins``."""
-
-
-def _printable(text: object) -> str:
-    """Return text that a server chose, with its control characters escaped.
-
-    Args:
-        text: Text, such as a reason phrase.
-
-    Returns:
-        The text, with each character that is not printable escaped as
-        ``repr()`` escapes it.
-    """
-    return "".join(
-        char if char.isprintable() else repr(char)[1:-1] for char in str(text)
-    )
 
 
 class EazyrestError(Exception):
@@ -58,10 +29,13 @@ class EazyrestError(Exception):
 
     Every subclass pickles, with its attributes, so that an error raised in
     another process, as by a ``concurrent.futures.ProcessPoolExecutor``,
-    reaches the caller with its type. The exception is an error that holds the
-    request of a raw ``API`` request whose body is a stream, such as an open
-    file, because the request keeps the stream and a stream does not pickle.
-    Model writes encode their bodies to bytes, so their errors pickle.
+    reaches the caller with its type. There are two exceptions. An error that
+    holds the request of a raw ``API`` request whose body is a stream, such as
+    an open file, does not pickle, because the request keeps the stream and a
+    stream does not pickle. Model writes encode their bodies to bytes, so their
+    errors pickle. A ``FieldConversionError`` whose model pickle cannot find by
+    its module and name, as a model that a function defines, does not pickle
+    either.
     """
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -114,11 +88,11 @@ class APIError(EazyrestError, requests.HTTPError):
     place of requests' ``HTTPError``, which it also is. The ``response``
     attribute holds the response.
 
-    The message names the method, URL, and status, and the members of a JSON
-    object body other than ``detail``, such as the fields that a Django REST
-    Framework validation error names. It does not quote the body, whose
-    messages can quote the values that were sent. The parsed body is in
-    ``data``.
+    The message names the method, the URL's origin and path with ``?...`` in
+    place of a query, and the status. For a JSON object body, it lists the
+    first ten member names in sorted order, excluding ``detail``, and reports
+    the number of any remaining names. Each name is cut to 40 characters. The
+    complete parsed body is in ``data``.
     """
 
     response: requests.Response
@@ -191,119 +165,19 @@ class ResponseShapeError(EazyrestError, TypeError, ValueError):
             response: The response whose JSON is refused, if one is in scope.
         """
         super().__init__(*args)
+        # The protocol types any HTTP library's response, and requests' type is
+        # the one that API returns, as APIError.response has it.
         self.response = cast("requests.Response | None", response)
 
 
 class UsageError(EazyrestError, RuntimeError):
     """Raised when eazyrest is used in a way it does not support.
 
-    For example, a model has no registered API, or a lazy related collection
-    is iterated a second time.
+    For example, a model has no registered API, declares no ``class_url``, or
+    has no primary-key field and is asked to write or load, a page that cannot
+    read other pages is asked for one, or a ``write_options()`` block ends
+    while a later block of the object is still open.
     """
-
-
-class LimitExceeded(EazyrestError):
-    """Raised when an API request exceeds its size or time limit."""
-
-    limit: str
-    """Name of the ``API`` attribute that sets the exceeded limit."""
-
-    def __init__(self, limit: str, message: str) -> None:
-        """Describe an exceeded limit.
-
-        Args:
-            limit: Name of the ``API`` attribute that sets the limit.
-            message: Description of what exceeded it.
-        """
-        super().__init__(f"{message}, which exceeds API.{limit}")
-        self.limit = limit
-
-
-def _is_failure(status_code: int) -> bool:
-    """Return whether a status reports a failed request.
-
-    A 4xx or 5xx status does, as for ``requests.Response.ok``.
-
-    Args:
-        status_code: HTTP status code.
-
-    Returns:
-        Whether the status is a client or server error.
-    """
-    return 400 <= status_code < 600
-
-
-def _is_unfollowed_redirect(status_code: int) -> bool:
-    """Return whether a final status is a redirect that has no result.
-
-    A request that ends with a 3xx status that was not followed, as with
-    ``allow_redirects=False`` or for a write, has none of the effect or the
-    body that it asked for.
-
-    Args:
-        status_code: HTTP status code of the final response.
-
-    Returns:
-        Whether the status is a 3xx status.
-    """
-    return 300 <= status_code < 400
-
-
-def _asked_url(resp: Response) -> str | None:
-    """Return the URL that eazyrest was asked to send for a response.
-
-    Args:
-        resp: Response, which an ``API`` request returned or recorded in its
-            history.
-
-    Returns:
-        What a message shows of that URL, as ``_shown()`` returns it unquoted,
-        or ``None`` if ``resp`` did not come from an ``API`` request.
-    """
-    return cast("str | None", getattr(resp, "_asked_url", None))
-
-
-def _response_name(resp: Response) -> str:
-    """Name a response by its method and the URL its source permits."""
-    name: object = getattr(resp, "_asked_name", None)
-    if isinstance(name, str):
-        return name
-    budget = _request_budget.get()
-    if budget is not None and budget.request is not None:
-        return budget.request
-    method: object = getattr(resp.request, "method", None)
-    verb = method if isinstance(method, str) else "HTTP request"
-    return f"{verb} {_asked_text(resp.url, None, Source.SERVER)}"
-
-
-def _invalid_json_constant(value: str) -> NoReturn:
-    """Reject the non-finite constants that Python's decoder accepts.
-
-    Args:
-        value: Constant spelling, which is not included in the error.
-
-    Raises:
-        ValueError: Always, because JSON has no non-finite numbers.
-    """
-    raise ValueError("JSON numbers must be finite")
-
-
-def _finite_float(value: str) -> float:
-    """Decode a JSON number without overflowing to infinity.
-
-    Args:
-        value: JSON floating-point number.
-
-    Returns:
-        Its finite Python value.
-
-    Raises:
-        ValueError: If the number is not representable as a finite float.
-    """
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError("JSON numbers must be finite")
-    return number
 
 
 _DEFAULT_MAX_JSON_DEPTH = 128
@@ -349,8 +223,8 @@ def _json_depth(value: object, limit: int | None = None) -> int:
     return depth
 
 
-def _response_json(resp: Response, max_depth: int | None = None) -> Any:
-    """Read a response as JSON, retaining a refused response for the caller.
+def _response_json(resp: Response, max_depth: int | None = None) -> object:
+    """Return the JSON that a response's body holds.
 
     Args:
         resp: Response whose body is decoded.
@@ -361,7 +235,10 @@ def _response_json(resp: Response, max_depth: int | None = None) -> Any:
         The decoded JSON value.
 
     Raises:
-        ResponseShapeError: If the body does not hold JSON.
+        ResponseShapeError: If the body is not JSON, or is not text in UTF-8,
+            or in the UTF-16 or UTF-32 charset that the response declares, or
+            its ``Content-Type`` is longer than 4 KiB. The message does not
+            quote the body.
         LimitExceeded: If the JSON nests more deeply than ``max_depth``, or
             too deeply for Python's decoder.
     """
@@ -375,20 +252,21 @@ def _response_json(resp: Response, max_depth: int | None = None) -> Any:
             parse_constant=_invalid_json_constant,
             parse_float=_finite_float,
         )
-    except ValueError:
-        pass
+    except ValueError as err:
+        raise ResponseShapeError(
+            f"{where} does not hold JSON", response=resp
+        ) from err
     except RecursionError as err:
         raise LimitExceeded(
             "max_json_depth", f"{where} holds JSON nested too deeply to decode"
         ) from err
-    else:
-        if max_depth is not None and _json_depth(value, max_depth) > max_depth:
-            raise LimitExceeded(
-                "max_json_depth",
-                f"{where} holds JSON nested more than {max_depth} levels deep",
-            )
-        return value
-    raise ResponseShapeError(f"{where} does not hold JSON", response=resp)
+
+    if max_depth is not None and _json_depth(value, max_depth) > max_depth:
+        raise LimitExceeded(
+            "max_json_depth",
+            f"{where} holds JSON nested more than {max_depth} levels deep",
+        )
+    return value
 
 
 # The longest Content-Type header that a response may send and still be read
@@ -497,6 +375,160 @@ def _body_text(resp: Response) -> str:
         return resp.content.decode(charset)
     except UnicodeError as err:
         raise ValueError("The body is not valid text") from err
+
+
+def _invalid_json_constant(value: str) -> NoReturn:
+    """Reject the non-finite constants that Python's decoder accepts.
+
+    Args:
+        value: Constant spelling, which is not included in the error.
+
+    Raises:
+        ValueError: Always, because JSON has no non-finite numbers.
+    """
+    raise ValueError("JSON numbers must be finite")
+
+
+def _finite_float(value: str) -> float:
+    """Decode a JSON number without overflowing to infinity.
+
+    Args:
+        value: JSON floating-point number.
+
+    Returns:
+        Its finite Python value.
+
+    Raises:
+        ValueError: If the number is not representable as a finite float.
+    """
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON numbers must be finite")
+    return number
+
+
+class LimitExceeded(EazyrestError):
+    """Raised when an operation exceeds one of the API's resource limits.
+
+    The limits bound what a server can make the client spend: the size of a
+    response, the time a request takes, the nesting depth of its JSON, and the
+    pages and items of a collection. Each is an attribute of ``API``.
+    """
+
+    limit: str
+    """Name of the ``API`` attribute that sets the exceeded limit."""
+
+    def __init__(self, limit: str, message: str) -> None:
+        """Describe an exceeded limit.
+
+        Args:
+            limit: Name of the ``API`` attribute that sets the limit.
+            message: Description of what exceeded it.
+        """
+        super().__init__(f"{message}, which exceeds API.{limit}")
+        self.limit = limit
+
+
+def _is_failure(status_code: int) -> bool:
+    """Return whether a status reports a failed request.
+
+    A 4xx or 5xx status does, as for ``requests.Response.ok``.
+
+    Args:
+        status_code: HTTP status code.
+
+    Returns:
+        Whether the status is a client or server error.
+    """
+    return 400 <= status_code < 600
+
+
+def _is_unfollowed_redirect(status_code: int) -> bool:
+    """Return whether a final status is a redirect that has no result.
+
+    A request that ends with a 3xx status that was not followed, as with
+    ``allow_redirects=False`` or for a write, has none of the effect or the
+    body that it asked for.
+
+    Args:
+        status_code: HTTP status code of the final response.
+
+    Returns:
+        Whether the status is a 3xx status.
+    """
+    return 300 <= status_code < 400
+
+
+_request_budget: contextvars.ContextVar[_Budget | None] = (
+    contextvars.ContextVar("_request_budget", default=None)
+)
+"""Budget active while Requests and its adapter handle one API request."""
+
+
+@dataclass(frozen=True)
+class _PageLimit:
+    """The origins that the redirects of one page request may reach."""
+
+    origins: Collection[_Origin]
+    """The origins that a redirect of that request may reach."""
+    refusal: Callable[[], Exception]
+    """Return the error to raise for a redirect outside ``origins``."""
+
+
+def _asked_url(resp: Response) -> str | None:
+    """Return the URL that eazyrest was asked to send for a response.
+
+    Args:
+        resp: Response, which an ``API`` request returned or recorded in its
+            history.
+
+    Returns:
+        What a message shows of that URL, as ``_shown()`` returns it unquoted,
+        or ``None`` if ``resp`` did not come from an ``API`` request.
+    """
+    return cast("str | None", getattr(resp, "_asked_url", None))
+
+
+def _response_name(resp: Response) -> str:
+    """Return the request that a message names for a response.
+
+    The name is the method and what a message shows of the URL that eazyrest
+    was asked to send, never the URL that a redirect or a response hook chose,
+    since a server decides those, and a signed download URL carries its
+    credential in the query.
+
+    Args:
+        resp: Response whose request the message names.
+
+    Returns:
+        The method and URL. A response that did not come from an ``API``
+        request, and that no request is in flight to name, is named by its own
+        URL, as a server's.
+    """
+    name = cast("str | None", getattr(resp, "_asked_name", None))
+    if name is not None:
+        return name
+    budget = _request_budget.get()
+    if budget is not None and budget.request is not None:
+        return budget.request
+    return _request_name(
+        resp.request.method, _asked_text(resp.url, None, Source.SERVER)
+    )
+
+
+def _printable(text: object) -> str:
+    """Return text that a server chose, with its control characters escaped.
+
+    Args:
+        text: Text, such as a reason phrase.
+
+    Returns:
+        The text, with each character that is not printable escaped as
+        ``repr()`` escapes it.
+    """
+    return "".join(
+        char if char.isprintable() else repr(char)[1:-1] for char in str(text)
+    )
 
 
 _SHOWN_LENGTH = 40

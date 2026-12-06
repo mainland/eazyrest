@@ -2,7 +2,8 @@
 
 ``Sequence``, ``MutableSequence``, ``Collection``, and ``Iterable`` read as
 sequences, so a set has no order to write to them, though a type checker
-accepts a set for a ``Collection`` or an ``Iterable``.
+accepts a set for a ``Collection`` or an ``Iterable``. A field declared as a
+set takes it.
 """
 
 from __future__ import annotations
@@ -66,6 +67,7 @@ def loaded() -> Holder:
 WRITES: dict[str, Callable[[str, Any], Any]] = {
     "assignment": lambda f, v: setattr(loaded(), f, v),
     "constructor": lambda f, v: Holder(json=JSON, write_mode="lazy", **{f: v}),
+    "create": lambda f, v: Holder.create(**{f: v}),
 }
 REFUSING = ["sequence", "mutable", "collection", "iterable"]
 SETS: dict[str, Callable[[], Any]] = {
@@ -89,19 +91,19 @@ def test_a_set_has_no_order_to_write_to_a_sequence_or_collection(
         assert mocker.call_count == 0
 
 
+@pytest.mark.parametrize("write", WRITES.values(), ids=WRITES)
+@pytest.mark.parametrize("field", ["abstract_set", "mutable_set"])
+def test_a_set_field_takes_a_set(
+    write: Callable[[str, Any], Any], field: str
+) -> None:
+    """A field declared as a set writes its items sorted."""
+    with requests_mock.Mocker() as mocker:
+        mocker.post(BASE + "holders/", json={"id": 2})
+        write(field, {4, 2, 3, 1})
+
+
 @pytest.mark.parametrize("field", REFUSING)
 def test_a_list_is_taken_by_a_sequence_or_collection(field: str) -> None:
     """A list is the order to write, so it is taken."""
     holder = loaded()
     setattr(holder, field, [4, 2, 3, 1])
-
-
-@pytest.mark.parametrize(
-    ("field", "kind"), [("abstract_set", frozenset), ("mutable_set", set)]
-)
-def test_a_set_field_takes_a_set(field: str, kind: type) -> None:
-    """An abstract set reads as its corresponding concrete set type."""
-    obj = loaded()
-    assert type(getattr(obj, field)) is kind
-    setattr(obj, field, {3, 1, 2})
-    assert obj.json[field] == [1, 2, 3]

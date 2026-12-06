@@ -473,6 +473,15 @@ def test_a_callable_that_copies_a_model_is_no_json_value(
         _given(entry, hold(Owner(pk=3)))
 
 
+@pytest.mark.parametrize("hold", METHOD_HOLDERS.values(), ids=METHOD_HOLDERS)
+def test_copying_a_callable_with_a_model_keeps_the_copy_error(
+    hold: Callable[[Owner], Any],
+) -> None:
+    """Outside caller JSON, a model still refuses the callable's copy."""
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        copy.deepcopy(hold(Owner(pk=3)))
+
+
 @pytest.mark.parametrize("entry", ENTRY_POINTS)
 def test_a_function_closure_is_shared_by_deepcopy(entry: str) -> None:
     """A function's captured model is not copied as part of caller JSON."""
@@ -729,6 +738,15 @@ def test_a_refused_shallow_copy_leaves_the_object_unchanged() -> None:
 
 
 @pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_copying_a_model_external_to_caller_json_keeps_its_copy_error(
+    entry: str,
+) -> None:
+    """A copy hook's unrelated model is outside the caller's value."""
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        _given(entry, CopiesExternalObject())
+
+
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
 def test_a_copy_hook_cannot_insert_a_model_into_caller_json(
     entry: str,
 ) -> None:
@@ -752,6 +770,33 @@ def test_update_from_json_that_refuses_a_model_object_changes_nothing(
 
     assert thing.json == before
     assert thing.name == "a"
+
+
+@pytest.mark.parametrize("hold", HOLDERS.values(), ids=HOLDERS.keys())
+def test_a_copy_outside_caller_json_still_refuses_with_the_refused_copy(
+    hold: Callable[[Any], Any],
+) -> None:
+    """Only the copy of caller JSON says that the object is no JSON value."""
+    held = hold(Owner(pk=3))
+
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        copy.deepcopy(held)
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        pickle.dumps(held)
+
+
+def test_copy_of_a_model_object_still_refuses_after_a_refused_json() -> None:
+    """The refusal of caller JSON does not leave the next copy changed."""
+    owner = Owner(pk=3)
+    with pytest.raises(TypeError, match="no JSON value"):
+        Thing(json={"id": 2, "tags": [owner]})
+
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        copy.deepcopy(owner)
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        copy.copy(owner)
+    with pytest.raises(TypeError, match="cannot be copied or pickled"):
+        pickle.dumps(owner)
 
 
 class Uncopyable:
@@ -789,48 +834,3 @@ def test_a_copy_inside_the_copy_of_caller_json_leaves_the_rule_in_force() -> (
 
     with pytest.raises(TypeError, match="Owner object is no JSON value"):
         Thing(json={"id": 2, "tags": [BuildsAnObjectWhenCopied(), owner]})
-
-
-@pytest.mark.parametrize("hold", METHOD_HOLDERS.values(), ids=METHOD_HOLDERS)
-def test_copying_a_callable_with_a_model_keeps_the_copy_error(
-    hold: Callable[[Owner], Any],
-) -> None:
-    """Outside caller JSON, a model still refuses the callable's copy."""
-    with pytest.raises(TypeError, match="cannot be copied or pickled"):
-        copy.deepcopy(hold(Owner(pk=3)))
-
-
-@pytest.mark.parametrize("entry", ENTRY_POINTS)
-def test_copying_a_model_external_to_caller_json_keeps_its_copy_error(
-    entry: str,
-) -> None:
-    """A copy hook's unrelated model is outside the caller's value."""
-    with pytest.raises(TypeError, match="cannot be copied or pickled"):
-        _given(entry, CopiesExternalObject())
-
-
-@pytest.mark.parametrize("hold", HOLDERS.values(), ids=HOLDERS.keys())
-def test_a_copy_outside_caller_json_still_refuses_with_the_refused_copy(
-    hold: Callable[[Any], Any],
-) -> None:
-    """Only the copy of caller JSON says that the object is no JSON value."""
-    held = hold(Owner(pk=3))
-
-    with pytest.raises(TypeError, match="cannot be copied or pickled"):
-        copy.deepcopy(held)
-    with pytest.raises(TypeError, match="cannot be copied or pickled"):
-        pickle.dumps(held)
-
-
-def test_copy_of_a_model_object_still_refuses_after_a_refused_json() -> None:
-    """The refusal of caller JSON does not leave the next copy changed."""
-    owner = Owner(pk=3)
-    with pytest.raises(TypeError, match="no JSON value"):
-        Thing(json={"id": 2, "tags": [owner]})
-
-    with pytest.raises(TypeError, match="cannot be copied or pickled"):
-        copy.deepcopy(owner)
-    with pytest.raises(TypeError, match="cannot be copied or pickled"):
-        copy.copy(owner)
-    with pytest.raises(TypeError, match="cannot be copied or pickled"):
-        pickle.dumps(owner)

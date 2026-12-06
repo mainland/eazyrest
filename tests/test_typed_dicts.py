@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import types
 import uuid
@@ -10,6 +11,7 @@ from typing import (
     Annotated,
     Any,
     Generic,
+    NamedTuple,
     NotRequired,
     Required,
     TypeVar,
@@ -38,7 +40,6 @@ from eazyrest._models import (
 )
 
 URL = "https://typed.example.com/jobs/1/"
-
 
 KeyT = TypeVar("KeyT")
 
@@ -104,6 +105,21 @@ class ClosedGrandchild(ClosedChild):
     """Subclass of a subclass of a closed mapping."""
 
 
+class Point(NamedTuple):
+    """Named tuple, whose JSON form is a list."""
+
+    x: int
+    y: int
+
+
+@dataclasses.dataclass
+class Pair:
+    """Standard library dataclass, whose JSON form is an object."""
+
+    first: int
+    second: int
+
+
 class TypedBase(JSONObject):
     """Base model of these tests."""
 
@@ -142,7 +158,6 @@ WINDOW_JSON: dict[str, Any] = {
     "server": {"kept": True},
 }
 
-
 WINDOW: dict[str, Any] = {
     "start": datetime.datetime(2026, 11, 7, 9, tzinfo=datetime.UTC),
     "length": datetime.timedelta(hours=1),
@@ -150,7 +165,6 @@ WINDOW: dict[str, Any] = {
     "day": datetime.date(2026, 11, 7),
     "server": {"kept": True},
 }
-
 
 JOB_JSON: dict[str, Any] = {
     "id": 1,

@@ -77,6 +77,14 @@ def test_a_set_for_a_sequence_relation_is_sent_sorted(value: Any) -> None:
 
 
 @pytest.mark.parametrize("value", SETS.values(), ids=SETS.keys())
+def test_a_set_for_a_lookup_of_several_values_is_sent_sorted(
+    value: Any,
+) -> None:
+    """A lookup that takes several values sends them in order."""
+    assert sent(tags__in=value) == "tags__in=a%2cb%2cc"
+
+
+@pytest.mark.parametrize("value", SETS.values(), ids=SETS.keys())
 def test_a_set_for_a_name_that_is_no_field_is_sent_sorted(value: Any) -> None:
     """A name that no field has repeats its items in order."""
     assert sent(extra=value) == "extra=a&extra=b&extra=c"
