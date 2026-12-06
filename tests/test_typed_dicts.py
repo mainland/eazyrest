@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import types
 import uuid
@@ -10,6 +11,7 @@ from typing import (
     Annotated,
     Any,
     Generic,
+    NamedTuple,
     NotRequired,
     Required,
     TypeVar,
@@ -101,6 +103,21 @@ class ExtraChild(Extra):
 
 class ClosedGrandchild(ClosedChild):
     """Subclass of a subclass of a closed mapping."""
+
+
+class Point(NamedTuple):
+    """Named tuple, whose JSON form is a list."""
+
+    x: int
+    y: int
+
+
+@dataclasses.dataclass
+class Pair:
+    """Standard library dataclass, whose JSON form is an object."""
+
+    first: int
+    second: int
 
 
 class TypedBase(JSONObject):

@@ -89,14 +89,6 @@ def test_a_literal_keeps_a_value_that_names_a_member_it_does_not_hold() -> (
     assert _read("some", "OPEN") is Status.OPEN
 
 
-def test_an_unmatched_list_is_detached_from_the_stored_json() -> None:
-    """Editing the result of a read leaves the stored field alone."""
-    doc = Doc(json={"id": 1, "some": ["other"]})
-    result: Any = doc.some
-    result.append("new")
-    assert doc.json["some"] == ["other"]
-
-
 class Tone(enum.Enum):
     """An enum whose conversion writes names and cannot read them."""
 

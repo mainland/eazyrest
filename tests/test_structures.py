@@ -1,9 +1,8 @@
-"""Tests of the refusal of a field type that eazyrest cannot convert."""
+"""Tests of tuples, NamedTuples, dataclasses, and unions as field types."""
 
 from __future__ import annotations
 
 import collections
-import collections.abc
 import dataclasses
 import datetime
 import enum
@@ -18,7 +17,15 @@ from collections.abc import (
     MutableSet,
 )
 from collections.abc import Set as AbstractSet
-from typing import Any, Literal, NamedTuple, NewType, TypedDict
+from typing import (
+    Any,
+    Generic,
+    Literal,
+    NamedTuple,
+    NewType,
+    TypedDict,
+    TypeVar,
+)
 
 import pytest
 import requests_mock
@@ -38,6 +45,7 @@ from eazyrest._models import (
 )
 
 BASE = "https://structures.example.com/"
+ItemT = TypeVar("ItemT")
 
 
 class Shade(enum.Enum):
@@ -81,11 +89,27 @@ class Pair:
     right: uuid.UUID
 
 
+@dataclasses.dataclass
+class Box(Generic[ItemT]):
+    """Generic dataclass, which eazyrest converts only unparameterized."""
+
+    item: ItemT
+
+
 class StructureBase(JSONObject):
     """Base model of these tests."""
 
 
 StructureBase.register_api(API(BASE))
+
+
+@json_object
+class Owner(StructureBase):
+    """Related model."""
+
+    class_url = "/owners/"
+
+    id: int
 
 
 @json_object
@@ -373,8 +397,10 @@ def test_an_empty_tuple_type_is_still_a_fixed_tuple() -> None:
 
 
 _Code = NewType("_Code", str)
+"""String type that a subclass's conversions may convert."""
 
 _Address = NewType("_Address", str)
+"""Another string type, which a subclass converts, off the union."""
 
 _CODE_CONVERSION = Conversion(
     decode=lambda value, _: _Code(value), encode=lambda value, _: str(value)
@@ -533,25 +559,24 @@ def test_union_in_a_typed_dict_is_refused_when_used() -> None:
         item.record = {"when": "2026-11-07", "maybe": None}
 
 
-"""String type that a subclass's conversions may convert."""
-
-
-"""Another string type, which a subclass converts, off the union."""
-
-
 @pytest.mark.parametrize(
     "annotation",
     [
+        int | list[int],
+        tuple[int, Owner],
+        Box[int],
         collections.Counter[str],
         collections.OrderedDict[str, datetime.date],
         KeysView[str],
     ],
 )
 def test_types_that_cannot_convert_are_refused(annotation: Any) -> None:
-    """A parameterized type that eazyrest does not convert is refused.
+    """A union with a structure, a model in a tuple, and a generic dataclass.
 
     The class is refused when it is decorated, and the message names the field.
-    Its items would otherwise pass through unconverted.
+
+    So is any other parameterized type that eazyrest does not convert,
+    whose items would otherwise pass through unconverted.
 
     Args:
         annotation: The field's annotation.
@@ -673,6 +698,44 @@ def test_a_type_alias_naming_a_class_defined_later_is_decorated() -> None:
     namespace["LaterItem"] = int
 
     assert obj.items == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        typing.LiteralString,
+        typing.Never,
+        typing.NoReturn,
+        typing.Self,
+        typing.Final,
+        typing.Literal,
+        typing.TypeVar("T"),
+        typing.ParamSpec("P"),
+        len,
+        datetime,
+        3,
+    ],
+    ids=repr,
+)
+def test_an_annotation_that_is_not_a_type_is_refused_when_decorated(
+    annotation: Any,
+) -> None:
+    """A special form, a type variable, or a value as a field type raises.
+
+    Its JSON would otherwise pass through as it is. The message names the
+    field.
+
+    Args:
+        annotation: The field's annotation.
+    """
+    namespace = {
+        "__annotations__": {"id": int, "value": annotation},
+        "class_url": "/refused/",
+        "__module__": __name__,
+    }
+
+    with pytest.raises(TypeError, match=r"^Refused\.value: .*not a type"):
+        json_object(type("Refused", (StructureBase,), namespace))
 
 
 def test_structure_schemas() -> None:
