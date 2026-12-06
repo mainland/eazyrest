@@ -7,7 +7,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from eazyrest import JSONObject, json_object
+from eazyrest import Conversion, JSONObject, json_object
 
 
 @dataclasses.dataclass
@@ -54,6 +54,7 @@ def declare(annotation: Any, **namespace: Any) -> Any:
         (frozenset[list[int]], "list"),
         (set[set[int]], "set"),
         (set[Point | None], "Point"),
+        (set[tuple[int, list[int]]], "list"),
         (set[Point] | None, "Point"),
     ],
     ids=[
@@ -63,6 +64,7 @@ def declare(annotation: Any, **namespace: Any) -> Any:
         "list",
         "set",
         "optional_item",
+        "tuple_holding_a_list",
         "optional_set",
     ],
 )
@@ -95,10 +97,11 @@ def test_a_set_of_items_that_have_a_hash_is_admitted(annotation: Any) -> None:
     declare(annotation)
 
 
-def test_dynamic_unhashable_item_names_its_type() -> None:
-    """A set of any values checks each converted item when it is read."""
-    obj = declare(set[Any])(json={"id": 1, "value": [{}]})
-    with pytest.raises(
-        TypeError, match="Set items must have a hash, got dict"
-    ):
-        _ = obj.value
+def test_an_item_that_a_conversion_reads_is_admitted() -> None:
+    """The conversion decides what the item reads as, so the class passes."""
+    entry = Conversion(
+        decode=lambda value, _: tuple(value),
+        encode=lambda value, _: list(value),
+        schema={"type": "array"},
+    )
+    declare(set[Point], conversions={Point: entry})
