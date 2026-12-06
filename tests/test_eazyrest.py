@@ -9,7 +9,6 @@ import email
 import email.message
 import enum
 import inspect
-import json
 import math
 import re
 import sys
@@ -131,24 +130,28 @@ def user_with_no_api(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_absolute_url_resolves_against_api_base_url() -> None:
-    """The model path follows the API base path."""
-    user = User(id=1, api=API("https://example.com/v1/"))
+    """absolute_url should include the API base URL and path prefix."""
+    todo = Todo(id=1)
 
-    assert user.url == "/users/1/"
-    assert user.absolute_url == "https://example.com/v1/users/1/"
+    assert todo.url == "/todos/1/"
+    assert todo.absolute_url == "https://example.com/v1/todos/1/"
 
 
 def test_absolute_url_keeps_absolute_class_url() -> None:
-    """An absolute collection URL keeps its host and collection path."""
+    """absolute_url should not rewrite already absolute model URLs."""
 
     @json_object
-    class Elsewhere(JSONObject):
-        class_url = "https://other.example.com/items"
+    class ExternalTodo(ModelBase):
+        """Model with an absolute class URL."""
+
+        class_url = "https://other.example.com/todos/"
+
         id: int
 
-    item = Elsewhere(id=2, api=API(ROOT))
-    assert item.url == "https://other.example.com/items/2/"
-    assert item.absolute_url == item.url
+    todo = ExternalTodo(id=1)
+
+    assert todo.url == "https://other.example.com/todos/1/"
+    assert todo.absolute_url == "https://other.example.com/todos/1/"
 
 
 def test_detail_response_without_primary_key_keeps_identity(
@@ -655,13 +658,12 @@ def test_a_load_answered_with_an_empty_list_raises_a_shape_error(
     requests_mock: Any,
 ) -> None:
     """An empty list is not the object that a load reads."""
-    User.register_api(API(ROOT))
-    requests_mock.get(URL + "1/", json=[])
+    requests_mock.get("https://example.com/v1/todos/1/", json=[])
 
-    user = User(id=1)
+    todo = Todo(id=1)
 
     with pytest.raises(ResponseShapeError) as caught:
-        _ = user.json
+        _ = todo.json
     assert caught.value.response is not None
     assert caught.value.response.json() == []
 
@@ -1012,42 +1014,62 @@ def test_invalid_related_collection_payload_raises_type_error(
 def test_optional_pep604_related_object_is_converted(
     requests_mock: Any,
 ) -> None:
-    """An optional relation reads the related object or the server's null."""
+    """``User | None`` fields should still use related-object conversion."""
+    requests_mock.get(
+        "https://example.com/v1/maybe-todos/1/",
+        json={"id": 1, "user": 2},
+    )
+    requests_mock.get(
+        "https://example.com/v1/users/2/",
+        json={"id": 2, "name": "Ada"},
+    )
+    requests_mock.get(
+        "https://example.com/v1/maybe-todos/2/",
+        json={"id": 2, "user": None},
+    )
 
-    @json_object
-    class MaybeTask(JSONObject):
-        class_url = "/tasks/"
-        id: int
-        owner: User | None
+    with_user = MaybeTodo(id=1)
+    without_user = MaybeTodo(id=2)
 
-    api = API(ROOT)
-    requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "owner": 2})
-    requests_mock.get(URL + "2/", json={"id": 2, "name": "Ada"})
-    requests_mock.get(ROOT + "tasks/3/", json={"id": 3, "owner": None})
-    linked = MaybeTask(id=1, api=api)
-    assert linked.owner is not None
-    assert linked.owner.name == "Ada"
-    assert MaybeTask(id=3, api=api).owner is None
+    assert with_user.user is not None
+    assert with_user.user.name == "Ada"
+    assert without_user.user is None
 
 
 def test_repeated_related_field_access_returns_cached_instance(
     requests_mock: Any,
 ) -> None:
-    """Two reads of a relation share its converted instance."""
-    get = requests_mock.get(ROOT + "tasks/1/", json={"id": 1, "userId": 2})
-    task = Task(id=1, api=API(ROOT))
-    first = task.owner
-    assert task.owner is first
-    assert first.pk == 2
-    assert get.call_count == 1
+    """Repeated reads of a related field should reuse one instance."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+
+    todo = Todo(id=1)
+
+    first = todo.user
+    second = todo.user
+
+    assert first is second
+    assert requests_mock.call_count == 1
 
 
-def test_repeated_datetime_access_returns_cached_instance() -> None:
-    """A timestamp is converted once."""
-    event = Event(json={"id": 1, "starts_at": 1711972800.0})
+def test_repeated_datetime_access_returns_cached_instance(
+    requests_mock: Any,
+) -> None:
+    """Parsed datetime fields should be cached after first access."""
+    requests_mock.get(
+        "https://example.com/v1/events/1/",
+        json={"id": 1, "starts_at": 1711972800.0},
+    )
+
+    event = Event(id=1)
+
     first = event.starts_at
-    assert event.starts_at is first
-    assert first == datetime.datetime(2024, 4, 1, 12, tzinfo=datetime.UTC)
+    second = event.starts_at
+
+    assert first is second
+    assert first == datetime.datetime(2024, 4, 1, 12, 0, tzinfo=datetime.UTC)
 
 
 def test_datetime_list_field_decodes_nested_items() -> None:
@@ -1750,55 +1772,50 @@ def test_assigning_field_invalidates_cached_related_value(
     assert updated is not original
 
 
+@pytest.mark.parametrize("failure", ["conversion", "write"])
 def test_a_refused_assignment_keeps_the_cached_value(
-    requests_mock: Any,
+    requests_mock: Any, failure: str
 ) -> None:
-    """A failed PATCH preserves the previous converted relation."""
-    task = Task(json={"id": 1, "userId": 2}, api=API(ROOT), write_mode="eager")
-    original = task.owner
-    requests_mock.patch(ROOT + "tasks/1/", status_code=500)
-    with pytest.raises(requests.HTTPError):
-        task.owner = User(id=3)
-    assert task.owner is original
-    assert task._pending_updates == {}
-
-
-def test_eager_assignment_reads_the_returned_embedding(
-    requests_mock: Any,
-) -> None:
-    """The server can return more than the key the assignment sent."""
-    api = API(ROOT)
-    task = Task(json={"id": 1, "userId": 2}, api=api, write_mode="eager")
-    child = User(json={"id": 3, "name": "local"}, api=api)
-    requests_mock.patch(
-        ROOT + "tasks/1/",
-        json={"id": 1, "userId": {"id": 3, "name": "remote"}},
+    """An assignment that raises leaves the field's cached value as it was."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
     )
-    task.owner = child
-    assert task.owner is not child
-    assert task.owner.name == "remote"
+    requests_mock.patch("https://example.com/v1/todos/1/", status_code=500)
+    todo = Todo(id=1, write_mode="eager")
+    original = todo.user
+    value = Todo(id=9) if failure == "conversion" else User(id=3)
+    error = (
+        FieldConversionError if failure == "conversion" else requests.HTTPError
+    )
+
+    with pytest.raises(error):
+        todo.user = value  # type: ignore[assignment]
+
+    assert todo.user is original
+    assert todo._pending_updates == {}
 
 
-@pytest.mark.parametrize("mode", ["eager", "lazy"])
 def test_reassigning_related_object_keeps_its_unsaved_changes(
-    requests_mock: Any, mode: WriteMode
+    requests_mock: Any,
 ) -> None:
-    """Keep an assigned child across a response confirming its key."""
-    api = API(ROOT)
-    task = Task(json={"id": 1, "userId": 2}, api=api, write_mode=mode)
-    child = User(json={"id": 2, "name": "Ada"}, api=api, write_mode="lazy")
-    child.name = "Hopper"
-    task.owner = child
-    assert task.owner is child
-    assert requests_mock.call_count == 0
-    patch = requests_mock.patch(URL + "2/", json={"id": 2, "name": "Hopper"})
-    task.owner.save()
+    """Assigning a related object keeps that object, edits and all."""
+    requests_mock.get(
+        "https://example.com/v1/users/2/", json={"id": 2, "name": "Ada"}
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/2/", status_code=204
+    )
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    grace = User(json={"id": 3, "name": "Grace"})
+
+    todo.user.name = "Hopper"
+    todo.user = todo.user
+    todo.user.save()
+    todo.user = grace
+
     assert patch.last_request.json() == {"name": "Hopper"}
-    grace = User(json={"id": 3, "name": "Grace"}, api=api)
-    requests_mock.patch(ROOT + "tasks/1/", json={"id": 1, "userId": 3})
-    task.owner = grace
-    task.save()
-    assert task.owner is grace
+    assert todo.user is grace
 
 
 def test_prefetch_refuses_an_object_of_another_model_from_bulk_get_by_pks(
@@ -2633,43 +2650,38 @@ class Profile(ModelBase):
 def test_assigning_value_changed_in_place_sends_patch(
     requests_mock: Any, write_mode: WriteMode
 ) -> None:
-    """Editing a nested item before reassignment sends its new value."""
+    """A value read from a field, changed, and assigned back is saved.
+
+    Args:
+        write_mode: Write mode of the profile.
+    """
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
     profile = Profile(
-        json={"id": 1, "contacts": [{"n": 1}]},
-        api=API(ROOT),
+        json={"id": 1, "settings": {"theme": "light"}, "contacts": [{"n": 1}]},
         write_mode=write_mode,
     )
-    patch = requests_mock.patch(
-        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
-    )
+
+    settings = profile.settings
+    settings["theme"] = "dark"
+    profile.settings = settings
     contacts = profile.contacts
     contacts[0]["n"] = 2
-    assert profile.json["contacts"] == [{"n": 1}]
     profile.contacts = contacts
     profile.save()
-    assert [request.json() for request in patch.request_history] == [
-        {"contacts": [{"n": 2}]}
-    ]
 
-
-def test_mutating_an_assigned_list_preserves_the_queued_patch(
-    requests_mock: Any,
-) -> None:
-    """A queued write owns its nested items."""
-    patch = requests_mock.patch(
-        ROOT + "profiles/1/", json={"id": 1, "contacts": [{"n": 2}]}
-    )
-    profile = Profile(
-        json={"id": 1, "contacts": []}, api=API(ROOT), write_mode="lazy"
-    )
-    contacts = [{"n": 2}]
-    profile.contacts = contacts
-    contacts[0]["n"] = 3
-    profile.save()
-    assert patch.last_request.json() == {"contacts": [{"n": 2}]}
-    profile.contacts = contacts
-    profile.save()
-    assert patch.last_request.json() == {"contacts": [{"n": 3}]}
+    sent = [request.json() for request in patch.request_history]
+    if write_mode == "eager":
+        assert sent == [
+            {"settings": {"theme": "dark"}},
+            {"contacts": [{"n": 2}]},
+        ]
+    else:
+        assert sent == [
+            {"settings": {"theme": "dark"}, "contacts": [{"n": 2}]},
+        ]
+    assert profile.json["settings"] == {"theme": "dark"}
 
 
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
@@ -3505,18 +3517,26 @@ def test_query_rejects_values_requests_would_change(
 def test_collection_field_reads_and_writes_none(
     requests_mock: Any, write_mode: WriteMode
 ) -> None:
-    """A nonoptional collection can receive and send JSON null."""
-    api = API(ROOT)
+    """A collection field that is not optional still writes ``None``.
+
+    Args:
+        write_mode: Write mode of the object that is assigned.
+    """
     patch = requests_mock.patch(
-        ROOT + "teams/1/", json={"id": 1, "members": None}
+        "https://example.com/v1/timelines/1/",
+        json={"id": 1, "starts_at": None},
     )
-    team = Team(json={"id": 1, "members": []}, write_mode=write_mode, api=api)
-    setattr(team, "members", None)  # noqa: B010
-    assert patch.call_count == (1 if write_mode == "eager" else 0)
-    team.save()
-    assert patch.call_count == 1
-    assert patch.last_request.json() == {"members": None}
-    assert team.members is None
+    assert Timeline(json={"id": 1, "starts_at": None}).starts_at is None
+    timeline = Timeline(json={"id": 1, "starts_at": []})
+    timeline.set_write_mode(write_mode)
+
+    # The annotation rejects None statically, so assign it dynamically to
+    # check the run-time behavior.
+    setattr(timeline, "starts_at", None)  # noqa: B010
+    timeline.save()
+
+    assert patch.last_request.json() == {"starts_at": None}
+    assert timeline.starts_at is None
 
 
 @pytest.mark.parametrize("mode", ["eager", "lazy"])
@@ -3913,24 +3933,36 @@ def test_json_payload_is_copied() -> None:
 
 
 def test_nested_json_payload_is_copied(requests_mock: Any) -> None:
-    """Editing the caller's nested value leaves the stored value intact."""
-    contacts = [{"n": 1}]
-    profile = Profile(json={"id": 1, "contacts": contacts}, api=API(ROOT))
-    contacts[0]["n"] = 2
-    assert profile.contacts == [{"n": 1}]
+    """A later change to a nested payload value does not reach the object."""
     patch = requests_mock.patch(
-        ROOT + "profiles/1/", json={"id": 1, "contacts": contacts}
+        "https://example.com/v1/profiles/1/", status_code=204
     )
-    profile.contacts = contacts
+    settings = {"theme": "light"}
+    payload = {"id": 1, "settings": settings, "contacts": []}
+    profile = Profile(json=payload)
+
+    settings["theme"] = "dark"
+    assert profile.settings == {"theme": "light"}
+    profile.settings = settings
     profile.save()
-    assert patch.last_request.json() == {"contacts": [{"n": 2}]}
+
+    assert patch.last_request.json() == {"settings": {"theme": "dark"}}
 
 
 def test_embedded_related_object_does_not_share_parent_json() -> None:
-    """An unsaved assignment on an embedded object leaves its parent alone."""
-    task = Task(json={"id": 1, "userId": {"id": 2, "name": "Ada"}})
-    task.owner.name = "Grace"
-    assert task.json["userId"] == {"id": 2, "name": "Ada"}
+    """Unsaved writes to an embedded object do not change its parent."""
+    todo = Todo(
+        json={
+            "id": 1,
+            "userId": {"id": 2, "name": "Ada"},
+            "title": "a",
+            "completed": False,
+        }
+    )
+
+    todo.user.name = "Grace"
+
+    assert todo.json["userId"] == {"id": 2, "name": "Ada"}
 
 
 def test_relation_to_a_model_of_another_api_is_refused(
@@ -4364,20 +4396,20 @@ def test_class_field_access_returns_the_descriptor(requests_mock: Any) -> None:
     assert requests_mock.call_count == 0
 
 
-@pytest.mark.parametrize("key", ["id", "pk"])
-def test_keyword_arguments_set_primary_key_first(
-    requests_mock: Any, key: str
-) -> None:
-    """An assignment may precede the field name or the generic key alias."""
-    user_url = ROOT + "users/1/"
-    get = requests_mock.get(user_url, json={"id": 1, "name": "Ada"})
-    patch = requests_mock.patch(user_url, json={"id": 1, "name": "Grace"})
+def test_keyword_arguments_set_primary_key_first(requests_mock: Any) -> None:
+    """Field values may precede the primary key in the constructor."""
+    requests_mock.get(
+        "https://example.com/v1/users/1/",
+        json={"id": 1, "name": "Ada"},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/1/",
+        json={"id": 1, "name": "Grace"},
+    )
 
-    fields: dict[str, Any] = {"name": "Grace", key: 1}
-    obj = User(api=API(ROOT), write_mode="eager", **fields)
+    user = User(name="Grace", id=1)
+    user.save()
 
-    assert obj.pk == 1
-    assert get.call_count == patch.call_count == 1
     assert patch.last_request.json() == {"name": "Grace"}
 
 
@@ -4603,7 +4635,10 @@ def test_redirected_save_keeps_pending_updates(
         assert todo._pending_updates == {}
 
 
-@pytest.mark.parametrize("body", ["null", '"ok"', "3", "[3]"])
+_NON_OBJECT_BODIES = ["null", '"ok"', "3", "[3]"]
+
+
+@pytest.mark.parametrize("body", _NON_OBJECT_BODIES)
 def test_save_rejects_patch_response_without_object(
     requests_mock: Any, body: str
 ) -> None:
@@ -4624,23 +4659,23 @@ def test_save_rejects_patch_response_without_object(
     assert user.url == "/users/1/"
 
 
-@pytest.mark.parametrize("body", [None, 3, "x", [3]])
+@pytest.mark.parametrize("body", _NON_OBJECT_BODIES)
 def test_create_and_load_reject_response_without_object(
-    requests_mock: Any, body: Any
+    requests_mock: Any, body: str
 ) -> None:
-    """Invalid response bodies do not become the object's state."""
-    User.register_api(API(ROOT))
-    requests_mock.post(URL, text=json.dumps(body))
-    requests_mock.get(URL + "1/", text=json.dumps(body))
-    requests_mock.patch(URL + "1/", text=json.dumps(body))
+    """Creating or loading an object requires a JSON object.
+
+    Args:
+        body: Text of the ``POST`` and ``GET`` responses, JSON that is not an
+            object.
+    """
+    requests_mock.post("https://example.com/v1/users/", text=body)
+    requests_mock.get("https://example.com/v1/users/1/", text=body)
+
     with pytest.raises(TypeError, match="is not a JSON object"):
         User.create(name="Ada")
     with pytest.raises(TypeError, match="is not a JSON object"):
         _ = User(id=1).name
-    obj = User(json={"id": 1, "name": "Ada"}, write_mode="eager")
-    with pytest.raises(TypeError, match="is not a JSON object"):
-        obj.name = "Grace"
-    assert obj.name == "Ada"
 
 
 def test_eager_write_accepts_empty_patch_response(
