@@ -11,9 +11,8 @@ import enum
 from typing import Any, Literal
 
 import pytest
-import requests_mock
 
-from eazyrest import API, JSONObject, json_object
+from eazyrest import Conversion, JSONObject, json_object
 
 
 class Status(str, enum.Enum):  # noqa: UP042
@@ -90,20 +89,43 @@ def test_a_literal_keeps_a_value_that_names_a_member_it_does_not_hold() -> (
     assert _read("some", "OPEN") is Status.OPEN
 
 
-def test_a_literal_writes_the_json_of_an_enum_member() -> None:
-    """A plain Enum member writes its numeric value to the server."""
-    api = API("https://literal.example/")
-    with requests_mock.Mocker() as mocker:
-        patch = mocker.patch("https://literal.example/docs/1/", json={"id": 1})
-        doc = Doc(json={"id": 1, "level_literal": 1}, api=api)
-        doc.level_literal = Level.HIGH
-        doc.save()
-        assert patch.last_request.json() == {"level_literal": 2}
-
-
 def test_an_unmatched_list_is_detached_from_the_stored_json() -> None:
     """Editing the result of a read leaves the stored field alone."""
     doc = Doc(json={"id": 1, "some": ["other"]})
     result: Any = doc.some
     result.append("new")
     assert doc.json["some"] == ["other"]
+
+
+class Tone(enum.Enum):
+    """An enum whose conversion writes names and cannot read them."""
+
+    LOW = 1
+    HIGH = 2
+
+
+def _unreadable(value: Any, cls: type[Any]) -> Any:
+    """Refuse every value."""
+    raise ValueError("unreadable")
+
+
+@json_object
+class Toned(JSONObject):
+    """A model whose enum converts by name in one direction."""
+
+    conversions = {  # noqa: RUF012
+        Tone: Conversion(
+            decode=_unreadable, encode=lambda value, cls: value.name.lower()
+        )
+    }
+    class_url = "/toned/"
+    id: int
+    tone: Literal[Tone.LOW, Tone.HIGH]
+
+
+def test_a_literal_matches_the_json_a_conversion_writes_for_a_member() -> None:
+    """A member is read from the value that its conversion encodes."""
+    assert Toned(json={"id": 1, "tone": "low"}).tone is Tone.LOW
+    assert Toned(json={"id": 1, "tone": "high"}).tone is Tone.HIGH
+    other: Any = Toned(json={"id": 1, "tone": "other"}).tone
+    assert other == "other"

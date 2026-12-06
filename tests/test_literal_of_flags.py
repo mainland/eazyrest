@@ -1,4 +1,11 @@
-"""Flags and literals of flag members can read different values."""
+"""A ``Literal`` of flag members does not make the flag keep a member.
+
+A ``Flag`` with ``boundary=KEEP``, and any ``IntFlag``, keeps a pseudo-member
+in the enum for every distinct integer it is looked up by. A field declared as
+the flag does that for each value a response sends, as Python's enum does. A
+``Literal`` of the flag's members matches only their own values, and reads any
+other integer as it is, so a response cannot grow the enum.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +14,14 @@ from typing import Any, Literal
 
 import pytest
 
-from eazyrest import FieldConversionError, JSONObject, json_object
+from eazyrest import (
+    Conversion,
+    FieldConversionError,
+    JSONObject,
+    json_object,
+)
+
+MANY = 200_000
 
 
 class IPerm(enum.IntFlag):
@@ -92,8 +106,37 @@ class Doc(JSONObject):
     sfield: list[SPerm]
 
 
+@json_object
+class Mapped(JSONObject):
+    """A model whose conversion of ``IPerm`` reads every integer as ``R``."""
+
+    conversions = {  # noqa: RUF012
+        IPerm: Conversion(
+            decode=lambda value, cls: IPerm.R,
+            encode=lambda value, cls: int(value.value),
+        )
+    }
+    class_url = "/mapped/"
+    id: int
+    pick: Literal[IPerm.R, IPerm.W]
+
+
 def _read(field: str, raw: Any) -> Any:
     return getattr(Doc(json={"id": 1, field: raw}), field)
+
+
+@pytest.mark.parametrize(
+    ("field", "flag"), [("ipicks", IPerm), ("kpicks", KPerm)]
+)
+def test_a_literal_of_flag_members_keeps_no_member_for_what_a_server_sends(
+    field: str, flag: Any
+) -> None:
+    """The enum's table of members is the same after a read."""
+    before = dict(flag._value2member_map_)
+    raw = list(range(100, 100 + MANY))
+    read = _read(field, raw)
+    assert read == raw
+    assert flag._value2member_map_ == before
 
 
 @pytest.mark.parametrize(
@@ -132,6 +175,14 @@ def test_a_literal_of_a_flag_with_its_own_missing_still_maps() -> None:
     assert _read("mpick", 5) == 5
 
 
+def test_a_literal_of_flag_members_asks_a_conversion_of_the_models_own() -> (
+    None
+):
+    """Only eazyrest's own conversion of enums is skipped."""
+    assert Mapped(json={"id": 1, "pick": 5}).pick is IPerm.R
+    assert Mapped(json={"id": 1, "pick": 2}).pick is IPerm.W
+
+
 def test_a_literal_of_a_flag_with_a_static_missing_asks_it() -> None:
     """A ``staticmethod`` is not ``Flag``'s own ``_missing_()``."""
     assert _read("nonepick", 5) == 5
@@ -139,34 +190,28 @@ def test_a_literal_of_a_flag_with_a_static_missing_asks_it() -> None:
 
 
 @pytest.mark.parametrize(
-    ("field", "flag"), [("ipicks", IPerm), ("kpicks", KPerm)]
+    ("field", "flag", "kept"),
+    [("ifield", IPerm, 1000), ("kfield", KPerm, 1000)],
 )
-def test_a_literal_leaves_default_flag_lookup_out_of_fallback(
-    field: str, flag: type[enum.Flag], monkeypatch: pytest.MonkeyPatch
+def test_a_field_of_a_flag_that_keeps_members_keeps_one_per_value(
+    field: str, flag: Any, kept: int
 ) -> None:
-    """An unlisted value stays raw without calling the enum constructor."""
-    original = enum.EnumType.__call__
-
-    def checked(cls: type[enum.Flag], *args: Any, **kwargs: Any) -> Any:
-        assert cls is not flag
-        return original(cls, *args, **kwargs)
-
-    monkeypatch.setattr(enum.EnumType, "__call__", checked)
-    assert _read(field, [4]) == [4]
+    """The field reads each integer as a combination, as Python's enum does."""
+    before = len(flag._value2member_map_)
+    read = _read(field, list(range(1000, 1000 + kept)))
+    assert all(isinstance(item, flag) for item in read)
+    assert len(flag._value2member_map_) - before == kept
 
 
-@pytest.mark.parametrize(
-    ("field", "flag"), [("ifield", IPerm), ("kfield", KPerm)]
-)
-def test_a_field_reads_a_flag_combination(field: str, flag: Any) -> None:
-    """A flag field reads a combination as a member of its declared type."""
-    combined = _read(field, [3])[0]
-    assert type(combined) is flag
-    assert combined == flag.R | flag.W
-
-
-def test_a_field_observes_the_declared_flag_boundary() -> None:
-    """CONFORM drops unnamed bits and STRICT refuses them."""
-    assert _read("cfield", [5]) == [CPerm.R]
+def test_a_field_of_a_conforming_or_strict_flag_keeps_only_combinations() -> (
+    None
+):
+    """``CONFORM`` maps to a combination and ``STRICT`` refuses."""
+    read = _read("cfield", list(range(1000, 2000)))
+    assert all(isinstance(item, CPerm) for item in read)
+    after_first = len(CPerm._value2member_map_)
+    _read("cfield", list(range(2000, 3000)))
+    assert len(CPerm._value2member_map_) == after_first <= 4
     with pytest.raises(FieldConversionError):
-        _read("sfield", [5])
+        _read("sfield", list(range(1000, 2000)))
+    assert len(SPerm._value2member_map_) == 2

@@ -72,7 +72,6 @@ from ._conversion import (
     Conversion,
     _annotated_supertype,
     _conversion_of,
-    _decode_enum,
     _definition_reference,
     _final_supertype,
     _Found,
@@ -1692,50 +1691,66 @@ def _check_admitted(
         return
     members: Iterable[AnalyzedType] = ()
     match analyzed:
-        case BaseType(scalar):
-            literal = _literal_of(scalar)
-            if literal is not None:
-                for option in typing.get_args(literal):
-                    value = option
-                    if isinstance(option, enum.Enum):
-                        # An entry of its own for the enum decides what a
-                        # member writes, so only the default conversion is
-                        # checked.
-                        if not _is_default_enum_entry(
-                            _conversion_of(type(option), table)
-                        ):
-                            continue
-                        value = option.value
-                        if value is None:
-                            raise TypeError(
-                                f"The member {type(option).__name__}."
-                                f"{option.name} in a Literal has the value "
-                                "None, which every field reads as no value"
-                            )
-                    _check_json_scalars("A Literal", (value,))
-                return
-            found = _conversion_of(scalar, table)
+        case BaseType(base_type):
+            if (literal := _literal_of(base_type)) is not None:
+                # As for an enum, a conversion of its own decides what a member
+                # writes, so only eazyrest's conversion of enums is checked.
+                _check_json_scalars(
+                    "A Literal",
+                    (
+                        _literal_json(member, table)
+                        for member in typing.get_args(literal)
+                        if not isinstance(member, enum.Enum)
+                        or _is_default_enum_entry(
+                            _conversion_of(type(member), table)
+                        )
+                    ),
+                )
+                for member in typing.get_args(literal):
+                    if not isinstance(member, enum.Enum):
+                        continue
+                    held = _conversion_of(type(member), table)
+                    if (
+                        held is not None
+                        and _is_default_enum_entry(held)
+                        and held.entry.encode(member, held.declared) is None
+                    ):
+                        raise TypeError(
+                            f"The member {type(member).__name__}."
+                            f"{member.name} in a Literal has the value "
+                            "None, which every field reads as no value, so "
+                            "the member would never be read. Give it "
+                            "another value, or write None in the Literal "
+                            "instead."
+                        )
+            found = _conversion_of(base_type, table)
             if _is_default_enum_entry(found):
                 assert found is not None
                 _check_json_scalars(
                     found.declared.__name__,
-                    (member.value for member in found.declared),
+                    (
+                        found.entry.encode(member, found.declared)
+                        for member in found.declared
+                    ),
                 )
                 for member in found.declared:
-                    if member.value is None:
+                    if found.entry.encode(member, found.declared) is None:
                         raise TypeError(
                             f"The member {member.name} of "
                             f"{found.declared.__name__} has the value None, "
-                            "which every field reads as no value"
+                            "which every field reads as no value, so the "
+                            "member would never be read. Give it another "
+                            "value, or leave it out and declare the field "
+                            "optional."
                         )
             if found is None:
-                _refuse_pydantic_class(scalar)
-                if (supertype := _supertype(scalar)) is not None:
+                _refuse_pydantic_class(base_type)
+                if (supertype := _supertype(base_type)) is not None:
                     _check_admitted(
                         analyze_type(supertype), table, seen, late=late
                     )
                 else:
-                    _refuse_unconverted_class(scalar)
+                    _refuse_unconverted_class(base_type)
         case UnionType(leaves):
             if late:
                 # A structure's union is refused whatever the value, so a value
@@ -5185,12 +5200,55 @@ def _walk_json(value: Any, path: str) -> bool:
     return reducible
 
 
-def _literal_member(ty: Any, value: Any) -> Any:
-    """Match an enum value, then a plain member, then each enum's reading."""
+def _literal_json(member: Any, table: Mapping[Any, Conversion]) -> Any:
+    """Return the JSON value of a ``Literal``'s member.
+
+    Args:
+        member: The member, such as ``"open"`` or ``Status.OPEN``.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        An enum member encoded by its conversion, or any other member as it
+        is.
+    """
+    if isinstance(member, enum.Enum):
+        found = _conversion_of(type(member), table)
+        if found is not None:
+            return _encode_by(found, member)
+    return member
+
+
+def _literal_member(
+    ty: Any, value: Any, table: Mapping[Any, Conversion]
+) -> Any:
+    """Read a JSON value as the member of a ``Literal`` that it encodes.
+
+    The first of these that finds a member decides:
+
+    1. The JSON value of any member of an enum.
+    2. Any other member, by ``_names_member_value()``.
+    3. The rule of each enum, as for a field that is declared as the enum, in
+       the order that the ``Literal`` lists the enums: any other value that
+       the enum's conversion decodes to a member, such as one that the enum's
+       ``_missing_()`` maps.
+
+    The rule of an enum that keeps a member for every integer, a ``Flag`` with
+    ``boundary=KEEP``, is not asked, since the lookup would add a member to the
+    enum for each value that a response sends.
+
+    Args:
+        ty: The ``Literal`` type.
+        value: JSON value read.
+        table: Conversion table of the model whose field it is.
+
+    Returns:
+        The member of ``ty`` that ``value`` names, or else a copy of ``value``,
+        which a ``Literal`` does not check.
+    """
     options = typing.get_args(ty)
     members = [option for option in options if isinstance(option, enum.Enum)]
     for member in members:
-        if _names_member_value(member.value, value):
+        if _names_member_value(_literal_json(member, table), value):
             return member
     for option in options:
         if not isinstance(option, enum.Enum) and _names_member_value(
@@ -5198,14 +5256,18 @@ def _literal_member(ty: Any, value: Any) -> Any:
         ):
             return _copy_json(value)
     for cls in dict.fromkeys(type(member) for member in members):
-        if _keeps_members(cls):
+        found = _conversion_of(cls, table)
+        if found is None or (
+            _is_default_enum_entry(found) and _keeps_members(cls)
+        ):
             continue
         try:
-            decoded = _decode_enum(cls, value)
+            decoded = _decode_by(found, value)
         except (TypeError, ValueError):
             continue
-        if any(decoded is member for member in members):
-            return decoded
+        for member in members:
+            if decoded is member:
+                return member
     return _copy_json(value)
 
 
@@ -5624,8 +5686,7 @@ def _base_schema(
     if typing.get_origin(ty) is Literal:
         return {
             "enum": [
-                member.value if isinstance(member, enum.Enum) else member
-                for member in typing.get_args(ty)
+                _literal_json(member, table) for member in typing.get_args(ty)
             ]
         }
     if not isinstance(ty, type):
@@ -7660,7 +7721,9 @@ class JSONObject:
                     return _decode_by(found, value)
                 literal = _literal_of(base_type)
                 if literal is not None:
-                    return _literal_member(literal, value)
+                    return _literal_member(
+                        literal, value, _table_of(type(self))
+                    )
                 return _copy_json(value)
 
     @classmethod
@@ -7948,7 +8011,7 @@ class JSONObject:
                 if _literal_of(base_type) is not None and isinstance(
                     value, enum.Enum
                 ):
-                    value = value.value
+                    value = _literal_json(value, _table_of(cls))
                 # A value that is not JSON must fail here, naming the field,
                 # rather than in json.dumps() when it is sent.
                 return _checked_json(value)

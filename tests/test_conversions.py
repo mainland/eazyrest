@@ -1067,6 +1067,70 @@ def test_writes_that_are_not_json_raise_when_assigned() -> None:
     }
 
 
+class Shade(enum.Enum):
+    """Enum whose members a ``Literal`` names."""
+
+    DARK = "dark"
+    LIGHT = "light"
+
+
+class NamedBase(JSONObject):
+    """Base whose table writes ``Shade`` members by name."""
+
+    conversions: ClassVar[Mapping[Any, Conversion]] = {
+        Shade: Conversion(
+            decode=lambda value, cls: cls[value],
+            encode=lambda value, cls: value.name,
+        )
+    }
+
+
+@json_object
+class Shaded(TableBase):
+    """Model with ``Literal`` fields of enum members."""
+
+    class_url = "/shaded/"
+
+    id: int
+    shade: Literal[Shade.DARK, "none"]
+    level: Literal[Level.LOW]
+
+
+@json_object
+class Named(NamedBase):
+    """Model whose ``Literal`` members encode by name."""
+
+    class_url = "/named/"
+
+    id: int
+    shade: Literal[Shade.DARK]
+
+
+def test_literals_read_and_write_their_enum_members() -> None:
+    """A ``Literal``'s enum member reads from, and writes, its JSON value.
+
+    The member's JSON value is its conversion's, from the model's table.
+    Another value reads as it is, and ``true`` is not the member whose
+    value is 1.
+    """
+    shaded = Shaded(json={"id": 1, "shade": "dark", "level": 1})
+    named = Named(json={"id": 1, "shade": "DARK"})
+
+    assert shaded.shade is Shade.DARK
+    assert shaded.level is Level.LOW
+    assert named.shade is Shade.DARK
+    unchecked: Any = Shaded(json={"id": 1, "shade": "none", "level": True})
+    assert unchecked.level is True
+    shaded.shade = Shade.DARK
+    named.shade = Shade.DARK
+    assert shaded.json["shade"] == "dark"
+    assert named.json["shade"] == "DARK"
+    assert Shaded.json_schema()["properties"]["shade"] == {
+        "enum": ["dark", "none"]
+    }
+    assert Named.json_schema()["properties"]["shade"] == {"enum": ["DARK"]}
+
+
 def test_collection_errors_name_the_item() -> None:
     """A failure in a collection's item names its position."""
     host = Host(json={**HOST_JSON, "allowed": ["10.0.0.1", "bad"]})
