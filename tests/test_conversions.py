@@ -20,6 +20,7 @@ from collections.abc import Set as AbstractSet
 from typing import Any, ClassVar, Literal, NewType, Protocol
 
 import pytest
+import requests_mock
 
 from eazyrest import (
     API,
@@ -377,6 +378,44 @@ def test_literals_read_and_write_their_enum_members() -> None:
     assert named.shade is Shade.DARK
     unchecked: Any = Shaded(json={"id": 1, "shade": "none", "level": True})
     assert unchecked.level is True
+
+
+def test_an_equal_set_is_not_a_change() -> None:
+    """Replacing a set with an equal one built in another order saves nothing.
+
+    The values are a ``Hypothesis`` example whose equal sets iterate in
+    different orders.
+    """
+    days = [
+        datetime.timedelta(0),
+        datetime.timedelta(days=1, seconds=11102, microseconds=3879),
+        datetime.timedelta(days=14),
+    ]
+    first, second = frozenset(days), frozenset(reversed(days))
+    assert first == second
+    assert list(first) != list(second)
+
+    @json_object
+    class Schedule(TableBase):
+        class_url = "/schedules/"
+
+        id: int
+        gaps: frozenset[datetime.timedelta]
+
+    schedule = Schedule(json={"id": 1, "gaps": ["P14D", "P0D"]})
+    schedule.gaps = first
+    with requests_mock.Mocker() as mock:
+        patch = mock.patch(
+            "https://table.example.com/schedules/1/", status_code=204
+        )
+        schedule.save()
+        assert patch.last_request.json() == {
+            "gaps": ["P0D", "P14D", "P1DT3H5M2.003879S"]
+        }
+        schedule.gaps = second
+        schedule.save()
+
+    assert patch.call_count == 1
 
 
 def test_enum_members_are_not_read_across_booleans_and_numbers() -> None:
