@@ -289,9 +289,6 @@ class PaginatedSearchResult(ModelBase):
             payload = api.get(next_url).json()
 
 
-PaginatedSearchResult.register_api(API("https://example.com/v1/"))
-
-
 @json_object
 class MaybeTodo(ModelBase):
     """Model with an optional related user field."""
@@ -709,6 +706,26 @@ def test_default_collection_items_does_not_page() -> None:
     """The default ``collection_items()`` itself accepts only a list."""
     with pytest.raises(ResponseShapeError, match="expected a list"):
         Todo.collection_items({"results": []}, api=test_api)
+
+
+def test_collection_and_object_hooks_support_envelope_responses(
+    requests_mock: Any,
+) -> None:
+    """Models can override extraction hooks for wrapped responses."""
+    requests_mock.get(
+        "https://example.com/v1/search/",
+        json={"results": [{"id": 1, "name": "Ada"}]},
+    )
+    requests_mock.get(
+        "https://example.com/v1/search/1/",
+        json={"result": {"id": 1, "name": "Ada"}},
+    )
+
+    results = list(SearchResult.filter())
+    result = SearchResult(id=1)
+
+    assert [item.name for item in results] == ["Ada"]
+    assert result.name == "Ada"
 
 
 def test_iter_collection_items_can_follow_paginated_responses(
@@ -4566,6 +4583,27 @@ def test_get_or_create_sends_lookups_only_in_query(requests_mock: Any) -> None:
     assert post.last_request.json() == {"title": "Docs", "userId": 2}
 
 
+def test_get_raises_does_not_exist(requests_mock: Any) -> None:
+    """``get()`` should raise when no object matches."""
+    requests_mock.get("https://example.com/v1/todos/", json=[])
+
+    with pytest.raises(DoesNotExist, match=r"^No Todo matching title exists$"):
+        Todo.get(title="missing")
+    with pytest.raises(EazyrestError, match=r"^No Todo exists$"):
+        Todo.get()
+
+
+def test_delete_sends_delete_request(requests_mock: Any) -> None:
+    """``delete()`` should send ``DELETE`` to the object URL."""
+    delete = requests_mock.delete(
+        "https://example.com/v1/todos/1/", status_code=204
+    )
+
+    Todo(id=1).delete()
+
+    assert delete.called
+
+
 def test_timedelta_field_decodes_and_encodes_iso_8601(
     requests_mock: Any,
 ) -> None:
@@ -5649,6 +5687,39 @@ def test_name_given_both_ways_raises(requests_mock: Any, call: Any) -> None:
     assert requests_mock.call_count == 0
 
 
+def test_query_request_options_reach_the_query_and_bulk_lookup(
+    requests_mock: Any,
+) -> None:
+    """A query's options reach its own request and a same-origin bulk lookup.
+
+    The objects that the query returns, and their related objects, do not
+    keep the options.
+    """
+    todos = requests_mock.get(
+        "https://example.com/v1/todos/", json=[TENANT_TODO]
+    )
+    users = requests_mock.get(
+        "https://example.com/v1/users/", json=[{"id": 2, "name": "Ada"}]
+    )
+    options = {"headers": {"X-Trace": "t1"}, "timeout": 5}
+
+    (todo,) = Todo.filter(prefetch="user", request_options=options)
+
+    assert todos.last_request.headers["X-Trace"] == "t1"
+    assert todos.last_request.timeout == 5
+    assert users.last_request.headers["X-Trace"] == "t1"
+    assert todo.user.name == "Ada"
+    assert todo._api_override is None
+    assert todo.user._api_override is None
+
+    detail = requests_mock.get(
+        "https://example.com/v1/todos/1/", json=TENANT_TODO
+    )
+    todo.refresh()
+    assert todo.title == "a"
+    assert "X-Trace" not in detail.last_request.headers
+
+
 @pytest.mark.parametrize("options", [None, {"timeout": 5}])
 def test_prefetch_across_apis_is_refused_before_any_request(
     requests_mock: Any,
@@ -5664,6 +5735,39 @@ def test_prefetch_across_apis_is_refused_before_any_request(
 
     with pytest.raises(UsageError, match="different APIs"):
         Todo.filter(prefetch="user", request_options=options)
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"json": {}}, "cannot set json"),
+        ({"data": "x"}, "cannot set data"),
+        ({"files": {}}, "cannot set files"),
+        ({"params": {"a": 1}}, "cannot set params"),
+        ({"stream": True}, "stream"),
+        ({"method": "POST"}, "cannot set method"),
+        ([("headers", {})], "must be a mapping"),
+    ],
+)
+def test_query_rejects_invalid_request_options(
+    requests_mock: Any, options: Any, match: str
+) -> None:
+    """Options that a query cannot send raise before any request.
+
+    Args:
+        options: Request options that a query rejects.
+        match: Pattern that the ``TypeError`` message should match.
+    """
+    for call in (
+        lambda: Todo.filter(request_options=options),
+        lambda: Todo.all(request_options=options),
+        lambda: Todo.get(request_options=options),
+        lambda: Todo.get_or_create(title="a", request_options=options),
+    ):
+        with pytest.raises(TypeError, match=match):
+            call()
 
     assert requests_mock.call_count == 0
 
@@ -5863,6 +5967,68 @@ def test_save_sends_request_options(requests_mock: Any) -> None:
     assert patch.last_request.json() == {"title": "new"}
 
 
+def test_create_sends_request_options(requests_mock: Any) -> None:
+    """``create(request_options=...)`` adds headers to the POST."""
+    post = requests_mock.post(
+        "https://example.com/v1/todos/", json={"id": 3, "title": "a"}
+    )
+
+    Todo.create(
+        title="a", request_options={"headers": {"Idempotency-Key": "k"}}
+    )
+
+    assert post.last_request.headers["Idempotency-Key"] == "k"
+    assert post.last_request.json() == {"title": "a"}
+
+
+@pytest.mark.parametrize("name", ["json", "data", "files"])
+def test_request_options_cannot_set_the_body(
+    requests_mock: Any, name: str
+) -> None:
+    """The body belongs to the write, so options cannot replace it.
+
+    Args:
+        name: Request argument that would set the body.
+    """
+    todo = Todo(
+        json={"id": 1, "userId": 2, "title": "old", "completed": False}
+    )
+    todo.title = "new"
+
+    with pytest.raises(TypeError, match=f"cannot set {name}"):
+        todo.save(request_options={name: {}})
+    with pytest.raises(TypeError, match=f"cannot set {name}"):
+        Todo.create(title="a", request_options={name: {}})
+
+    assert requests_mock.call_count == 0
+    assert todo._pending_updates == {"title": "new"}
+
+
+def test_writes_refuse_request_options_that_are_not_a_mapping(
+    requests_mock: Any,
+) -> None:
+    """Writes check ``request_options`` as queries do.
+
+    A sequence of pairs is not a mapping, so it raises ``TypeError`` before
+    anything is sent, where a failed attribute lookup would otherwise surface.
+    """
+    todo = Todo(
+        json={"id": 1, "userId": 2, "title": "old", "completed": False}
+    )
+    todo.title = "new"
+    options: Any = [("headers", {"If-Match": "x"})]
+
+    with pytest.raises(TypeError, match="must be a mapping, got list"):
+        todo.save(request_options=options)
+    with pytest.raises(TypeError, match="must be a mapping, got list"):
+        todo.delete(request_options=options)
+    with pytest.raises(TypeError, match="must be a mapping, got list"):
+        Todo.create(title="a", request_options=options)
+
+    assert requests_mock.call_count == 0
+    assert todo._pending_updates == {"title": "new"}
+
+
 Labels = NewType("Labels", set[str])
 
 
@@ -5917,6 +6083,30 @@ def test_assigning_an_equal_set_is_not_a_change(
     todo.save()
     assert patch.call_count == 1
     assert sorted(patch.last_request.json()[field]) == sorted(different)
+
+
+def test_delete_sends_request_options(requests_mock: Any) -> None:
+    """``delete()`` passes its request options to the request."""
+    deleted = requests_mock.delete(
+        "https://example.com/v1/todos/1/", status_code=204
+    )
+
+    Todo(id=1).delete(request_options={"headers": {"If-Match": '"v2"'}})
+
+    assert deleted.last_request.headers["If-Match"] == '"v2"'
+
+
+@pytest.mark.parametrize("name", ["json", "data", "files"])
+def test_delete_rejects_body_options(requests_mock: Any, name: str) -> None:
+    """``delete()`` rejects request options that set a body, as writes do.
+
+    Args:
+        name: Request option that sets the body.
+    """
+    with pytest.raises(TypeError, match=f"cannot set {name}"):
+        Todo(id=1).delete(request_options={name: {}})
+
+    assert requests_mock.call_count == 0
 
 
 def test_delete_takes_request_options_by_keyword_only() -> None:
@@ -6229,6 +6419,23 @@ def test_write_map_sends_a_field_under_its_write_key(
         assert chore.json["owner"] == 3
         assert chore.owner is bob
     assert requests_mock.call_count == 1
+
+
+def test_write_map_applies_to_create_but_not_queries(
+    requests_mock: Any,
+) -> None:
+    """``create()`` writes the mapped key, and a query uses the read key."""
+    post = requests_mock.post(
+        "https://example.com/v1/chores/", json=CHORE_JSON
+    )
+    lookup = requests_mock.get("https://example.com/v1/chores/", json=[])
+
+    chore = Chore.create(title="t", owner=User(id=2))
+    list(Chore.filter(owner=User(id=2)))
+
+    assert post.last_request.json() == {"title": "t", "owner_id": 2}
+    assert chore.owner.name == "Ada"
+    assert lookup.last_request.qs == {"owner": ["2"]}
 
 
 @pytest.mark.parametrize(
@@ -6906,6 +7113,24 @@ def test_a_key_naming_a_later_class_raises_the_name_error_and_no_other_type(
     assert requests_mock.call_count == 0
 
 
+def _form_keyed_by(shape: str, member: Any) -> tuple[Any, Any]:
+    """Return a key form with one member, and the JSON of a value of it.
+
+    Args:
+        shape: ``"typed-dict"``, ``"named-tuple"``, or ``"dataclass"``.
+        member: The annotation of the form's one field.
+
+    Returns:
+        The form, and the JSON of a value whose field holds ``1``.
+    """
+    match shape:
+        case "typed-dict":
+            return TypedDict("Rec", {"n": member}), {"n": 1}  # type: ignore[operator]
+        case "named-tuple":
+            return typing.NamedTuple("Pair", [("n", member)]), [1]
+    return dataclasses.make_dataclass("Entry", [("n", member)]), {"n": 1}
+
+
 def test_an_owner_of_a_relation_to_a_later_model_is_built_before_it(
     requests_mock: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -7041,6 +7266,61 @@ def test_an_object_keyed_by_a_module_attribute_is_built_after(
     built = box(json={"id": 1})
     assert built.url == "/boxes/1/"
     assert built == box(id=1)
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="The type statement is new in 3.12."
+)
+@pytest.mark.parametrize("field", ["alias", "nested", "items", "mapping"])
+def test_a_field_that_is_not_the_key_raises_the_name_error_of_a_later_alias(
+    field: str,
+) -> None:
+    """A type alias that names a later class raises its own error in a field.
+
+    The alias is nested at any depth in a field that is not the key. Reading
+    the field raises the ``NameError`` of the undefined name, not a
+    ``FieldConversionError``, which says that a value failed to convert, and
+    not a ``TypeError`` that a handler of bad data would take. Once the class
+    is defined, the field reads.
+
+    Args:
+        field: Whether the field is the alias itself, a structure that holds
+            it, a list of the structure, or a mapping of it.
+    """
+    namespace: dict[str, Any] = {}
+    exec("type PendingNested = LaterNested", namespace)  # noqa: S102
+    inner: Any = _form_keyed_by("typed-dict", namespace["PendingNested"])[0]
+    outer: Any = _form_keyed_by("typed-dict", inner)[0]
+    annotations: dict[str, Any] = {
+        "alias": namespace["PendingNested"],
+        "nested": outer,
+        "items": list[inner],
+        "mapping": dict[str, inner],
+    }
+    values = {
+        "alias": 1,
+        "nested": {"n": {"n": 1}},
+        "items": [{"n": 1}],
+        "mapping": {"a": {"n": 1}},
+    }
+    note: Any = json_object(
+        type(
+            "Note",
+            (ModelBase,),
+            {
+                "__annotations__": {"id": int, field: annotations[field]},
+                "class_url": "/notes/",
+            },
+        )
+    )
+    obj = note(json={"id": 1, field: values[field]})
+
+    with pytest.raises(NameError, match="LaterNested") as undefined:
+        getattr(obj, field)
+    assert not isinstance(undefined.value, TypeError)
+
+    namespace["LaterNested"] = int
+    assert getattr(obj, field) == values[field]
 
 
 def test_building_raises_a_key_declaration_refused_on_first_use(
@@ -8548,6 +8828,78 @@ def test_an_api_assigned_none_is_refused(requests_mock: Any) -> None:
         ):
             with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
                 call()
+    finally:
+        del Base.api
+
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
+    "request_kind",
+    [
+        "save",
+        "full save",
+        "delete",
+        "lazy load",
+        "eager assign",
+        "eager write-only",
+    ],
+)
+def test_an_api_assigned_after_an_object_is_built_is_refused(
+    requests_mock: Any, request_kind: str
+) -> None:
+    """An existing object's requests do not follow an assigned ``api``.
+
+    The assignment would send them through that API and ignore the API that the
+    object was built with.
+
+    Args:
+        request_kind: The request that the object sends.
+    """
+
+    class Base(JSONObject):
+        pass
+
+    @json_object(write_only={"secret"})
+    class Later(Base):
+        class_url = "/later/"
+
+        id: int
+        name: str
+        secret: str
+
+    for method in ("GET", "PATCH", "DELETE"):
+        requests_mock.register_uri(
+            method, re.compile(".*"), json={"id": 1, "name": "n"}
+        )
+    alice = API("https://alice.example.com")
+    if request_kind == "lazy load":
+        obj = Later(id=1, api=alice)
+    elif request_kind.startswith("eager"):
+        obj = Later(json={"id": 1, "name": "a"}, api=alice, write_mode="eager")
+    else:
+        obj = Later(json={"id": 1, "name": "a"}, api=alice)
+
+    def send() -> None:
+        if request_kind == "save":
+            obj.save()
+        elif request_kind == "full save":
+            obj.save(full=True)
+        elif request_kind == "eager assign":
+            obj.name = "b"
+        elif request_kind == "eager write-only":
+            obj.secret = "s"
+        elif request_kind == "delete":
+            obj.delete()
+        else:
+            _ = obj.name
+
+    if request_kind == "save":
+        obj.name = "b"
+    Base.api = API("https://mallory.example.com")
+    try:
+        with pytest.raises(UsageError, match=r"Base\.register_api\(api\)"):
+            send()
     finally:
         del Base.api
 
