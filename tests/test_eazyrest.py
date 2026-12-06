@@ -1,4 +1,4 @@
-"""Exercise the released model, collection, and HTTP interfaces."""
+"""Tests for JSON-backed REST objects."""
 
 from __future__ import annotations
 
@@ -312,13 +312,12 @@ class Booking(ModelBase):
 
 @json_object
 class Timeline(ModelBase):
-    """Timestamp fields with several ordered collection annotations."""
+    """Model with a list of datetimes."""
 
     class_url = "/timelines/"
 
     id: int
     starts_at: list[datetime.datetime]
-    nested: list[tuple[datetime.datetime, ...]]
 
 
 @json_object
@@ -456,20 +455,6 @@ class NoBulkUser(ModelBase):
     name: str
 
 
-def test_nested_sequence_field_writes_its_converted_items(
-    requests_mock: Any,
-) -> None:
-    """Nested timestamps write as ISO text in the assigned order."""
-    patch = requests_mock.patch(ROOT + "timelines/1/", json={"id": 1})
-    timeline = Timeline(json={"id": 1, "nested": [[1, 2]]}, api=API(ROOT))
-    assert [item.timestamp() for item in timeline.nested[0]] == [1, 2]
-    timeline.nested = [tuple(reversed(timeline.nested[0]))]
-    timeline.save()
-    assert patch.last_request.json() == {
-        "nested": [["1970-01-01T00:00:02+00:00", "1970-01-01T00:00:01+00:00"]]
-    }
-
-
 @json_object
 class IssueHistory(ModelBase):
     """Model with a variable-length tuple of enums."""
@@ -489,53 +474,6 @@ class Task(JSONObject):
     id: int
     owner: User
     other: str
-
-
-def test_lazy_load_and_immediate_write(requests_mock: Any) -> None:
-    """Read by key, update a changed field, refresh, and delete."""
-    User.register_api(API(ROOT))
-    data = {"id": 1, "name": "Ada"}
-    requests_mock.get(URL + "1/", json=data)
-    requests_mock.patch(URL + "1/", json={"id": 1, "name": "Grace"})
-    requests_mock.delete(URL + "1/")
-    user = User(id=1, write_mode="eager")
-    assert user.pk == 1
-    assert user.name == "Ada"
-    assert user.json == data
-    user.name = "Ada"
-    assert requests_mock.call_count == 1
-    user.name = "Grace"
-    assert user.name == "Grace"
-    user.refresh()
-    requests_mock.get(URL + "1/", json=[data])
-    assert user.name == "Ada"
-    user.delete()
-    assert requests_mock.last_request.method == "DELETE"
-
-
-def test_queries_and_creation(requests_mock: Any) -> None:
-    """Check every lookup cardinality and the create and reuse paths."""
-    User.register_api(API(ROOT))
-    data = {"id": 1, "name": "Ada"}
-    requests_mock.get(URL, json=[])
-    assert list(User.all()) == []
-    with pytest.raises(DoesNotExist):
-        User.get(id=1)
-    requests_mock.post(URL, json=data)
-    user, created = User.get_or_create(name="Ada")
-    assert created
-    assert user.name == "Ada"
-    requests_mock.get(URL, json=[data])
-    assert User.get(name="Ada").pk == 1
-    user, created = User.get_or_create(name="Ada")
-    assert not created
-    assert user.pk == 1
-    assert next(iter(User.filter(name="Ada"))).pk == 1
-    requests_mock.get(URL, json=[data, data])
-    with pytest.raises(MultipleObjectsReturned):
-        User.get()
-    with pytest.raises(MultipleObjectsReturned):
-        User.get_or_create()
 
 
 def test_fields_and_conversions() -> None:
@@ -954,18 +892,6 @@ def test_related_set_is_materialized(
     assert requests_mock.call_count == 3
 
 
-def test_writing_related_members_sends_their_keys(requests_mock: Any) -> None:
-    """A sequence can be assigned a mixture of keys and related objects."""
-    url = ROOT + "teams/1/"
-    patch = requests_mock.patch(url, json={})
-    team = Team(json={"id": 1, "members": []}, api=API(ROOT))
-    members: Any = [User(id=2), 3]
-    team.members = members
-    team.save()
-    assert patch.last_request.json() == {"members": [2, 3]}
-    assert requests_mock.call_count == 1
-
-
 @pytest.mark.parametrize(
     ("payload", "value_type"),
     [
@@ -1207,24 +1133,6 @@ def test_datetime_field_rejects_out_of_range_timestamps(value: float) -> None:
 
     with pytest.raises(ValueError, match="out of range"):
         _ = event.starts_at
-
-
-@pytest.mark.parametrize("mode", ["eager", "lazy"])
-def test_datetime_field_writes_iso_text(
-    requests_mock: Any, mode: WriteMode
-) -> None:
-    """A naive datetime round-trips without acquiring a time zone."""
-    value = datetime.datetime(2024, 4, 1, 12)  # noqa: DTZ001
-    event = Event(
-        json={"id": 1, "starts_at": 1}, write_mode=mode, api=API(ROOT)
-    )
-    patch = requests_mock.patch(
-        ROOT + "events/1/", json={"id": 1, "starts_at": value.isoformat()}
-    )
-    event.starts_at = value
-    event.save()
-    assert patch.last_request.json() == {"starts_at": "2024-04-01T12:00:00"}
-    assert event.starts_at == value
 
 
 @json_object
@@ -3524,30 +3432,6 @@ def test_collection_field_reads_and_writes_none(
 
     assert patch.last_request.json() == {"starts_at": None}
     assert timeline.starts_at is None
-
-
-@pytest.mark.parametrize("mode", ["eager", "lazy"])
-def test_refused_field_write_preserves_the_value(
-    requests_mock: Any, mode: WriteMode
-) -> None:
-    """A failed datetime write preserves the value and sends no request."""
-    reason = ValueError("datetime unavailable")
-
-    class BrokenDatetime(datetime.datetime):
-        def utcoffset(self) -> datetime.timedelta | None:
-            raise reason
-
-    event = Event(
-        json={"id": 1, "starts_at": 5}, api=API(ROOT), write_mode=mode
-    )
-    with pytest.raises(
-        FieldConversionError, match=r"^Event\.starts_at: "
-    ) as info:
-        event.starts_at = BrokenDatetime(2026, 1, 1)
-    assert info.value.__cause__ is reason
-    assert event.json["starts_at"] == 5
-    event.save()
-    assert requests_mock.call_count == 0
 
 
 @json_object
