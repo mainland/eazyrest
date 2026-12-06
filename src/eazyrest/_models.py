@@ -182,6 +182,8 @@ class FieldConversionError(EazyrestError, TypeError, ValueError):
         super().__init__(_in_field(model, field, error))
         self.model = model
         self.field = field
+        # What the message says after the field's name, kept so that a position
+        # can be put there without taking the name off again.
         self._detail = str(error)
 
 
@@ -401,7 +403,9 @@ def _converting(model: type, field: str) -> Generator[None, None, None]:
     Raises:
         FieldConversionError: If the conversion raises a ``TypeError`` or a
             ``ValueError``. A ``FieldConversionError`` that the conversion
-            raises propagates unchanged.
+            raises propagates unchanged, and so does a refusal of the model's
+            declaration, which is no conversion of a value, and any other
+            ``EazyrestError``.
     """
     try:
         yield
@@ -658,6 +662,8 @@ class _Query:
                 assigned, or no ``api=`` is given and no API is registered for
                 ``model``.
         """
+        # A class's api can be assigned after the class is defined, and the
+        # request must not be sent with it.
         _check_api_attribute(model, UsageError)
         given = None if api is None else _as_client(api)
         base = model.api if given is None else given
@@ -1066,10 +1072,11 @@ class NewTypeType:
     """Type metadata for a ``NewType`` of a type that eazyrest structures.
 
     The ``NewType``, or else its supertype, may have a conversion, which
-    replaces the supertype's structure, such as a ``tuple``'s. Without one, it
-    converts as ``inner``. A ``NewType`` of a leaf type is a ``BaseType``, and
-    one whose supertype holds a model analyzes as its supertype, so that its
-    related objects read as any other field's do.
+    replaces the supertype's structure, such as a ``tuple``'s or a
+    dataclass's. Without one, it converts as ``inner``. A ``NewType`` of a
+    leaf type is a ``BaseType``, and one whose supertype holds a model
+    analyzes as its supertype, so that its related objects read as any
+    other field's do.
     """
 
     new_type: Any
@@ -2574,9 +2581,9 @@ def _build_identifier(kind: str, value: Any) -> int | str:
 def _build_key(cls: type[JSONObject], value: Any) -> int | str | None:
     """Build a model's key from the value that names it, as every key is built.
 
-    Every identity of a key derives from the result: the URL, a relation's
-    write, the prefetch table, a query that compares the key, and a full
-    ``PUT``.
+    Every identity of a key derives from the result: equality, the hash, the
+    URL, a relation's write, the prefetch table, a query that compares the key,
+    and a full ``PUT``.
 
     Args:
         cls: Model whose key the value names.
@@ -2973,8 +2980,15 @@ _UNCHANGEABLE_VALUES = (
     datetime.timedelta,
     uuid.UUID,
 )
+"""Types of field values that cannot be changed in place.
+
+``bool`` is a subclass of ``int`` and ``datetime.datetime`` of
+``datetime.date``. A ``frozenset`` or a ``tuple`` cannot change, but its
+items can, as a dataclass can, so neither is listed.
+"""
 
 _MISSING = object()
+"""Stands for a key that a JSON object lacks."""
 
 
 # The lookups whose operands are values of the field, as Django's lookups of
@@ -6029,7 +6043,11 @@ class JSONProperty:
     """Name of JSON field corresponding to this property."""
 
     is_primary_key: bool = False
-    """Whether this field is the key of the class that declares it."""
+    """Whether this property is the primary key of the class that owns it.
+
+    A subclass can choose another key, so this does not say whether the
+    property is the key of an instance of a subclass.
+    """
 
     def __init__(
         self,
@@ -6859,6 +6877,10 @@ class JSONObject:
     Subclasses usually define annotated attributes and are decorated with
     ``@json_object`` so each field is backed by a ``JSONProperty`` descriptor.
 
+    Reading a field of an object that has not been loaded sends a ``GET``
+    request, so field access can raise ``requests`` exceptions. Instances cache
+    state without locking and are not safe to share between threads.
+
     Every object of a model with a key field has its key from construction,
     given to the constructor or read from its JSON, and a constructor without
     one raises. Objects compare by key, as Django models do. Two objects of
@@ -6866,22 +6888,31 @@ class JSONObject:
     scalar that is sent for it, and they hash alike. An object of a model
     without a key field equals only itself.
 
-    The key never changes. Another spelling of a ``UUID`` key, such as its
-    uppercase text, is the same key and is taken. A key of type ``int`` or
-    ``str`` refuses a value of another JSON type where it is given, so
-    ``User(id="1")`` raises ``FieldConversionError`` for an ``int`` key. Server
-    state that names another key, from a load, a write's response, or
-    ``update_from_json()``, is refused with ``ResponseShapeError``. Assigning
-    the key field or ``pk`` a value that names another key raises
-    ``AttributeError``, before anything is sent. A key is a ``str``, an
-    ``int``, or a ``UUID``, so it cannot be changed in place.
+    The key never changes, so the hash never does either. Another spelling of a
+    ``UUID`` key, such as its uppercase text, is the same key and is taken. A
+    key of type ``int`` or ``str`` refuses a value of another JSON type where
+    it is given, so ``User(id="1")`` raises ``FieldConversionError`` for an
+    ``int`` key. Server state that names another key, from a load, a write's
+    response, or ``update_from_json()``, is refused with
+    ``ResponseShapeError``. Assigning the key field or ``pk`` a value that
+    names another key raises ``AttributeError``, before anything is sent. A key
+    is a ``str``, an ``int``, or a ``UUID``, so it cannot be changed in place.
     """
 
     class_url: ClassVar[str]
     """Relative URL for this class."""
 
     api: ClassVar[API] = cast(Any, APIDescriptor())
-    """The API associated with this object."""
+    """The API of this object or class, read only.
+
+    An object's own API, from ``api=``, comes first, then the API that
+    ``register_api()`` bound to the nearest class in the MRO. Assigning it
+    would replace what resolves an object's own API. In a class body, that
+    raises ``TypeError``. After the class is defined, the class's next
+    construction, query, or ``create()`` raises ``UsageError`` before sending
+    anything, and so does the next request of an existing object, such as
+    ``save()``, ``delete()``, or a lazy load.
+    """
 
     _pk: ClassVar[JSONProperty]
     """The JSONProperty that is the primary key."""
@@ -6895,7 +6926,13 @@ class JSONObject:
     """All JSON fields."""
 
     prefetch_batch_size: ClassVar[int | None] = 100
-    """Maximum parents per prefetch batch. None reads the whole collection."""
+    """Maximum number of parent objects to prefetch in one batch.
+
+    A query with ``prefetch=`` refuses a value that is not an ``int``, a
+    ``bool`` among them, with ``TypeError``, and one below ``1`` with
+    ``ValueError``, before it sends a request. ``None`` reads the whole
+    collection as one batch.
+    """
 
     conversions: ClassVar[Mapping[Any, Conversion]] = MappingProxyType({})
     """Conversions of field types, keyed by the type they convert.
@@ -6904,11 +6941,12 @@ class JSONObject:
     ones for ``datetime``, ``date``, ``time``, ``timedelta``, ``UUID``,
     ``Decimal``, and enums. A field type converts by the entry for exactly that
     type, else by the entry of the nearest class in its MRO, else, for a
-    ``NewType``, as its supertype. A key cannot be a model, or a type that
-    eazyrest converts itself: ``object``, ``bool``, ``int``, ``float``,
-    ``str``, ``None``'s type, or a collection type such as ``list`` or
-    ``dict``. Declare the mapping in the class body: the class merges and
-    checks its table when it is defined.
+    ``NewType``, as its supertype. An entry for a dataclass, a ``NamedTuple``,
+    or a ``TypedDict`` replaces its structure.
+    A key cannot be a model, or a type that eazyrest converts itself:
+    ``object``, ``bool``, ``int``, ``float``, ``str``, ``None``'s type, or a
+    collection type such as ``list`` or ``dict``. Declare the mapping in the
+    class body: the class merges and checks its table when it is defined.
     """
 
     _wire_key: Any
@@ -7548,8 +7586,9 @@ class JSONObject:
 
         Raises:
             TypeError: If ``conversion`` is a collection type and ``value`` is
-                not a collection, or a mapping type and ``value`` is not a
-                mapping with string keys.
+                not a collection. A string, bytes, or a mapping is not a
+                collection of items. Also raised if ``conversion`` is
+                ``datetime.date`` and ``value`` is a ``datetime.datetime``.
             ValueError: If ``value`` holds itself, or so deeply that the
                 conversion of its parts runs out of stack, unless ``reading``.
                 A ``RecursionError`` that a conversion's own code raises, or
@@ -7862,14 +7901,15 @@ class JSONObject:
 
     @property
     def write_mode(self) -> WriteMode:
-        """Return the write mode of this object."""
+        """Return this object's write mode."""
         return self._write_mode
 
     def set_write_mode(self, mode: WriteMode) -> None:
-        """Use the given mode for subsequent field assignments.
+        """Set how field assignments are persisted for this object.
 
         Args:
-            mode: ``"eager"`` for immediate writes or ``"lazy"`` to defer them.
+            mode: ``"lazy"`` to defer writes until ``save()``, or ``"eager"``
+                to persist each assignment immediately.
         """
         self._write_mode = validate_write_mode(mode)
 
@@ -8201,6 +8241,10 @@ class JSONObject:
     def _queue_in_place_changes(self) -> None:
         """Queue updates for cached values that were changed in place.
 
+        A cached value comes from a read or an assignment, and both load the
+        object first, so the updates are made to the object that the server
+        has.
+
         Raises:
             FieldConversionError: If a changed value cannot be encoded.
         """
@@ -8260,8 +8304,8 @@ class JSONObject:
     def _refuse_other_key(self, key: Any) -> None:
         """Refuse server state that names another key than the object's.
 
-        An object's key never changes. A spelling of the same key is the same
-        key.
+        An object's key never changes, so its hash does not either. A spelling
+        of the same key is the same key.
 
         Args:
             key: The JSON that the server's state holds for the key field.
@@ -8710,9 +8754,15 @@ class JSONObject:
 
     @property
     def absolute_url(self) -> str:
-        """Return the resource URL resolved against this object's API.
+        """Return the fully resolved resource URL for this object.
+
+        Returns:
+            Absolute URL resolved against the object's API base URL.
 
         Raises:
+            ValueError: As for ``url``.
+            UsageError: If the model has a key field and declares no
+                ``class_url``, or no API is registered for it.
             TypeError: If a subclass overrides ``url`` and it returns no
                 ``str``.
         """
