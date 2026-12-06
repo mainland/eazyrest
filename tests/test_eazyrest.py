@@ -40,6 +40,7 @@ import pytest
 import requests
 from hypothesis import given
 from hypothesis import strategies as st
+from requests_mock import ANY as requests_mock_ANY
 from typing_extensions import TypeAliasType, TypedDict
 
 from eazyrest import (
@@ -51,6 +52,7 @@ from eazyrest import (
     FieldConversionError,
     JSONObject,
     PrefetchNotSupported,
+    RedirectError,
     Response,
     ResponseShapeError,
     UsageError,
@@ -137,6 +139,23 @@ def test_absolute_url_keeps_absolute_class_url() -> None:
 
     assert todo.url == "https://other.example.com/todos/1/"
     assert todo.absolute_url == "https://other.example.com/todos/1/"
+
+
+def test_detail_response_without_primary_key_keeps_identity(
+    requests_mock: Any,
+) -> None:
+    """A loaded object keeps the key it was loaded by."""
+    requests_mock.get("https://example.com/v1/users/3/", json={"name": "Ada"})
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/3/", status_code=204
+    )
+    user = User(id=3)
+
+    assert user.name == "Ada"
+    assert user.pk == 3
+    user.name = "Grace"
+    user.save()
+    assert patch.last_request.json() == {"name": "Grace"}
 
 
 def test_a_resource_at_a_fixed_url_is_read_with_its_key(
@@ -1769,6 +1788,57 @@ def test_refresh_refuses_an_object_that_has_no_url(
     assert requests_mock.call_count == 0
 
 
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_constructor_field_arguments_are_assignments(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """Fields other than the key are assigned after the key is set.
+
+    Args:
+        write_mode: Write mode of the user.
+    """
+    get = requests_mock.get(
+        "https://example.com/v1/users/1/", json={"id": 1, "name": "Ada"}
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/users/1/", status_code=204
+    )
+
+    user = User(id=1, name="Grace", write_mode=write_mode)
+
+    assert get.call_count == 1
+    assert patch.call_count == (1 if write_mode == "eager" else 0)
+    user.save()
+    assert patch.last_request.json() == {"name": "Grace"}
+
+
+def test_lazy_write_mode_batches_updates_until_save(
+    requests_mock: Any,
+) -> None:
+    """Lazy mode should queue changes and send them on ``save()``."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 3, "title": "new", "completed": False},
+    )
+
+    todo = Todo(id=1)
+    todo.title = "new"
+    todo.user = User(id=3)
+
+    assert patch.call_count == 0
+    assert todo.title == "new"
+    assert todo.user.pk == 3
+
+    todo.save()
+
+    assert patch.called
+    assert patch.last_request.json() == {"title": "new", "userId": 3}
+
+
 def _saved_user(state: str, write_mode: WriteMode) -> User:
     """Return the user 1 in a loading state.
 
@@ -1851,6 +1921,59 @@ def test_assigning_the_key_that_an_object_has_sends_nothing(
     assert user._pending_updates == {}
 
 
+def test_refresh_discards_pending_updates_and_reloads(
+    requests_mock: Any,
+) -> None:
+    """``refresh()`` should drop unsaved changes and reload server state."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        [
+            {
+                "json": {
+                    "id": 1,
+                    "userId": 2,
+                    "title": "old",
+                    "completed": False,
+                }
+            },
+            {
+                "json": {
+                    "id": 1,
+                    "userId": 2,
+                    "title": "server",
+                    "completed": False,
+                }
+            },
+        ],
+    )
+
+    todo = Todo(id=1)
+    assert todo.title == "old"
+
+    todo.title = "local"
+    todo.refresh()
+
+    assert todo.title == "server"
+
+
+def test_eager_write_mode_patches_immediately(requests_mock: Any) -> None:
+    """Eager mode should PATCH as soon as a field changes."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "new", "completed": False},
+    )
+
+    todo = Todo(id=1, write_mode="eager")
+    todo.title = "new"
+
+    assert patch.called
+    assert patch.last_request.json() == {"title": "new"}
+
+
 def test_eager_assignment_sends_value_pending_from_in_place_change(
     requests_mock: Any,
 ) -> None:
@@ -1889,6 +2012,102 @@ def test_eager_assignment_sends_value_pending_from_in_place_change(
 
     assert patch.call_count == 1
     assert patch.last_request.json() == {"meta": {"": 0}}
+
+
+def test_api_default_write_mode_is_used_for_new_objects(
+    requests_mock: Any,
+) -> None:
+    """Objects should inherit eager writes from their API by default."""
+    api = API("https://example.com/v2/", default_write_mode="eager")
+
+    @json_object
+    class EagerTodo(JSONObject):
+        """Model bound to an API with eager writes by default."""
+
+        class_url = "/todos/"
+
+        id: int
+        title: str
+
+    EagerTodo.register_api(api)
+
+    requests_mock.get(
+        "https://example.com/v2/todos/1/",
+        json={"id": 1, "title": "old"},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v2/todos/1/",
+        json={"id": 1, "title": "new"},
+    )
+
+    todo = EagerTodo(id=1)
+    todo.title = "new"
+
+    assert patch.called
+    assert patch.last_request.json() == {"title": "new"}
+
+
+def test_object_write_mode_overrides_api_default(
+    requests_mock: Any,
+) -> None:
+    """Per-object write mode should take precedence over the API default."""
+    api = API("https://example.com/v3/", default_write_mode="eager")
+
+    @json_object
+    class OverrideTodo(JSONObject):
+        """Model used to verify object-level write-mode overrides."""
+
+        class_url = "/todos/"
+
+        id: int
+        title: str
+
+    OverrideTodo.register_api(api)
+
+    requests_mock.get(
+        "https://example.com/v3/todos/1/",
+        json={"id": 1, "title": "old"},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v3/todos/1/",
+        json={"id": 1, "title": "new"},
+    )
+
+    todo = OverrideTodo(id=1, write_mode="lazy")
+    todo.title = "new"
+
+    assert patch.call_count == 0
+    todo.save()
+    assert patch.called
+    assert patch.last_request.json() == {"title": "new"}
+
+
+def test_invalid_write_mode_raises_value_error() -> None:
+    """Unsupported write modes should be rejected."""
+    with pytest.raises(ValueError, match="Unsupported write mode"):
+        Todo(id=1, write_mode=cast(Any, "later"))
+
+
+def test_switching_to_eager_flushes_pending_lazy_changes(
+    requests_mock: Any,
+) -> None:
+    """Pending lazy changes should be included in the next eager write."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "new", "completed": True},
+    )
+
+    todo = Todo(id=1)
+    todo.title = "new"
+    todo.set_write_mode("eager")
+    todo.completed = True
+
+    assert patch.called
+    assert patch.last_request.json() == {"title": "new", "completed": True}
 
 
 @pytest.mark.parametrize("write_mode", ["lazy", "eager"])
@@ -2106,6 +2325,63 @@ def test_reload_keeps_in_place_changes(requests_mock: Any) -> None:
 
     assert profile.contacts == [{"n": 1}]
     assert patch.last_request.json() == {"contacts": [{"n": 1}]}
+
+
+def test_update_from_json_copies_nested_payload_values() -> None:
+    """A later change to the message does not reach the object."""
+    settings = {"theme": "blue"}
+    message = {"id": 1, "settings": settings}
+    profile = Profile(json={"id": 1, "settings": {}, "contacts": []})
+
+    profile.update_from_json(message)
+    settings["theme"] = "red"
+
+    assert profile.settings == {"theme": "blue"}
+
+
+def test_update_from_json_merges_partial_payload_and_invalidates_cache(
+    requests_mock: Any,
+) -> None:
+    """Incoming JSON should update cached values without a refetch."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+
+    todo = Todo(id=1)
+    original_user = todo.user
+
+    todo.update_from_json({"title": "new", "userId": 3})
+
+    assert todo.title == "new"
+    assert todo.user.pk == 3
+    assert todo.user is not original_user
+    assert requests_mock.call_count == 1
+
+
+def test_update_from_json_discards_pending_updates_for_incoming_fields(
+    requests_mock: Any,
+) -> None:
+    """Incoming server state should win over queued local values."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "server", "completed": True},
+    )
+
+    todo = Todo(id=1)
+    todo.title = "local"
+    todo.completed = True
+
+    todo.update_from_json({"title": "server"})
+    todo.save()
+
+    assert todo.title == "server"
+    assert patch.called
+    assert patch.last_request.json() == {"completed": True}
 
 
 def test_reserved_field_name_is_rejected() -> None:
@@ -3414,6 +3690,29 @@ def test_timedelta_field_decodes_and_encodes_iso_8601(
     )
 
 
+def test_update_from_json_partial_payload_loads_missing_fields(
+    requests_mock: Any,
+) -> None:
+    """Reading a field missing from a partial payload loads the object."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "server", "completed": True},
+    )
+
+    todo = Todo(id=1)
+    todo.update_from_json({"title": "new"})
+    title = todo.title
+    calls_before_load = requests_mock.call_count
+    todo.title = "local"
+
+    assert title == "new"
+    assert calls_before_load == 0
+    assert todo.completed is True
+    assert requests_mock.call_count == 1
+    # The unsaved lazy update survives loading the full object.
+    assert todo.title == "local"
+
+
 def test_json_payload_is_copied() -> None:
     """Field assignment does not modify the caller's JSON mapping."""
     payload = {"id": 1, "name": "Ada"}
@@ -3777,6 +4076,81 @@ def test_keyword_arguments_set_primary_key_first(requests_mock: Any) -> None:
     assert patch.last_request.json() == {"name": "Grace"}
 
 
+TODO_JSON = {"id": 1, "userId": 2, "title": "old", "completed": False}
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"title": "New"},
+        {"id": 1, "title": "New"},
+        {"status": "ok", "title": "New"},
+    ],
+)
+def test_write_merges_partial_response_body(
+    requests_mock: Any, write_mode: WriteMode, body: dict[str, Any]
+) -> None:
+    """A body without some fields leaves them as they were.
+
+    Args:
+        write_mode: Write mode of the todo.
+        body: JSON body of the ``PATCH`` response, which lacks some of the
+            todo's fields.
+    """
+    patch = requests_mock.patch("https://example.com/v1/todos/1/", json=body)
+    todo = Todo(json=TODO_JSON, write_mode=write_mode)
+    completed = todo.completed
+
+    todo.title = "new"
+    todo.save()
+
+    assert patch.last_request.json() == {"title": "new"}
+    assert todo.title == "New"
+    assert todo.completed is completed
+    assert todo.pk == 1
+    assert todo.url == "/todos/1/"
+    assert todo.json == {**TODO_JSON, **body}
+
+
+def test_create_merges_sent_fields_and_loads_missing_ones(
+    requests_mock: Any,
+) -> None:
+    """A creation body with only the key keeps what was sent."""
+    post = requests_mock.post(
+        "https://example.com/v1/todos/", status_code=201, json={"id": 9}
+    )
+    get = requests_mock.get(
+        "https://example.com/v1/todos/9/",
+        json={"id": 9, "userId": 2, "title": "t", "completed": False},
+    )
+
+    todo = Todo.create(title="t", user=User(id=2), password="secret")
+
+    assert post.last_request.json() == {
+        "title": "t",
+        "userId": 2,
+        "password": "secret",
+    }
+    assert todo.json == {"id": 9, "title": "t", "userId": 2}
+    assert get.call_count == 0
+    assert todo.completed is False
+    assert get.call_count == 1
+    assert "password" not in todo.json
+
+
+def test_create_with_full_body_is_not_partial(requests_mock: Any) -> None:
+    """A creation body with every field needs no further request."""
+    requests_mock.post(
+        "https://example.com/v1/todos/", status_code=201, json=TODO_JSON
+    )
+
+    todo = Todo.create(title="old", user=User(id=2))
+
+    assert todo.completed is False
+    assert requests_mock.call_count == 1
+
+
 @pytest.mark.parametrize(
     "use",
     [
@@ -3833,6 +4207,101 @@ def test_merge_response_cannot_use_the_key_during_create(
     assert requests_mock.call_count == 1
 
 
+def test_merge_response_can_be_overridden(requests_mock: Any) -> None:
+    """An API with status bodies can ignore them."""
+
+    class StatusModel(ModelBase):
+        """Base model for an API whose writes answer with a status."""
+
+        def merge_response(
+            self,
+            resp: Response,
+            current: Mapping[str, Any],
+            sent: Mapping[str, Any],
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            """Ignore the status body.
+
+            Args:
+                resp: Response to the write, whose body is a status.
+                current: JSON of the object before the write.
+                sent: Fields that the write sent.
+                **kwargs: Other arguments, which are ignored.
+
+            Returns:
+                ``current`` updated with ``sent``.
+            """
+            assert resp.json() == {"status": "ok"}
+            return {**current, **sent}
+
+    @json_object
+    class Note(StatusModel):
+        """Model whose writes answer with a status."""
+
+        class_url = "/notes/"
+
+        id: int
+        text: str
+
+    requests_mock.post("https://example.com/v1/notes/", json={"status": "ok"})
+    requests_mock.patch(
+        "https://example.com/v1/notes/1/", json={"status": "ok"}
+    )
+
+    note = Note.create(id=1, text="a")
+    note.text = "b"
+    note.save()
+
+    assert note.json == {"id": 1, "text": "b"}
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_redirected_save_keeps_pending_updates(
+    requests_mock: Any, status: int, write_mode: WriteMode
+) -> None:
+    """A PATCH that a redirect answers is not saved.
+
+    The redirect is not followed, as for Django's ``APPEND_SLASH`` redirect of
+    a URL without its trailing slash. A lazy update stays pending, and an eager
+    assignment does not take effect.
+
+    Args:
+        status: Redirect status code that the server returns.
+        write_mode: Write mode of the object.
+    """
+    requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        status_code=status,
+        headers={"Location": "https://example.com/v1/todos/1/moved/"},
+    )
+    moved = requests_mock.register_uri(
+        requests_mock_ANY,
+        "https://example.com/v1/todos/1/moved/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    todo = Todo(
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+        write_mode=write_mode,
+    )
+
+    def update() -> None:
+        todo.title = "new"
+        todo.save()
+
+    with pytest.raises(RedirectError, match=f"answered with status {status}"):
+        update()
+
+    assert not moved.called
+    if write_mode == "lazy":
+        assert todo.title == "new"
+        assert todo._pending_updates == {"title": "new"}
+    else:
+        # A failed eager write leaves the field as the server has it.
+        assert todo.title == "old"
+        assert todo._pending_updates == {}
+
+
 _NON_OBJECT_BODIES = ["null", '"ok"', "3", "[3]"]
 
 
@@ -3853,6 +4322,21 @@ def test_create_and_load_reject_response_without_object(
         User.create(name="Ada")
     with pytest.raises(TypeError, match="is not a JSON object"):
         _ = User(id=1).name
+
+
+def test_failed_eager_write_keeps_previous_value(requests_mock: Any) -> None:
+    """A rejected eager write leaves the local value unchanged."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    requests_mock.patch("https://example.com/v1/todos/1/", status_code=400)
+
+    todo = Todo(id=1, write_mode="eager")
+    with pytest.raises(requests.HTTPError):
+        todo.title = "new"
+
+    assert todo.title == "old"
 
 
 @json_object
@@ -4046,6 +4530,18 @@ def test_query_accepts_stream_false(requests_mock: Any) -> None:
     (todo,) = Todo.filter(request_options={"stream": False})
 
     assert todo.title == "a"
+
+
+def test_query_with_unfollowed_redirect_raises(requests_mock: Any) -> None:
+    """``allow_redirects=False`` with a redirect leaves no collection."""
+    requests_mock.get(
+        "https://example.com/v1/todos/",
+        status_code=302,
+        headers={"Location": "/v1/elsewhere/"},
+    )
+
+    with pytest.raises(RedirectError, match="status 302"):
+        Todo.filter(request_options={"allow_redirects": False})
 
 
 @pytest.mark.parametrize("options", [None, {"timeout": 5}])
@@ -4260,6 +4756,24 @@ def test_json_holds_no_pending_write_only_field(requests_mock: Any) -> None:
     assert "password" not in login.json
     assert login.json == {**LOGIN_JSON, "name": "grace"}
     assert login._pending_updates == {"password": "hunter2", "name": "grace"}
+
+
+def test_json_returns_a_new_mapping_on_each_call() -> None:
+    """Two calls of ``json`` are equal and distinct, and a change is local."""
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+    todo.title = "b"
+
+    first = todo.json
+    second = todo.json
+    assert first == second
+    assert first is not second
+
+    first["title"] = "changed"
+    first["extra"] = 1
+
+    assert todo.json == second
+    assert todo.title == "b"
+    assert todo._pending_updates == {"title": "b"}
 
 
 @pytest.mark.parametrize(
@@ -6164,6 +6678,23 @@ def test_a_load_that_omits_the_key_keeps_the_key_the_object_was_saved_under(
     assert operator.pk == 4
     assert operator.url == "/operators/4/"
     assert repr(operator) == "<Operator id=4>"
+
+
+@pytest.mark.parametrize("status", [300, 304])
+def test_filter_refuses_a_collection_redirect(
+    requests_mock: Any, status: int
+) -> None:
+    """A collection answered with an unfollowed redirect has no items.
+
+    Args:
+        status: Redirect status that requests does not follow.
+    """
+    requests_mock.get(
+        "https://example.com/v1/todos/", status_code=status, json=[{"id": 1}]
+    )
+
+    with pytest.raises(RedirectError, match=f"status {status}"):
+        Todo.filter()
 
 
 TODO_URL = "https://example.com/v1/todos/1/"
