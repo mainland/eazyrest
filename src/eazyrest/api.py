@@ -544,6 +544,31 @@ def _check_final_response(
     return resp
 
 
+def _record_asked_request(
+    resp: requests.Response, asked: str, name: str
+) -> None:
+    """Record the original request on a response and its history.
+
+    Messages then name its method and URL even after a redirect or hook has
+    changed the response's request.
+
+    Args:
+        resp: The response that a request returned.
+        asked: What a message shows of the URL that the request was asked to
+            send, as ``_shown()`` returns it unquoted.
+        name: Display name of the request, with its method and URL.
+    """
+    for hop in (*resp.history, resp):
+        hop._asked_url = asked  # type: ignore[attr-defined]
+        hop._asked_name = name  # type: ignore[attr-defined]
+
+
+# The methods whose requests follow redirects. A redirect answers any other
+# method without the effect that the request asked for, or with an effect that
+# the server performed elsewhere, so a write never follows one.
+_FOLLOWING_METHODS = frozenset({"GET"})
+
+
 def _carries_body(kwargs: dict[str, Any]) -> bool:
     """Return whether requests sends a body with these request arguments.
 
@@ -1714,7 +1739,9 @@ class API:
             send: Session method that sends the request with that method.
             uri: Relative or absolute request URI.
             args: Positional arguments forwarded to ``send``.
-            kwargs: Keyword arguments forwarded to ``send``.
+            kwargs: Keyword arguments forwarded to ``send``. An option that is
+                ``None`` is absent, so the API's own ``timeout``, ``verify``,
+                and ``proxies`` apply, then requests' defaults.
             limit: The limit of a page request on the origins of its redirects,
                 or ``None`` for the rule of any other request.
             source: Where the URL came from. A request for a link that a server
@@ -1724,79 +1751,104 @@ class API:
 
         Returns:
             Validated HTTP response.
+
+        Raises:
+            RedirectError: If the request is a write or carries a body and the
+                response is a redirect, or a redirect leads to an origin that
+                is not allowed, or the final response is a redirect that is not
+                followed and requests raises ``ValueError`` or ``UnicodeError``
+                while it prepares the next request for it.
+            requests.HTTPError: If ``raise_for_response()`` raises it for the
+                response.
+            TypeError: If ``headers`` or ``hooks`` in ``kwargs`` is no mapping.
+                The request is not sent.
+            ValueError: If requests raises it, unless the final response is a
+                redirect that requests does not follow.
         """
+        # The API's own settings stand where a session's would, so a request
+        # that passes None for one leaves it in force. The session's verify and
+        # proxies go with the request because requests lets the environment
+        # (REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE, and proxy variables) override a
+        # session's setting but not a request's. requests adds environment
+        # proxies to the dict it receives, so pass a copy.
         defaults: dict[str, Any] = {"timeout": self.timeout}
         if self.session.verify is not True:
-            # With trust_env, requests replaces a verify setting of True with
-            # the CA bundle that REQUESTS_CA_BUNDLE or CURL_CA_BUNDLE names,
-            # and then prefers it over the session's setting. Only a setting
-            # passed with the request is kept.
             defaults["verify"] = self.session.verify
         if self.session.proxies:
-            # requests lets proxy environment variables override session
-            # proxies, but not proxies passed with the request. requests adds
-            # environment proxies to the dict it receives, so pass a copy.
             defaults["proxies"] = dict(self.session.proxies)
-
-        options = _merge_request_options(defaults, kwargs)
-        headers = options.get("headers")
+        kwargs = _merge_request_options(defaults, kwargs)
+        headers = kwargs.get("headers")
         if headers and isinstance(self.session.headers, Mapping):
             _remove_session_header_aliases(headers, self.session.headers)
+        # A request that streams reads its own body, but not the bodies of
+        # redirects, which requests reads, or of a failure, which the error
+        # reads, so those are bounded too.
+        streamed = bool(kwargs.get("stream"))
         url = self.resolve_url(uri)
+        # Prepare the URL as requests will, before anything is sent, so that an
+        # error that requests raises for it, which can quote it, is not the
+        # request's. An error from the request itself keeps its own type.
         reading = _read_url(url, self.session)
         if reading is None or not reading.sendable:
             raise _unreadable_error(url, self.session)
         asked = _shown(reading, source, quoted=False)
         name = _request_name(method, asked, page)
-        write = method != "GET"
-        no_follow = write or _carries_body(options)
-        what = "a write" if write else "a request with a body"
-        if no_follow:
-            options["allow_redirects"] = False
-        streamed = bool(options.get("stream"))
-        state = _Budget(
+        budget = _Budget(
             self.max_response_bytes, self.total_timeout, streamed, name
         )
-        options["stream"] = True
-        options["timeout"] = state.timeout(options.get("timeout"))
-        options["hooks"] = self._guard_redirects(
+        kwargs["stream"] = True
+        kwargs["timeout"] = budget.timeout(kwargs.get("timeout"))
+
+        write = method.upper() not in _FOLLOWING_METHODS
+        # requests resends a body only for a 307 or 308, and drops it for a
+        # 301, 302, or 303 even from a GET, so a request that carries one
+        # follows no redirect, as a write does.
+        no_follow = write or _carries_body(kwargs)
+        what = "a write" if write else "a request with a body"
+        if no_follow:
+            # Such a request follows no redirect, whatever the caller passed.
+            kwargs["allow_redirects"] = False
+        kwargs["hooks"] = self._guard_redirects(
             url,
-            options.get("hooks"),
-            bool(options.get("allow_redirects", True)),
-            name,
-            state,
-            limit,
+            kwargs.get("hooks"),
+            budget,
+            follow=bool(kwargs.get("allow_redirects", True)),
+            limit=limit,
+            source=source,
+            page=page,
         )
-        token = _request_budget.set(state)
+        token = _request_budget.set(budget)
+        rejected: requests.Response | None = None
         try:
-            rejected: requests.Response | None = None
             try:
-                resp = send(url, *args, **options)
+                resp = send(url, *args, **kwargs)
             except (requests.RequestException, ValueError) as err:
+                # Session.send() stores the response's cookies, and those of
+                # the responses that a hook put in its history, before it
+                # prepares Response.next. So the error of that preparation
+                # loses no cookie.
                 if (
                     isinstance(err, ValueError)
-                    and state.unfollowed is not None
+                    and (unfollowed := budget.unfollowed) is not None
                 ):
-                    rejected = state.unfollowed
+                    rejected = unfollowed
                 else:
                     if isinstance(err, requests.RequestException):
                         _drop_response_hooks(err.response, err.request)
                     raise
-            # Raise outside the handler to leave the rejected header out of
-            # the exception chain.
             if rejected is not None:
+                # The error that rejected the header can quote it, so none is
+                # attached.
                 if no_follow:
                     raise _redirected_write(rejected, name, what) from None
                 raise _unpreparable_redirect(rejected, name) from None
             _drop_response_hooks(resp)
-            for hop in (*resp.history, resp):
-                hop._asked_url = asked  # type: ignore[attr-defined]
-                hop._asked_name = name  # type: ignore[attr-defined]
+            _record_asked_request(resp, asked, name)
             if no_follow and _is_unfollowed_redirect(resp.status_code):
                 raise _redirected_write(resp, name, what)
-            state.check_time(resp)
+            budget.check_time(resp)
             if not streamed or _is_failure(resp.status_code):
-                state.read_body(resp)
+                budget.read_body(resp)
             return self._check_response(resp)
         finally:
             _request_budget.reset(token)
@@ -1805,33 +1857,64 @@ class API:
         self,
         url: str,
         hooks: dict[str, Any] | None,
+        budget: _Budget | None = None,
         follow: bool = True,
-        name: str | None = None,
-        state: _Budget | None = None,
         limit: _PageLimit | None = None,
+        source: Source = Source.CALLER,
+        page: str | None = None,
     ) -> dict[str, Any]:
-        """Add a final hook that checks each redirect before following it.
+        """Return request hooks that refuse unsafe redirects.
+
+        The hook checks every redirect once, against the request's origin and
+        ``redirect_origins``, or against ``limit``'s origins if a page request
+        passes one.
 
         Args:
             url: Absolute URL of the request.
             hooks: Hooks passed with the request, if any.
-            follow: Whether the request follows redirects.
-            name: Method and displayed URL of the initiating request.
-            state: Deadline, initiating request name, and unfollowed redirect.
+            budget: Limits of the request, which each redirect's body and the
+                time to reach it must respect.
+            follow: Whether requests follows redirects. If not, the hook
+                refuses nothing, because no redirect is followed, and a caller
+                that cannot accept an unfollowed redirect refuses it itself. It
+                records a final redirect on ``budget``, so that ``_send()`` can
+                tell a ``ValueError`` that requests raises while it prepares
+                ``Response.next`` for the redirect from any other.
             limit: The limit of a page request, which replaces the allowed
                 origins and supplies the error for a redirect outside them.
+            source: Where ``url`` came from.
+            page: Which page of a collection a link names, as ``"page 3"``, or
+                ``None``.
 
         Returns:
-            The effective hooks, with the guard after the response callbacks.
+            ``hooks``, or the session's hooks if ``hooks`` has no response
+            hooks, with a final response hook that checks each redirect before
+            requests follows it.
         """
-        # Every request reads the attribute, also one that a page request's own
-        # limit replaces, so that a value that is refused is refused whatever
-        # the request.
+        # Every request checks the attribute, also one that a page request's
+        # own limit replaces, so that a value that is refused is refused
+        # whatever the request.
         permitted = _permitted_origins(url, self.redirect_origins)
         allowed = permitted if limit is None else set(limit.origins)
 
+        asked = _asked_text(url, self.session, source)
+
+        def name(resp: requests.Response) -> str:
+            """Return the request that a message names.
+
+            Args:
+                resp: Response, which supplies the method for an unnamed
+                    request.
+
+            Returns:
+                The name of the original request.
+            """
+            if budget is not None and budget.request is not None:
+                return budget.request
+            return _request_name(resp.request.method, asked, page)
+
         def check_redirect(resp: requests.Response, **kwargs: Any) -> None:
-            """Close a response whose target cannot be followed safely.
+            """Refuse a redirect that is not safe to follow.
 
             Args:
                 resp: Response, which may be a redirect.
@@ -1847,13 +1930,9 @@ class API:
                     ``RedirectError``, for a redirect outside its origins.
             """
             if not follow:
-                if resp.is_redirect and state is not None:
-                    state.unfollowed = resp
+                if resp.is_redirect and budget is not None:
+                    budget.unfollowed = resp
                 return
-            request_name = name
-            if request_name is None:
-                asked = _asked_text(url, self.session, Source.CALLER)
-                request_name = _request_name(resp.request.method, asked)
             try:
                 target = self.session.get_redirect_target(resp)
                 # requests follows no redirect to an empty target.
@@ -1861,28 +1940,37 @@ class API:
                     return
                 prepared = _prepare_redirect(self.session, resp, target)
             except ValueError:
-                problem = "cannot be parsed"
+                pass
             else:
                 if prepared is None:
-                    problem = "requests cannot prepare"
-                elif not _leaves_allowed_origins(prepared, allowed):
-                    if state is not None:
-                        state.check_time(resp)
-                        state.read_body(resp)
-                    return
-                else:
-                    resp.close()
-                    if limit is not None:
-                        raise limit.refusal()
-                    raise RedirectError(
-                        f"{request_name} was redirected with status "
-                        f"{resp.status_code} to another origin, so it was not "
-                        "followed. The response of this error holds the "
-                        "Location header. Add its origin to "
-                        "API.redirect_origins to follow it.",
-                        response=resp,
+                    # requests cannot prepare the target, as for a port that is
+                    # not a number.
+                    raise _unquotable_redirect(
+                        resp, "requests cannot prepare", name(resp)
                     )
-            raise _unquotable_redirect(resp, problem, request_name) from None
+                if not _leaves_allowed_origins(prepared, allowed):
+                    if budget is not None:
+                        # requests reads a redirect's body before following it.
+                        budget.check_time(resp)
+                        budget.read_body(resp)
+                    return
+
+                resp.close()
+                if limit is not None:
+                    raise limit.refusal()
+                raise RedirectError(
+                    f"{name(resp)} was redirected with status "
+                    f"{resp.status_code} to another origin, so it was not "
+                    "followed. The response of this error holds the Location "
+                    "header. Add its origin to API.redirect_origins to "
+                    "follow it.",
+                    response=resp,
+                )
+            # The error that rejected the header can quote it, so none is
+            # attached.
+            raise _unquotable_redirect(
+                resp, "cannot be parsed", name(resp)
+            ) from None
 
         # requests uses a request's response hooks instead of the session's, so
         # keep the session's when the request has none. Run the guard last,
