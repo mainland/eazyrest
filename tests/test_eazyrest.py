@@ -1849,6 +1849,53 @@ def test_assigning_the_key_that_an_object_has_sends_nothing(
     assert user._pending_updates == {}
 
 
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (False, 0),
+        (1, True),
+        ({"nested": [False]}, {"nested": [0]}),
+    ],
+)
+def test_assignments_distinguish_booleans_from_numbers(
+    requests_mock: Any, write_mode: WriteMode, old: Any, new: Any
+) -> None:
+    """Assignments must distinguish JSON booleans from numbers.
+
+    Args:
+        write_mode: Write mode of the setting.
+        old: Value the setting starts with.
+        new: Assigned value, equal to ``old`` in Python but of a different JSON
+            type.
+    """
+
+    @json_object
+    class Setting(ModelBase):
+        """Model with an arbitrary JSON value."""
+
+        class_url = "/settings/"
+
+        id: int
+        value: Any
+
+    patch = requests_mock.patch(
+        "https://example.com/v1/settings/1/", status_code=204
+    )
+    setting = Setting(json={"id": 1, "value": old}, write_mode=write_mode)
+
+    setting.value = new
+    setting.save()
+
+    assert patch.call_count == 1
+    # Inspect the serialized types as well as their values.
+    assert type(patch.last_request.json()["value"]) is type(new)
+    if isinstance(new, dict):
+        assert type(patch.last_request.json()["value"]["nested"][0]) is int
+    assert patch.last_request.json() == {"value": new}
+    assert type(setting.value) is type(new)
+
+
 @json_object
 class Profile(ModelBase):
     """Model with JSON values that are not converted."""

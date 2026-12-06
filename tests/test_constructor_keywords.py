@@ -3,7 +3,9 @@
 Each keyword of the constructor is an assignment, and an assignment converts
 its value before it loads the object. The constructor checks every name and
 converts every value before its first assignment, so that a keyword that is
-refused after others leaves no ``GET`` or ``PATCH`` behind it.
+refused after others leaves no ``GET`` or ``PATCH`` behind it. A field that
+``json=`` lacks is found missing only when its keyword is assigned, after the
+writes of the keywords before it.
 """
 
 from __future__ import annotations
@@ -153,6 +155,38 @@ def test_keywords_that_are_all_taken_are_assigned_in_order() -> None:
             ("PATCH", {"secret": "s"}),
         ]
     assert todo.title == "x"
+
+
+@pytest.mark.parametrize("reply", [{}, {"done": False}])
+def test_a_field_that_json_lacks_is_missing_only_when_its_keyword_comes(
+    reply: dict[str, Any],
+) -> None:
+    """Eager keywords write in turn, so a later one can fail after a write.
+
+    The first write's response can supply the field that the later keyword
+    needs.
+    """
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(BASE + "todos/1/", [{"json": reply}, {"json": {}}])
+        if reply:
+            Todo(
+                json={"id": 1, "title": "old"},
+                write_mode="eager",
+                title="new",
+                done=True,
+            )
+        else:
+            with pytest.raises(AttributeError, match="'done' is missing"):
+                Todo(
+                    json={"id": 1, "title": "old"},
+                    write_mode="eager",
+                    title="new",
+                    done=True,
+                )
+        sent = [r.json() for r in mocker.request_history]
+    assert sent == (
+        [{"title": "new"}, {"done": True}] if reply else [{"title": "new"}]
+    )
 
 
 def test_constructor_refuses_a_stored_carrier_before_any_write() -> None:
