@@ -3438,6 +3438,40 @@ def test_hook_overrides_whose_signature_is_hidden_are_accepted() -> None:
     assert Wrapped.object_json({"a": 1}) == {"a": 1}
 
 
+def test_prefetch_passes_the_query_api_to_bulk_lookup(
+    requests_mock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bulk lookup receives the query's API, or the related model's own."""
+    tenant = API("https://tenant.example.com/v2/")
+    seen: list[API | None] = []
+
+    def bulk_get_by_pks(
+        cls: type[User],
+        /,
+        pks: set[Any],
+        *,
+        api: API | None = None,
+        **kwargs: Any,
+    ) -> dict[Any, User]:
+        seen.append(api)
+        return {pk: cls(json={"id": pk, "name": "Ada"}, api=api) for pk in pks}
+
+    monkeypatch.setattr(User, "bulk_get_by_pks", classmethod(bulk_get_by_pks))
+    requests_mock.get(
+        "https://tenant.example.com/v2/todos/", json=[TENANT_TODO]
+    )
+    requests_mock.get("https://example.com/v1/todos/", json=[TENANT_TODO])
+
+    (todo,) = Todo.filter(api=tenant, prefetch="user")
+    (plain,) = Todo.filter(prefetch="user")
+
+    assert seen == [tenant, User.api]
+    assert todo.user.api is tenant
+    # The hook created the user with the client it received, but prefetched
+    # objects keep the query's own api=, here none.
+    assert plain.user._api_override is None
+
+
 def test_url_percent_encodes_primary_key() -> None:
     """A primary key always forms a single URL path segment."""
     org = Org(slug="a/b?c")

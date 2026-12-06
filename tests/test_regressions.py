@@ -1,4 +1,4 @@
-"""Regression tests for model API resolution."""
+"""Regression tests for fixed defects."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from eazyrest import (
     Client,
     JSONObject,
     Response,
+    ResponseShapeError,
     UsageError,
     follow_next_links,
     json_object,
@@ -85,6 +86,23 @@ def test_non_field_queries_encode_model_keys(requests_mock: Any) -> None:
     list(MockedDoc.filter(owner__in=[MockedUser(id=2), MockedUser(id=3)]))
 
     assert query.last_request.qs == {"owner__in": ["2,3"]}
+
+
+@pytest.mark.parametrize("prefetch", [None, "owner"])
+@pytest.mark.parametrize("item", [1, "ab", [["id", 1]]])
+def test_collection_items_must_be_objects(
+    requests_mock: Any, prefetch: str | None, item: Any
+) -> None:
+    """A collection cannot coerce a scalar or pairs into a resource.
+
+    Args:
+        prefetch: Whether to prefetch a related field.
+        item: Malformed collection member.
+    """
+    requests_mock.get("https://mocked.example/docs/", json=[item])
+
+    with pytest.raises(ResponseShapeError):
+        list(MockedDoc.filter(prefetch=prefetch))
 
 
 class PagedMockedBase(MockedBase):
