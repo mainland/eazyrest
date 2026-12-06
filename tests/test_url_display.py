@@ -189,6 +189,9 @@ def _walk(api: API, link: str, **kwargs: Any) -> Any:
     )
 
 
+# --- URLs that the caller gave -------------------------------------------
+
+
 def _caller_status(status: int) -> Callable[[Any], object]:
     """Return a case for a failed request that the caller named.
 
@@ -417,12 +420,6 @@ def _caller_resolution(mock: Any) -> object:
 
 
 CALLER_CASES = {
-    "caller-body-too-large": Case(
-        _caller_too_large, shows=("CALLERPATH", "?...")
-    ),
-    "caller-out-of-time": Case(
-        _caller_out_of_time, shows=("CALLERPATH", "?...")
-    ),
     "caller-server-error": Case(
         _caller_status(500), shows=("CALLERPATH", "?..."), hides=(HOST,)
     ),
@@ -431,18 +428,24 @@ CALLER_CASES = {
     ),
     "caller-body-is-no-json": Case(_caller_not_json, shows=("CALLERPATH",)),
     "caller-json-too-deep": Case(_caller_too_deep, shows=("CALLERPATH",)),
+    "caller-body-too-large": Case(
+        _caller_too_large, shows=("CALLERPATH", "?...")
+    ),
+    "caller-out-of-time": Case(
+        _caller_out_of_time, shows=("CALLERPATH", "?...")
+    ),
     "caller-redirected-away": Case(
         _caller_redirected_away,
         shows=("CALLERPATH", "?..."),
         hides=("SERVERPATH", "other.test"),
     ),
+    "caller-redirect-unparsable": Case(
+        _caller_redirect_unparsable,
+        shows=("CALLERPATH",),
+        hides=("SERVERPATH", "other.test"),
+    ),
     "caller-write-redirected": Case(
         _caller_write_redirected,
-        shows=("CALLERPATH",),
-        hides=("SERVERPATH",),
-    ),
-    "caller-failure-after-redirect": Case(
-        _caller_failure_after_redirect,
         shows=("CALLERPATH",),
         hides=("SERVERPATH",),
     ),
@@ -451,10 +454,10 @@ CALLER_CASES = {
         shows=("CALLERPATH",),
         hides=("SERVERPATH",),
     ),
-    "caller-redirect-unparsable": Case(
-        _caller_redirect_unparsable,
+    "caller-failure-after-redirect": Case(
+        _caller_failure_after_redirect,
         shows=("CALLERPATH",),
-        hides=("SERVERPATH", "other.test"),
+        hides=("SERVERPATH",),
     ),
     "caller-scheme-without-adapter": Case(
         _caller_unpreparable(
@@ -481,6 +484,9 @@ CALLER_CASES = {
         _caller_resolution, hides=(HOST,), unreadable=True, mocked=False
     ),
 }
+
+
+# --- URLs that a server chose --------------------------------------------
 
 
 def _server_failed_page(mock: Any) -> object:
@@ -809,6 +815,8 @@ SERVER_CASES = {
     ),
 }
 
+
+# --- URLs that the configuration holds -----------------------------------
 
 CONFIG_BASE = _url("h.test", "CONFIGPATH")
 

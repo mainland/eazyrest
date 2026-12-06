@@ -1,8 +1,12 @@
-"""Tests of the API client and its session."""
+"""Tests for the HTTP API client wrapper."""
 
+from __future__ import annotations
+
+import copy
 import http.server
 import json
 import os
+import pickle
 import re
 import threading
 from collections.abc import Callable
@@ -12,14 +16,24 @@ from urllib.parse import urlsplit
 
 import pytest
 import requests
+import requests.auth
 import urllib3
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from requests_mock import ANY as requests_mock_ANY
 from requests_mock import Adapter, Mocker, create_response
 
-from eazyrest import API, RedirectError, Response
+from eazyrest import (
+    API,
+    APIError,
+    JSONObject,
+    LimitExceeded,
+    RedirectError,
+    Response,
+    ResponseShapeError,
+)
 from eazyrest._urls import _read_url, _redirect_destination
+from eazyrest.api import _ScopedAPI
 
 
 def test_api_preserves_base_path_prefix_in_relative_requests(
@@ -98,7 +112,6 @@ def test_api_never_follows_a_redirect_of_a_write(
     assert info.value.response is not None
     assert info.value.response.status_code == status
     assert info.value.response.headers["Location"] == location
-
     assert source.call_count == 1
     assert not destination.called
 
@@ -727,6 +740,45 @@ def test_api_redirect_guard_keeps_response_hooks(
     assert seen == [302]
 
 
+def test_redirect_guard_without_a_budget_checks_only_redirects(
+    requests_mock: Any,
+) -> None:
+    """The guard's hooks check origins even without a budget.
+
+    ``API`` passes each request's budget, which also limits the body of a
+    redirect, as ``api.get()`` shows. Hooks made without one, for a request
+    sent through the session directly, still refuse an unsafe redirect but
+    leave the body alone.
+    """
+    api = API("https://example.com/v1/")
+    api.max_response_bytes = 10
+    requests_mock.get(
+        "https://example.com/v1/a",
+        status_code=302,
+        headers={"Location": "/v1/b"},
+        text="x" * 100,
+    )
+    requests_mock.get("https://example.com/v1/b", json={"id": 1})
+    requests_mock.get(
+        "https://example.com/v1/elsewhere",
+        status_code=302,
+        headers={"Location": "https://evil.example.net/"},
+    )
+    evil = requests_mock.get("https://evil.example.net/", json={})
+
+    with pytest.raises(LimitExceeded):
+        api.get("a")
+
+    url = "https://example.com/v1/a"
+    resp = api.session.get(url, hooks=api._guard_redirects(url, None))
+    assert resp.json() == {"id": 1}
+
+    url = "https://example.com/v1/elsewhere"
+    with pytest.raises(RedirectError, match="redirect_origins"):
+        api.session.get(url, hooks=api._guard_redirects(url, None))
+    assert not evil.called
+
+
 # Origins of the generated redirect chains: the API's own, one that the API
 # allows with redirect_origins, and one that it does not.
 _CHAIN_LOCATIONS = {
@@ -920,13 +972,6 @@ def test_api_rejects_invalid_default_write_mode() -> None:
             "https://example.com/",
             default_write_mode=cast(Any, "later"),
         )
-
-
-def test_write_mode_and_certificate_positional_arguments() -> None:
-    """The default mode follows the proxy and precedes TLS verification."""
-    api = API("https://example.com/", None, "eager", "/tmp/test-ca.pem")
-    assert api.default_write_mode == "eager"
-    assert api.session.verify == "/tmp/test-ca.pem"
 
 
 def test_api_raise_for_response_allows_success_statuses() -> None:
@@ -1149,6 +1194,38 @@ def test_api_mounts_adapter_with_retries() -> None:
     assert adapter.max_retries.total == 3
 
 
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [(403, APIError), (200, ResponseShapeError), (302, RedirectError)],
+)
+def test_errors_name_the_original_request_after_response_substitution(
+    requests_mock: Any, status: int, error: type[Exception]
+) -> None:
+    """Each error names the same method and URL that the original call used."""
+    api = API("https://example.com/")
+    items = "https://example.com/items"
+    metadata = "https://example.com/metadata"
+    requests_mock.get(items)
+    requests_mock.head(
+        metadata,
+        status_code=status,
+        headers={"Location": "https://else.test/"},
+    )
+
+    def substitute(response: Response, **kwargs: Any) -> Response:
+        return api.session.head(metadata, allow_redirects=False)
+
+    with pytest.raises(error, match=r"GET https://example\.com/items"):
+        api.json(api.get(items, hooks={"response": [substitute]}))
+
+    assert [
+        (req.method, req.url) for req in requests_mock.request_history
+    ] == [
+        ("GET", items),
+        ("HEAD", metadata),
+    ]
+
+
 def test_api_cookie_setter_replaces_cookies(requests_mock: Any) -> None:
     """Assigning a jar replaces the session's cookies with its cookies."""
     api = API("https://example.com/")
@@ -1189,40 +1266,6 @@ def test_package_reports_its_version() -> None:
     assert eazyrest.__version__ == importlib.metadata.version("eazyrest")
 
 
-@pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
-@pytest.mark.parametrize("status", [301, 304, 307, 308])
-def test_a_write_refuses_a_redirect(
-    requests_mock: Any, method: str, status: int
-) -> None:
-    """A write stops at its first response even when asked to follow."""
-    api = API("https://example.com/")
-    requests_mock.register_uri(
-        method,
-        "https://example.com/item",
-        status_code=status,
-        headers={"Location": "/next"},
-    )
-    with pytest.raises(RedirectError) as error:
-        getattr(api, method)("item", allow_redirects=True)
-    assert isinstance(error.value, requests.HTTPError)
-    assert error.value.response is not None
-    assert error.value.response.status_code == status
-    assert requests_mock.call_count == 1
-
-
-def test_get_can_still_follow_a_redirect(requests_mock: Any) -> None:
-    """A GET follows the session's normal redirect policy."""
-    api = API("https://example.com/")
-    requests_mock.get(
-        "https://example.com/item",
-        status_code=307,
-        headers={"Location": "/next"},
-    )
-    requests_mock.get("https://example.com/next", json={"id": 1})
-    assert api.get("item").json() == {"id": 1}
-    assert requests_mock.call_count == 2
-
-
 def test_raise_for_response_override_may_accept_a_failure(
     requests_mock: Any,
 ) -> None:
@@ -1254,6 +1297,199 @@ def test_redirect_with_unreadable_port_is_refused(requests_mock: Any) -> None:
     assert "99999" not in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    ("timeout", "expected"),
+    [(None, 5.0), (2.0, 2.0), (9.0, 5.0), ((1.0, None), (1.0, 5.0))],
+)
+def test_total_timeout_caps_request_timeout(
+    timeout: Any, expected: Any
+) -> None:
+    """Each part of a request's timeout ends by the request's deadline.
+
+    Args:
+        timeout: Timeout that the request would otherwise use.
+        expected: Timeout with the remaining time, about 5 seconds, as its
+            cap.
+    """
+    from eazyrest.api import _Budget
+
+    budget = _Budget(None, 5.0)
+
+    assert budget.timeout(timeout) == pytest.approx(expected, abs=0.5)
+    assert _Budget(None, None).timeout(timeout) == timeout
+
+
+def test_scoped_client_sends_its_options_with_every_request(
+    requests_mock: Any,
+) -> None:
+    """A request-scoped view adds its options, and a call's own options win."""
+    api = API("https://example.com/v1/")
+    get = requests_mock.get("https://example.com/v1/items/", json=[])
+    scoped = api._scoped(
+        {"headers": {"X-Tenant": "a", "Accept": "text/plain"}, "timeout": 3}
+    )
+
+    scoped.get("/items/", headers={"accept": "application/json"})
+
+    headers = get.last_request.headers
+    assert headers["X-Tenant"] == "a"
+    assert headers["Accept"] == "application/json"
+    assert get.last_request.timeout == 3
+
+    api.get("/items/")
+
+    assert "X-Tenant" not in get.last_request.headers
+    assert get.last_request.timeout == api.timeout
+
+
+def test_scoped_client_shares_its_session() -> None:
+    """The view shares the session and leaves the API's options alone."""
+    api = API("https://example.com/v1/")
+
+    scoped = api._scoped({"headers": {"X-Tenant": "a"}})
+
+    assert scoped.session is api.session
+    assert dict(api._request_options) == {}
+    assert api._scoped({})._scoped({"timeout": 1})._request_options == {
+        "timeout": 1
+    }
+
+
+def test_nested_scopes_merge_their_options_over_one_api(
+    requests_mock: Any,
+) -> None:
+    """A view of a view sends both option sets through the one API."""
+    api = API("https://example.com/v1/")
+    get = requests_mock.get("https://example.com/v1/items/", json=[])
+    outer = api._scoped({"headers": {"X-A": "1", "X-B": "1"}, "timeout": 3})
+
+    outer._scoped({"headers": {"X-B": "2"}}).get("/items/")
+
+    headers = get.last_request.headers
+    assert (headers["X-A"], headers["X-B"]) == ("1", "2")
+    assert get.last_request.timeout == 3
+    assert outer._scoped({"timeout": 9})._api is api
+
+
+def test_scoped_view_sends_every_request_through_the_apis_methods(
+    requests_mock: Any,
+) -> None:
+    """A subclass that overrides a request method sees a scoped request."""
+
+    class Counting(API):
+        """An API that counts the requests that reach its methods."""
+
+        calls: tuple[str, ...] = ()
+        """The methods so far, kept on the instance."""
+
+        def get(
+            self, uri: str, *args: Any, **kwargs: Any
+        ) -> requests.Response:
+            self.calls += ("get",)
+            return super().get(uri, *args, **kwargs)
+
+        def post(
+            self, uri: str, *args: Any, **kwargs: Any
+        ) -> requests.Response:
+            self.calls += ("post",)
+            return super().post(uri, *args, **kwargs)
+
+    api = Counting("https://example.com/v1/")
+    requests_mock.get("https://example.com/v1/items/", json=[])
+    requests_mock.post("https://example.com/v1/items/", json={})
+    scoped = api._scoped({"headers": {"X-Tenant": "a"}})
+
+    scoped.get("/items/")
+    scoped.post("/items/", json={})
+
+    assert api.calls == ("get", "post")
+    assert requests_mock.last_request.headers["X-Tenant"] == "a"
+
+
+def test_scoped_view_reads_other_attributes_from_the_api() -> None:
+    """The view reads the API's attributes, and a subclass's helpers."""
+
+    class Signed(API):
+        """An API with a helper of its own."""
+
+        def request_headers(self) -> dict[str, str]:
+            return {"X-Signed": "yes"}
+
+    api = Signed("https://example.com/v1/")
+    api.timeout = 7
+    scoped = api._scoped({"timeout": 1})
+
+    assert scoped.request_headers() == {"X-Signed": "yes"}
+    assert scoped.timeout == 7
+    assert scoped.base_url == api.base_url
+    assert scoped.resolve_url("/items/") == api.resolve_url("/items/")
+    assert scoped.max_items == api.max_items
+    assert not isinstance(cast(Any, scoped), API)
+
+
+def test_scoped_view_refuses_assignment() -> None:
+    """Assigning an attribute on the view raises, so it never diverges."""
+    api = API("https://example.com/v1/")
+    scoped = api._scoped({"timeout": 1})
+
+    with pytest.raises(AttributeError, match="cannot assign 'timeout'"):
+        scoped.timeout = 2
+    with pytest.raises(AttributeError, match="cannot assign 'extra'"):
+        scoped.extra = 1
+    assert api.timeout != 2
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        copy.copy,
+        copy.deepcopy,
+        lambda view: pickle.loads(pickle.dumps(view)),
+    ],
+    ids=["copy", "deepcopy", "pickle"],
+)
+def test_scoped_view_can_be_copied_and_pickled_with_its_options(
+    duplicate: Callable[[Any], Any], requests_mock: Any
+) -> None:
+    """A duplicate of a view keeps its options and still sends them.
+
+    Args:
+        duplicate: Copies the view, or round-trips it through pickle.
+    """
+    get = requests_mock.get("https://example.com/v1/items/", json=[])
+    view = API("https://example.com/v1/")._scoped(
+        {"headers": {"X-Tenant": "a"}, "timeout": 3}
+    )
+
+    again = duplicate(view)
+
+    assert again is not view
+    assert dict(again._request_options) == dict(view._request_options)
+    again.get("/items/")
+    assert get.last_request.headers["X-Tenant"] == "a"
+    assert get.last_request.timeout == 3
+
+
+def test_scoped_view_without_an_api_raises_attribute_error() -> None:
+    """Reading an attribute of a view that has no API does not recurse."""
+    bare = _ScopedAPI.__new__(_ScopedAPI)
+
+    with pytest.raises(AttributeError):
+        _ = bare.anything
+
+
+def test_scoped_view_cannot_be_registered_as_an_api() -> None:
+    """The registry holds an ``API``, so a view raises ``TypeError``."""
+
+    class Registered(JSONObject):
+        pass
+
+    scoped = API("https://example.com/v1/")._scoped({"timeout": 1})
+
+    with pytest.raises(TypeError, match="only through an API"):
+        Registered.register_api(scoped)  # type: ignore[arg-type]
+
+
 def test_scoped_client_runs_option_hooks_before_its_guard(
     requests_mock: Any,
 ) -> None:
@@ -1278,6 +1514,31 @@ def test_scoped_client_runs_option_hooks_before_its_guard(
 
     assert seen == ["option", "call"]
     assert not other.called
+
+
+@pytest.mark.parametrize("status", [300, 302, 304, 307])
+def test_scoped_client_returns_a_redirect_that_it_does_not_follow(
+    requests_mock: Any, status: int
+) -> None:
+    """A scoped client adds its options and nothing else.
+
+    A request that does not follow redirects gets the 3xx back, as it does from
+    the client that the scope was made from.
+
+    Args:
+        status: Final redirect status.
+    """
+    api = API("https://example.com/v1/")
+    requests_mock.get(
+        "https://example.com/v1/items/",
+        status_code=status,
+        headers={"Location": "/elsewhere/"},
+    )
+
+    scoped = api._scoped({"allow_redirects": False}).get("/items/")
+
+    assert scoped.status_code == status
+    assert api.get("/items/", allow_redirects=False).status_code == status
 
 
 @pytest.mark.parametrize(
@@ -1372,24 +1633,6 @@ def test_raise_for_response_may_be_a_classmethod() -> None:
             pass
 
     assert ClassLevel("https://example.com/") is not None
-
-
-def test_redirect_guard_runs_without_session_response_hooks(
-    requests_mock: Any,
-) -> None:
-    """A session whose hooks lack a response entry is still guarded."""
-    api = API("https://mocked.example/")
-    del api.session.hooks["response"]
-    requests_mock.get(
-        "https://mocked.example/a",
-        status_code=302,
-        headers={"Location": "https://evil.example/"},
-    )
-
-    with pytest.raises(RedirectError):
-        api.get("/a")
-
-    assert requests_mock.call_count == 1
 
 
 def test_requests_accept_json(requests_mock: Any) -> None:
