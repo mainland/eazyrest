@@ -1172,7 +1172,9 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
             mapping, for a union that holds a ``TypedDict``, and for a
             ``TypedDict`` that is parameterized. A closed ``TypedDict`` raises
             when its keys are first analyzed, since a conversion may replace
-            it.
+            it. A string in a named type alias that names nothing in the
+            alias's module raises one that says the annotations cannot be
+            resolved.
         NameError: If ``ty`` holds a named type alias whose value names a class
             that is not defined yet. Evaluating the value raises whatever the
             name raises, so an attribute of a module that does not have it yet
@@ -1286,7 +1288,36 @@ def analyze_type(ty: type[Any]) -> AnalyzedType:
     if _is_dataclass(ty):
         _check_no_init_only(ty)
         return DataclassType(ty)
+    _check_is_type(ty, ty_origin)
     return BaseType(ty)
+
+
+def _check_is_type(ty: Any, ty_origin: Any) -> None:
+    """Refuse an annotation that is not a type, which would pass JSON through.
+
+    A function, a module, an instance, a value, a special form such as
+    ``LiteralString``, ``Never``, ``Self``, or ``Final``, and a ``TypeVar``
+    name no type that eazyrest converts. Python can also evaluate a field's
+    annotation to a method of the class, when a method shares the name of the
+    annotation's type. A bare ``None`` passes, since it stands for ``NoneType``
+    inside a parameterized type, and so does ``Literal[...]``.
+
+    Args:
+        ty: Declared type, which eazyrest would otherwise pass through.
+        ty_origin: ``typing.get_origin(ty)``.
+
+    Raises:
+        TypeError: If ``ty`` is not a class, ``None``, or ``Literal[...]``.
+    """
+    if isinstance(ty, type) or ty is None or ty_origin is Literal:
+        return
+    raise TypeError(
+        f"{ty!r} is not a type, so eazyrest cannot convert a field that it "
+        "annotates, whose JSON would pass through unconverted. Annotate a "
+        "class, such as int or datetime.datetime, or Any to keep any JSON. "
+        "A method or an attribute of the class that has the type's name can "
+        "hide it, so annotate such a type by a name that is not shadowed."
+    )
 
 
 def _is_named_tuple(ty: Any) -> bool:
@@ -1624,18 +1655,6 @@ def _literal_of(ty: Any) -> Any | None:
     return ty if typing.get_origin(ty) is Literal else None
 
 
-def _check_declared_scalar(ty: Any) -> None:
-    """Refuse an annotation that cannot name a field type."""
-    origin = typing.get_origin(ty)
-    if origin is typing.Literal:
-        return
-    if origin is None and not isinstance(ty, type) and _supertype(ty) is None:
-        raise TypeError(
-            f"{ty!r} is not a type, so eazyrest cannot convert a field "
-            "that it annotates. Annotate a class, or Any to keep the JSON."
-        )
-
-
 def _check_admitted(
     analyzed: AnalyzedType,
     table: Mapping[Any, Conversion],
@@ -1674,7 +1693,6 @@ def _check_admitted(
     members: Iterable[AnalyzedType] = ()
     match analyzed:
         case BaseType(scalar):
-            _check_declared_scalar(scalar)
             literal = _literal_of(scalar)
             if literal is not None:
                 for option in typing.get_args(literal):
@@ -2354,9 +2372,7 @@ def _check_json_form(ty: Any, ty_origin: Any) -> None:
 
     A mapping with keys other than strings has string keys in JSON, and a
     parameterized generic ``NamedTuple`` or dataclass would need its type
-    arguments substituted, which a later release may do. Any other
-    parameterized type that eazyrest does not convert would pass its items
-    through unconverted.
+    arguments substituted, which a later release may do.
 
     Args:
         ty: Declared type, which eazyrest would otherwise pass through.
