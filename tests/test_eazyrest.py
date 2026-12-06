@@ -556,6 +556,36 @@ class Org(ModelBase):
     name: str
 
 
+@json_object
+class Repo(ModelBase):
+    """Model related to a model with a string primary key."""
+
+    class_url = "/repos/"
+
+    id: int
+    org: Org
+
+
+@json_object(field_map={"id": "ID"})
+class LegacyUser(ModelBase):
+    """Model whose primary key has a different JSON name."""
+
+    class_url = "/legacy-users/"
+
+    id: int
+    name: str
+
+
+@json_object
+class LegacyTodo(ModelBase):
+    """Model related to a model with a renamed primary key."""
+
+    class_url = "/legacy-todos/"
+
+    id: int
+    owner: LegacyUser
+
+
 class AccountBase(JSONObject):
     """Base object for test models served by a second API."""
 
@@ -2702,6 +2732,45 @@ def test_eager_assignment_sends_value_pending_from_in_place_change(
     assert patch.last_request.json() == {"meta": {"": 0}}
 
 
+def test_eager_assignment_sends_value_queued_in_lazy_mode(
+    requests_mock: Any,
+) -> None:
+    """An eager assignment equal to an update queued in lazy mode is sent."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "new", "completed": False},
+    )
+
+    todo = Todo(id=1)
+    todo.title = "new"
+    todo.set_write_mode("eager")
+    assert not patch.called
+
+    todo.title = "new"
+
+    assert patch.call_count == 1
+    assert patch.last_request.json() == {"title": "new"}
+
+
+def test_lazy_assignment_equal_to_stored_value_queues_nothing(
+    requests_mock: Any,
+) -> None:
+    """A lazy assignment equal to the stored value is not a change."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+
+    todo = Todo(id=1)
+    todo.title = "old"
+
+    assert todo._pending_updates == {}
+
+
 def test_api_default_write_mode_is_used_for_new_objects(
     requests_mock: Any,
 ) -> None:
@@ -2843,6 +2912,31 @@ def test_assignments_distinguish_booleans_from_numbers(
         assert type(patch.last_request.json()["value"]["nested"][0]) is int
     assert patch.last_request.json() == {"value": new}
     assert type(setting.value) is type(new)
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_equal_json_assignment_sends_no_patch(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """An equal nested JSON value still leaves the object unchanged.
+
+    Args:
+        write_mode: Write mode of the setting.
+    """
+
+    @json_object
+    class Setting(ModelBase):
+        """Model with a nested JSON value."""
+
+        id: int
+        value: dict[str, Any]
+
+    value = {"nested": [False, 0, {"enabled": True}]}
+    setting = Setting(json={"id": 1, "value": value}, write_mode=write_mode)
+    setting.value = deepcopy(value)
+    setting.save()
+
+    assert requests_mock.call_count == 0
 
 
 @json_object
@@ -3015,6 +3109,35 @@ def test_reload_keeps_in_place_changes(requests_mock: Any) -> None:
     assert patch.last_request.json() == {"contacts": [{"n": 1}]}
 
 
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_reassigning_value_changed_after_save_sends_patch(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """Saving an assigned value does not keep a reference to it.
+
+    Args:
+        write_mode: Write mode of the profile.
+    """
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    profile = Profile(
+        json={"id": 1, "settings": {}, "contacts": []}, write_mode=write_mode
+    )
+
+    settings = {"theme": "dark"}
+    profile.settings = settings
+    profile.save()
+    settings["font"] = "mono"
+    profile.settings = settings
+    profile.save()
+
+    assert [request.json() for request in patch.request_history] == [
+        {"settings": {"theme": "dark"}},
+        {"settings": {"theme": "dark", "font": "mono"}},
+    ]
+
+
 def test_update_from_json_copies_nested_payload_values() -> None:
     """A later change to the message does not reach the object."""
     settings = {"theme": "blue"}
@@ -3047,6 +3170,20 @@ def test_update_from_json_merges_partial_payload_and_invalidates_cache(
     assert requests_mock.call_count == 1
 
 
+def test_update_from_json_initializes_unloaded_object_from_partial_payload(
+    requests_mock: Any,
+) -> None:
+    """Partial incoming JSON should bootstrap an object without GET."""
+    todo = Todo(id=1)
+
+    todo.update_from_json({"title": "new", "completed": True})
+
+    assert todo.pk == 1
+    assert todo.title == "new"
+    assert todo.completed is True
+    assert requests_mock.call_count == 0
+
+
 def test_update_from_json_discards_pending_updates_for_incoming_fields(
     requests_mock: Any,
 ) -> None:
@@ -3070,6 +3207,14 @@ def test_update_from_json_discards_pending_updates_for_incoming_fields(
     assert todo.title == "server"
     assert patch.called
     assert patch.last_request.json() == {"completed": True}
+
+
+def test_update_from_json_rejects_mismatched_primary_key() -> None:
+    """Incoming JSON must refer to the same object."""
+    todo = Todo(id=1)
+
+    with pytest.raises(ValueError, match="primary key"):
+        todo.update_from_json({"id": 2, "title": "new"})
 
 
 def test_reserved_field_name_is_rejected() -> None:
@@ -3462,6 +3607,37 @@ def test_update_from_json_invalidates_inherited_fields() -> None:
     admin.update_from_json({"name": "new"})
 
     assert admin.name == "new"
+
+
+def test_create_accepts_string_primary_key_for_related_field(
+    requests_mock: Any,
+) -> None:
+    """Related fields accept primary keys of any type, not only ints."""
+    post = requests_mock.post(
+        "https://example.com/v1/repos/",
+        json={"id": 1, "org": "acme"},
+    )
+
+    Repo.create(org="acme")
+    by_key = post.last_request.json()
+    Repo.create(org=Org(slug="acme"))
+    by_object = post.last_request.json()
+
+    assert by_key == {"org": "acme"}
+    assert by_object == {"org": "acme"}
+
+
+def test_related_primary_key_uses_attribute_name(requests_mock: Any) -> None:
+    """A related key works when the primary key has a JSON name mapping."""
+    requests_mock.get(
+        "https://example.com/v1/legacy-users/5/",
+        json={"ID": 5, "name": "Ada"},
+    )
+
+    todo = LegacyTodo(json={"id": 1, "owner": 5})
+
+    assert todo.owner.pk == 5
+    assert todo.owner.name == "Ada"
 
 
 def test_get_or_create_encodes_lookup_like_create(
@@ -4498,6 +4674,52 @@ def test_relation_to_a_model_of_another_api_is_refused(
     assert requests_mock.call_count == 0
 
 
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_related_assignment_follows_a_response_that_changes_it(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """A response that names another related object replaces the assigned one.
+
+    Args:
+        write_mode: Write mode of the object that is assigned.
+    """
+    requests_mock.patch(
+        "https://example.com/v1/todos/1/", json={**TODO_JSON, "userId": 3}
+    )
+    todo = Todo(json=dict(TODO_JSON))
+    todo.set_write_mode(write_mode)
+    assigned = User(json={"id": 4, "name": "Ada"})
+
+    todo.user = assigned
+    todo.save()
+
+    assert todo.json["userId"] == 3
+    assert todo.user is not assigned
+    assert todo.user.pk == 3
+
+
+@pytest.mark.parametrize("write_mode", ["lazy", "eager"])
+def test_related_assignment_kept_when_the_response_agrees(
+    requests_mock: Any, write_mode: WriteMode
+) -> None:
+    """The assigned related object stays the field's value after the write.
+
+    Args:
+        write_mode: Write mode of the object that is assigned.
+    """
+    requests_mock.patch(
+        "https://example.com/v1/todos/1/", json={**TODO_JSON, "userId": 4}
+    )
+    todo = Todo(json=dict(TODO_JSON))
+    todo.set_write_mode(write_mode)
+    assigned = User(json={"id": 4, "name": "Ada"})
+
+    todo.user = assigned
+    todo.save()
+
+    assert todo.user is assigned
+
+
 @json_object
 class Crew(ModelBase):
     """Model with embedded related objects and a field to load later."""
@@ -4572,6 +4794,21 @@ def test_assigning_a_related_list_keeps_its_objects(
     crew.members.append(User(json={"id": 4, "name": "new"}))
     crew.save()
     assert patch.last_request.json() == {"members": [3, 4]}
+
+
+def test_related_object_inherits_instance_api_override(
+    requests_mock: Any,
+) -> None:
+    """An instance API override also applies to its related objects."""
+    override = API("https://override.example.com/")
+    requests_mock.get(
+        "https://override.example.com/todos/1/",
+        json={"id": 1, "userId": 2, "title": "a", "completed": False},
+    )
+
+    todo = Todo(id=1, api=override)
+
+    assert todo.user.api is override
 
 
 TENANT_TODO = {"id": 1, "userId": 2, "title": "a", "completed": False}
@@ -4844,6 +5081,25 @@ def test_keyword_arguments_set_primary_key_first(requests_mock: Any) -> None:
     assert patch.last_request.json() == {"name": "Grace"}
 
 
+def test_save_accepts_empty_patch_response(requests_mock: Any) -> None:
+    """A ``204 No Content`` response keeps the saved local values."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/", status_code=204
+    )
+
+    todo = Todo(id=1)
+    todo.title = "new"
+    todo.save()
+    todo.save()
+
+    assert patch.call_count == 1
+    assert todo.title == "new"
+
+
 TODO_JSON = {"id": 1, "userId": 2, "title": "old", "completed": False}
 
 
@@ -4879,6 +5135,39 @@ def test_write_merges_partial_response_body(
     assert todo.pk == 1
     assert todo.url == "/todos/1/"
     assert todo.json == {**TODO_JSON, **body}
+
+
+def test_write_response_updates_fields_it_holds(requests_mock: Any) -> None:
+    """A field that the body changes is read again from the new JSON."""
+    requests_mock.patch(
+        "https://example.com/v1/todos/1/",
+        json={**TODO_JSON, "title": "new", "completed": True},
+    )
+    todo = Todo(json=TODO_JSON)
+    grace = User(json={"id": 3, "name": "Grace"})
+    assert todo.json["completed"] is False
+
+    todo.title = "new"
+    todo.user = grace
+    todo.save()
+
+    assert todo.completed is True
+    assert todo.user is not grace
+    assert todo.user.pk == 2
+
+
+def test_save_keeps_assigned_related_object(requests_mock: Any) -> None:
+    """A related object that the write did not change stays the value."""
+    requests_mock.patch(
+        "https://example.com/v1/todos/1/", json={**TODO_JSON, "userId": 3}
+    )
+    todo = Todo(json=TODO_JSON)
+    grace = User(json={"id": 3, "name": "Grace"})
+
+    todo.user = grace
+    todo.save()
+
+    assert todo.user is grace
 
 
 def test_create_merges_sent_fields_and_loads_missing_ones(
@@ -5074,6 +5363,27 @@ _NON_OBJECT_BODIES = ["null", '"ok"', "3", "[3]"]
 
 
 @pytest.mark.parametrize("body", _NON_OBJECT_BODIES)
+def test_save_rejects_patch_response_without_object(
+    requests_mock: Any, body: str
+) -> None:
+    """A body that holds no object leaves the object's state unchanged.
+
+    Args:
+        body: Text of the ``PATCH`` response, JSON that is not an object.
+    """
+    requests_mock.patch("https://example.com/v1/users/1/", text=body)
+    user = User(json={"id": 1, "name": "Ada"})
+
+    user.name = "Grace"
+    with pytest.raises(TypeError, match="is not a JSON object"):
+        user.save()
+
+    assert user.json == {"id": 1, "name": "Grace"}
+    assert user._pending_updates == {"name": "Grace"}
+    assert user.url == "/users/1/"
+
+
+@pytest.mark.parametrize("body", _NON_OBJECT_BODIES)
 def test_create_and_load_reject_response_without_object(
     requests_mock: Any, body: str
 ) -> None:
@@ -5090,6 +5400,23 @@ def test_create_and_load_reject_response_without_object(
         User.create(name="Ada")
     with pytest.raises(TypeError, match="is not a JSON object"):
         _ = User(id=1).name
+
+
+def test_eager_write_accepts_empty_patch_response(
+    requests_mock: Any,
+) -> None:
+    """Eager writes also accept ``204 No Content`` responses."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "old", "completed": False},
+    )
+    requests_mock.patch("https://example.com/v1/todos/1/", status_code=204)
+
+    todo = Todo(id=1, write_mode="eager")
+    todo.title = "new"
+
+    assert todo.title == "new"
+    assert todo.json["title"] == "new"
 
 
 def test_failed_eager_write_keeps_previous_value(requests_mock: Any) -> None:
@@ -5177,6 +5504,37 @@ def test_query_encoding_sends_constraint_or_raises(
     )
     items = params[name] if isinstance(params[name], list) else [params[name]]
     assert len(sent[name]) == len(items)
+
+
+@pytest.mark.parametrize(
+    "response", [{"id": 1}, {}, {"id": 1, "settings": {"nested": {"x": 1}}}]
+)
+def test_create_does_not_keep_caller_containers(
+    requests_mock: Any, response: dict[str, Any]
+) -> None:
+    """Changing a value passed to ``create()`` does not change saved state.
+
+    When the response omits a field, the new object holds the value that was
+    sent. It must be a copy, or a later change to the caller's value would
+    change what the object believes the server holds, and assigning that
+    value back would send nothing.
+
+    Args:
+        response: Body of the creation response.
+    """
+    requests_mock.post("https://example.com/v1/profiles/", json=response)
+    patch = requests_mock.patch(
+        "https://example.com/v1/profiles/1/", status_code=204
+    )
+    settings: dict[str, Any] = {"nested": {"x": 1}}
+
+    profile = Profile.create(id=1, settings=settings)
+    settings["nested"]["x"] = 2
+
+    assert profile.settings == {"nested": {"x": 1}}
+    profile.settings = settings
+    profile.save()
+    assert patch.last_request.json() == {"settings": {"nested": {"x": 2}}}
 
 
 def test_params_sends_reserved_names(requests_mock: Any) -> None:
@@ -5441,6 +5799,20 @@ def test_prefetch_of_field_that_is_not_related_raises() -> None:
         Todo.filter(prefetch="title")
 
 
+def test_detail_load_keeps_key_from_partial_json(requests_mock: Any) -> None:
+    """A detail response without the key keeps the key that the JSON held."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"userId": 1, "title": "a", "completed": True},
+    )
+    todo = Todo(id=1)
+    todo.update_from_json({"id": 1, "title": "a"})
+
+    assert todo.completed is True
+    assert todo.id == 1
+    assert todo.json["id"] == 1
+
+
 def test_prefetch_skips_missing_null_and_malformed_relations(
     requests_mock: Any,
 ) -> None:
@@ -5470,6 +5842,81 @@ def test_prefetch_skips_missing_null_and_malformed_relations(
     assert todos[2].user.name == "Eve"
     assert users.call_count == 1
     assert len(teams) == 2
+
+
+def test_save_sends_request_options(requests_mock: Any) -> None:
+    """``save(request_options=...)`` adds headers and a query to the PATCH."""
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/", json={"id": 1, "title": "new"}
+    )
+    todo = Todo(
+        json={"id": 1, "userId": 2, "title": "old", "completed": False}
+    )
+
+    todo.title = "new"
+    todo.save(
+        request_options={"headers": {"If-Match": '"v1"'}, "params": {"x": "1"}}
+    )
+
+    assert patch.last_request.headers["If-Match"] == '"v1"'
+    assert patch.last_request.qs == {"x": ["1"]}
+    assert patch.last_request.json() == {"title": "new"}
+
+
+Labels = NewType("Labels", set[str])
+
+
+@json_object
+class TaggedTodo(ModelBase):
+    """Model with set fields."""
+
+    class_url = "/tagged-todos/"
+
+    id: int
+    tags: set[str]
+    marks: frozenset[int] | None
+    labels: Labels
+
+
+@pytest.mark.parametrize(
+    ("field", "server", "equal", "different"),
+    [
+        ("labels", ["b", "a", "c"], {"c", "a", "b"}, {"a", "b"}),
+        ("tags", ["b", "a", "c"], {"c", "a", "b"}, {"a", "b"}),
+        ("marks", [3, 1, 2], frozenset({1, 2, 3}), frozenset({1, 2})),
+    ],
+)
+def test_assigning_an_equal_set_is_not_a_change(
+    requests_mock: Any,
+    field: str,
+    server: list[Any],
+    equal: Any,
+    different: Any,
+) -> None:
+    """A set equal to the server's sends nothing, whatever the server's order.
+
+    Args:
+        field: Name of the set field.
+        server: The server's items, in an order that is not the sorted one.
+        equal: Set with the same items.
+        different: Set with other items.
+    """
+    json = {"id": 1, "tags": ["a"], "marks": [1], "labels": ["a"]}
+    json[field] = server
+    requests_mock.get("https://example.com/v1/tagged-todos/1/", json=json)
+    patch = requests_mock.patch(
+        "https://example.com/v1/tagged-todos/1/", status_code=204
+    )
+    todo = TaggedTodo(id=1)
+
+    setattr(todo, field, equal)
+    todo.save()
+    assert patch.call_count == 0
+
+    setattr(todo, field, different)
+    todo.save()
+    assert patch.call_count == 1
+    assert sorted(patch.last_request.json()[field]) == sorted(different)
 
 
 def test_delete_takes_request_options_by_keyword_only() -> None:
@@ -5587,6 +6034,19 @@ def test_pending_write_only_field_is_not_kept_by_a_load(
     assert login._pending_updates == {"password": "hunter2"}
 
 
+def test_json_shows_a_pending_value_over_the_servers() -> None:
+    """``json`` and a field read show a pending value over the server's."""
+    todo = Todo(json={"id": 1, "userId": 2, "title": "a", "completed": False})
+
+    todo.title = "b"
+
+    assert todo.json["title"] == "b"
+    assert todo.title == "b"
+    assert todo._json is not None
+    assert todo._json["title"] == "a"
+    assert todo._pending_updates == {"title": "b"}
+
+
 def test_json_holds_no_pending_write_only_field(requests_mock: Any) -> None:
     """A write-only value that is pending is not in ``json``."""
     requests_mock.get("https://example.com/v1/logins/1/", json=LOGIN_JSON)
@@ -5616,6 +6076,31 @@ def test_json_returns_a_new_mapping_on_each_call() -> None:
     assert todo.json == second
     assert todo.title == "b"
     assert todo._pending_updates == {"title": "b"}
+
+
+def test_a_load_of_a_partial_object_keeps_a_pending_value(
+    requests_mock: Any,
+) -> None:
+    """A pending value survives the load, in ``json`` and in a field read."""
+    requests_mock.get(
+        "https://example.com/v1/todos/1/",
+        json={"id": 1, "userId": 2, "title": "server", "completed": False},
+    )
+    patch = requests_mock.patch(
+        "https://example.com/v1/todos/1/", status_code=204
+    )
+    todo = Todo(id=1)
+    todo.update_from_json({"id": 1, "title": "partial"})
+    todo.title = "local"
+
+    assert todo.completed is False
+
+    assert todo.title == "local"
+    assert todo.json["title"] == "local"
+    assert todo._json is not None
+    assert todo._json["title"] == "server"
+    todo.save()
+    assert patch.last_request.json() == {"title": "local"}
 
 
 @pytest.mark.parametrize(
@@ -5785,6 +6270,30 @@ def test_full_save_puts_every_field(requests_mock: Any) -> None:
     assert put.last_request.json() == {"id": 1, "title": "new", "owner_id": 2}
     assert chore.title == "new"
     assert chore._pending_updates == {}
+
+
+def test_full_save_loads_and_sends_without_changes(requests_mock: Any) -> None:
+    """A full save loads an unloaded object and sends even without changes."""
+    requests_mock.get("https://example.com/v1/todos/1/", json=TODO_JSON)
+    put = requests_mock.put("https://example.com/v1/todos/1/", status_code=204)
+
+    Todo(id=1).save(full=True)
+
+    assert put.last_request.json() == TODO_JSON
+
+
+def test_full_save_sends_pending_write_only_fields(requests_mock: Any) -> None:
+    """A full save includes a pending write-only field, and keeps none."""
+    put = requests_mock.put(
+        "https://example.com/v1/logins/1/", json=LOGIN_JSON
+    )
+    login = Login(json=LOGIN_JSON)
+
+    login.password = "hunter2"
+    login.save(full=True)
+
+    assert put.last_request.json() == {**LOGIN_JSON, "password": "hunter2"}
+    assert login.json == LOGIN_JSON
 
 
 @json_object(write_map={"owner": "owner_id"})
@@ -7639,6 +8148,18 @@ def test_write_options_reject_invalid_options(
         pass
 
     assert dict(todo._write_options) == {}
+
+
+def test_save_rejects_unknown_request_option(requests_mock: Any) -> None:
+    """A name that is not a request option fails before anything is sent."""
+    todo = Todo(json=TENANT_TODO)
+    todo.title = "b"
+
+    with pytest.raises(TypeError, match="cannot set method"):
+        todo.save(request_options={"method": "PUT"})
+
+    assert requests_mock.call_count == 0
+    assert todo._pending_updates == {"title": "b"}
 
 
 class Shade(enum.Enum):
