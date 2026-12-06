@@ -91,6 +91,15 @@ def test_timestamp_example_encodes_datetimes_as_timestamps() -> None:
     assert event.note == "a"
 
 
+def test_enum_fallback_example_maps_unknown_values() -> None:
+    """The ``_missing_()`` example maps values the enum lacks."""
+    example = run_guide_example("def _missing_")
+    status = example["TicketStatus"]
+
+    assert status("open") is status.OPEN
+    assert status("archived") is status.UNKNOWN
+
+
 def test_typed_property_example_keeps_the_service_key() -> None:
     """A region keyed by its text exposes the enum as a property."""
     region_type: Any = run_guide_example("class Region")["Region"]
@@ -122,7 +131,7 @@ def test_related_key_property_example_builds_the_related_object() -> None:
 
     assert profile.pk == 2
     assert profile.url == "/profiles/2/"
-    assert profile.user.pk == 2
+    assert profile.user == User(id=2)
 
 
 def test_drf_bulk_example_uses_the_query_api(requests_mock: Any) -> None:
@@ -213,6 +222,32 @@ def test_front_page_examples_run(
     assert "2" in output
     assert patch.call_count == 1
     assert patch.last_request.json() == {"completed": True}
+
+
+def test_merge_response_example_ignores_status_bodies(
+    requests_mock: Any,
+) -> None:
+    """The ``merge_response()`` example keeps the sent fields."""
+    example = run_guide_example("class StatusObject")
+    base: type[JSONObject] = example["StatusObject"]
+
+    @json_object
+    class Ticket(base):  # type: ignore[valid-type,misc]
+        class_url = "/tickets/"
+
+        id: int
+        title: str
+
+    Ticket.register_api(API("https://api.example.com/"))
+    requests_mock.patch(
+        "https://api.example.com/tickets/1/", json={"status": "ok"}
+    )
+    ticket = Ticket(json={"id": 1, "title": "old"})
+
+    ticket.title = "new"
+    ticket.save()
+
+    assert ticket.json == {"id": 1, "title": "new"}
 
 
 @pytest.mark.parametrize(

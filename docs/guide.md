@@ -1159,19 +1159,20 @@ place that has not been sent.
 
 A model converts field values by a table of conversions, keyed by type. The
 default table converts `datetime`, `date`, `time`, `timedelta`, `UUID`,
-`Decimal`, and enums. A field may also be a related model, a `TypedDict`, a
-`NamedTuple`, a dataclass, a collection or mapping of these, a `Literal`, `Any`
-or `object` for any JSON, or a JSON type: `str`, `int`, `float`, `bool`, and a
-bare `dict` or `list`. Any other class, such as `bytes`, `pathlib.Path`,
-`Hashable`, `type`, `Callable`, a bare `set`, `frozenset`, `Mapping`, or
-`Sequence`, their aliases in `typing`, or a class of your own, has no JSON form
-that eazyrest knows, and a field that names it raises `TypeError` when the
-class is decorated, or, for a type that is not defined yet,
-`FieldConversionError` when the field is first used. Annotate such a field
-`Any` to keep its JSON as it is, or give a bare collection its items, as
-`set[Any]`, `frozenset[Any]`, `Mapping[str, Any]`, or `Sequence[Any]`. To
-convert another type, or to convert one of these differently, declare
-`conversions` on a shared base model, mapping the type to a `Conversion`:
+`Decimal`, and enums, as [Field conversion](#field-conversion) describes. A
+field may also be a related model, a `TypedDict`, a `NamedTuple`, a dataclass,
+a collection or mapping of these, a `Literal`, `Any` or `object` for any JSON,
+or a JSON type: `str`, `int`, `float`, `bool`, and a bare `dict` or `list`. Any
+other class, such as `bytes`, `pathlib.Path`, `Hashable`, `type`, `Callable`, a
+bare `set`, `frozenset`, `Mapping`, or `Sequence`, their aliases in `typing`,
+or a class of your own, has no JSON form that eazyrest knows, and a field that
+names it raises `TypeError` when the class is decorated, or, for a member that
+names something not defined yet, `FieldConversionError` when the field is first
+used. Annotate such a field `Any` to keep its JSON as it is, or give a bare
+collection its items, as `set[Any]`, `frozenset[Any]`, `Mapping[str, Any]`, or
+`Sequence[Any]`. To convert another type, or to convert one of these
+differently, declare `conversions` on a shared base model, mapping the type to
+a `Conversion`:
 
 ```python
 import ipaddress
@@ -1219,7 +1220,10 @@ which reaches the caller as a `FieldConversionError` that names the field, with
 the error as its cause. Their messages should not quote the value, which may be
 a secret. Any other exception is a bug in the conversion and propagates
 unchanged, and so does an error of eazyrest, such as a `ResponseShapeError` or
-a `PaginationError` that the code raises, though each is a `ValueError`.
+a `PaginationError` that the code raises, though each is a `ValueError`. A
+value written, or returned by `encode`, must be JSON: one that is not, such as
+an `IPv4Address` assigned to a field annotated `Any`, raises
+`FieldConversionError` when it is assigned.
 
 A class's `conversions` are merged over those of its bases, and theirs over the
 default table, so a subclass can add conversions or replace its bases'. A field
@@ -1318,6 +1322,25 @@ base64_bytes = Conversion(
 Declare `conversions = {bytes: base64_bytes}` on the model whose field is
 annotated `bytes`.
 
+Decoding accepts Unix timestamps for `datetime.datetime` fields, but encoding
+writes ISO 8601 strings. For an API that requires timestamps in requests,
+replace the `datetime` conversion:
+
+```python
+import datetime
+
+from eazyrest import Conversion, JSONObject, parse_datetime
+
+
+class TimestampObject(JSONObject):
+    conversions = {
+        datetime.datetime: Conversion(
+            decode=lambda value, cls: parse_datetime(value),
+            encode=lambda value, cls: value.timestamp(),
+        ),
+    }
+```
+
 ## JSON schemas
 
 `json_schema()` returns a JSON schema of the objects that a class reads, or
@@ -1399,245 +1422,17 @@ test compares every machine that the list endpoint returns. A list endpoint
 whose serializer leaves out fields that the detail endpoint sends reports those
 fields too, so compare objects loaded from the detail endpoint for such an API.
 
-## API client
+## Collections
 
-The `API` class wraps a `requests.Session`, resolves request URLs relative to
-`base_url`, applies a default timeout, and raises for HTTP error responses. Its
-session sends `Accept: application/json`, so that a server that negotiates
-content, such as Django REST Framework's browsable API, answers with JSON.
-Change `api.session.headers["Accept"]`, or pass a request's own headers, to ask
-for another type.
-
-Pass `proxy=` to send requests through a proxy. The proxy takes precedence over
-proxy environment variables such as `HTTPS_PROXY`.
-
-Pass `verify=` the path of a CA bundle to verify certificates against it, or
-`verify=False` to disable TLS certificate verification. urllib3 then warns with
-an `InsecureRequestWarning` for each request. eazyrest does not suppress the
-warning, because a filter applies to the whole process and would hide it for
-every other client too. To accept unverified connections everywhere, ignore it
-yourself:
+`filter()` and `all()` return iterators over model instances. The request is
+sent when `filter()` or `all()` is called, and model instances are created as
+the iterator advances. An iterator can be consumed only once, so convert it to
+a list to iterate more than once:
 
 ```python
-import warnings
-
-import urllib3
-
-warnings.filterwarnings(
-    "ignore", category=urllib3.exceptions.InsecureRequestWarning
-)
+users = list(User.all())
+admins = list(User.filter(role="admin"))
 ```
-
-Either `verify=` setting takes precedence over the `REQUESTS_CA_BUNDLE` and
-`CURL_CA_BUNDLE` environment variables. With the default, `verify=True`,
-requests uses the bundle that those variables name, if any.
-
-Requests time out after 10 seconds by default. Set the `timeout` attribute to
-change the default, or pass `timeout=` to a single request. Passing `None` to a
-request uses the client's timeout. Set `api.timeout = None` to wait
-indefinitely. Extra keyword arguments to `API()` configure a
-`requests.adapters.HTTPAdapter` for the base URL's scheme, such as
-`max_retries=` for retries:
-
-```python
-from urllib3.util import Retry
-
-api = API("https://api.example.com/v1/", max_retries=Retry(total=3))
-api.timeout = 30
-```
-
-urllib3 retries only idempotent methods by default, so a `POST` is not resent.
-With the adapters that `API` creates, retry delays and intermediate response
-bodies obey the same total-time and body-size budgets as the final response.
-`reset_session()` keeps the session's configuration but not its adapters, so
-pass the adapter arguments again when you call it. If the base URL or adapter
-arguments prevent the reset, the existing session keeps its mounted adapters.
-
-### Request bodies
-
-`API.post()`, `patch()`, and `put()` pass `json=` to requests, which writes it
-with `json.dumps()`, so a body must already be JSON. A `datetime` or a model in
-it raises `TypeError` before anything is sent. To write Python values as fields
-write them, describe the body with a `TypedDict` and encode it with
-`encode_json()`:
-
-```python
-import datetime
-
-from typing import TypedDict
-
-from eazyrest import encode_json
-
-
-class Extension(TypedDict, total=False):
-    duration: datetime.timedelta
-    until: datetime.datetime
-
-
-body = encode_json({"duration": datetime.timedelta(hours=2)}, Extension)
-api.post("/reservations/1/extend/", json=body)
-```
-
-`encode_json(value, annotation)` returns the JSON value that a field annotated
-`annotation` writes, so `body` is `{"duration": "PT2H"}`. Any field annotation
-works, such as `datetime.datetime` for a query parameter or `list[Extension]`
-for a list. It converts by the default conversion table. Pass `model=` to
-convert by a model's table instead, as that model's fields would, such as
-`encode_json(body, Extension, model=Reservation)` for an API whose models
-declare their own `conversions`. A value that does not encode to JSON, such as
-a model under a key annotated `int`, raises `TypeError` naming its key. A set,
-a frozenset, or a view of a dict's keys given for a sequence annotation such as
-`list[str]` raises `TypeError` saying that a set has no order to write, as an
-assignment does. Under `set[str]` it returns the items sorted.
-
-Use `api.put(uri, json=body)` to replace a resource with a JSON document.
-
-Use the client as a context manager to ensure the session is closed:
-
-```python
-from eazyrest import API
-
-with API("https://api.example.com/v1/") as api:
-    response = api.get("users/1")
-```
-
-Register a client with `Model.register_api(api)`. Subclasses inherit the
-nearest registration. To use a different client for one object, pass `api=` to
-its constructor. The query methods `filter()`, `all()`, `get()`, `create()`,
-and `get_or_create()` also take an explicit `api=`. The collection request,
-creation request, and bulk prefetch use that client. The returned objects keep
-it for their own requests and pass it to related objects they construct.
-
-Prefetch passes the query's client to `bulk_get_by_pks(api=...)`, and the
-collection hooks receive it as `api`, so a hook such as
-`follow_next_links(api, payload)` reads later pages with it.
-
-Every object of a graph must use the graph's API: the `api=` that the query or
-the constructor was given, or else the API registered for the class that it
-reads. The library checks the classes of a relation, and not the API that each
-object was given. A relation between two models that are registered on
-different `API` objects raises `UsageError` at every use, before any request,
-whether or not `api=` is given and whatever the field holds, `null`, an empty
-collection, or a bare key included. Reading it, assigning it, giving it to the
-constructor or `create()`, prefetching it, and `save(full=True)` all raise, and
-a read-only field is no use of the relation. A query that names the field as a
-parameter is not checked, since it sends the related object's key. Read the key
-and call the other model's `get()` instead. A model with no registered API
-agrees with any, so `api=` serves a graph whose models are not registered.
-
-A graph that mixes APIs in any other way is unsupported, and its outcome is
-unspecified. That covers objects built with an `api=` that is not the graph's,
-a model with no registered API between two models registered on different ones,
-a subclass registered on another API, and an object of another API that a bulk
-hook returns or that you assign, give to `create()` or `get_or_create()`, or
-append to a collection in place. It may raise, or read and write through either
-API, and a later release may check more. What holds is that each request goes
-through the client of the object or query that sends it. An object loads,
-saves, refreshes, and deletes through its own `api=`, or else the API
-registered for its class. A query sends its requests, those of a prefetch's
-bulk lookup and of a page's next link too, through its own client. A bulk hook
-should build its objects with the `api` that it receives. Each object of its
-result that uses that client, and each object that it reaches through relations
-and prefetches, then keeps the query's `api=`, or none if the query has none,
-so it keeps none of the query's request options. An object that uses another
-client is left as it is, and no result is refused for it.
-
-Request paths are relative to the base URL's path, including paths that start
-with a slash. For example, a client based at `https://example.com/v1/` requests
-`/users/` at `https://example.com/v1/users/`. Pass an absolute URL to request a
-different host. `api.resolve_url(uri)` returns the resolved URL as text.
-
-The `url` property appends the percent-encoded primary key as one path segment.
-The `absolute_url` property resolves it against the object's API. An override
-of `url` must return a `str`. Any other result raises `TypeError` naming the
-class and `url` from the request that reads it, not an `AttributeError`, which
-`hasattr()` and `getattr()` with a default would swallow.
-
-A keyed model that declares no `class_url`, or a `class_url` that is not a
-string, as `None` is in a base class that leaves it to its subclasses, has no
-URL. `url`, a read that loads the object, `refresh()`, `delete()`, `save()`
-when it has something to send, `save(full=True)`, an eager assignment,
-`create()`, and the query methods raise `UsageError` naming the class and
-`class_url`, before any request. Unlike an `AttributeError`, it is not
-swallowed by `hasattr()`.
-
-Object URLs end in a slash by default. Set `api.trailing_slash = False` for a
-service that expects an object path such as `/users/1`.
-
-The keys `""`, `"."`, and `".."` have no resource URL. Accessing `url` raises
-`ValueError` because those keys could address the collection or another
-resource, and so do `delete()` and `refresh()`, and `save()` when it has
-something to send. A `save()` with no pending update and no `files=` sends
-nothing and returns.
-
-Reading `pk` never sends a request, because the object has its key from
-construction, whether or not it has loaded.
-
-A class may override `url`, as one whose detail route adds a suffix to the
-default does, and its objects still need their keys. A resource at a fixed URL,
-such as the current user at `/me/`, is read with the API and built as an object
-of its model, from the response, which names its key:
-
-```python
-me = User(json=api.json(api.get("/me/")))
-```
-
-Its `url` is the model's own, such as `/users/7/`, and it saves and reloads
-there.
-
-Reading a declared field on the model class returns its descriptor. Reading the
-field on an instance returns the value of that field.
-
-`repr()` shows an object's class and primary key, as in `<User id=1>`, without
-loading it. The key is shown as it is sent, so a `UUID` key shows its lowercase
-hyphenated text.
-
-An object constructed with `json=` copies the mapping's entries. Later edits to
-a nested dict or list stay with the caller. The copy preserves shared
-references within the entries. Other Python values use their own
-`copy.deepcopy()` behavior.
-
-A model object refuses `copy.copy()`, `copy.deepcopy()`, and `pickle.dumps()`
-with a `TypeError` that names the model and the replacement. A deep copy or
-pickle of a container holding the model also raises. A shallow copy of the
-container shares the model. Use `User(json=user.json, api=api)` to build
-another object from the working JSON, passing the same client if needed. An
-assignment still pending on the original becomes a loaded value on the new
-object. A change made in place that has not been queued is absent. A field
-missing from the given JSON raises `AttributeError` on read. To load missing
-fields, build `User(pk=user.pk, api=api)` and call
-`update_from_json(user.json)` on it.
-
-A model object inside caller JSON raises `TypeError`. Supply its key or JSON
-instead. The constructor checks the supplied entries and their copies, so a
-custom copy hook cannot hide a model in its input or return one in its result.
-The check follows stored values, including bound callbacks and the timezone of
-a time or datetime. It checks the stored slots of a module subclass, including
-a slot whose descriptor is wrapped. It leaves the module namespace, function
-closures, and weak targets alone. A slot that holds the namespace explicitly is
-checked like any other slot.
-
-You may give constructor fields in any order. eazyrest sets the primary key
-before assigning a field that may need to load the object. Before the first
-request, the constructor also checks the stored container in `json=` for each
-relation collection whose keyword assignment compares its items.
-
-A model without a primary-key field can be read on its own, as in
-`Entry(json=item)` for each item of an endpoint's collection. Its objects are
-read-only values with the key `None` and no `url`, so they never load. You read
-their fields, related fields, and `json`, and merge JSON into them with
-`update_from_json()`. Giving field values to the constructor or assigning a
-field raises `UsageError`, as do `save()`, `refresh()`, and `delete()`, even
-`save()` with nothing pending, because there is nothing to address. `create()`
-and `get_or_create()` raise `UsageError` too, before sending anything. To add
-such an object, post to the endpoint with the API and build the object from the
-response with `json=`. `url` raises `ValueError`. It cannot be the type of a
-field, also inside an optional, a collection, or a `NewType`, and such a field
-raises `TypeError`. Declare nested JSON that has no key as a `TypedDict` or a
-dataclass instead, or declare the key field.
-
-Collection queries construct model instances as the results are iterated. Use
-`list(Model.filter(...))` to retain the results for indexing or reuse.
 
 The iterator is a `Results`, whose `count` is the size of the whole collection
 when the response reports it, as a page of Django REST Framework's
@@ -1660,216 +1455,6 @@ field with the same JSON field name and conversion as `create()`. For example,
 `Todo.filter(user=user)` sends the user's primary key under the field's JSON
 key, a `datetime.datetime` value is sent as an ISO 8601 string, and a boolean
 is sent as `true` or `false`, as JSON writes it.
-
-`Model.get_or_create(defaults=..., **lookup)` returns a matching object
-unchanged. On a miss, the creation payload combines the lookup fields with the
-values in `defaults`, which take precedence.
-
-`get_or_create()` returns the one object that matches its keyword arguments, or
-creates an object from them if none matches. Its keyword arguments are sent in
-the lookup's query string, which servers and proxies may log, so pass a value
-that only the creation needs, such as a password, in `defaults`. The lookup
-query and the creation payload use the same JSON field names and conversions as
-`create()`. Before it sends the lookup, `get_or_create()` refuses a value that
-`create()` could not send, such as a model under a name that is no field, so
-its error does not depend on whether the server has a match. As in Django, a
-keyword argument that contains `__` and is not a field, such as
-`title__iexact`, is sent only in the lookup query. A field's JSON key or write
-key that holds `__`, such as `doc__id` for a key `id`, is neither, since the
-lookup would read it as a field and a suffix, so it raises `ValueError`. Look
-the field up by its name:
-
-```python
-todo, created = Todo.get_or_create(user=user, title="Write docs")
-```
-
-Override `object_json(payload)` to extract a single object from an envelope.
-For example, return `payload["item"]` for a response of the form
-`{"item": {"id": 1}}`. Detail reads, creates and updates use the hook.
-
-Override `collection_items(payload)` to return the items of a collection
-envelope. Override `collection_items_from_response(resp)` when the items depend
-on headers. Each item must be a mapping with string keys. Both hooks receive
-the client that sent the request as `api=`. Use it for additional requests,
-including requests made while iterating a generator returned by the hook.
-`cls.api` still refers to the class's registered API.
-
-When the query has `request_options=`, `api` is a view of the API, not an
-`API`. Each request that a hook sends through it merges the call's options over
-the query's and goes through the API's own `get()`, `post()`, `put()`,
-`patch()`, or `delete()`, so a subclass of `API` that counts requests or
-refreshes a token in those methods sees every request that a hook sends through
-the view, and keeps its state on itself. It does not see a request for a page,
-which pagination sends directly with the query's options. The view adds its
-options and nothing else, so a hook that sends `allow_redirects=False` reads
-the 3xx response itself, as it does in a query without options. Reading any
-other attribute of the view, such as `api.session` or a helper that your
-subclass defines, reads the API's, but a helper that sends requests through its
-own `self` does not send the query's options. Assigning an attribute of the
-view raises `AttributeError`. Use it to send requests, not to configure, close,
-or compare the API, and do not check `isinstance(api, API)`, which is false for
-the view. A query without options passes its API itself.
-
-`max_items` counts the items that `filter()` yields, whatever hook gave them. A
-result with a size, such as a list, that holds more items than `max_items`
-raises `LimitExceeded` before `filter()` yields any, and any other iterable
-raises when it would yield the item past the limit.
-
-Pass `request_options=` to `filter()`, `all()`, `get()`, or `get_or_create()`
-to set headers, a timeout, or other transport options for the query. The
-collection request, requests sent by collection and bulk hooks through their
-`api`, and the POST after an empty lookup use these options. Returned objects
-use their original API on subsequent requests. Hooks can call the view's
-request methods, which send through the original API. A query builds its own
-parameters and reads its response, so its options cannot supply a body or
-parameters, or enable streaming.
-
-Direct creation accepts `request_options=` for its POST. It accepts `params` in
-those options because the creation fields go in the JSON body. Pass a wire
-field named `request_options` in `fields=`. The creation hook and the new
-object keep the original API.
-
-Header names match without regard to case across ASCII text and bytes. A
-request header replaces the same header from a view or the session. Set its
-value to `None` to remove it from that request.
-
-Supply response callbacks in `hooks={"response": callbacks}`. A request that
-supplies callbacks runs them in place of the session's response hooks. An empty
-iterable leaves the session hooks in effect. A query reads a response hook
-iterator once and uses its callbacks on each request, including the POST when
-`get_or_create()` creates an object. A lookup using the model's collection
-requires a string `class_url`. A missing or non-string declaration raises
-`UsageError` before the lookup reads the callbacks.
-
-A field assignment converts the value before it loads a missing record. A
-conversion error leaves the object unloaded. A valid value assigned to a field
-that the loaded record omits raises `AttributeError` naming the field. Public
-names outside the model's fields and `pk` cannot be assigned. Use a name
-beginning with an underscore for private instance state.
-
-Constructor keywords follow the same assignment rules. The constructor checks
-their names and encodes their values before applying them. It sets the key
-first and applies the other keywords in order. Constructor keywords bypass a
-model's `__setattr__()` override.
-
-Field assignments use lazy mode by default. Call `obj.save()` to send pending
-changes in one PATCH. `obj.refresh()` discards them. An object that has no URL
-cannot reload, so `refresh()` raises `ValueError` before it discards anything.
-That is the case for an object whose key is empty, `.`, or `..`. Set
-`API(url, default_write_mode="eager")` or `obj.set_write_mode("eager")` to send
-changes as fields are assigned. Related objects inherit the mode of the object
-that reads them.
-
-Pass transport options to `save()` and `delete()` in `request_options=`. For
-example, `obj.save(request_options={"headers": {"If-Match": etag}})` sends the
-precondition with the PATCH. A write accepts query parameters in `params`,
-supplies its own body, and reads its response. Invalid options raise
-`TypeError` before the request, even when a save has nothing to send.
-
-An assignment in eager mode sends its `PATCH` at once, so there is no call to
-pass options to. Make the assignment inside a `write_options()` block instead.
-Every write of the object inside the block sends the block's options: each
-eager `PATCH`, and every `save()` and `delete()`, whose own `request_options`
-are merged over them. Loads, and the writes of related objects, do not send
-them. A nested block merges its options over the outer block's:
-
-```python
-todo.set_write_mode("eager")
-with todo.write_options(headers={"If-Match": etag}):
-    todo.title = "new"
-```
-
-A block copies the entries of its headers and hooks mappings when it opens.
-Adding, replacing, or removing an entry in either caller mapping afterward
-leaves the block's options as they were.
-
-Blocks of one object must end in the reverse of the order that they began, as
-nested `with` statements do. A block that ends while a block that began later
-is still open, as two generators that each hold a block open can, raises
-`UsageError`. The ended block's options are gone by then, and the other block's
-stay until it ends.
-
-A `write_options()` block that raises `TypeError` when it opens, because an
-option is refused or cannot be merged over the options of the open blocks,
-leaves the object as it was: the blocks that are open stay open with their own
-options, and none of the refused block's options remain.
-
-The API disables automatic redirects on POST, PUT, PATCH, and DELETE. A
-returned 3xx raises `RedirectError`, which holds the response. Pending edits
-remain available after a refused save.
-
-The `json` property returns a new mapping with pending assignments over the
-server's JSON. Changing a key in that mapping has no effect on the object. Its
-values still belong to the object. To edit a nested value, change it through
-the field and call `save()`.
-
-Pass `files=` to `create()` to upload a file alongside the model fields.
-
-```python
-with open("me.png", "rb") as image:
-    avatar = Avatar.create(name="me", files={"image": image})
-```
-
-The POST sends booleans as `true` or `false`, numbers as text, and a nonempty
-list of scalars as repeated form fields. A file under a field's Python name
-uses its write key. To supply a primary key, pass it as an ordinary field. A
-file and a field cannot use the same form name. An empty `files` mapping sends
-a JSON body.
-
-Pass `files=` to `save()` to send an upload even when no fields have changed.
-Pending fields and the upload travel in one PATCH. With `full=True`, the PUT
-includes the other writable fields. Declare a server-supplied file URL
-read-only to omit the stored URL while sending a replacement file.
-
-Use `obj.save(full=True)` for an endpoint that replaces the record with a PUT.
-It loads an unloaded or partial record first, then sends every writable
-declared field present, even if nothing changed. It includes pending write-only
-fields and sends a related object under its write key as its identifier.
-Read-only fields and undeclared response members stay out of the request. The
-usual write options and response hook also apply to PUT.
-
-A successful PATCH keeps the fields it sent and applies the members of the
-response over them. A response with no body, including `204 No Content`,
-confirms the sent values. Other fields keep their values until the server
-returns replacements or the object is refreshed.
-
-The keyword arguments `api`, `prefetch`, `defaults`, `request_options`,
-`params`, and `url` of the query methods are their own options, not query
-parameters. Each query method reserves the ones that it does not take, so
-`filter(url=...)` and `filter(defaults=...)` raise `TypeError`. Pass a query
-parameter of any name, including one of these, in the `params=` mapping, which
-`filter()`, `get()`, and `get_or_create()` encode as they encode keyword
-arguments. `create()` likewise takes field values in `fields=`, for a key such
-as `api`, `fields`, or `request_options`, which `create()` reserves for itself:
-
-```python
-todos = Todo.filter(params={"api": "v2"}, completed=False)
-todo = Todo.create(fields={"api": "v2"}, title="Write docs")
-```
-
-Every keyword argument to `filter()`, `get()`, or the lookup of
-`get_or_create()` must have a value that requests sends intact. It must not be
-`None`, an empty collection, or a mapping, and a collection must not hold
-`None` or another collection. requests omits `None` and empty collections,
-sends only a mapping's keys, and flattens nested collections, so the query
-would ignore or change the constraint, and `get()` could return an object that
-does not match. These methods raise `ValueError` instead of sending such a
-query. Any iterable other than a string, bytes, or a mapping, such as a
-generator, a `deque`, a `range`, or a set, counts as a collection, and is read
-once, whether or not the name is a field's. A field's conversion encodes each
-item. The exception is a value that the field's conversion takes as a whole,
-such as a model for a relation field or an instance of a class that
-`conversions` registers, which is one value even if it is iterable. Such a
-value is refused if the conversion writes it as a list, as for a `NamedTuple`
-or fixed-length tuple field, because requests would send the list as separate
-values, which a server cannot tell from a filter on several values. No value
-can be sent under the field's own name. To filter on such a field, use a server
-filter under another name, as in `Todo.filter(point_text="1,2")`. A set, which
-is any `collections.abc.Set`, as a dict's key view is, is sent in sorted order,
-so the same query gives the same URL in every process. A collection must be
-finite, because eazyrest reads all of it before it sends the request, so an
-endless generator never returns. Use the API's own null filter, such as
-`parent__isnull=True` in django-filter, to match objects whose field is null.
 
 A parameter that compares one value of a field, which is the field's name or a
 lookup with the suffix `exact`, `gt`, `gte`, `lt`, or `lte`, takes no
@@ -1917,74 +1502,71 @@ field's Python name, then `__`, then a suffix. The suffixes `exact`, `in`,
 `range`, `gt`, `gte`, `lt`, and `lte` compare values of the field, so each
 value is encoded as the field's own parameter encodes it: `status__in` sends an
 enum member's `value`, `due__gte` sends an ISO 8601 string, and
-`flag__exact=True` sends `true`. A value that the field refuses raises
-`FieldConversionError` naming the field, and one that the field accepts as it
-is, such as `"done"` for an enum, is sent as given. A field whose conversion
-writes every value as a list or an object has no query string for its value, so
-a lookup on it, such as `point__exact=Point(1, 2)`, raises `ValueError` naming
-the parameter, and text such as `point__exact="1,2"` raises
-`FieldConversionError`, since the field cannot read it. Filter such a field
-through a server filter under another name, as in
-`Todo.filter(point_text="1,2")`. A lookup is sent under the field's JSON key,
-with any suffix, so `field_map={"type_": "type"}` sends `type___in` as
-`type__in`. If two fields' names fit, the longer one is the field. Any other
-keyword argument, and a lookup whose suffix does not compare values of its
-field, such as `ordering`, `title__iexact`, or `due__isnull`, is sent
-unchanged, as its `str()`.
+`flag__exact=True` sends `true`. A value that the field refuses, a relation's
+key of the wrong type among them, raises `FieldConversionError` naming the
+field, and one that the field accepts as it is, such as `"done"` for an enum,
+is sent as given. A field whose conversion writes every value as a list or an
+object has no query string for its value, so a lookup on it, such as
+`point__exact=Point(1, 2)`, raises `ValueError` naming the parameter, and text
+such as `point__exact="1,2"` raises `FieldConversionError`, since the field
+cannot read it. Filter such a field through a server filter under another name,
+as in `Todo.filter(point_text="1,2")`. A lookup is sent under the field's JSON
+key, with any suffix, so `field_map={"type_": "type"}` sends `type___in` as
+`type__in`. A name that starts with the name of no field, followed by `__`, is
+sent as given. A path through a relation, such as `owner__id` or `owner__pk`,
+names a field of the related model, and is sent with its first segment, the
+relation's name, under the field's JSON key, and the rest as given: for the
+field `user` with the JSON key `userId`, `Todo.filter(user__id=3)` sends
+`userId__id=3`. A related model object in it is sent as its primary key. If two
+fields' names fit, the longer one is the field. Any other keyword argument, and
+a lookup whose suffix does not compare values of its field, such as `ordering`,
+`title__iexact`, `due__isnull`, or `created__date__gte`, is sent unchanged, as
+its `str()`, except that a model instance, also as an item of a collection, is
+sent as its primary key. A collection repeats the parameter, so
+`Todo.filter(tag=[a, b])` sends `tag=a&tag=b`, which a view that calls Django's
+`QueryDict.getlist()` reads, as django-filter does for a filter on a
+many-to-many field. A set, which is any `collections.abc.Set`, as a dict's key
+view is, is sent in sorted order, so the same query gives the same URL in every
+process.
 
-A lookup whose name ends in `__in` or `__range`, such as `status__in` or
-`due__range`, takes an iterable of values that is not a string, bytes, or a
-mapping, read once, and sends them as one comma-separated parameter, which
-django-filter reads: `Todo.filter(id__in=[3, 5])` sends `id__in=3,5`, and
-`due__range=(start, end)` sends the two bounds. Each value is encoded as the
-field's own parameter encodes it. A set, of any class, is sent in sorted order,
-so the same query gives the same URL in every process. A value that is no such
-iterable, such as `"1,2"` or `7`, an empty iterable, which django-filter would
-read as no filter, an item that is `None` or a collection, an item whose text
-is empty, which reads as no filter too, a `__range` of other than two items,
-and an item whose text holds a comma, which the server would split, raise
-`ValueError` naming the parameter. django-filter sees only the last of repeated
-`__in` values, and refuses repeated `__range` values.
+A lookup whose name ends in `__in` or `__range`, such as `user__in` or
+`due__range`, takes an iterable of values that is not a string, bytes, a
+mapping, or a model, read once, and sends them as one comma-separated
+parameter, which django-filter reads: `Todo.filter(user__in=users)` sends
+`userId__in=3,5`, and `due__range=(start, end)` sends the two bounds. Each
+value is encoded as the field's own parameter encodes it. A set, of any class,
+is sent in sorted order, so the same query gives the same URL in every process.
+A value that is no such iterable, such as `"1,2"` or `7`, one value that the
+field's conversion takes whole, such as an iterable class that `conversions`
+registers, an empty iterable, which django-filter would read as no filter, an
+item that is `None` or a collection, an item whose text is empty, which reads
+as no filter too, a `__range` of other than two items, and an item whose text
+holds a comma, which the server would split, raise `ValueError` naming the
+parameter. django-filter sees only the last of repeated `__in` values, and
+refuses repeated `__range` values.
 
 A server that reads repeated values of such a lookup, as `getlist()` does,
 needs the other form. Set `list_lookup_style = "repeat"` on the `API`, on an
-instance or in a subclass, and `Todo.filter(id__in=[3, 5])` sends
-`id__in=3&id__in=5`. The setting is read from the API that sends the query, and
-applies to every lookup whose name ends in `__in` or `__range`, not to a
-field's own parameter. Another parameter that the server reads as a joined
+instance or in a subclass, and `Todo.filter(user__in=users)` sends
+`userId__in=3&userId__in=5`. The setting is read from the API that sends the
+query, and applies to every lookup whose name ends in `__in` or `__range`, not
+to a field's own parameter. Another parameter that the server reads as a joined
 value, such as DRF's `ordering`, is yours to join, as in
 `Todo.filter(ordering="due,-priority")`.
 
-Other keywords can accompany either mapping. Giving one name both ways raises
-`TypeError`.
+The keyword arguments `api`, `prefetch`, `defaults`, `request_options`,
+`params`, and `url` of the query methods are their own options, not query
+parameters. Each query method reserves the ones that it does not take, so
+`filter(url=...)` and `filter(defaults=...)` raise `TypeError`. Pass a query
+parameter of any name, including one of these, in the `params=` mapping, which
+`filter()`, `get()`, and `get_or_create()` encode as they encode keyword
+arguments. `create()` likewise takes field values in `fields=`, for a key such
+as `api`, `fields`, or `request_options`, which `create()` reserves for itself:
 
-Use `write_map=` when the server accepts a field under a different key from the
-one it returns. For example, with `write_map={"owner": "owner_id"}`, creating a
-task or assigning its owner sends the owner's key under `owner_id`. The
-object's JSON and its response hook still use `owner`. A redeclared field
-inherits the separate write key unless the subclass supplies another one.
-
-Declare fields that the server supplies with `read_only=`, for example
-`@json_object(read_only={"id", "updated"})`. Read these fields from the
-response. An assignment or a creation value for one raises `AttributeError`. A
-lazy object can take its initial primary key to identify the record to load.
-Editing a read-only collection in place does not queue an update. A subclass
-inherits the policy on a redeclared field unless it supplies `read_only=`
-itself.
-
-Declare fields that the server accepts only on writes with
-`@json_object(write_only={"password"})`. Pass a value to `create()` or assign
-it on an existing object. Lazy assignments wait for `save()`. Eager assignments
-send a PATCH at once. Neither assignment needs to load the detail record.
-Reading the field raises `AttributeError`. The object omits the field from its
-JSON even if the server echoes it in a response. A pushed update that names the
-field clears its pending value.
-
-Creation encodes declared fields with the same conversion used by assignment.
-Pass them by their Python names. The POST uses their write keys. For example,
-creating a task with `owner=user` sends the related user's key. An extra key
-and its JSON value pass through to the POST. Two names that map to the same
-JSON key raise `TypeError` before the request.
+```python
+todos = Todo.filter(params={"api": "v2"}, completed=False)
+todo = Todo.create(fields={"api": "v2"}, title="Write docs")
+```
 
 `create()` and `get_or_create()` take the primary key under its field's Python
 name, as `pk`, or under the key's JSON key or write key, such as `postId` for a
@@ -1995,16 +1577,22 @@ merge. A Python name of a field comes first, and a name that is the key's JSON
 or write key and also another field's raises `TypeError`, naming the fields,
 before any request, as do two names of one field, such as
 `create(id=7, postId=8)`. Any other name that is no field is sent as it is, and
-`_pk`, another name of the key's property, is such a name. The lookup of
-`get_or_create()` builds the key under its JSON or write key too, so a `UUID`
-given in uppercase is sent in the query and in the `POST` in one spelling,
-where `filter()` sends such a name as it was given. A JSON key or write key
-that holds `__`, as `doc__id` for a field `id` or `the__title` for a field
-`title`, is no lookup of `get_or_create()`, which would read it as a field and
-a suffix, so the call raises `ValueError` naming the parameter before any
-request. Look the field up by its name, as `title`, and the key as `id` or
-`pk`. A key whose field name holds `__`, as `doc__id` for `pk="doc__id"`, is
-looked up and created by that name.
+`_pk`, another name of the key's property, is such a name. The exception is a
+value that is not made of JSON types, which raises `TypeError` before any
+request: a tuple, which would read back as a list, a mapping with a key that is
+not a string, and a generator. A float that is not finite, and a value that
+holds itself or nests more than 127 levels deep, so that the body nests more
+than 128, raise `ValueError` before any request, and the message names the
+value as `[key]`. A float that is not finite raises it also when `files=` sends
+the extras as form fields. The lookup of `get_or_create()` builds the key under
+its JSON or write key too, so a `UUID` given in uppercase is sent in the query
+and in the `POST` in one spelling, where `filter()` sends such a name as it was
+given. A JSON key or write key that holds `__`, as `doc__id` for a field `id`
+or `the__title` for a field `title`, is no lookup of `get_or_create()`, which
+would read it as a field and a suffix, so the call raises `ValueError` naming
+the parameter before any request. Look the field up by its name, as `title`,
+and the key as `id` or `pk`. A key whose field name holds `__`, as `doc__id`
+for `pk="doc__id"`, is looked up and created by that name.
 
 A new object's key cannot be `None`. `create(id=None)`, `create(pk=None)`, the
 key under its JSON or write key, in `fields=`, or in the `defaults` of
@@ -2012,274 +1600,239 @@ key under its JSON or write key, in `fields=`, or in the `defaults` of
 request, also for an optional key. To let the server assign the key, leave it
 out.
 
-Creation also keeps sent JSON fields that the response omits. Extra request
-parameters are sent but only declared fields from the request become part of
-the returned object. A creation response with only the key can therefore leave
-the object partial. Reading a missing field loads the detail record. The result
-must hold the new object's key, or `create()` raises `ResponseShapeError` after
-the `POST`, with the response as its `response`. It raises the same error, with
-the response, for a body that is not one JSON object, an empty list or a list
-of several objects among them, and for a response that names another key than
-the one that the request sent, as `save()` does. A response that names no key
-takes the key that was sent. The resource may exist in each case, so the
-response is the only record of it.
+Every keyword argument to `filter()`, `get()`, or the lookup of
+`get_or_create()` must have a value that requests sends intact. It must not be
+`None`, an empty collection, or a mapping, and a collection must not hold
+`None` or another collection. requests omits `None` and empty collections,
+sends only a mapping's keys, and flattens nested collections, so the query
+would ignore or change the constraint, and `get()` could return an object that
+does not match. These methods raise `ValueError` instead of sending such a
+query. Any iterable other than a string, bytes, or a mapping, such as a
+generator, a `deque`, a `range`, or a set, counts as a collection, and is read
+once, whether or not the name is a field's. A field's conversion encodes each
+item. The exception is a value that the field's conversion takes as a whole,
+such as a model for a relation field or an instance of a class that
+`conversions` registers, which is one value even if it is iterable. Such a
+value is refused if the conversion writes it as a list, as for a `NamedTuple`
+or fixed-length tuple field, because requests would send the list as separate
+values, which a server cannot tell from a filter on several values. No value
+can be sent under the field's own name. To filter on such a field, use a server
+filter under another name, as in `Todo.filter(point_text="1,2")`. A collection
+must be finite, because eazyrest reads all of it before it sends the request,
+so an endless generator never returns. Use the API's own null filter, such as
+`parent__isnull=True` in django-filter, to match objects whose field is null.
 
-Override `merge_response(self, resp, current, sent)` when a write returns a
-status or an envelope. Return a mapping with string keys. The hook can edit its
-copies of the current and sent fields. An exception leaves the object's pending
-writes in place even if the server accepted the request. Creation calls the
-hook before constructing the returned object.
+`get_or_create()` returns the one object that matches its keyword arguments, or
+creates an object from them if none matches. Its keyword arguments are sent in
+the lookup's query string, which servers and proxies may log, so pass a value
+that only the creation needs, such as a password, in `defaults`. The lookup
+query and the creation payload use the same JSON field names and conversions as
+`create()`. Before it sends the lookup, `get_or_create()` refuses a value that
+`create()` could not send, such as a model under a name that is no field, so
+its error does not depend on whether the server has a match. As in Django, a
+keyword argument that contains `__` and is not a field, such as
+`title__iexact`, is sent only in the lookup query:
 
-Use `obj.update_from_json(payload)` to apply a full or partial server record,
-for example one received over a websocket. The object copies the payload. Its
-members replace pending writes to the same fields. Other pending writes
-survive. A supplied key must identify the same object. An unchanged single
-relation keeps its related object, including unsaved edits to that object.
+```python
+todo, created = Todo.get_or_create(user=user, title="Write docs")
+```
 
-Merging a payload into an unloaded object makes the supplied fields available
-without a request. Reading a missing field fetches the full record once. A
-detail response that omits the key keeps the key used for the request.
+`get()` and `get_or_create()` trust the server to apply every lookup parameter.
+A server that ignores a parameter, as django-filter does for one that names no
+filter, returns objects whatever their value for that field. `get()` can then
+return an object that does not match, and `get_or_create()` can return one with
+`created=False` instead of creating an object. `eazyrest` does not check the
+returned objects, because it cannot know how the server matches a parameter,
+for example case-insensitively. Make sure that the API filters on each field
+you look up by. The Django REST Framework guide shows
+[a filter backend that rejects unknown parameters](drf.md#reject-unknown-filter-parameters).
 
-A single related field reads a key using the related model's declared primary
-key, even when that field has a different JSON name. Assign the key or a
-related object to send the key on the next update.
+`get()` queries the collection, as `filter()` does, and expects exactly one
+object, so `get()` without parameters requires a collection of one object. To
+load an object by its primary key, construct it, as in `User(id=1)`. `get()`
+raises `DoesNotExist` when nothing matches and `MultipleObjectsReturned` when
+more than one object does, and `get_or_create()` raises the latter too. Their
+messages name the model and the lookup parameters, but not their values, as in
+`No Todo matching title exists`. These exceptions and `PrefetchNotSupported`
+derive from `EazyrestError`, so one `except` clause catches every error that
+eazyrest itself defines.
 
-A field declared as `Sequence[User]` or `tuple[User, ...]` reads as a tuple of
-users. A list, set, or frozenset of users reads as the declared container.
-Reading a member’s primary key needs no request. Reading another field can
-fetch the member’s details. Assign keys or related objects to update the field.
+`get_or_create()` is not atomic. It sends a `GET` and then, if nothing matched,
+a `POST`, so two clients can both create the object. Rely on a uniqueness
+constraint on the server, and handle the error it returns.
 
-Other collection payloads must be JSON arrays or another iterable collection
-shape. Strings, bytes-like values (`bytes`, `bytearray`, and `memoryview`), and
-dictionaries are rejected for collection fields so malformed payloads fail
-before they can be interpreted item by item. The same holds for values assigned
-to collection fields or passed to `create()`, which raise `TypeError` unless
-they are collections. A single model object is refused for a collection of
-related objects even if it defines `__iter__`, so pass `[user]` and not `user`.
+`filter()`, `all()`, and `get()` also accept `prefetch=...` for explicit
+bulk-loading of related fields when the related model implements
+`bulk_get_by_pks()`. Pass a single field name as a string, or multiple field
+names as a sequence of strings. Anything else, such as a mapping, a set, or an
+integer, raises `TypeError` naming `prefetch=`, and a field named twice raises
+`ValueError`, both before any request. Prefetched related objects may be shared
+by identity across parent objects in the same batch, similar to Django's
+`prefetch_related()`.
 
-Repeated reads of a converted field return the same Python object. A PATCH
-response keeps that object when its JSON has the same representation, including
-the types of values and the sharing of lists or dictionaries. A change from `7`
-to `7.0` makes an `Any` field read as a float. A refresh clears cached fields.
-A model that overrides `create_related()` decodes fields again after a PATCH
-because its reader can also use other fields.
+## Prefetching related objects
 
-With the default `create_related()`, assigning a related object to a single
-related field keeps that object and its unsaved changes. If the server returns
-a different key or an embedded record, the field reads the returned value.
+Related fields are lazy by default. If a JSON payload stores a related object
+as a primary key, `eazyrest` creates a lazy related object and fetches it when
+you first read one of its fields. That keeps initial collection queries small,
+but it can produce one HTTP request per related object.
 
-A field that is a collection of related objects, such as `members: list[User]`,
-reads each item as a related object, and `save()` finds a change made in place
-by comparing the items' keys, which is what it would send. The annotation must
-say whether the order of the items counts. A sequence, a `list`, a `tuple`, a
-`deque`, `Sequence`, or `MutableSequence`, compares its keys in order. A set,
-`set`, `frozenset`, `Set`, or `MutableSet`, compares them without order and is
-sent as its distinct keys, sorted.
+Use `prefetch=...` when you know you will access a related field for many
+objects:
 
-A related object that a field returns keeps your unsaved changes for as long as
-the field's JSON is unchanged. Loading missing fields and merging a payload
-with `update_from_json()` keep related objects whose JSON is unchanged.
-Prefetch lookups and `update_from_json()` compare canonical keys. An embedded
-record must keep its raw values, including their types and shared references.
-An opaque Python value, such as an instance of a user-defined class, matches
-only the same instance.
+```python
+todos = Todo.filter(userId=1, prefetch="user")
 
-Assigning a related object or a collection of them keeps the objects you
-assigned. The keys an assignment writes and the objects it keeps come from the
-same iteration. Assigning a field the object or the collection that it holds,
-as in `post.owner = post.owner`, sends nothing, also when the server embedded
-the object, since an assignment compares the keys. Assigning the same bare key
-or collection of keys also keeps the matching related objects the field holds.
-For a collection, the assignment supplies the membership and, for a sequence,
-the order and multiplicity. If a key appears more than once in a sequence, each
-retained object keeps its position in the stored sequence. The field reads a
-missing occurrence from the JSON for that position. When the server changes a
-relation, the field reads new related objects, and an object that you still
-hold keeps its own changes, which its `save()` sends.
+for todo in todos:
+    print(todo.title, todo.user.name)
+```
 
-The stored value of a collection of relations must be an exact `list`, `tuple`,
-or `collections.deque`. A set field also accepts an exact `set` or `frozenset`.
-A JSON array meets this rule. For caller-supplied JSON and collection hooks,
-materialize each relation field before returning or passing the record,
-including fields in embedded records. Put the items of a sequence field in
-their intended order. If a producer reuses a mutable record, copy the record
-and any descendants it changes at each yield before advancing the producer. The
-outer collection hook may still stream records, and you may still assign an
-iterable to a relation.
+Explicit prefetch requires the related model to implement `bulk_get_by_pks()`.
+The method receives the primary keys found in the parent payloads, each once
+and as the related model writes it, and as `api` the client to request them
+with, which is the query's own client: its `api=` or else the API registered
+for the parent's class, with the query's `request_options=` if it has any. The
+related model builds each key, as it does when a parent reads the field, so a
+payload that holds a value that the model cannot build as a key, such as `"7"`
+or `true` for an `int` key, or a list, raises `FieldConversionError` naming the
+relation field before the method is called. It must return related objects
+keyed by primary key:
 
-Reading or fully saving a relation raises `FieldConversionError` for an
-unsupported carrier without iterating it. Prefetch and assignment also refuse
-an unsupported iterable before scanning the stored relation for keys. A partial
-save of another field can leave an unread relation in place, and assigning
-`None` to an optional field can replace its unread value.
+```python
+@json_object
+class User(JSONObject):
+    class_url = "/users/"
 
-For fields that contain ordinary JSON dictionaries or lists, assignment copies
-the value. To write an edit to a nested item, call `save()`. An eager write
-includes edits to other fields in the same PATCH. Reading a missing field from
-a partial object keeps those edits for the next save. Refreshing the object
-discards them.
+    id: int
+    name: str
 
-An attribute annotated with `ClassVar` belongs to the model class. The
-decorator leaves it available under its declared name.
+    @classmethod
+    def bulk_get_by_pks(cls, pks, *, api, **kwargs):
+        resp = api.get(cls.class_url, params={"id": sorted(pks)})
+        return {
+            user.pk: user
+            for user in (cls(json=item, api=api) for item in api.json(resp))
+        }
+```
 
-Reading a field resolves its own annotation. A type imported only for type
-checking can remain undefined until a field annotated with it is read.
+The exact implementation depends on the API. Some APIs accept repeated
+parameters such as `?id=1&id=2`, which `filter()` does not send for `id`, and
+others use a comma-separated parameter such as `?id__in=1,2`, which
+`cls.filter(id__in=pks, api=api)` sends, or a dedicated bulk endpoint. Put that
+API-specific shape in `bulk_get_by_pks()`.
 
-Pass the names of related fields to `prefetch=` on `filter()`, `get()`, or
-`all()` to load their keys together. Implement `bulk_get_by_pks(pks, *, api)`
-on the related model and return a mapping of the loaded objects. Its `api` is
-the query's own client: its `api=` or else the API registered for the parent's
-class, with the query's `request_options=` if it has any. Its values are
-matched by their own primary keys. Parents in the same batch share the loaded
-object for a common key. Embedded objects already have their data.
+Prefetch works for single related-object fields and typed related collections.
+Embedded related objects do not need prefetching, because `eazyrest` only
+bulk-loads primary-key-style values. When the same related primary key appears
+more than once in a prefetch batch, parent objects share the same related
+instance. A parent finds a returned object by the key that the object holds,
+compared as `==` compares keys, so the dictionary's own keys do not matter, and
+a `UUID` key matches in any spelling. A `str` key that differs in case, such as
+`"A"` for `"a"`, is another key, and its object loads on its own unless the
+method returned it. One that is not an instance of the related model, or of a
+subclass of it that keeps the related model's key, raises `TypeError` that
+names the hook, the model, the field, and the class returned, since a parent
+would otherwise read an object of another resource.
 
-For example, a service that accepts one query parameter for each member key can
-implement the related model's hook as follows.
+Related objects inherit their parent's write mode, including when they are
+prefetched. Enabling prefetch preserves when assignments are saved, even if the
+related model's API has a different default write mode. A prefetched object is
+shared by the parents in its batch, so it takes the write mode that they have
+when the batch is loaded. Changing one parent's write mode afterward does not
+change the mode of its prefetched related objects.
+
+Prefetching is batched so collection iteration can stay lazy.
+`prefetch_batch_size` controls how many parent JSON objects are scanned before
+each related bulk lookup:
+
+```python
+Todo.prefetch_batch_size = 250
+```
+
+A query with `prefetch=` raises `TypeError` before it sends a request if the
+size is not an `int`, `True` among them, and `ValueError` if it is below 1.
+`None` reads the whole collection as one batch.
+
+If you request prefetch for a related model that does not implement
+`bulk_get_by_pks()`, `filter()`, `all()`, and `get()` raise
+`PrefetchNotSupported` before sending a request. This is intentional: prefetch
+should map to a real API bulk lookup instead of guessing. If a prefetch field
+is not a related-object field, they raise `ValueError`, also before sending a
+request. A query without `api=` whose prefetch names a related model with no
+registered API raises `UsageError`, also before sending a request, since the
+bulk lookup goes through that model's API.
+
+## Response-shape hooks
+
+Override these hooks if an API wraps responses in envelopes:
+
+- `collection_items()` for collection endpoints
+- `collection_items_from_response()` for collection endpoints whose items or
+  later pages depend on the response itself, such as its headers or URL
+- `object_json()` for single-object endpoints
+
+The collection hooks receive the query's client as `api`, the API that the
+query passed as `api=` or the class's registered API. Send any request for
+later pages with it, so that a query with `api=` reads every page from that
+API.
+
+`cls.api` is the class's registered API, also inside a hook and inside the
+generator that a hook returns. A hook sends its requests through its `api`
+argument, which is the query's `api=` or its scoped client. A hook that sends
+them through `cls.api` ignores the query's `api=` and `request_options=`.
+
+When the query has `request_options=`, `api` is a view of the API, not an
+`API`. Each request that a hook sends through it merges the call's options over
+the query's and goes through the API's own `get()`, `post()`, `put()`,
+`patch()`, or `delete()`, so a subclass of `API` that counts requests or
+refreshes a token in those methods sees every request that a hook sends through
+the view, and keeps its state on itself. It does not see a request for a page,
+which pagination sends directly with the query's options. The view adds its
+options and nothing else, so a hook that sends `allow_redirects=False` reads
+the 3xx response itself, as it does in a query without options. Reading any
+other attribute of the view, such as `api.session` or a helper that your
+subclass defines, reads the API's, but a helper that sends requests through its
+own `self` does not send the query's options. Assigning an attribute of the
+view raises `AttributeError`. Use it to send requests, not to configure, close,
+or compare the API, and do not check `isinstance(api, API)`, which is false for
+the view. A query without options passes its API itself.
+
+Every hook may receive more keyword arguments in later 1.x releases, to tell it
+more about the query or the write: those that take `api`, which are
+`collection_items()`, `collection_items_from_response()`, `collection_page()`,
+`bulk_get_by_pks()`, and also `object_json()`, `merge_response()`, and
+`API.raise_for_response()`. An override must therefore accept `**kwargs`, and
+pass them on when it calls another hook or `super()`, as the examples here do.
+A class that overrides a hook without `**kwargs`, also an undecorated base
+class, raises `TypeError` when it is defined, rather than when a query first
+calls the hook.
+
+The hooks are typed by two protocols rather than by requests' classes, so that
+a later 1.x release can send requests with another HTTP library without
+changing them. `api` is a `Client`, which has the request methods, `base_url`,
+`resolve_url()`, `json()`, the limits, and `list_lookup_style`, and a response
+is a `Response`, which has the status, reason, headers, body, URL, request
+method, and redirect history. At run time `api` is an `API`, or a view of one
+if the query has `request_options=`, and a response is a `requests.Response`.
+Annotate an override's parameters with the protocols, because an override that
+annotates them `API` or `requests.Response` fails type checking, and cast them
+to use anything else, such as `api.session` or `resp.links`. The view reads
+`api.session` from the API. The query methods, `create()`, and the model
+constructor take a `Client` as `api=`, so a hook can pass its `api` on.
+
+For example, an API that returns singleton responses in a "result" field and
+collection responses in a "results" field should define a new base class
+derived from `JSONObject` with the following overrides:
 
 ```python
 @classmethod
-def bulk_get_by_pks(cls, pks, *, api, **kwargs):
-    response = api.get(cls.class_url, params={"slug": sorted(pks)})
-    return {item["slug"]: cls(json=item, api=api) for item in response.json()}
-```
-
-The lookup receives distinct keys from the parent response. A value of the
-wrong JSON type for an integer or text key raises before the lookup. Reading an
-embedded member sends no bulk request for it. If the lookup omits a key, that
-member loads on demand.
-
-Give `prefetch=` one field name or a sequence of distinct names. For example,
-`Group.filter(prefetch="lead")` and `Group.filter(prefetch=["lead"])` request
-the same field. Duplicate names raise `ValueError`. A mapping, bytes, a
-generator, or a sequence containing a non-string raises `TypeError` before the
-query sends a request.
-
-Set `Group.prefetch_batch_size` to the number of parents to read before each
-bulk lookup. The default is 100. Use `None` to read the whole collection as one
-batch. A nonempty prefetch rejects booleans and other non-integers with
-`TypeError` and integers below one with `ValueError` before sending a request.
-
-A shared child takes the parents' write mode when its batch loads. Changing one
-parent's mode later leaves the child's mode intact.
-
-An optional relation such as `User | None` reads a related object for a key and
-`None` for JSON `null`. Both spellings of an optional annotation work for
-reading, writing, and prefetching a relation.
-
-Every field reads JSON `null` as `None` and writes `None` as `null`, including
-a collection whose annotation does not mention `None`.
-
-A named type alias, such as `type Dates = list[datetime.datetime]` or a
-`typing_extensions.TypeAliasType`, converts as the type it stands for, also
-with type arguments, as in `ListOf[datetime.datetime]`. A string inside an
-alias, as in `list["datetime.datetime"]`, names a type in the module that
-defines the alias. An alias that names a type that cannot be found raises
-`FieldConversionError`. An alias that refers to itself raises `TypeError` when
-a field's own type holds it, at decoration.
-
-The built-in timestamp and duration encoders run when the assigned value is an
-instance of the declared Python type. An already encoded value passes through
-to the request.
-
-When reading or assigning a field fails during conversion, eazyrest raises
-`FieldConversionError`. Its `model` and `field` attributes identify the field,
-and its `__cause__` is the converter's exception. Handlers for `TypeError` and
-`ValueError` can both catch it.
-
-An ordered collection converts each item according to its annotation, including
-items of a nested collection. A list, deque, or variable-length tuple reads as
-its declared type. `Sequence[T]`, `Iterable[T]`, and `Collection[T]` of
-ordinary values read as tuples, and `MutableSequence[T]` reads as a list.
-Assignment writes a JSON array in the supplied order. A set, frozenset, or view
-of a dictionary's keys has no order to write to such a field. Assigning one,
-including inside a nested sequence, raises `FieldConversionError`.
-
-A set or frozenset field reads its items using their declared type. An abstract
-`Set` reads as a frozenset and a `MutableSet` as a set. A set writes distinct
-items in order: null, booleans, numbers by value, strings by code point, and
-arrays and objects by their JSON text with sorted keys. Assigning the same set
-in a different order leaves the field unchanged. A set's item type must have a
-hash. A known unhashable item type is refused at decoration, and a forward
-reference is checked when it resolves.
-
-An enum field reads a JSON scalar as a member and writes the member's value. A
-boolean and a number name different values. An enum can define `_missing_()` to
-return a member for an unknown value. Reading this fallback leaves the server's
-value in the object's JSON. Assigning the fallback member writes its own value.
-
-Enum members must have values that JSON can carry. An enum or a `Literal` whose
-values are not JSON scalars, a string, an integer of no more than 4300 digits,
-a finite float, or a `bool`, such as bytes, a tuple, or `math.inf`, raises
-`TypeError` when the class is decorated, since JSON could neither give nor take
-such a value. A member whose value is `None` would never be read because every
-field reads JSON null as `None`. Declaring a field of such an enum raises
-`TypeError`.
-
-A `Literal` reads an enum member's JSON value as that member. It checks the
-enum members' values first, then any plain members, then the fallback rules of
-the enums in the order the `Literal` lists them. If a fallback returns a listed
-member, the field reads as that member. A value that matches none of these
-rules reads as it came from JSON. Assigning an enum member writes its value.
-
-For an enum with integer values, an integral float names the same member as the
-integer. A flag field reads combinations according to its declared boundary.
-When a `Literal` lists members of an `IntFlag` or another flag with
-`boundary=KEEP` and Python's default fallback, it matches the listed values
-directly and leaves other integers as they came from JSON. A flag with a custom
-fallback can map another value to a listed member.
-
-A `datetime.timedelta` field reads seconds, fixed-length ISO durations such as
-`P1DT2H`, the clock forms written by Django and Python, and unit terms such as
-`1h 30m`. Decimal seconds and unit terms are summed before rounding to the
-nearest microsecond, with ties rounded to even. Years and months have no fixed
-length and raise `ValueError` in `eazyrest.dateparse.parse_duration()`, even
-when their count is zero.
-
-Assigning a `datetime.timedelta` writes an ISO 8601 duration. For example,
-assigning one day and two hours sends `"P1DT2H"`.
-
-A `decimal.Decimal` field reads a decimal string or a finite JSON number. A
-float converts from its shortest decimal text. Writing a decimal preserves its
-digits in positional notation, so `Decimal("2.50")` writes `"2.50"`. For a
-nonzero value, the exponent of the most significant digit must be between -4300
-and 4300. A zero may have a larger positive exponent because it still writes
-one digit. NaN, infinity, spaces, and underscores are refused.
-
-A `datetime.time` field reads ISO 8601 times such as `09:30` or
-`09:30:00.5+02:00` and writes times such as `09:30:00`. A time without an
-offset reads as a naive time. Writing an offset with seconds raises
-`FieldConversionError`.
-
-A `uuid.UUID` field reads ASCII hex digits in either case. It accepts
-hyphenated text, 32 digits without hyphens, hyphenated text in braces, and
-hyphenated text prefixed with `urn:uuid:`. Other spellings raise
-`FieldConversionError`. Assign a UUID to write its lowercase hyphenated text.
-
-A `datetime.date` field reads and writes a calendar date in `YYYY-MM-DD` form.
-A datetime assigned to a date field raises `FieldConversionError`.
-
-A `datetime.datetime` field reads an ISO 8601 string or a Unix timestamp. It
-writes ISO 8601 text. An offset-free string reads as a naive datetime and
-writes without an offset. An offset used for writing must be a whole number of
-minutes. `parse_datetime()` accepts the same inputs as a field.
-
-Decoding accepts Unix timestamps for `datetime.datetime` fields, but encoding
-writes ISO 8601 strings. For an API that requires timestamps in requests,
-replace the `datetime` conversion:
-
-```python
-import datetime
-
-from eazyrest import Conversion, JSONObject, parse_datetime
+def collection_items(cls, payload, *, api, **kwargs):
+    return payload["results"]
 
 
-class TimestampObject(JSONObject):
-    conversions = {
-        datetime.datetime: Conversion(
-            decode=lambda value, cls: parse_datetime(value),
-            encode=lambda value, cls: value.timestamp(),
-        ),
-    }
+@classmethod
+def object_json(cls, payload, **kwargs):
+    return payload["result"]
 ```
 
 ### Following pages
@@ -2310,6 +1863,13 @@ class GitHubObject(JSONObject):
     def collection_page(cls, resp, *, api, **kwargs):
         return link_headers_page(api, resp)
 ```
+
+Each item that `collection_items()`, `collection_items_from_response()`, or
+`collection_page()` gives must be a JSON object whose names are all strings. An
+item that is not raises `ResponseShapeError` when the item is read, before any
+object is built from it. A hook that returns a string, bytes, a `bytearray`, a
+`memoryview`, or a mapping, which are iterable and hold no items, raises
+`TypeError` naming the hook.
 
 A page that a hook builds with `Page(...)` and no source cannot read other
 pages, so `filter()` stops after its items. `max_pages` and `max_items` count
@@ -2351,6 +1911,13 @@ accepts only a list, so code that reads a collection itself, such as a
 `bulk_get_by_pks()` hook, should call `filter()` rather than
 `collection_items()`.
 
+`max_items` counts the items that `filter()` yields, whatever hook gave them. A
+result with a size, such as a list, that holds more items than `max_items`
+raises `LimitExceeded` before `filter()` yields any, and any other iterable
+raises when it would yield the item past the limit. `max_pages` counts only the
+pages that eazyrest requests. A `collection_items()` that requests more pages
+through `api` is not bounded by it.
+
 A next-page URL is resolved against the URL of the page that holds it, as a
 browser resolves a link. An absolute URL, which is what Django REST Framework
 sends, is used as is. A path such as `/v1/items/?page=2` is resolved against
@@ -2373,15 +1940,24 @@ requests prepares it, and the check and the message use that reading. A link
 that requests cannot prepare or send raises `PaginationError`, which has no
 `__cause__` or `__context__`, since the error that rejected the link can quote
 it. This holds also with `allow_other_origins=True`, and for the link to a
-previous page.
+previous page. A message names the request for a link by its position and shows
+the link's origin alone, as the section on error messages says, and the whole
+link is on `Page.next_url` or `Page.previous_url`. The URL that you give for
+the first page is yours, so a message shows it as it shows any URL that you
+gave.
 
 The same origin check applies to every redirect from a next-page request,
 before the redirect is followed, and reads the target as the check of any other
-redirect does. The error names the request for the page by its position, shows
-the origin of the link alone, and says only that the redirect leads to a
-different origin. With `allow_other_origins=True`, a redirect is checked as for
-every other request: it must lead to the origin of the page request or to one
-of the API's `redirect_origins`.
+redirect does. The error names the request for the page, as the section on
+error messages says, and says only that the redirect leads to a different
+origin. A target that requests cannot prepare raises `RedirectError`, which
+quotes none of it. Existing session response hooks still run. With
+`allow_other_origins=True`, a redirect is checked as for every other request:
+it must lead to the origin of the page request or to one of the API's
+`redirect_origins`. A query's client that does not follow redirects, because of
+`request_options={"allow_redirects": False}`, skips the check, since nothing is
+followed, and raises `RedirectError` for a redirect from a next-page request,
+whichever origin it names.
 
 The redirect checks apply to requests that go through the API's request
 methods. An override of `get()` or another request method keeps them only if it
@@ -2444,121 +2020,628 @@ allowed. A page with more items than `max_items` raises `LimitExceeded`. A page
 that a hook builds itself with `Page(...)` holds its items, but cannot read
 other pages.
 
-## Response size
+## Write modes
 
-The default adapters bound the decoded bytes of all bodies held by a request.
-The bodies of redirects and authentication challenges count toward the same
-limit as the final response. Set `API.max_response_bytes` to a byte count or to
-`None` to disable the 16 MiB default. A successful streamed response leaves its
-body to the caller. A size violation closes the response and raises
-`LimitExceeded`.
-
-## JSON depth
-
-`API.max_json_depth` limits the nesting of arrays and objects in a response's
-JSON to 128 levels by default. eazyrest's conversions recurse through nested
-values, so a deeper body raises `LimitExceeded` instead of exhausting Python's
-recursion limit, for a failed response as for a successful one. A body nested
-too deeply for Python's decoder raises it too. Set the attribute to `None` to
-remove the limit, so that JSON as deep as Python's decoder accepts reaches the
-conversions, whose recursion it can exceed. Use `api.json(response)` in hooks
-to decode JSON with the client's depth limit and response-shape policy.
-
-## Request deadlines
-
-`API.total_timeout` defaults to 300 seconds. Each request caps its socket
-timeout by the time remaining and raises `LimitExceeded` if its deadline
-expires. Set it to `None` to disable the deadline. A successful response with
-`stream=True` leaves the body for the caller. The default adapter reads the
-body before response hooks run, including an authentication challenge.
-
-The deadline is checked between body reads. It does not interrupt a custom
-callback or time spent inside a retry delay.
-
-The JSON decoder refuses nonfinite constants and numbers that overflow to
-infinity. A model read raises `ResponseShapeError` and an HTTP error retains
-the response with `data=None`.
-
-## Page and item limits
-
-`API.max_pages` limits the pages that eazyrest requests in one traversal,
-counting the first, by `filter()`, `all()`, and `follow_next_links()`, to 1,000
-by default. A hook that requests its own pages is not bounded by it.
-`API.max_items` limits the items that one traversal yields, whichever hook gave
-them, to 100,000 by default. Set either attribute on an instance or in a
-subclass to change the limit, or set it to `None` to remove it:
+APIs use lazy writes by default. Assignments update local state and queue a
+pending patch until `save()` is called.
 
 ```python
-api = API("https://api.example.com/v1/")
-api.max_pages = None
-api.max_items = None
+todo.completed = True
+todo.save()
 ```
 
-A limit is never met by truncating. A traversal that would read too many pages
-or yield too many items raises `LimitExceeded` rather than stopping early, so
-the items it yielded are never mistaken for the whole collection.
+To make eager writes the default for all objects using an API, configure the
+client:
 
-## Redirects
+```python
+api = API("https://example.com/", default_write_mode="eager")
+Todo.register_api(api)
+```
 
-A raw GET with `allow_redirects=False` can return a redirect. A model query
-requires a collection. It raises `RedirectError` for any final status from 300
-through 399 before reading the response as a collection. The error holds the
-response.
+You can still override the mode for a specific object:
 
-If requests cannot prepare the next request for an unfollowed redirect, the
-client raises `RedirectError`. The message names the initiating request and
-omits the Location. The response retains the header. A response hook that
-raises its own error passes that error to the caller.
+```python
+todo = Todo(id=1, write_mode="eager")
+todo.completed = True
+```
 
-A GET with a body follows no redirect, including a redirect to the same origin.
-A nonempty `data=` or `files=` argument, or any `json=` value other than
-`None`, invokes this rule. After a 3xx the client raises `RedirectError` with
-the response.
+### Full updates
 
-A GET without a body can follow a redirect to the origin of its initial
-request. To allow another origin, list it in `redirect_origins`. The scheme,
-host, and port must match. The client checks each redirect after the response
-hooks have run and raises `RedirectError` before sending to an origin outside
-that set.
+`save()` sends the changed fields in a `PATCH`. For an API that updates an
+object only with a `PUT` of the whole object, call `save(full=True)`. It sends
+every writable declared field that the object's JSON has, with its unsaved
+changes and any pending write-only fields, even if nothing changed. Each value
+is encoded as an assignment would encode it, so a related object is sent as its
+primary key, and a field that `write_map` names under its write key. It loads
+an unloaded or partial object first, preserving pending changes. Read-only
+fields are omitted.
+
+### Uploading files
+
+`create()` and `save()` take `files=`, files to upload as requests takes them,
+keyed by field name or by the API's field name. The write is then a multipart
+request, with the other fields as form fields, and `save(files=...)` sends it
+even if no field changed. Declare a file field as `str`, since an API such as
+Django REST Framework returns the file's URL, and list it in `read_only=` so a
+full save omits the URL. Explicit uploads still use `files=`:
+
+```python
+avatar = Avatar.create(name="me", files={"image": open("me.png", "rb")})
+avatar.save(files={"image": ("new.png", data, "image/png")})
+print(avatar.image)  # the URL that the response holds
+```
+
+An upload cannot name the primary key, under its field name, `pk`, or its JSON
+or write key, and cannot use a form key that a field of the request already
+writes. Either raises `TypeError` before the request.
+
+A form field holds text, so booleans are sent as `true` and `false` and numbers
+as strings, and a list of scalars is sent as repeated fields. A field whose
+value is `None`, a mapping, an empty list, or a nested list cannot be sent this
+way and raises `TypeError` before the request. Save such a field in a separate
+write without files.
+
+Requests reads a file object from its current position. Before retrying an
+upload after a failure, reopen or rewind each file. A write follows no
+redirect, so a redirect never resends the multipart body.
+
+### Request options
+
+`save()`, `create()`, and `delete()` take `request_options=`, keyword arguments
+for the request as requests takes them, such as `headers` or `params`. The
+names are those of the HTTP library that the client sends requests with,
+requests for `API`, so a client for another library, which a later release may
+add, can take other names. They cannot set the body, which the write builds, or
+enable `stream=True`, because model writes consume their responses. Options
+that are not a mapping raise `TypeError`, as they do for a query, and so do
+`headers` and `hooks` that are not mappings, a header whose name is neither
+`str` nor `bytes`, and a hook event whose entry is neither a callable nor an
+iterable. `None` for any option means that it is absent, so the options under
+it, those of a `write_options()` block or a view, apply. Header names match
+without regard to case across ASCII text and bytes. A `None` value inside
+`headers` removes that header, including a header set on the session. A 3xx
+response raises `RedirectError`, whatever `allow_redirects` says, and pending
+updates remain pending. A server that supports optimistic concurrency, for
+example, refuses a write whose `If-Match` header no longer names the object's
+current version:
+
+```python
+todo.title = "new"
+todo.save(request_options={"headers": {"If-Match": etag}})
+```
+
+An assignment in eager mode sends its `PATCH` at once, so there is no call to
+pass options to. Make the assignment inside a `write_options()` block instead.
+Every write of the object inside the block sends the block's options: each
+eager `PATCH`, and every `save()` and `delete()`, whose own `request_options`
+are merged over them. Loads, and the writes of related objects, do not send
+them. A nested block merges its options over the outer block's:
+
+```python
+todo.set_write_mode("eager")
+with todo.write_options(headers={"If-Match": etag}):
+    todo.title = "new"
+```
+
+A block copies the entries of its headers and hooks mappings when it opens.
+Adding, replacing, or removing an entry in either caller mapping afterward
+leaves the block's options as they were.
+
+Blocks of one object must end in the reverse of the order that they began, as
+nested `with` statements do. A block that ends while a block that began later
+is still open, as two generators that each hold a block open can, raises
+`UsageError`. The ended block's options are gone by then, and the other block's
+stay until it ends.
+
+A `write_options()` block that raises `TypeError` when it opens, because an
+option is refused or cannot be merged over the options of the open blocks,
+leaves the object as it was: the blocks that are open stay open with their own
+options, and none of the refused block's options remain.
+
+The query methods `filter()`, `all()`, `get()`, and `get_or_create()` take
+`request_options=` too, for every request that the query sends: the collection
+request, the requests for later pages that a collection hook sends with its
+`api`, and the bulk lookups of `prefetch=`, which go through the query's own
+API. The options go where the session's own headers go: a collection hook that
+reads pages with `allow_other_origins=True` sends them to the pages' origin. A
+query sends no body and builds its own parameters, so its options cannot set
+`json`, `data`, `files`, or `params`, and it reads every response, so they
+cannot enable `stream=True`. The objects that a query returns do not keep its
+options:
+
+```python
+todos = Todo.filter(
+    completed=False,
+    request_options={"headers": {"Accept-Language": "fr"}, "timeout": 30},
+)
+```
+
+`get_or_create()` sends its options with both the lookup and any creation. An
+unfollowed final 3xx raises `RedirectError`, as for writes, and so does a
+collection request answered with one, such as a `304 Not Modified`.
+
+A request with explicit response callbacks runs them in place of the session's
+response hooks. An empty response-hook iterable leaves the session's hooks in
+effect. A response-hook iterator is read once for a query, `get_or_create()`,
+or a `write_options()` block. Each request covered by those options runs its
+hooks. Before reading the iterator, a query checks its collection URL and
+either validates its lookup parameters or resolves its page URL. The lookup in
+`get_or_create()` reads the iterator at the same point.
+
+### Write responses
+
+After a successful write, the object's JSON holds the fields that were sent,
+with the object that the response body holds, if any, merged over them. A
+response with no body, such as `204 No Content`, and a body that holds only
+some fields, such as only the changed ones, therefore leave the other fields as
+they were. A field that the server computes, such as a modification time, keeps
+its old value unless the body holds it. Call `refresh()` to reload it.
+
+`create()` works the same way, starting from the JSON-backed fields that it
+sent. An extra keyword argument that is not a field, such as a write-only
+password, is sent but not kept. If a field is in neither the payload nor the
+body, as when the body holds only the new primary key, reading it loads the
+object. The result must hold the new object's key, or `create()` raises
+`ResponseShapeError` after the `POST`, with the response as its `response`. It
+raises the same error, with the response, for a body that is not one JSON
+object, an empty list or a list of several objects among them, and for a
+response that names another key than the one that the request sent, as `save()`
+does. A response that names no key takes the key that was sent. The resource
+may exist in each case, so the response is the only record of it. There is no
+object until the response names its key, so `create()` calls `merge_response()`
+on an object of the class that has no key and no JSON, which only that call
+sees. The hook may use its `api` and the class's other hooks, but its `pk`, its
+key field, `url`, and `hash()` raise `UsageError`, and so does `==` with
+another object of its model. The object is not the one that `create()` returns,
+so what the hook keeps on it, such as an `ETag`, is lost. Keep what is needed
+in the JSON that the hook returns.
+
+`merge_response()` computes the new JSON, and an API whose write responses hold
+something else, such as a status message, can override it on a shared base
+model:
+
+```python
+from eazyrest import JSONObject
+
+
+class StatusObject(JSONObject):
+    def merge_response(self, resp, current, sent, **kwargs):
+        # The body is {"status": "ok"}, not the object.
+        return {**current, **sent}
+```
+
+For `create()`, `sent` holds the key only if the request sent one, so this hook
+raises `ResponseShapeError` after the `POST` when the server assigns the key.
+Read the key from the response in such a hook, as from the `Location` header:
+
+```python
+class LocatedObject(JSONObject):
+    def merge_response(self, resp, current, sent, **kwargs):
+        key = resp.headers["Location"].rstrip("/").rsplit("/", 1)[-1]
+        return {**current, **sent, "id": int(key)}
+```
+
+Call `refresh()` to discard unsaved local changes and force the next read to
+reload object state from the API.
+
+For out-of-band updates, such as a websocket message carrying a full or partial
+object payload, call `update_from_json()` to merge server state into an
+existing object without refetching it:
+
+```python
+todo.update_from_json({"id": 1, "completed": True})
+```
+
+Incoming fields are treated as authoritative server state, so queued lazy
+updates for those same JSON fields are discarded. If the object has not been
+loaded, the payload becomes its JSON without a request. Reading a field that
+the payload lacks then loads the full object. A payload that repeats the JSON
+of a relation field leaves its related objects as they are, with their unsaved
+changes, as a load does.
+
+## API client
+
+The `API` class wraps a `requests.Session`, resolves request URLs relative to
+`base_url`, applies a default timeout, and raises for HTTP error responses. Its
+session sends `Accept: application/json`, so that a server that negotiates
+content, such as Django REST Framework's browsable API, answers with JSON.
+Change `api.session.headers["Accept"]`, or pass a request's own headers, to ask
+for another type. To customize error handling for a particular API, override
+`raise_for_response()` in an `API` subclass. An override should raise a
+subclass of `APIError`, and of `NotFound` for a 404, so that `except APIError`
+catches its errors and a lazy load of an object deleted on the server still
+raises `DoesNotExist`. The [Django REST Framework guide](drf.md) shows one that
+keeps the default message and `data`.
+
+A write or any request with a body follows no redirect. A request with any
+method but `GET`, from a model's `create()`, `save()`, or `delete()` or from
+`API.post()`, `put()`, `patch()`, or `delete()`, and a request of any method
+with a non-empty `data` or `files` or a `json` that is not `None`, is sent with
+`allow_redirects=False`, whatever the caller passes, and a 3xx response to it
+raises `RedirectError`. The message says that the server redirected the request
+and that it was not resent. It does not quote the `Location`, which is on the
+error's `response`. A lazy update stays pending. The request is not resent
+because requests changes it when it follows a redirect. It sends a `POST`
+answered with a 301 or 302, and any other method answered with a 302 or 303, as
+a `GET`, and it resends a `PATCH`, `PUT`, or `DELETE` answered with a 301
+without its body, so the server would never receive the write, and a `GET`
+would reach the server without its body. A 307 or 308 would resend it, with
+every header, to a URL that the server chose. A redirect of a write happens,
+for example, when `base_url` uses `http://` and the server redirects to HTTPS,
+or when a URL lacks the trailing slash that Django's `APPEND_SLASH` adds, as
+with `trailing_slash = False` against a DRF router. Send the request to the URL
+that the server expects.
+
+A `GET` without a body follows a redirect only to the origin of the request it
+answers, that is, its scheme, host, and port. Requests drops the
+`Authorization` header when a redirect leaves the host, but it sends every
+other header, such as an API key or a CSRF token. A redirect to another origin,
+including one from `http://` to `https://`, raises `RedirectError` before
+anything is sent there. The check reads the target twice. One reading is the
+destination that requests would send, with the target joined onto the request's
+URL and percent-encoded as requests does. The other is the raw target joined by
+`urljoin()`, which another client could read as a different host, as it can for
+a backslash before an `@`. The redirect is refused unless both readings name an
+allowed origin. The error names the request, says that the redirect leads to
+another origin, and quotes no part of the target, since a signed download URL
+carries its credential in the query. The error's `response` holds the whole
+header, so read the origin to allow from it. For an API that redirects to
+another server on purpose, such as a download host, list that origin in
+`redirect_origins`:
 
 ```python
 api = API("https://api.example.com/")
 api.redirect_origins = ["https://files.example.com"]
 ```
 
-## HTTP errors
+Give a tuple, a list, or a frozenset of absolute URLs. Any other value raises
+`TypeError` naming the attribute and the type that it found, before the
+request. A single string would be read as a collection of its characters, and
+bytes and a `bytearray` as a collection of integers.
 
-The API raises `NotFound` for a 404 and `APIError` for other 4xx or 5xx
-responses. Both derive from `requests.HTTPError`. A lazy load that receives a
-404 can also be caught with `DoesNotExist`. Read the original response from
-`error.response` and its parsed JSON body from `error.data`. A non-JSON error
-body leaves `data` as `None`.
+An entry must be an absolute `http` or `https` URL with a host, the scheme
+compared without case, since requests follows redirects only to those. A string
+such as `"files.example.com"`, `"//files.example.com"`, `"https://"`,
+`"mailto:a@example.com"`, or `"ftp://files.example.com"` raises `ValueError`
+naming `API.redirect_origins` and the entry's position, before the request. A
+frozenset has no position, so its message says "an entry of
+`API.redirect_origins`". The message names the entry by position and says which
+check failed: that it has no scheme, that its scheme is not `http` or `https`,
+that it has no host, or that requests cannot parse it. It quotes none of the
+entry, whose text can read as a user and password. The error is not a
+`requests.RequestException`, which requests would raise for most of them, so
+code that caught that for a bad entry must catch `ValueError`. A port, a path,
+and an IPv6 host such as `"http://[::1]:8080"` are fine, and the path is
+ignored.
 
-The message gives the method, status, reason phrase, and a display name for the
-URL. A caller URL shows the origin and path, with `?...` if the URI contains a
-query. The display omits credentials and fragments. A URL supplied by a server
-shows only the origin. For a JSON object it lists up to ten sorted member
-names, excluding `detail`. Each name and the reason phrase are limited to forty
-characters before escaping. A model read or write that receives malformed JSON
-raises `ResponseShapeError`. A detail response can hold an object or a list
-containing one object. An empty list or a list containing several objects
-raises `ResponseShapeError` with the response attached. A failed save keeps its
-pending updates. If a creation hook raises `ResponseShapeError` without a
-response, `create()` attaches the POST response so the caller can inspect what
-the server created.
+These checks guard the redirects that requests follows. A raw `GET` sent with
+`allow_redirects=False` follows none, so it returns the 3xx response as it is,
+and the caller decides what to do with it. Requests does prepare
+`Response.next` even then, and raises its own `ValueError` or `UnicodeError`
+when it cannot. The request raises `RedirectError` instead, whether or not it
+follows redirects. Any other exception that requests raises there, such as
+`requests.TooManyRedirects` when `session.max_redirects` is 0, comes through
+unchanged. A `Location` that requests prepares without error is returned.
+Requests cannot prepare a `Location` with a byte that is not UTF-8, or a host
+such as `http://[bad/`. It cannot prepare one with a port that is out of range
+either, when it reads the port while it prepares the next request. Whether it
+does depends on the request. It reads the port, for example, when the request
+carries an `Authorization` header and the redirect keeps the host, or when a
+no-proxy list applies, from `NO_PROXY` or from a `no_proxy` entry in `proxies`,
+and the redirect names a host that is not an IPv4 address. It consults neither
+`NO_PROXY` nor a `no_proxy` entry in `proxies` when `session.trust_env` is
+false. When it does not read the port, the response is returned. The message of
+the `RedirectError` quotes no part of a `Location`, as the section on error
+messages says. The error's `response` holds the header. A model write, a query,
+and a next-page request expect a final response, so they raise `RedirectError`
+for any unfollowed 3xx.
 
-The client decodes JSON as UTF-8 unless the response declares UTF-16 or UTF-32,
-with an optional BE or LE suffix. Charset names are case-insensitive. Invalid
-text or a Content-Type longer than 4 KiB raises `ResponseShapeError` on a model
-read or write. If the HTTP status indicates failure, the same decoding refusal
-leaves `APIError.data` as `None`.
+`API` has `get()`, `post()`, `patch()`, `put()`, and `delete()`, and sends no
+`HEAD` request. A `HEAD` sent with `api.session.head()` skips these checks,
+and, if it is told to follow redirects, follows one to another origin with the
+session's headers.
 
-When a response hook replaces the response, errors name the method and URL of
-the initiating request. The exception still holds the response that failed,
-including its status and body.
+Pass `proxy=` to send requests through a proxy. The proxy takes precedence over
+proxy environment variables such as `HTTPS_PROXY`.
 
-For exception types of your own, override `API.raise_for_response()`, and raise
-subclasses of `APIError`, and of `NotFound` for a 404, so that
-`except APIError` and `except DoesNotExist` still catch them. The
-[Django REST Framework guide](drf.md) shows one that keeps the default message
-and `data`.
+A SOCKS proxy, such as the one that `ssh -D` opens, needs the `socks` extra,
+`pip install "eazyrest[socks]"`. Without it, the first request raises
+`requests.exceptions.InvalidSchema`. Use the `socks5h` scheme so that the proxy
+resolves host names. With `socks5`, names are resolved locally, which fails for
+a host that only the far side of the tunnel can resolve and sends the lookups
+outside the tunnel:
+
+```python
+# After: ssh -D 1080 gateway.example.com
+api = API(
+    "https://internal.example.com/api/", proxy="socks5h://localhost:1080"
+)
+```
+
+Pass `verify=` the path of a CA bundle to verify certificates against it, or
+`verify=False` to disable TLS certificate verification. urllib3 then warns with
+an `InsecureRequestWarning` for each request. eazyrest does not suppress the
+warning, because a filter applies to the whole process and would hide it for
+every other client too. To accept unverified connections everywhere, ignore it
+yourself:
+
+```python
+import warnings
+
+import urllib3
+
+warnings.filterwarnings(
+    "ignore", category=urllib3.exceptions.InsecureRequestWarning
+)
+```
+
+Either `verify=` setting takes precedence over the `REQUESTS_CA_BUNDLE` and
+`CURL_CA_BUNDLE` environment variables. With the default, `verify=True`,
+requests uses the bundle that those variables name, if any.
+
+By default, a request fails if connecting, or any single read from the socket,
+waits more than 10 seconds. That bounds each wait, not the whole request, so a
+server that sends a byte every few seconds could keep a request open
+indefinitely. Set the `timeout` attribute to change the default, or pass
+`timeout=` to a single request, as requests takes it: a number, a pair of
+connect and read timeouts, or a `urllib3.Timeout`. `timeout=None` means the
+request's own setting is absent, so the `timeout` attribute applies. To wait
+without a limit on each read, pass a `urllib3.Timeout` with no limits. While
+`total_timeout` is set, each of these is cut to the time that remains, and a
+part that has no limit waits for that time. Extra keyword arguments to `API()`
+configure a `requests.adapters.HTTPAdapter` for the base URL's scheme, such as
+`max_retries=` for retries:
+
+```python
+from urllib3.util import Retry
+
+api = API("https://api.example.com/v1/", max_retries=Retry(total=3))
+api.timeout = 30
+```
+
+urllib3 retries only idempotent methods by default, so a `POST` is not resent.
+With the adapters that `API` creates, retry delays and intermediate response
+bodies obey the same total-time and body-size budgets as the final response.
+`reset_session()` keeps the session's configuration but not its adapters, so
+pass the adapter arguments again when you call it. If the base URL or adapter
+arguments prevent the reset, the existing session keeps its mounted adapters.
+
+### Request bodies
+
+`API.post()`, `patch()`, and `put()` pass `json=` to requests, which writes it
+with `json.dumps()`, so a body must already be JSON. A `datetime` or a model in
+it raises `TypeError` before anything is sent. To write Python values as fields
+write them, describe the body with a `TypedDict` and encode it with
+`encode_json()`:
+
+```python
+import datetime
+
+from typing import TypedDict
+
+from eazyrest import encode_json
+
+
+class Extension(TypedDict, total=False):
+    duration: datetime.timedelta
+    until: datetime.datetime
+
+
+body = encode_json({"duration": datetime.timedelta(hours=2)}, Extension)
+api.post("/reservations/1/extend/", json=body)
+```
+
+`encode_json(value, annotation)` returns the JSON value that a field annotated
+`annotation` writes, so `body` is `{"duration": "PT2H"}`. Any field annotation
+works, such as `datetime.datetime` for a query parameter or `list[Extension]`
+for a list. It converts by the default conversion table. Pass `model=` to
+convert by a model's table instead, as that model's fields would, such as
+`encode_json(body, Extension, model=Reservation)` for an API whose models
+declare their own `conversions`. A value that does not encode to JSON, such as
+a model under a key annotated `int`, raises `TypeError` naming its key. A set,
+a frozenset, or a view of a dict's keys given for a sequence annotation such as
+`list[str]` raises `TypeError` saying that a set has no order to write, as an
+assignment does. Under `set[str]` it returns the items sorted.
+
+### Limits
+
+A server can send more than a client should accept, by mistake or on purpose.
+Each `API` limits what one response or traversal can cost, and raises
+`LimitExceeded` when a limit is reached. Its `limit` attribute names the `API`
+attribute that sets it:
+
+| Attribute | Default | Limits |
+| --- | --- | --- |
+| `max_response_bytes` | 16 MiB | The decompressed size of all the response bodies that one request reads, those of its redirects and challenges included, checked as they are read. |
+| `total_timeout` | 300 seconds | The time of each request, including redirects, retries, retry delays, and reading response bodies. |
+| `max_json_depth` | 128 | The nesting depth of arrays and objects in a response's JSON. |
+| `max_pages` | 1,000 | The pages that eazyrest requests in one traversal, counting the first, by `filter()`, `all()`, `follow_next_links()`, `follow_link_headers()`, `next_page()`, or `previous_page()`. A hook that requests its own pages is not bounded by it. |
+| `max_items` | 100,000 | The items that one traversal yields, whichever hook gave them. |
+
+Set an attribute on an instance or in a subclass to change a limit, or set it
+to `None` to remove it:
+
+```python
+api = API("https://api.example.com/v1/")
+api.max_response_bytes = 64 * 1024 * 1024
+api.max_pages = None
+```
+
+A limit is never met by truncating. A traversal that would read too many pages
+raises rather than stopping early, so the items it yielded are never mistaken
+for the whole collection. `total_timeout` is checked between the reads of a
+body and between retry attempts. A server that sends a body's bytes no slower
+than `timeout` allows can therefore make a request overrun it by at most one
+`timeout`, but not one that sends the response's headers, a chunk's size, or a
+compressed body's header byte by byte, which `http.client` and urllib3 read in
+one call. So `total_timeout` bounds a slow body, not a hostile server, and
+`timeout` bounds each wait. It cannot interrupt your own code either, such as a
+validator or a hook. Each request of a traversal has its own `total_timeout`,
+because a traversal is lazy and the time between pages is yours. Requests keeps
+the body of each redirect that it follows, and of each 401 challenge that an
+authentication handler answers, so `max_response_bytes` covers all the bodies
+that one request reads, redirects and challenges included, and a request never
+holds more than that in total. A challenge and a final body that together
+exceed it raise `LimitExceeded`, though each is within it alone. The
+`Content-Length` of a response that has no body, such as a 304, or the response
+to a `HEAD` request, is not checked, though it may name the size of the entity
+that it describes. A raw `API` request that passes `stream=True` reads its own
+body, so `max_response_bytes` does not apply to a successful response, though
+it does to the bodies of redirects, followed or not, and of a failed response,
+which eazyrest reads, because requests reads a redirect's body itself to
+prepare `Response.next`. The adapter reads each body before any response hook
+runs, so an authentication handler such as `requests.auth.HTTPDigestAuth`
+cannot read the body of a challenge past the limits either. Custom adapters and
+application hooks control their own work. Use `api.json(response)` in hooks to
+decode JSON with the client's depth limit and response-shape policy.
+
+Use the client as a context manager to ensure the session is closed:
+
+```python
+from eazyrest import API
+
+with API("https://api.example.com/v1/") as api:
+    response = api.get("/users/1")
+```
+
+Supported methods:
+
+- `get()`
+- `post()`
+- `patch()`
+- `put()`
+- `delete()`
+
+### API registration
+
+An `API` instance can be bound to a model hierarchy with `register_api()`:
+
+```python
+BaseModel.register_api(api)
+```
+
+Registering the API on a shared base class is the cleanest pattern. The API can
+be overridden per instance by passing `api=` when creating an object, and per
+query by passing `api=` to `filter()`, `all()`, `get()`, `create()`, or
+`get_or_create()`. Objects that a query returns keep its API, so their later
+requests, such as loading or saving, use it too. This suits an application that
+sends requests with different credentials, for example one `API` per user:
+
+```python
+todos = Todo.filter(api=user_api, completed=False)
+```
+
+Prefetch passes the query's client to `bulk_get_by_pks(api=...)`, and the
+collection hooks receive it as `api`, so a hook such as
+`follow_next_links(api, payload)` reads later pages with it.
+
+Every object of a graph must use the graph's API: the `api=` that the query or
+the constructor was given, or else the API registered for the class that it
+reads. The library checks the classes of a relation, and not the API that each
+object was given. A relation between two models that are registered on
+different `API` objects raises `UsageError` at every use, before any request,
+whether or not `api=` is given and whatever the field holds, `null`, an empty
+collection, or a bare key included. Reading it, assigning it, giving it to the
+constructor, `create()`, or `get_or_create()`, prefetching it, and
+`save(full=True)` all raise, and a read-only field is no use of the relation. A
+query that names the field as a parameter is not checked, since it sends the
+related object's key. Read the key and call the other model's `get()` instead.
+A model with no registered API agrees with any, so `api=` serves a graph whose
+models are not registered.
+
+A graph that mixes APIs in any other way is unsupported, and its outcome is
+unspecified. That covers objects built with an `api=` that is not the graph's,
+a model with no registered API between two models registered on different ones,
+a subclass registered on another API, and an object of another API that a bulk
+hook returns or that you assign, give to `create()` or `get_or_create()`, or
+append to a collection in place. It may raise, or read and write through either
+API, and a later release may check more. What holds is that each request goes
+through the client of the object or query that sends it. An object loads,
+saves, refreshes, and deletes through its own `api=`, or else the API
+registered for its class. A query sends its requests, those of a prefetch's
+bulk lookup and of a page's next link too, through its own client. A bulk hook
+should build its objects with the `api` that it receives. Each object of its
+result that uses that client, and each object that it reaches through relations
+and prefetches, then keeps the query's `api=`, or none if the query has none,
+so it keeps none of the query's request options. An object that uses another
+client is left as it is, and no result is refused for it.
+
+## Errors
+
+eazyrest raises a subclass of `EazyrestError` for each condition in the list
+below, so `except EazyrestError` catches them all. Each also derives from the
+exception type that it replaced, so code written for that type keeps working:
+
+- `FieldConversionError`, a `TypeError` and a `ValueError`, for a value that a
+  field cannot convert.
+- `APIError`, a `requests.HTTPError`, for a response whose status reports a
+  failure, and its subclass `NotFound` for a 404. `data` holds the complete
+  parsed JSON body. The message gives the request, the status, and its reason
+  phrase, cut to 40 characters. For a JSON object body, it lists the first ten
+  member names in sorted order, excluding `detail`, and counts any remaining
+  names. Each name is cut to 40 characters.
+- `DoesNotExist` and `MultipleObjectsReturned`, for a lookup that expects one
+  object. `NotFound` is also a `DoesNotExist`.
+- `PrefetchNotSupported`, for a prefetch of a model without
+  `bulk_get_by_pks()`.
+- `RedirectError`, a `requests.HTTPError`, for an unsafe redirect, a redirect
+  that is not followed when requests raises `ValueError` or `UnicodeError`
+  while it prepares the next request, or an unfollowed final 3xx on a model
+  write, a query, or a next-page request. Its `response` is the redirect.
+  Another exception from that preparation comes through unchanged.
+- `PaginationError`, a `ValueError`, for a next-page link or redirect to
+  another origin, or to a page already read.
+- `ResponseShapeError`, a `TypeError` and a `ValueError`, for a response that
+  is not JSON, holds non-finite or unrepresentable numbers, or does not have
+  the expected shape. A body is decoded as UTF-8, or as UTF-16 or UTF-32 when
+  the response declares `UTF-16`, `UTF-16BE`, `UTF-16LE`, `UTF-32`, `UTF-32BE`,
+  or `UTF-32LE`, in any case. A body that declares any other charset, or none,
+  is decoded as UTF-8, so Latin-1 text served as `application/json`, with or
+  without `charset=ISO-8859-1`, does not decode and is not JSON. A
+  `Content-Type` longer than 4 KiB makes the body one that holds no JSON. Its
+  message does not quote the body. Its `response` is the response that is
+  refused, and it may be `None`, as for an error that is raised from decoded
+  JSON in a hook such as `object_json()`, so test it before use.
+- `UsageError`, a `RuntimeError`, for a model without a registered API, and for
+  other uses that eazyrest does not support, such as a model that declares no
+  `class_url`, or a `write_options()` block that ends out of order.
+- `LimitExceeded`, for a response or traversal that exceeds one of the API's
+  [limits](#limits).
+
+A misuse of an argument, such as a query parameter that is not allowed, an
+assignment to a read-only field, or an unsupported request option, raises a
+`TypeError`, `ValueError`, or `AttributeError` instead, as the section on that
+operation says.
+
+An HTTP error status raises whatever `API.raise_for_response()` raises,
+`APIError` or `NotFound` by default. Invalid JSON gives these errors
+`data=None`. A depth-limit violation instead raises `LimitExceeded`, including
+for an error body, and a transport failure raises the exception of the HTTP
+library that sent the request. For `API`, that is the requests exception that
+describes the failure, such as `requests.ConnectionError`. Invalid decorator
+options raise `TypeError` or `ValueError` when the class is defined, and so
+does a field whose own type eazyrest does not convert. A field annotation that
+names a class not defined yet, and a member of a structure that names one,
+resolve lazily, so an invalid conversion declaration there can raise
+`FieldConversionError` at first use.
+
+## Threads
+
+`eazyrest` is synchronous. Each request blocks until its response arrives, and
+there is no `asyncio` interface.
+
+A model instance caches its JSON, converted field values, and pending updates
+without locking. Do not share an instance between threads if any of them reads
+a field that may load, assigns a field, or calls `save()`, `refresh()`, or
+`update_from_json()`. Create separate instances in each thread instead, for
+example by calling `filter()` or `get()` in that thread.
+
+`register_api()` updates a registry shared by the whole process. Register APIs
+during startup, before other threads use the models.
+
+Each `API` wraps one `requests.Session`, and requests does not promise that a
+`Session` is safe to share between threads. Class-level queries such as
+`filter()`, `get()`, and `create()` use the API registered for the class, so
+threads that call them share its session, unless they pass `api=`. An instance
+created with `api=`, or returned by a query that passed it, uses that API
+instead.
