@@ -3443,23 +3443,12 @@ def _form_value(name: str, value: Any, place: str = "[key]") -> Any:
             list that holds anything but scalars, which a form field cannot
             express.
         ValueError: If a scalar is a float that is not finite or an integer
-            that Python cannot write as text, in a form field. The message
+            that Python cannot write as text, as for a JSON body. The message
             names the value by ``place``, since its name can be a secret.
     """
     if isinstance(value, (str, int, float)):
-        plain = _plain_scalar(value)
-        if isinstance(plain, float) and not math.isfinite(plain):
-            raise ValueError(
-                f"The value at {place} is a float that is not finite, "
-                "which JSON cannot write"
-            )
-        if isinstance(plain, int) and not _is_writable_int(plain):
-            raise ValueError(
-                f"The value at {place} is an integer of more than "
-                f"{sys.get_int_max_str_digits()} digits, which Python cannot "
-                "write as JSON"
-            )
-        return _scalar_text(plain)
+        _check_json_leaf(value, _own_place, place)
+        return _scalar_text(value)
     if (
         isinstance(value, list)
         and value
