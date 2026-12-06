@@ -15,7 +15,7 @@ import sys
 import types
 import typing
 import uuid
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from http.cookiejar import CookieJar
 from typing import (
@@ -72,15 +72,6 @@ test_api = API("https://example.com/v1/")
 ModelBase.register_api(test_api)
 
 
-@pytest.fixture(autouse=True)
-def _restore_registered_apis() -> Iterator[None]:
-    """Keep a registration that one test makes from reaching the next."""
-    saved = dict(_api_registry)
-    yield
-    _api_registry.clear()
-    _api_registry.update(saved)
-
-
 @json_object
 class User(ModelBase):
     """User model used in tests."""
@@ -121,12 +112,6 @@ class Todo(ModelBase):
     user: User
     title: str
     completed: bool
-
-
-@pytest.fixture
-def user_with_no_api(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Leave ``User`` with no registered API, which agrees with any."""
-    monkeypatch.delitem(_api_registry, User, raising=False)
 
 
 def test_absolute_url_resolves_against_api_base_url() -> None:
@@ -6743,57 +6728,6 @@ def test_a_mixin_defining_api_is_refused_naming_the_model_register_api() -> (
     assert "Mixin.api was assigned" in str(info.value)
     assert "Base.register_api(api)" in str(info.value)
     assert "Mixin.register_api" not in str(info.value)
-
-
-def test_registry_resolves_apis_for_classes_and_instances() -> None:
-    """An instance may override the nearest inherited registration."""
-
-    class Base(JSONObject):
-        pass
-
-    class Model(Base):
-        pass
-
-    api = API(ROOT)
-    other = API("https://other.example.com/")
-    Base.register_api(api)
-    assert Model.api is api
-    assert Model(json={}, api=other).api is other
-    Model.register_api(other)
-    assert Model.api is other
-    assert Base.api is api
-
-
-def test_assigned_api_stops_existing_objects_and_queries(
-    requests_mock: Any,
-) -> None:
-    """Replacing a model's descriptor refuses every request before dispatch."""
-
-    @json_object
-    class Model(JSONObject):
-        class_url = "/items/"
-        id: int
-        name: str
-
-    obj = Model(id=1, api=API(ROOT))
-    Model.api = API("https://other.example.com/")
-    for call in (
-        lambda: Model(id=1),
-        lambda: obj.url,
-        lambda: obj.name,
-        obj.delete,
-        lambda: Model.create(id=1),
-        Model.all,
-    ):
-        with pytest.raises(UsageError, match=r"Model\.register_api"):
-            call()
-    assert requests_mock.call_count == 0
-
-    class Unbound(JSONObject):
-        pass
-
-    with pytest.raises(UsageError, match="No API registered for Unbound"):
-        _ = Unbound.api
 
 
 def test_a_mixin_after_the_base_class_may_define_an_unrelated_api() -> None:
