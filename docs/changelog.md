@@ -404,6 +404,293 @@ made on the way to 1.0.
   raises `PaginationError` for a URL that it cannot resolve, where it raised
   `ValueError`.
 
+#### Primary keys and object state
+
+- Two objects of one model with the same known primary key are equal, where
+  0.9.0 compared them by identity, so a set or dict of them keeps one. The key
+  is the one that the object has from construction, given or read from the JSON
+  that built it. Two spellings of one `UUID` are one key, and two `str` keys
+  that differ in case are two keys. A key of type `int` or `str` refuses a
+  value of another JSON type where it is given, with `FieldConversionError`, so
+  `User(id="1")`, `User(id=1.0)`, and `User(id=True)` raise, and so does a
+  related object that a read builds from the server's JSON, with an error that
+  names the relation field. Give the key in its field's type. A refresh leaves
+  the key, the hash, and the `url` as they were. The alpha also accepted some
+  keys that a load would then replace, changing the object's hash.
+- A primary key is a `str`, an `int`, or a `UUID`, alone or inside `T | None`,
+  `Annotated`, or a `NewType`. Any other key raises `TypeError` when the class
+  is decorated, naming the field and the types that a key may be. 0.9.0
+  accepted enums, datetimes, decimals, and relations as keys. `v1.0.0a5` also
+  admitted an enum, a `Literal`, a `Decimal`, a `datetime`, a `date`, a `time`,
+  a `timedelta`, a `bool`, a `float`, any class that a conversion converts, and
+  a relation. A type that a conversion in the model's `conversions` converts is
+  refused too, even a `NewType` of `str`, `int`, or `UUID`, and so is a `UUID`
+  when the model replaces eazyrest's conversion of it. A conversion may map two
+  of the service's identifiers to one value, as an enum's `_missing_()` does
+  for a value that it does not list or a `datetime` does for timestamps that
+  differ past the microsecond, and then a write to one resource changed
+  another. Declare the key as the type that the service sends, and expose the
+  richer value as a property, as in `id: str` with a property `code` that
+  returns `Code(self.id)`. A key that was a relation, as `pk="user"` with
+  `user: User`, is declared as the related model's key type, as `user_id: int`
+  with `field_map={"user_id": "user"}`, and a property `user` that returns
+  `User(id=self.user_id)` gives the related object. A key whose type names a
+  class that is not defined yet raises the same `TypeError` when the key is
+  first used. The guide's "What a key may be" shows both patterns.
+- Every object of a model that declares a key field has its key from
+  construction. `User()`, `User(id=None)`, and `User(name="a")` raise
+  `TypeError` naming `User.id` and pointing to `create()`, and `json=` without
+  the key, with `null` for it, or with a key that is not of the key's type, as
+  `User(json={"id": "7"})`, raises `FieldConversionError` naming `User.id`.
+  `v1.0.0a5` built such objects, with the key `None` or a `pk` that raised. A
+  caller that built one to create a resource calls `create()` instead, and one
+  that built a resource at a fixed URL, such as `/me/`, reads it with the API
+  and builds the object from the response, as
+  `User(json=api.json(api.get("/me/")))`, whose `url` is the model's own. A
+  class that overrides `url` needs the key too. A query or a page whose item
+  names no key that the model reads raises `ResponseShapeError` naming the key
+  field and the item's position, and `create()` and `get_or_create()` raise
+  `ResponseShapeError` after the `POST` when the response names none, saying
+  that the resource may have been created, with the response as the error's
+  `response`. An embedded related object without its key, as
+  `"owner": {"name": "a"}`, raises `FieldConversionError` naming the relation
+  field when the field is read. An object therefore always equals the objects
+  of its model with its key and hashes, and the refusals of an object without a
+  key in relation writes, queries, and prefetch are gone with it.
+- A `UUID` key reads a string only in the hyphenated, compact, braced, or
+  `urn:uuid:` form, in ASCII hex of either case, from the program, from JSON,
+  in a query, and in a relation. Any other string raises `FieldConversionError`
+  naming the field, where `v1.0.0a5` read every string that `uuid.UUID` reads,
+  such as one with a `0x` prefix, a sign, surrounding whitespace, or digits
+  that are not ASCII, as the UUID that its digits name.
+- An object of a model whose key annotation names a class that is not defined
+  yet, as during a circular import, raises the error that resolving the name
+  raises when the object is built, a `NameError`, an `AttributeError` for a
+  module's attribute, or a `TypeError` for a type alias's string that names
+  nothing. `v1.0.0a5` built the object, whose `==` was `False` and whose `url`
+  and `hash()` raised until the name was defined. A key that is refused once
+  its name resolves raises its `TypeError` when an object is built, where `==`
+  and `hash()` raised it. A relation to such a model, or to a model that is not
+  defined yet, still lets its owner be built, and raises when it is read.
+- `json_schema()` gives a primary key the type that its builder sends, in read
+  and write schemas alike, without `null` for a key whose annotation is
+  optional, and a single relation's read schema requires the related model's
+  key in its embedded object form, as a collection of relations already did.
+  `v1.0.0a5` allowed `null` for an optional key and any object for an embedded
+  related object.
+- The read schema from `json_schema()` requires the primary key's JSON name,
+  where `v1.0.0a5` listed no required property, and the write schema requires
+  nothing. A validator that checks a payload with the schema then refuses an
+  object that lacks its key, as reading it does.
+- A key is built from the value that the program or the server gives, before
+  any conversion of the field, so no conversion can change which resource it
+  names. `pk` and the key field read the key as it is built: an `int` or a
+  `str`, or a `UUID` for a `UUID` key. A key given as a subclass, such as an
+  `IntEnum` member for an `int` key or a `str` subclass for a `str` key, reads
+  as the plain value, where `v1.0.0a5` returned the value as it was given. A
+  `UUID` subclass whose `str()` prints other text names its UUID, where
+  `v1.0.0a5` refused it with `FieldConversionError`.
+- A key that a server sends in another JSON type than its field's, such as
+  `"7"` for an `int` key, is refused as a key that the program gives is. An
+  embedded related object whose key has another type raises
+  `FieldConversionError` naming the relation field when it is read, and one in
+  the JSON of an object or of a collection item is refused as a missing key is.
+- `copy.copy()`, `copy.deepcopy()`, and `pickle.dumps()` of a model object
+  raise `TypeError` naming the model. The error also occurs when deep-copying
+  or pickling a container that holds a model, including when
+  `dataclasses.asdict()` deep-copies a model field. A shallow copy of the
+  container still shares the model. Loading a model pickle that `v0.9.0` or
+  `v1.0.0a5` wrote raises `TypeError`, where it gave an object whose key, and
+  for `v0.9.0` every field, raised `AttributeError` when read. Build another
+  object with `Model(json=obj.json, api=api)`, which holds the pending changes
+  of the first as loaded values. It does not hold a write-only value, a change
+  made in place, or the loading of a partial object's missing fields. Build
+  that object with `Model(pk=obj.pk, api=api)` and `update_from_json(obj.json)`
+  instead. Or read the object from the server again. Pass the JSON or the key
+  to a process pool or cache that pickles its arguments. Errors, `API` objects,
+  and the views of a query still pickle.
+
+#### Relations
+
+- A field whose type is a model without a primary-key field now raises
+  `TypeError` when the class is defined or, for a class defined later, when the
+  field is first used. 0.9.0 read such a field but could not write it. Declare
+  nested JSON without a key as a `TypedDict` or a dataclass. For a model class
+  that is not decorated with `@json_object`, the error says to decorate it and
+  that it also needs a key field, or to declare nested JSON as a `TypedDict` or
+  a dataclass instead.
+- A relation, assigned, given to `create()` or a query, or in a collection of
+  relations, refuses an object of a class that is neither the field's model nor
+  a subclass of it with `FieldConversionError`. 0.9.0 sent that object's key on
+  assignment, raised `TypeError` from `create()`, and sent the object's
+  `repr()` as the parameter of a query. A model object given for a primary key
+  is refused too.
+- `Hyperlinked()` and the hook `bulk_get_by_urls()` no longer exist, so
+  importing `Hyperlinked` raises `ImportError`. Declare the relation by key, as
+  `owner: User`, which the server's serializer sends as the related object's
+  primary key, or as an embedded object. A relation by key is read, written,
+  queried, and prefetched with `bulk_get_by_pks()`. An object that is known
+  only by its URL no longer exists.
+- A field that is a collection of related objects must say whether the order of
+  its items counts. `Collection[User]` and `Iterable[User]`, also optional or
+  in a `NewType`, raise `TypeError` when the class is decorated, naming the
+  field, where `v1.0.0a5` read the first as a tuple and the second as a lazy
+  collection that could be iterated once. Declare a sequence, such as
+  `list[User]` or `Sequence[User]`, or a set, such as `set[User]`. A change
+  made in place is found by comparing the items' keys, in order for a sequence
+  and without order for a set, so replacing an item with an object of the same
+  key is not a change. A set is sent as its distinct keys, sorted.
+- Store each collection of relations in an exact `list`, `tuple`, or
+  `collections.deque`. A set field also accepts an exact `set` or `frozenset`.
+  JSON arrays already meet this rule. Materialize each relation inside caller
+  JSON and collection hook records before handing off the record. For a
+  sequence field, put the items in their intended order. Assignments can still
+  take iterables.
+- The items of a collection of related objects are not optional and are not
+  collections of related objects. `list[User | None]`, `set[User | None]`, and
+  `tuple[User | None, ...]` raise `TypeError` when the class is decorated,
+  naming the field, as do `list[list[User]]`, `list[set[User]]`, and any other
+  collection of such collections. `v1.0.0a5` admitted both, and read a `null`
+  item as `None`, though the server's serializer never sends one. Declare the
+  items as `User`, and the collection optional if the server may send none.
+- An item of a collection of relations has a key. An item that the server
+  embeds without one, such as `{"name": "x"}` for a `list[User]`, raises
+  `FieldConversionError` naming the field and the item's position when the
+  field is read, where `v1.0.0a5` read it as an object whose `pk` was `None`.
+  Declare items that have no key as a `TypedDict` or a dataclass. The read JSON
+  schema of such an item requires the related model's key.
+- A `null` item in a collection of relations raises `FieldConversionError`
+  naming the field and, for a sequence, the item's position, when the field is
+  read, and before any request when a `None` item is assigned, added in place
+  and saved, or given to `create()`. `v1.0.0a5` read it as `None`, kept it in a
+  set, and sent it as `null`.
+- `update_from_json()` keeps the related objects of a relation field whose JSON
+  the payload leaves unchanged, as a load does, so that a related object keeps
+  its unsaved changes when a payload repeats the field's JSON, where `v1.0.0a5`
+  read new related objects and dropped the changes. A payload that names
+  another key, or that embeds the same key with another member changed, or
+  gives the bare key where an object was embedded, still gives new objects, and
+  a change made in place to the field's own collection and a pending update of
+  the field are still discarded.
+- A set, a frozenset, or another set-like value given to a sequence field,
+  whatever its items, as `post.tags = {tag_a, tag_b}` for `tags: list[Tag]` or
+  `post.labels = {"a", "b"}` for `labels: list[str]`, also for a `tuple`, a
+  `deque`, or an inner list of a nested list, or to `create()` or
+  `get_or_create()`, raises `FieldConversionError` naming the field and saying
+  that a set has no order to write, before any request. A set put into a nested
+  sequence in place is refused when `save()` would send it. `v1.0.0a5` wrote
+  the items in the set's iteration order, which differs from one run to the
+  next for a model's hash and for a string's, so equal sets could send
+  different bodies and a save could send a change for an equal set. A set field
+  still takes a set, and a query still sends a set sorted, but
+  `get_or_create()` with such a set raises before its lookup, since its
+  creation could not write it. `encode_json()` refuses such a set for a
+  sequence annotation with a `TypeError`, where `v1.0.0a5` returned its items
+  in iteration order. Give `sorted()` or `list()` of the set, or annotate the
+  field as a set.
+- A related object's key that the JSON holds in a form that the key's type
+  cannot build, such as `7.0` for an `int` key, equals no key that a program
+  writes, so assigning the key or an object of that key over it sends the
+  write, for a relation, a sequence of relations, and a set of them. It
+  compared equal to `7`, and nothing was sent, so the field kept raising.
+- A relation refuses an object of a subclass that chose another primary key
+  with `pk=`, with `FieldConversionError` naming the field, in an assignment,
+  `create()`, and a query. Prefetch raises `TypeError` for such an object that
+  `bulk_get_by_pks()` returns. They used to write the subclass's key, which
+  names another resource of the related model. Give the relation an object of
+  the related model's own key.
+- A relation builds the key of a related object that the program gives it with
+  the related model's key constructor, as it builds one that it reads. An
+  assignment, `save()`, `create()`, a query, and a lookup such as `owner__in`
+  refuse an object whose key that model would not read, with
+  `FieldConversionError` naming the relation field, where `v1.0.0a5` wrote the
+  key's JSON as it was, which could be `true`, a list, or a mapping that a
+  server may read as an embedded object. A `save(full=True)` that reads an
+  embedded key of another JSON type from the object's own JSON raises the same
+  error before the `PUT`, where it sent the key. A key that the program gives
+  to a relation as it is, as in `post.owner = 7`, `create(owner=7)`, or
+  `filter(owner=7)`, is built by the same constructor. Where `v1.0.0a5` sent
+  `"7"`, `true`, or a list for an `int` key, and read a mapping back as an
+  embedded object, they now raise `FieldConversionError` naming the relation
+  field before any request, and in the `__in` and `__exact` lookups of a
+  relation, which sent a bare value as it was given. A query that compares the
+  model's own key, such as `User.get_or_create(id="7")`,
+  `User.filter(pk__in=["7"])`, or `User.filter(id__range=["1", "9"])`, raises
+  before its request, where it sent the request first or sent the text as
+  given.
+- A model object given alone as the value of a collection of related objects,
+  as in `Team.create(members=user)` or `team.members = user`, raises
+  `FieldConversionError` even if the model defines `__iter__`. It was written
+  as the members that its iteration yields, each as a key, so a model that
+  iterates as `1, 2, 3` sent `{"members": [1, 2, 3]}` and related the wrong
+  objects. `get_or_create()` refuses it before the lookup. Pass `[user]`.
+  `filter()` and `get()` still take one model for a collection field and send
+  its key.
+- Assigning a relation, or a collection of relations, the object or the
+  collection that it holds sends nothing when the server embedded the object,
+  as `post.owner = post.owner` for `"owner": {"id": 7, "name": "a"}`, where
+  `v1.0.0a5` sent `{"owner": 7}`. An assignment compares the keys. Another key
+  is still sent.
+- A query with `prefetch=` raises `TypeError` before any request if the model's
+  `prefetch_batch_size` is not an `int`, and `ValueError` if it is below 1,
+  where `v1.0.0a5` read no object for 0, and raised the `ValueError` of
+  `itertools.islice()` after the request for another value. `None` reads the
+  collection as one batch.
+- A query keeps the `prefetch_batch_size` it checked before its request, for
+  its batches and for the pages that it continues to. Changing the setting
+  while a query runs does not change that query, where a size changed to 0
+  after the request read no parents.
+- A prefetched relation matches the objects that `bulk_get_by_pks()` returns by
+  the key that each object holds, compared as `==` compares keys, not by the
+  key of the returned dictionary, so `str` keys `"a"` and `"A"` get two
+  objects.
+- Prefetch raises `TypeError` when `bulk_get_by_pks()` returns an object that
+  is not an instance of the related model or of a subclass of it, naming the
+  hook, the model, the field, and the class returned. A parent whose key
+  matched such an object used to read it, an object of another model and
+  resource.
+- Prefetch builds each key that the parent payloads hold with the related
+  model's key constructor before it calls `bulk_get_by_pks()`, each distinct
+  value once. A value that model cannot build as a key, such as `"7"` or `true`
+  for an `int` key, or a list, raises `FieldConversionError` naming the
+  relation field before the method and its request. `v1.0.0a5` passed `"7"` and
+  `true` on, where `true` and `1` were one key, and raised `ResponseShapeError`
+  for a list. The method receives the keys as the related model writes them.
+- A field named twice in `prefetch=`, as in `prefetch=["owner", "owner"]`,
+  raises `ValueError` naming the field before any request, where `v1.0.0a5`
+  called `bulk_get_by_pks()` once for each copy with the same keys. Name each
+  field once.
+- `prefetch=` takes a field name or a sequence of field names, and anything
+  else raises `TypeError` naming `prefetch=` before any request. A mapping used
+  to prefetch its keys, bytes were read as integers, and an `int` raised the
+  bare `TypeError` of `tuple()`. Pass a list or a tuple, not a set or a
+  generator.
+- A query reads the `prefetch=` sequence once, so that the fields it checks are
+  the fields it prefetches, and the check for a field named twice sees the same
+  names. A list that changed as it was read used to be checked as one list and
+  prefetched as another.
+- Every object of a graph must use the graph's API: the `api=` that the query
+  was given, or else the API registered for the class that it reads. The
+  library checks the classes of a relation, and not the API that each object
+  was given. A relation between two models that are registered on different
+  `API` objects raises `UsageError` at every use, before any request, whatever
+  the field holds, a bare key, `null`, or an empty collection included, where
+  `v1.0.0a5` loaded the related object through the API registered for its own
+  class. A read, an assignment, a constructor keyword, `create()`,
+  `get_or_create()`, a prefetch, and `save(full=True)` raise alike. A graph
+  that mixes APIs in any other way, through `api=`, a model with no registered
+  API between two registered ones, a subclass registered on another API, or an
+  object of another API that is assigned, appended in place, or returned by a
+  bulk hook, is unsupported and its outcome is unspecified, except that each
+  request goes through the client of the object or query that sends it. A model
+  with no registered API still takes the `api=` of its parent. Read the key of
+  a relation to a model of another API and call that model's `get()`.
+- The objects that a bulk hook returns, and the objects that they reach, keep
+  the query's `api=` and none of its request options when they use the client
+  that the query passed to the hook, where `v1.0.0a5` kept the options on every
+  object that the hook built. An object that uses another client is left as it
+  is.
+
 #### Other changes
 
 Queries and creation accept an explicit `api=`. Returned objects use that
@@ -452,8 +739,6 @@ the hook. `cls.api` continues to return the registered API.
   values. Extra names still send their supplied JSON values.
 - `create(request_options=...)` sets transport options for the POST. Use
   `fields={"request_options": ...}` to send that wire field.
-- Passing `timeout=None` to an API request uses the client's timeout. Set both
-  `api.timeout` and `api.total_timeout` to `None` to wait indefinitely.
 - Query methods accept parameters in `params=`, and `create()` accepts fields
   in `fields=`. A name supplied in a mapping goes to the server even when the
   method uses that name for an option.
@@ -493,12 +778,6 @@ the hook. `cls.api` continues to return the registered API.
 - Editing a list or dictionary read from an ordinary JSON field leaves the
   stored JSON intact until the edit is queued.
 - Use `prefetch=` to load related objects by key in bulk.
-- A prefetch accepts a single field name or a sequence of distinct names.
-- Set `prefetch_batch_size` to control how far a query reads ahead. Prefetched
-  children inherit the write mode their parents have when the batch loads.
-- Ordered fields convert their items on reads and assignments. A set given to
-  an ordered field raises `FieldConversionError`, including when it is given to
-  a nested sequence.
 - A set field writes distinct items in a fixed order. Its items must have a
   hash, and the decorator checks an item type that it can resolve.
 - Enum fields read members from JSON and write their values, including inside
@@ -706,10 +985,6 @@ the hook. `cls.api` continues to return the registered API.
   lowercase hyphenated strings.
 - A model takes a deep copy of the entries in its caller's JSON mapping.
 - A model object held by caller JSON raises `TypeError` during construction.
-- Model objects refuse shallow copies, deep copies, and pickling with
-  `TypeError`. Existing model pickles no longer load. Pass the object's key or
-  JSON to a process pool or cache. Build another object with
-  `Model(json=obj.json, api=api)` or read it from the server.
 - Pass decorator options such as `pk=` by keyword. Pass the constructor's
   `json=`, `api=`, and `write_mode=` by keyword as well.
 - A field that would replace a model attribute, an option that names no
@@ -839,171 +1114,6 @@ the hook. `cls.api` continues to return the registered API.
   definition of another conversion that had the same name. A value of another
   form, such as a bare schema name, is left as it is. A tag in a `mapping` that
   is named like a keyword, such as `"$id"`, is a tag and no longer raises.
-- `Hyperlinked()` and the hook `bulk_get_by_urls()` no longer exist, so
-  importing `Hyperlinked` raises `ImportError`. Declare the relation by key, as
-  `owner: User`, which the server's serializer sends as the related object's
-  primary key, or as an embedded object. A relation by key is read, written,
-  queried, and prefetched with `bulk_get_by_pks()`. An object that is known
-  only by its URL no longer exists.
-- A field that is a collection of related objects must say whether the order of
-  its items counts. `Collection[User]` and `Iterable[User]`, also optional or
-  in a `NewType`, raise `TypeError` when the class is decorated, naming the
-  field, where `v1.0.0a5` read the first as a tuple and the second as a lazy
-  collection that could be iterated once. Declare a sequence, such as
-  `list[User]` or `Sequence[User]`, or a set, such as `set[User]`. A set is
-  sent as its distinct keys, sorted.
-- Store each collection of relations in an exact `list`, `tuple`, or
-  `collections.deque`. A set field also accepts an exact `set` or `frozenset`.
-  JSON arrays already meet this rule. Materialize each relation inside caller
-  JSON and collection hook records before handing off the record. For a
-  sequence field, put the items in their intended order. Assignments can still
-  take iterables.
-- The items of a collection of related objects are not optional and are not
-  collections of related objects. `list[User | None]`, `set[User | None]`, and
-  `tuple[User | None, ...]` raise `TypeError` when the class is decorated,
-  naming the field, as do `list[list[User]]`, `list[set[User]]`, and any other
-  collection of such collections. `v1.0.0a5` admitted both, and read a `null`
-  item as `None`, though the server's serializer never sends one. Declare the
-  items as `User`, and the collection optional if the server may send none.
-- An item of a collection of relations has a key. An item that the server
-  embeds without one, such as `{"name": "x"}` for a `list[User]`, raises
-  `FieldConversionError` naming the field and the item's position when the
-  field is read, where `v1.0.0a5` read it as an object whose `pk` was `None`.
-  Declare items that have no key as a `TypedDict` or a dataclass. The read JSON
-  schema of such an item requires the related model's key.
-- A related object's key that the JSON holds in a form that the key's type
-  cannot build, such as `7.0` for an `int` key, equals no key that a program
-  writes, so assigning the key or an object of that key over it sends the
-  write, for a relation, a sequence of relations, and a set of them. It
-  compared equal to `7`, and nothing was sent, so the field kept raising.
-- A relation refuses an object of a subclass that chose another primary key
-  with `pk=`, with `FieldConversionError` naming the field, in an assignment,
-  `create()`, and a query. Prefetch raises `TypeError` for such an object that
-  `bulk_get_by_pks()` returns. They used to write the subclass's key, which
-  names another resource of the related model. Give the relation an object of
-  the related model's own key.
-- A relation builds the key of a related object that the program gives it with
-  the related model's key constructor, as it builds one that it reads. An
-  assignment, `save()`, `create()`, a query, and a lookup such as `owner__in`
-  refuse an object whose key that model would not read, with
-  `FieldConversionError` naming the relation field, where `v1.0.0a5` wrote the
-  key's JSON as it was, which could be `true`, a list, or a mapping that a
-  server may read as an embedded object. A `save(full=True)` that reads an
-  embedded key of another JSON type from the object's own JSON raises the same
-  error before the `PUT`, where it sent the key. A key that the program gives
-  to a relation as it is, as in `post.owner = 7`, `create(owner=7)`, or
-  `filter(owner=7)`, is built by the same constructor. Where `v1.0.0a5` sent
-  `"7"`, `true`, or a list for an `int` key, and read a mapping back as an
-  embedded object, they now raise `FieldConversionError` naming the relation
-  field before any request, and in the `__in` and `__exact` lookups of a
-  relation, which sent a bare value as it was given. A query that compares the
-  model's own key, such as `User.get_or_create(id="7")`,
-  `User.filter(pk__in=["7"])`, or `User.filter(id__range=["1", "9"])`, raises
-  before its request, where it sent the request first or sent the text as
-  given.
-- A model object given alone as the value of a collection of related objects,
-  as in `Team.create(members=user)` or `team.members = user`, raises
-  `FieldConversionError` even if the model defines `__iter__`. It was written
-  as the members that its iteration yields, each as a key, so a model that
-  iterates as `1, 2, 3` sent `{"members": [1, 2, 3]}` and related the wrong
-  objects. Pass `[user]`.
-- Assigning a relation, or a collection of relations, the object or the
-  collection that it holds sends nothing when the server embedded the object,
-  as `post.owner = post.owner` for `"owner": {"id": 7, "name": "a"}`, where
-  `v1.0.0a5` sent `{"owner": 7}`. An assignment compares the keys. Another key
-  is still sent.
-- A `null` item in a collection of relations raises `FieldConversionError`
-  naming the field and, for a sequence, the item's position, when the field is
-  read, and before any request when a `None` item is assigned, added in place
-  and saved, or given to `create()`. `v1.0.0a5` read it as `None`, kept it in a
-  set, and sent it as `null`.
-- `update_from_json()` keeps the related objects of a relation field whose JSON
-  the payload leaves unchanged, as a load does, so that a related object keeps
-  its unsaved changes when a payload repeats the field's JSON, where `v1.0.0a5`
-  read new related objects and dropped the changes. A payload that names
-  another key, or that embeds the same key with another member changed, or
-  gives the bare key where an object was embedded, still gives new objects, and
-  a change made in place to the field's own collection and a pending update of
-  the field are still discarded.
-- A field whose type is a model without a primary-key field now raises
-  `TypeError` when the class is defined or, for a class defined later, when the
-  field is first used. 0.9.0 read such a field but could not write it. Declare
-  nested JSON without a key as a `TypedDict` or a dataclass. For a model class
-  that is not decorated with `@json_object`, the error says to decorate it and
-  that it also needs a key field, or to declare nested JSON as a `TypedDict` or
-  a dataclass instead.
-- A relation, assigned or given to `create()`, or in a collection of relations,
-  refuses an object of a class that is neither the field's model nor a subclass
-  of it with `FieldConversionError`. 0.9.0 sent that object's key on assignment
-  and raised `TypeError` from `create()`.
-- Every object of a graph must use the graph's API: the `api=` that the query
-  was given, or else the API registered for the class that it reads. The
-  library checks the classes of a relation, and not the API that each object
-  was given. A relation between two models that are registered on different
-  `API` objects raises `UsageError` at every use, before any request, whatever
-  the field holds, a bare key, `null`, or an empty collection included, where
-  `v1.0.0a5` loaded the related object through the API registered for its own
-  class. A read, an assignment, a constructor keyword, `create()`, a prefetch,
-  and `save(full=True)` raise alike. A graph that mixes APIs in any other way,
-  through `api=`, a model with no registered API between two registered ones, a
-  subclass registered on another API, or an object of another API that is
-  assigned, appended in place, or returned by a bulk hook, is unsupported and
-  its outcome is unspecified, except that each request goes through the client
-  of the object or query that sends it. A model with no registered API still
-  takes the `api=` of its parent. Read the key of a relation to a model of
-  another API and call that model's `get()`.
-- A prefetched relation matches the objects that `bulk_get_by_pks()` returns by
-  the key that each object holds, compared as `==` compares keys, not by the
-  key of the returned dictionary, so `str` keys `"a"` and `"A"` get two
-  objects.
-- Prefetch builds each key that the parent payloads hold with the related
-  model's key constructor before it calls `bulk_get_by_pks()`, each distinct
-  value once. A value that model cannot build as a key, such as `"7"` or `true`
-  for an `int` key, or a list, raises `FieldConversionError` naming the
-  relation field before the method and its request. `v1.0.0a5` passed `"7"` and
-  `true` on, where `true` and `1` were one key, and raised `ResponseShapeError`
-  for a list. The method receives the keys as the related model writes them.
-- Prefetch raises `TypeError` when `bulk_get_by_pks()` returns an object that
-  is not an instance of the related model or of a subclass of it, naming the
-  hook, the model, the field, and the class returned. A parent whose key
-  matched such an object used to read it, an object of another model and
-  resource.
-- The objects that a bulk hook returns, and the objects that they reach, keep
-  the query's `api=` and none of its request options when they use the client
-  that the query passed to the hook, where `v1.0.0a5` kept the options on every
-  object that the hook built. An object that uses another client is left as it
-  is.
-- Two objects of one model with the same known primary key are equal, where
-  0.9.0 compared them by identity, so a set or dict of them keeps one. The key
-  is the one that the object has from construction, given or read from the JSON
-  that built it. Two spellings of one `UUID` are one key, and two `str` keys
-  that differ in case are two keys. A key of type `int` or `str` refuses a
-  value of another JSON type where it is given, with `FieldConversionError`, so
-  `User(id="1")`, `User(id=1.0)`, and `User(id=True)` raise, and so does a
-  related object that a read builds from the server's JSON, with an error that
-  names the relation field. Give the key in its field's type. A refresh leaves
-  the key, the hash, and the `url` as they were. The alpha also accepted some
-  keys that a load would then replace, changing the object's hash.
-- A primary key is a `str`, an `int`, or a `UUID`, alone or inside `T | None`,
-  `Annotated`, or a `NewType`. Any other key raises `TypeError` when the class
-  is decorated, naming the field and the types that a key may be. 0.9.0
-  accepted enums, datetimes, decimals, and relations as keys. `v1.0.0a5` also
-  admitted an enum, a `Literal`, a `Decimal`, a `datetime`, a `date`, a `time`,
-  a `timedelta`, a `bool`, a `float`, any class that a conversion converts, and
-  a relation. A type that a conversion in the model's `conversions` converts is
-  refused too, even a `NewType` of `str`, `int`, or `UUID`, and so is a `UUID`
-  when the model replaces eazyrest's conversion of it. A conversion may map two
-  of the service's identifiers to one value, as an enum's `_missing_()` does
-  for a value that it does not list or a `datetime` does for timestamps that
-  differ past the microsecond, and then a write to one resource changed
-  another. Declare the key as the type that the service sends, and expose the
-  richer value as a property, as in `id: str` with a property `code` that
-  returns `Code(self.id)`. A key that was a relation, as `pk="user"` with
-  `user: User`, is declared as the related model's key type, as `user_id: int`
-  with `field_map={"user_id": "user"}`, and a property `user` that returns
-  `User(id=self.user_id)` gives the related object. A key whose type names a
-  class that is not defined yet raises the same `TypeError` when the key is
-  first used. The guide's "What a key may be" shows both patterns.
 - A decorated subclass that redeclares the key field that it inherits with
   another annotation, such as `id: NewType("AID", int)` or `id: int | None`
   under `id: int`, raises `TypeError` when it is decorated, naming the
@@ -1012,64 +1122,6 @@ the hook. `cls.api` continues to return the registered API.
   refused the same way. `v1.0.0a5` decorated it, and a relation to the base
   refused its objects only when they were written. Redeclare the field with the
   base's type, or leave it out.
-- Every object of a model that declares a key field has its key from
-  construction. `User()`, `User(id=None)`, and `User(name="a")` raise
-  `TypeError` naming `User.id` and pointing to `create()`, and `json=` without
-  the key, with `null` for it, or with a key that is not of the key's type, as
-  `User(json={"id": "7"})`, raises `FieldConversionError` naming `User.id`.
-  `v1.0.0a5` built such objects, with the key `None` or a `pk` that raised. A
-  caller that built one to create a resource calls `create()` instead, and one
-  that built a resource at a fixed URL, such as `/me/`, reads it with the API
-  and builds the object from the response, as
-  `User(json=api.json(api.get("/me/")))`, whose `url` is the model's own. A
-  class that overrides `url` needs the key too. A query or a page whose item
-  names no key that the model reads raises `ResponseShapeError` naming the key
-  field and the item's position, and `create()` and `get_or_create()` raise
-  `ResponseShapeError` after the `POST` when the response names none, saying
-  that the resource may have been created, with the response as the error's
-  `response`. An embedded related object without its key, as
-  `"owner": {"name": "a"}`, raises `FieldConversionError` naming the relation
-  field when the field is read. An object therefore always equals the objects
-  of its model with its key and hashes, and the refusals of an object without a
-  key in relation writes, queries, and prefetch are gone with it.
-- A `UUID` key reads a string only in the hyphenated, compact, braced, or
-  `urn:uuid:` form, in ASCII hex of either case, from the program, from JSON,
-  in a query, and in a relation. Any other string raises `FieldConversionError`
-  naming the field, where `v1.0.0a5` read every string that `uuid.UUID` reads,
-  such as one with a `0x` prefix, a sign, surrounding whitespace, or digits
-  that are not ASCII, as the UUID that its digits name.
-- An object of a model whose key annotation names a class that is not defined
-  yet, as during a circular import, raises the error that resolving the name
-  raises when the object is built, a `NameError`, an `AttributeError` for a
-  module's attribute, or a `TypeError` for a type alias's string that names
-  nothing. `v1.0.0a5` built the object, whose `==` was `False` and whose `url`
-  and `hash()` raised until the name was defined. A key that is refused once
-  its name resolves raises its `TypeError` when an object is built, where `==`
-  and `hash()` raised it. A relation to such a model, or to a model that is not
-  defined yet, still lets its owner be built, and raises when it is read.
-- `json_schema()` gives a primary key the type that its builder sends, in read
-  and write schemas alike, without `null` for a key whose annotation is
-  optional, and a single relation's read schema requires the related model's
-  key in its embedded object form, as a collection of relations already did.
-  `v1.0.0a5` allowed `null` for an optional key and any object for an embedded
-  related object.
-- The read schema from `json_schema()` requires the primary key's JSON name,
-  where `v1.0.0a5` listed no required property, and the write schema requires
-  nothing. A validator that checks a payload with the schema then refuses an
-  object that lacks its key, as reading it does.
-- A key is built from the value that the program or the server gives, before
-  any conversion of the field, so no conversion can change which resource it
-  names. `pk` and the key field read the key as it is built: an `int` or a
-  `str`, or a `UUID` for a `UUID` key. A key given as a subclass, such as an
-  `IntEnum` member for an `int` key or a `str` subclass for a `str` key, reads
-  as the plain value, where `v1.0.0a5` returned the value as it was given. A
-  `UUID` subclass whose `str()` prints other text names its UUID, where
-  `v1.0.0a5` refused it with `FieldConversionError`.
-- A key that a server sends in another JSON type than its field's, such as
-  `"7"` for an `int` key, is refused as a key that the program gives is. An
-  embedded related object whose key has another type raises
-  `FieldConversionError` naming the relation field when it is read, and one in
-  the JSON of an object or of a collection item is refused as a missing key is.
 
 ## New features
 
