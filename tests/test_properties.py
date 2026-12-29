@@ -6,6 +6,7 @@ here check them over generated values, payloads, and declarations.
 
 from __future__ import annotations
 
+import collections
 import copy
 import dataclasses
 import datetime
@@ -1529,13 +1530,21 @@ class _Unavailable:
         """Number of attempts answered with 503 before one succeeds."""
         self.retry_after = 0
         """Retry-After of each 503 in seconds, or 0 for none."""
-        self.attempts = 0
-        """Number of attempts received."""
+        self.paths = (f"/retry/{n}" for n in itertools.count())
+        """A path for each example that no other example has requested."""
+        self.attempts: collections.Counter[str] = collections.Counter()
+        """Number of attempts received for each path."""
+        self.lock = threading.Lock()
+        """Guards ``attempts``, which the server's threads update."""
 
 
 @pytest.fixture(scope="module")
 def unavailable_server() -> Iterator[tuple[str, _Unavailable]]:
     """Serve a local server whose first attempts fail, as each test sets.
+
+    Attempts are counted for each path. A request that an example abandons at
+    its deadline may reach the server after the next example has started, and
+    must not count as one of that example's attempts.
 
     urllib3 retries below requests' transport adapters, where requests_mock
     replaces them, so retries need a real server.
@@ -1547,8 +1556,10 @@ def unavailable_server() -> Iterator[tuple[str, _Unavailable]]:
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            settings_.attempts += 1
-            if settings_.attempts <= settings_.failures:
+            with settings_.lock:
+                settings_.attempts[self.path] += 1
+                attempt = settings_.attempts[self.path]
+            if attempt <= settings_.failures:
                 self.send_response(503)
                 if settings_.retry_after:
                     self.send_header("Retry-After", str(settings_.retry_after))
@@ -1633,11 +1644,8 @@ def test_retries_stay_within_the_request_budget(
         budget: The API's ``total_timeout``.
     """
     base, server = unavailable_server
-    server.failures, server.retry_after, server.attempts = (
-        failures,
-        retry_after,
-        0,
-    )
+    server.failures, server.retry_after = failures, retry_after
+    path = next(server.paths)
     api = API(
         base,
         max_retries=Retry(
@@ -1654,13 +1662,13 @@ def test_retries_stay_within_the_request_budget(
     started = time.monotonic()
     outcome: type[Exception] | None = None
     try:
-        api.get("/retry").close()
+        api.get(path).close()
     except (requests.exceptions.RetryError, LimitExceeded) as err:
         outcome = type(err)
     elapsed = time.monotonic() - started
 
     assert elapsed <= budget + _TIME_SLACK
-    assert server.attempts <= total + 1
+    assert server.attempts[path] <= total + 1
     if planned > budget + _TIME_SLACK:
         assert outcome is LimitExceeded
     # A response can consume the budget even when the retry sleeps are short.
@@ -1668,4 +1676,4 @@ def test_retries_stay_within_the_request_budget(
         assert elapsed >= budget
     else:
         assert outcome is without_limit
-        assert server.attempts == min(failures, total) + 1
+        assert server.attempts[path] == min(failures, total) + 1
