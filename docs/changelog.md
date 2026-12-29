@@ -1102,7 +1102,8 @@ made on the way to 1.0.
   `name: str = "anonymous"`, raises `TypeError` naming the class and the field
   when the class is decorated. `v1.0.0a5` decorated it and dropped the default,
   so reading the field when the JSON lacked it raised `AttributeError`. 1.0 has
-  no defaults. A field that the server may leave out is declared optional.
+  no defaults. Reading a field that the JSON lacks raises `AttributeError`,
+  also for a field that is declared optional, which admits a JSON `null`.
 - `@json_object` on a class that is no `JSONObject` subclass raises `TypeError`
   naming the class and `JSONObject`. `v1.0.0a5` decorated it, and the class
   then raised a `TypeError` about its arguments and an `AttributeError` for

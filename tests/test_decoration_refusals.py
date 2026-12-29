@@ -63,6 +63,23 @@ def test_a_default_in_the_class_body_is_refused(default: Any) -> None:
     assert not isinstance(caught.value, AttributeError)
 
 
+def test_the_refusal_of_a_default_says_only_to_remove_it() -> None:
+    """An optional field still raises when the JSON lacks it."""
+
+    class Thing(JSONObject):
+        id: int
+        name: str | None = None
+
+    with pytest.raises(TypeError) as caught:
+        json_object(Thing)
+
+    assert str(caught.value) == (
+        "Field Thing.name has a default in the class body, which eazyrest "
+        "does not apply, so reading the field when the JSON lacks it raises "
+        "AttributeError. Remove the default"
+    )
+
+
 def test_a_default_in_a_subclass_is_refused() -> None:
     """A subclass that declares a field with a default is refused too."""
 

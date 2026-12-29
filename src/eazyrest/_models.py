@@ -5858,8 +5858,7 @@ def json_object(
                 f"Field {cls.__name__}.{defaulted[0]} has a default in the "
                 "class body, which eazyrest does not apply, so reading the "
                 "field when the JSON lacks it raises AttributeError. Remove "
-                "the default, and declare the field optional if the server "
-                "may leave it out"
+                "the default"
             )
 
         def _setattr(self: JSONObject, name: str, value: Any) -> None:
