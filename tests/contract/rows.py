@@ -1434,13 +1434,16 @@ def an_object_of_another_model_is_refused(world: World) -> None:
 @row(OWNER)
 def a_mapping_is_refused_for_a_relation(world: World) -> None:
     obj = post()
-    refuses_assignment(world, obj, "owner", {"id": 8}, "Post.owner")
-    raises(
-        world,
-        FieldConversionError,
-        lambda: Post.create(owner={"id": 8}),
+    named = (
         "Post.owner",
+        "A relation takes a related object or its key, not a mapping",
     )
+    refuses_assignment(world, obj, "owner", {"id": 8}, *named)
+    for call in (
+        lambda: Post.create(owner={"id": 8}),
+        lambda: Post.filter(owner={"id": 8}),
+    ):
+        raises(world, FieldConversionError, call, *named)
 
 
 @row(OWNER)
