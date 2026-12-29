@@ -11,6 +11,7 @@ import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest import mock
 from urllib.parse import urlparse
 
 import pytest
@@ -1923,6 +1924,44 @@ def test_response_that_no_api_request_returned_is_named_by_its_own_url(
     resp.request = requests.Request("GET", url).prepare()
 
     assert _response_name(resp) == f"GET {named}"
+
+
+def _prepared_without_a_method() -> requests.PreparedRequest:
+    """Return a prepared request whose method is ``None``."""
+    request = requests.PreparedRequest()
+    request.prepare_url("https://api.test/a", None)
+    return request
+
+
+@pytest.mark.parametrize(
+    "request_of",
+    [
+        lambda: None,
+        _prepared_without_a_method,
+        lambda: mock.Mock(spec=requests.PreparedRequest, method=mock.Mock()),
+    ],
+    ids=["no request", "method is None", "method is no string"],
+)
+def test_response_without_a_usable_method_still_raises_its_error(
+    request_of: Callable[[], requests.PreparedRequest | None],
+) -> None:
+    """A hand-built response is named by its URL and claims no method.
+
+    Args:
+        request_of: Returns the request of the response.
+    """
+    resp = requests.Response()
+    resp.status_code = 500
+    resp.reason = "Oops"
+    resp.url = "https://api.test/a"
+    resp.request = request_of()  # type: ignore[assignment]
+
+    with pytest.raises(APIError) as caught:
+        API("https://api.test/").raise_for_response(resp)
+
+    assert str(caught.value) == (
+        "500 Server Error: Oops for HTTP request https://api.test"
+    )
 
 
 def test_page_redirect_is_checked_however_the_subclasss_get_sends(
