@@ -905,7 +905,11 @@ have no key as a `TypedDict` or a dataclass, which need none.
 
 A related object that a field returns keeps your unsaved changes for as long as
 the field's JSON is unchanged. Loading missing fields and merging a payload
-with `update_from_json()` keep related objects whose JSON is unchanged. An
+with `update_from_json()` keep related objects whose JSON is unchanged. While
+an assignment waits for `save()`, the field's JSON is the value that you
+assigned, so a payload that names the same keys keeps the assigned objects,
+with their unsaved changes, and discards the pending write. A payload that
+embeds a record where the assignment holds a key gives a new object. An
 embedded record must keep its raw values, including their types and shared
 references. A bare key may change spelling if it still builds to the same key.
 An opaque Python value, such as an instance of a user-defined class, matches
@@ -2207,7 +2211,9 @@ updates for those same JSON fields are discarded. If the object has not been
 loaded, the payload becomes its JSON without a request. Reading a field that
 the payload lacks then loads the full object. A payload that repeats the JSON
 of a relation field leaves its related objects as they are, with their unsaved
-changes, as a load does.
+changes, as a load does. For a field with a queued update, the JSON that a
+payload repeats is the queued value, so a payload that names the key of an
+assigned object keeps that object and discards the update.
 
 ## API client
 

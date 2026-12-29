@@ -571,7 +571,9 @@ made on the way to 1.0.
   another key, or that embeds the same key with another member changed, or
   gives the bare key where an object was embedded, still gives new objects, and
   a change made in place to the field's own collection and a pending update of
-  the field are still discarded.
+  the field are still discarded. A payload is compared with the value of a
+  pending update, so one that names the keys of objects whose assignment is not
+  yet saved keeps those objects too.
 - A set, a frozenset, or another set-like value given to a sequence field,
   whatever its items, as `post.tags = {tag_a, tag_b}` for `tags: list[Tag]` or
   `post.labels = {"a", "b"}` for `labels: list[str]`, also for a `tuple`, a

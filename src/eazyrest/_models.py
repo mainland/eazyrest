@@ -9385,7 +9385,10 @@ class JSONObject:
         JSON fields are discarded. A payload may lack the key field, but one
         that has it must name the object's own key. A relation field whose JSON
         the payload leaves unchanged keeps its related objects, with their
-        unsaved changes, as a load does.
+        unsaved changes, as a load does. For a field with a pending update, the
+        payload is compared with the pending value, as a write's response is,
+        so a payload that names the key of an assigned object keeps that object
+        and discards the update.
 
         If this object has not been loaded, the payload becomes its JSON
         without a request. Reading a field that the payload lacks then loads
@@ -9423,8 +9426,9 @@ class JSONObject:
     def _merge_json(self, payload: dict[str, Any]) -> None:
         """Merge authoritative JSON, clearing updates to the named fields.
 
-        A named field keeps its related objects if it has no pending update,
-        its raw input is unchanged, and its cached collection was not edited.
+        A named field keeps its related objects if the payload's input is the
+        same as the field's working input, which is its pending update if it
+        has one, and its cached collection was not edited.
 
         Args:
             payload: JSON members to merge.
@@ -9432,12 +9436,13 @@ class JSONObject:
         old = self._json
         backing = {self._pk_json_field: self._key} if old is None else old
         readable = self._readable_json(payload)
+        working = self._laid_over(backing, None)
         stale = []
         for field in self._json_fields:
             prop: JSONProperty = getattr(type(self), field)
             name = prop.json_field
             if name in readable and not self._keeps_related_objects(
-                prop, backing.get(name, _MISSING), readable[name]
+                prop, working.get(name, _MISSING), readable[name]
             ):
                 stale.append(field)
 
@@ -9460,15 +9465,16 @@ class JSONObject:
 
         Args:
             prop: The descriptor of the named field.
-            old: Stored JSON before the merge.
+            old: Working JSON before the merge, the pending update if there is
+                one and the stored JSON otherwise.
             new: The input supplied by the merge.
 
         Returns:
             Whether a cached or prefetched relation still represents the raw
-            input and has no pending update or in-place collection change.
+            input and has no in-place collection change.
         """
         field = prop.field
-        if prop.json_field in self._pending_updates or (
+        if (
             field not in self._field_cache
             and field not in self._prefetched_related
         ):

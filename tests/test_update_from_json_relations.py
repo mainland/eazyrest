@@ -15,7 +15,14 @@ import pytest
 import requests
 import requests_mock
 
-from eazyrest import API, Client, FieldConversionError, JSONObject, json_object
+from eazyrest import (
+    API,
+    APIError,
+    Client,
+    FieldConversionError,
+    JSONObject,
+    json_object,
+)
 
 api = API("https://merge-keys.example/")
 
@@ -147,6 +154,184 @@ def test_a_pending_update_of_the_field_is_discarded() -> None:
     with requests_mock.Mocker() as mocker:
         obj.save()
         assert mocker.call_count == 0
+
+
+def assigned_lead(obj: Team) -> Member:
+    """Assign a new lead that has an unsaved change, and return it."""
+    lead = Member(json={"id": 11, "name": "e"})
+    lead.name = "edited"
+    obj.lead = lead
+    return lead
+
+
+def assert_nothing_to_save(obj: Team) -> None:
+    """Check that saving the team sends no request."""
+    with requests_mock.Mocker() as mocker:
+        obj.save()
+        assert mocker.call_count == 0
+
+
+def assert_saves_its_change(member: Member) -> None:
+    """Check that the member still sends its unsaved change."""
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(member.url, json={})
+        member.save()
+        assert mocker.last_request.json() == {"name": "edited"}
+
+
+def test_a_payload_that_names_an_assigned_object_keeps_it() -> None:
+    """The object and its change stay, and the assignment is not sent."""
+    obj = team()
+    lead = assigned_lead(obj)
+    obj.update_from_json({"lead": 11})
+    assert obj.lead is lead
+    assert lead.name == "edited"
+    assert obj.json["lead"] == 11
+    assert_nothing_to_save(obj)
+    assert_saves_its_change(lead)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [8, None, {"id": 11, "name": "e"}],
+    ids=["another-key", "null", "embedded"],
+)
+def test_a_payload_that_differs_from_an_assignment_replaces_the_object(
+    value: int | dict[str, Any] | None,
+) -> None:
+    """An embedded record is other input than the key that was assigned."""
+    obj = team()
+    lead = assigned_lead(obj)
+    obj.update_from_json({"lead": value})
+    assert obj.lead is not lead
+    if value is None:
+        assert obj.lead is None
+    else:
+        assert obj.lead is not None
+        assert obj.lead.pk == (8 if value == 8 else 11)
+    if isinstance(value, dict):
+        assert obj.lead is not None
+        assert obj.lead.name == "e"
+    assert obj.json["lead"] == value
+    assert_nothing_to_save(obj)
+
+
+def test_a_payload_that_names_an_assigned_key_keeps_what_it_read() -> None:
+    """The object that was read for the assigned key keeps its change."""
+    obj = team()
+    obj.lead = 8  # type: ignore[assignment]
+    lead = obj.lead
+    assert lead is not None
+    with requests_mock.Mocker() as mocker:
+        mocker.get(lead.url, json={"id": 8, "name": "b"})
+        assert lead.name == "b"
+    lead.name = "edited"
+    obj.update_from_json({"lead": 8})
+    assert obj.lead is lead
+    assert_nothing_to_save(obj)
+    assert_saves_its_change(lead)
+
+
+@pytest.mark.parametrize("field", ["members", "guests"])
+def test_a_payload_that_names_an_assigned_collection_keeps_it(
+    field: str,
+) -> None:
+    """Every assigned item stays, and a set ignores the payload's order."""
+    obj = team()
+    first = Member(json={"id": 11, "name": "e"})
+    second = Member(json={"id": 12, "name": "f"})
+    first.name = "edited"
+    supplied = [first, second]
+    setattr(obj, field, supplied if field == "members" else set(supplied))
+    keys = [11, 12] if field == "members" else [12, 11]
+    obj.update_from_json({field: keys})
+    held = {member.pk: member for member in getattr(obj, field)}
+    assert held[11] is first
+    assert held[12] is second
+    assert obj.json[field] == keys
+    assert_nothing_to_save(obj)
+    assert_saves_its_change(first)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("members", [11, 13]),
+        ("members", [12, 11]),
+        ("members", [{"id": 11, "name": "e"}, {"id": 12, "name": "f"}]),
+        ("guests", [11, 13]),
+        ("guests", [{"id": 11, "name": "e"}, {"id": 12, "name": "f"}]),
+    ],
+)
+def test_a_payload_that_differs_from_an_assigned_collection_replaces_it(
+    field: str, value: list[Any]
+) -> None:
+    """Other members, another order, and records give new objects."""
+    obj = team()
+    supplied = [
+        Member(json={"id": 11, "name": "e"}),
+        Member(json={"id": 12, "name": "f"}),
+    ]
+    setattr(obj, field, supplied if field == "members" else set(supplied))
+    obj.update_from_json({field: value})
+    held = getattr(obj, field)
+    assert all(member is not old for member in held for old in supplied)
+    keys = [v["id"] if isinstance(v, dict) else v for v in value]
+    if field == "members":
+        assert [member.pk for member in held] == keys
+    else:
+        assert {member.pk for member in held} == set(keys)
+    assert obj.json[field] == value
+    assert_nothing_to_save(obj)
+
+
+@pytest.mark.parametrize("payload", [[11], [11, 12]])
+def test_a_change_in_place_after_an_assignment_is_discarded(
+    payload: list[int],
+) -> None:
+    """Whether the payload names the assigned keys or those of the edit."""
+    obj = team()
+    first = Member(json={"id": 11, "name": "e"})
+    obj.members = [first]
+    obj.members.append(Member(json={"id": 12, "name": "f"}))
+    obj.update_from_json({"members": payload})
+    assert [member.pk for member in obj.members] == payload
+    assert obj.members[0] is not first
+    assert_nothing_to_save(obj)
+
+
+def test_a_payload_that_names_a_change_whose_save_failed_keeps_it() -> None:
+    """A change in place that a failed save left pending is compared too."""
+    obj = team()
+    added = Member(json={"id": 11, "name": "e"})
+    added.name = "edited"
+    obj.members.append(added)
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(obj.url, status_code=500)
+        with pytest.raises(APIError):
+            obj.save()
+    obj.update_from_json({"members": [7, 8, 11]})
+    assert obj.members[2] is added
+    assert_nothing_to_save(obj)
+    assert_saves_its_change(added)
+
+
+@pytest.mark.parametrize("start", ["unloaded", "partial"])
+def test_an_assignment_to_an_object_not_loaded_keeps_its_object(
+    start: str,
+) -> None:
+    """The assignment loads the object, and the merge keeps what it holds."""
+    obj = Team(id=1)
+    if start == "partial":
+        obj.update_from_json({"members": [7]})
+    with requests_mock.Mocker() as mocker:
+        mocker.get(obj.url, json=BODY)
+        lead = assigned_lead(obj)
+        assert mocker.call_count == 1
+    obj.update_from_json({"lead": 11})
+    assert obj.lead is lead
+    assert_nothing_to_save(obj)
+    assert_saves_its_change(lead)
 
 
 @pytest.mark.parametrize("mode", ["lazy", "eager"])
