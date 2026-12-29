@@ -433,9 +433,11 @@ Objects compare by key and hash by key, with the rules and the cases that
 
 Other keyword arguments to the constructor are applied as assignments are,
 after the primary key is set, but no keyword that names a field, the key
-included, passes through the model's `__setattr__()`, which is no hook:
-`@json_object` replaces one on the class that it decorates, and an undecorated
-subclass that defines it sees an assignment and does not see such a keyword.
+included, passes through the model's `__setattr__()`, which is no hook.
+`@json_object` installs its own on the class that it decorates, and raises
+`TypeError` for a class that defines one, naming the class and the method. One
+that an undecorated base class or subclass defines, and that calls
+`super().__setattr__()`, sees an assignment and does not see such a keyword.
 `User(id=1, name="Ada")` therefore loads user 1 and queues a change to its
 name, and in eager mode it also sends a `PATCH`. Use `create()` to create a new
 object. An object needs its key from construction, so `User()` and

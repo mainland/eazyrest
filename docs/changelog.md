@@ -95,8 +95,8 @@ made on the way to 1.0.
   protocol.
 - Constructor keywords are applied as assignments are, but none passes through
   a model's `__setattr__()`, which is no hook, the key included. `v1.0.0a5`
-  passed each keyword through it. A class that defines `__setattr__()` sees an
-  assignment and does not see a keyword.
+  passed each keyword through it. A `__setattr__()` that an undecorated base
+  class or subclass defines sees an assignment and does not see a keyword.
 - `create()` and `get_or_create()` refuse a response that cannot be the created
   object with a `ResponseShapeError` that holds the response, because the
   resource may exist. A body that is not one JSON object, an empty list or a
@@ -1088,6 +1088,10 @@ made on the way to 1.0.
   refused the same way. `v1.0.0a5` decorated it, and a relation to the base
   refused its objects only when they were written. Redeclare the field with the
   base's type, or leave it out.
+- A class that defines `__setattr__()` raises `TypeError` naming the class and
+  the method when `@json_object` decorates it. 0.9.0 and `v1.0.0a5` replaced
+  the method with their own, so it never ran. Define it on an undecorated base
+  class instead, and call `super().__setattr__()` in it.
 - A field annotated with something that is not a type, such as a function, a
   module, a value, a bare `LiteralString`, `Never`, `Self`, `Final`, or a
   `TypeVar`, raises `TypeError` when the class is decorated, naming the field,

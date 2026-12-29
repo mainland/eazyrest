@@ -5629,6 +5629,11 @@ def _at(path: str) -> str:
     return f" at {path}" if path else ""
 
 
+_installed_setattrs: weakref.WeakSet[Callable[..., None]] = weakref.WeakSet()
+"""The ``__setattr__()`` methods that ``@json_object`` installed, which a class
+that is decorated again holds in its own body."""
+
+
 @overload
 def json_object(
     cls: type[T],
@@ -5728,11 +5733,12 @@ def json_object(
             no ``**kwargs``. Also raised if a field's type is a model without a
             primary-key field, alone or inside an optional, a collection, or a
             ``NewType``. Declare nested JSON without a key as a ``TypedDict``
-            or a dataclass. Also raised if a field is a ``Collection`` or an
-            ``Iterable`` of a model, alone or inside an optional or a
-            ``NewType``, which does not say whether order counts, or a
-            collection of models whose item type is optional or is itself a
-            collection of models. A class defined later raises when the field
+            or a dataclass. Also raised if the class defines ``__setattr__()``,
+            which the decorator would replace. Also raised if a field is a
+            ``Collection`` or an ``Iterable`` of a model, alone or inside an
+            optional or a ``NewType``, which does not say whether order counts,
+            or a collection of models whose item type is optional or is itself
+            a collection of models. A class defined later raises when the field
             is first used. A key whose type is not yet defined raises when the
             key is first used. Also raised if the class redeclares the key
             field that it inherits with another type, such as a ``NewType`` or
@@ -5759,13 +5765,24 @@ def json_object(
             ValueError: If a field would replace a ``JSONObject`` attribute, if
                 an option names no field of the class, or if two fields map to
                 the same JSON key.
-            TypeError: If ``cls`` is no ``JSONObject`` subclass, or a field has
-                a default in the class body. Also if a field's type is a model
-                without a primary-key field, a ``Collection`` or an
-                ``Iterable`` of a model, or a collection of models with an
-                optional item or an item that is a collection of models. Also
-                if the key's type is not one that a key may have.
+            TypeError: If ``cls`` is no ``JSONObject`` subclass, defines
+                ``__setattr__()``, or has a field with a default in the class
+                body. Also if a field's type is a model without a primary-key
+                field, a ``Collection`` or an ``Iterable`` of a model, or a
+                collection of models with an optional item or an item that is a
+                collection of models. Also if the key's type is not one that a
+                key may have.
         """
+        # The method that is installed below replaces one in the class body. A
+        # base's still runs, through super().
+        own = vars(cls).get("__setattr__", _MISSING)
+        if own is not _MISSING and own not in _installed_setattrs:
+            raise TypeError(
+                f"{cls.__name__} defines __setattr__(), which @json_object "
+                "would replace with its own, so it would never run. Define it "
+                f"on an undecorated base class of {cls.__name__} instead, and "
+                "call super().__setattr__() in it"
+            )
         reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
         fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
         _refuse_hidden_fields(cls, fields, set(_declared_fields(cls, exclude)))
@@ -5877,6 +5894,7 @@ def json_object(
             super(cls, self).__setattr__(name, value)
 
         cls.__setattr__ = _setattr  # type: ignore[assignment,method-assign]
+        _installed_setattrs.add(_setattr)
 
         return cls
 
