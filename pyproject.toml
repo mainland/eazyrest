@@ -77,7 +77,7 @@ test-core = [
 docs = [
   "furo",
   "myst-parser",
-  "sphinx==9.1.0",
+  "sphinx==9.1.1",
 ]
 dev = [
   {include-group = "test"},
@@ -94,6 +94,13 @@ dev = [
   "types-requests",
   "zizmor==1.32.0",
 ]
+
+# docutils before 0.23.1 has two known vulnerabilities, in how its LaTeX and
+# HTML writers escape an image's URI and alternative text. The last Sphinx that
+# runs on Python 3.12, 9.1, asks for docutils below 0.23, so override that
+# limit. Remove this once the docs group needs a Sphinx that allows 0.23.
+[tool.uv]
+override-dependencies = ["docutils>=0.23.1,<0.24"]
 
 # Sphinx 9.1 requires Python 3.12, so the docs group does, and so does the dev
 # group, which includes it. The test environments still run every supported
