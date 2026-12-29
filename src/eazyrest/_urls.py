@@ -308,13 +308,13 @@ def _shown(
     return repr(text) if quoted else text
 
 
-def _request_name(
-    method: str | None, asked: str, page: str | None = None
-) -> str:
+def _request_name(method: object, asked: str, page: str | None = None) -> str:
     """Return the name of a request for a message.
 
     Args:
-        method: The request's method, as ``"GET"``, or ``None`` if unknown.
+        method: The request's method, as ``"GET"``. Any value that is not a
+            string, such as the ``None`` of a request that was prepared without
+            a method, is named as ``HTTP request``.
         asked: The URL as ``_shown()`` returns it unquoted.
         page: Which page of a collection the request is for, as ``"page 3"``,
             if it is for one that a link named, or ``None``.
@@ -323,6 +323,8 @@ def _request_name(
         The method and the URL, as ``GET https://example.com/items``, or the
         method and the page, as ``GET page 3 of https://example.com``.
     """
+    if not isinstance(method, str):
+        method = "HTTP request"
     if page is None:
         return f"{method} {asked}"
     return f"{method} {page} of {asked}"

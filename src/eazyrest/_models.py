@@ -5629,6 +5629,11 @@ def _at(path: str) -> str:
     return f" at {path}" if path else ""
 
 
+_installed_setattrs: weakref.WeakSet[Callable[..., None]] = weakref.WeakSet()
+"""The ``__setattr__()`` methods that ``@json_object`` installed, which a class
+that is decorated again holds in its own body."""
+
+
 @overload
 def json_object(
     cls: type[T],
@@ -5728,11 +5733,12 @@ def json_object(
             no ``**kwargs``. Also raised if a field's type is a model without a
             primary-key field, alone or inside an optional, a collection, or a
             ``NewType``. Declare nested JSON without a key as a ``TypedDict``
-            or a dataclass. Also raised if a field is a ``Collection`` or an
-            ``Iterable`` of a model, alone or inside an optional or a
-            ``NewType``, which does not say whether order counts, or a
-            collection of models whose item type is optional or is itself a
-            collection of models. A class defined later raises when the field
+            or a dataclass. Also raised if the class defines ``__setattr__()``,
+            which the decorator would replace. Also raised if a field is a
+            ``Collection`` or an ``Iterable`` of a model, alone or inside an
+            optional or a ``NewType``, which does not say whether order counts,
+            or a collection of models whose item type is optional or is itself
+            a collection of models. A class defined later raises when the field
             is first used. A key whose type is not yet defined raises when the
             key is first used. Also raised if the class redeclares the key
             field that it inherits with another type, such as a ``NewType`` or
@@ -5759,13 +5765,24 @@ def json_object(
             ValueError: If a field would replace a ``JSONObject`` attribute, if
                 an option names no field of the class, or if two fields map to
                 the same JSON key.
-            TypeError: If ``cls`` is no ``JSONObject`` subclass, or a field has
-                a default in the class body. Also if a field's type is a model
-                without a primary-key field, a ``Collection`` or an
-                ``Iterable`` of a model, or a collection of models with an
-                optional item or an item that is a collection of models. Also
-                if the key's type is not one that a key may have.
+            TypeError: If ``cls`` is no ``JSONObject`` subclass, defines
+                ``__setattr__()``, or has a field with a default in the class
+                body. Also if a field's type is a model without a primary-key
+                field, a ``Collection`` or an ``Iterable`` of a model, or a
+                collection of models with an optional item or an item that is a
+                collection of models. Also if the key's type is not one that a
+                key may have.
         """
+        # The method that is installed below replaces one in the class body. A
+        # base's still runs, through super().
+        own = vars(cls).get("__setattr__", _MISSING)
+        if own is not _MISSING and own not in _installed_setattrs:
+            raise TypeError(
+                f"{cls.__name__} defines __setattr__(), which @json_object "
+                "would replace with its own, so it would never run. Define it "
+                f"on an undecorated base class of {cls.__name__} instead, and "
+                "call super().__setattr__() in it"
+            )
         reserved = set(dir(JSONObject)).union(_annotations(JSONObject))
         fields: MutableSet[str] = set(getattr(cls, "_json_fields", ()))
         _refuse_hidden_fields(cls, fields, set(_declared_fields(cls, exclude)))
@@ -5858,8 +5875,7 @@ def json_object(
                 f"Field {cls.__name__}.{defaulted[0]} has a default in the "
                 "class body, which eazyrest does not apply, so reading the "
                 "field when the JSON lacks it raises AttributeError. Remove "
-                "the default, and declare the field optional if the server "
-                "may leave it out"
+                "the default"
             )
 
         def _setattr(self: JSONObject, name: str, value: Any) -> None:
@@ -5878,6 +5894,7 @@ def json_object(
             super(cls, self).__setattr__(name, value)
 
         cls.__setattr__ = _setattr  # type: ignore[assignment,method-assign]
+        _installed_setattrs.add(_setattr)
 
         return cls
 
@@ -9368,7 +9385,10 @@ class JSONObject:
         JSON fields are discarded. A payload may lack the key field, but one
         that has it must name the object's own key. A relation field whose JSON
         the payload leaves unchanged keeps its related objects, with their
-        unsaved changes, as a load does.
+        unsaved changes, as a load does. For a field with a pending update, the
+        payload is compared with the pending value, as a write's response is,
+        so a payload that names the key of an assigned object keeps that object
+        and discards the update.
 
         If this object has not been loaded, the payload becomes its JSON
         without a request. Reading a field that the payload lacks then loads
@@ -9406,8 +9426,9 @@ class JSONObject:
     def _merge_json(self, payload: dict[str, Any]) -> None:
         """Merge authoritative JSON, clearing updates to the named fields.
 
-        A named field keeps its related objects if it has no pending update,
-        its raw input is unchanged, and its cached collection was not edited.
+        A named field keeps its related objects if the payload's input is the
+        same as the field's working input, which is its pending update if it
+        has one, and its cached collection was not edited.
 
         Args:
             payload: JSON members to merge.
@@ -9415,12 +9436,13 @@ class JSONObject:
         old = self._json
         backing = {self._pk_json_field: self._key} if old is None else old
         readable = self._readable_json(payload)
+        working = self._laid_over(backing, None)
         stale = []
         for field in self._json_fields:
             prop: JSONProperty = getattr(type(self), field)
             name = prop.json_field
             if name in readable and not self._keeps_related_objects(
-                prop, backing.get(name, _MISSING), readable[name]
+                prop, working.get(name, _MISSING), readable[name]
             ):
                 stale.append(field)
 
@@ -9443,15 +9465,16 @@ class JSONObject:
 
         Args:
             prop: The descriptor of the named field.
-            old: Stored JSON before the merge.
+            old: Working JSON before the merge, the pending update if there is
+                one and the stored JSON otherwise.
             new: The input supplied by the merge.
 
         Returns:
             Whether a cached or prefetched relation still represents the raw
-            input and has no pending update or in-place collection change.
+            input and has no in-place collection change.
         """
         field = prop.field
-        if prop.json_field in self._pending_updates or (
+        if (
             field not in self._field_cache
             and field not in self._prefetched_related
         ):

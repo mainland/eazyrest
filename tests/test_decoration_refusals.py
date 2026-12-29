@@ -1,10 +1,11 @@
-"""A class that cannot hold fields, or declares a default, is refused.
+"""A class that would lose part of what it declares is refused.
 
 ``@json_object`` gives a ``JSONObject`` subclass its fields. A class that is
 not one would build and then fail with a ``TypeError`` about arguments and with
 bare ``AttributeError`` for each field. A default in the class body is never
 applied, so the field would raise ``AttributeError`` when the JSON lacks it,
-and 1.0 has no defaults.
+and 1.0 has no defaults. A ``__setattr__()`` in the class body would be
+replaced by the decorator's, so it would never run.
 """
 
 from __future__ import annotations
@@ -63,6 +64,23 @@ def test_a_default_in_the_class_body_is_refused(default: Any) -> None:
     assert not isinstance(caught.value, AttributeError)
 
 
+def test_the_refusal_of_a_default_says_only_to_remove_it() -> None:
+    """An optional field still raises when the JSON lacks it."""
+
+    class Thing(JSONObject):
+        id: int
+        name: str | None = None
+
+    with pytest.raises(TypeError) as caught:
+        json_object(Thing)
+
+    assert str(caught.value) == (
+        "Field Thing.name has a default in the class body, which eazyrest "
+        "does not apply, so reading the field when the JSON lacks it raises "
+        "AttributeError. Remove the default"
+    )
+
+
 def test_a_default_in_a_subclass_is_refused() -> None:
     """A subclass that declares a field with a default is refused too."""
 
@@ -108,6 +126,59 @@ def test_decorating_a_class_again_is_taken() -> None:
         id: int
 
     assert json_object(Thing) is Thing
+    thing = Thing(json={"id": 1})
+    thing.id = 1
+    with pytest.raises(AttributeError, match="zzz is no field of Thing"):
+        thing.zzz = 2  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "method",
+    [lambda self, name, value: None, object.__setattr__, None],
+    ids=["a function", "object's", "None"],
+)
+def test_a_setattr_in_the_class_body_is_refused(method: Any) -> None:
+    """The error names the class and the method, and the class is unchanged."""
+    namespace = {
+        "class_url": "/things/",
+        "__annotations__": {"id": int, "name": str},
+        "__setattr__": method,
+    }
+    model = type("Thing", (JSONObject,), namespace)
+    before = dict(vars(model))
+
+    with pytest.raises(TypeError) as caught:
+        json_object(model)
+
+    assert str(caught.value) == (
+        "Thing defines __setattr__(), which @json_object would replace with "
+        "its own, so it would never run. Define it on an undecorated base "
+        "class of Thing instead, and call super().__setattr__() in it"
+    )
+    assert dict(vars(model)) == before
+
+
+def test_an_undecorated_bases_setattr_sees_an_assignment() -> None:
+    """The method that the refusal advises runs, through ``super()``."""
+    seen: list[str] = []
+
+    class Recording(JSONObject):
+        def __setattr__(self, name: str, value: Any) -> None:
+            seen.append(name)
+            super().__setattr__(name, value)
+
+    @json_object
+    class Thing(Recording):
+        class_url = "/things/"
+        id: int
+        name: str
+
+    thing = Thing(json={"id": 1, "name": "a"}, write_mode="lazy")
+    seen.clear()
+    thing.name = "b"
+
+    assert seen == ["name"]
+    assert thing.name == "b"
 
 
 def test_refusing_a_default_preserves_the_declaration() -> None:

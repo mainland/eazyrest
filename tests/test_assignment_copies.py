@@ -2,7 +2,8 @@
 
 A list assigned to a field that keeps any JSON encodes as the caller's own
 list. The queued update must not follow a change that the caller makes to the
-list after the assignment, for a field and for a write-only one. A hook of
+list after the assignment, for a field and for a write-only one, nor one that
+the caller makes to a list or a dict nested in it. A hook of
 ``merge_response()`` that changes the update that it is given and then raises
 leaves the update pending as it was.
 """
@@ -63,6 +64,36 @@ def test_a_list_changed_after_its_assignment_is_not_what_save_sends(
         mocker.patch(BASE + "notes/1/", json={})
         obj.save()
         assert mocker.last_request.json() == {field: ["x", "y"]}
+
+
+@pytest.mark.parametrize("field", ["words", "hidden"])
+def test_a_nested_list_changed_after_its_assignment_is_not_what_save_sends(
+    field: str,
+) -> None:
+    """The update holds the nested items as they were assigned."""
+    obj = note()
+    value = [["x"]]
+    setattr(obj, field, value)
+    value[0][0] = "late"
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(BASE + "notes/1/", json={})
+        obj.save()
+        assert mocker.last_request.json() == {field: [["x"]]}
+
+
+@pytest.mark.parametrize("field", ["words", "hidden"])
+def test_a_nested_dict_changed_after_its_assignment_is_not_what_save_sends(
+    field: str,
+) -> None:
+    """The update holds the nested members as they were assigned."""
+    obj = note()
+    value = [{"n": 1}]
+    setattr(obj, field, value)
+    value[0]["n"] = 2
+    with requests_mock.Mocker() as mocker:
+        mocker.patch(BASE + "notes/1/", json={})
+        obj.save()
+        assert mocker.last_request.json() == {field: [{"n": 1}]}
 
 
 @pytest.mark.parametrize("field", ["words", "hidden"])

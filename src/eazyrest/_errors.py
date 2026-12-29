@@ -503,7 +503,8 @@ def _response_name(resp: Response) -> str:
     Returns:
         The method and URL. A response that did not come from an ``API``
         request, and that no request is in flight to name, is named by its own
-        URL, as a server's.
+        URL, as a server's, and by ``HTTP request`` in place of a method if it
+        has no request or its request has no method.
     """
     name = cast("str | None", getattr(resp, "_asked_name", None))
     if name is not None:
@@ -511,9 +512,9 @@ def _response_name(resp: Response) -> str:
     budget = _request_budget.get()
     if budget is not None and budget.request is not None:
         return budget.request
-    return _request_name(
-        resp.request.method, _asked_text(resp.url, None, Source.SERVER)
-    )
+    # A response built by hand, as a test's mock can be, has no request.
+    method = getattr(resp.request, "method", None)
+    return _request_name(method, _asked_text(resp.url, None, Source.SERVER))
 
 
 def _printable(text: object) -> str:
